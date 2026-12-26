@@ -39,6 +39,7 @@ struct conversion_entry {
     script_value (*to_script)(const conversion_entry& entry, const void* value) = nullptr;
     engine* eng = nullptr;
     std::shared_ptr<void> state;
+    script_value (*move_to_script)(const conversion_entry& entry, void* value) = nullptr;   // a result's own object moves in; null: to_script's copy
 };
 
 // Registry for custom conversions
@@ -93,6 +94,9 @@ public:
     // Convert from T to script_value using registered conversion
     template<typename T>
     script_value convert_to_script(const T& value) const;
+    // A by-value result the caller gives up: moved into the script's object where the registration can move it
+    template<typename T>
+    script_value convert_to_script_taking(T& value) const;
     
     // === Custom Object Extractor (replaces static extractor in script_value) ===
     

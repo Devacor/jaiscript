@@ -79,7 +79,7 @@ void palette_users_reset() {
 // coverage 0..16 at a tile corner: noise drifting with the wind
 int cloud_cover(int tx, int ty, float drift) {
 	float n = vnoise(tx / 9.0 + drift, ty / 6.5 + drift * 0.35);
-	return iclamp(math::itrunc((n - 0.7) * 200.0), 0, 16);
+	return math::clamp(math::itrunc((n - 0.7) * 200.0), 0, 16);
 }
 
 // shadows of clouds sweep over the land in daylight: coverage at every tile corner of the view, for the tiles and sprites
@@ -116,9 +116,9 @@ bool cloud_at(int tx, int ty) {
 void fx_vignette(int amb) {
 	if (amb > 8) { return; }
 	for (int ly = 0; ly < LG_H; ++ly) {
-		int ey = imin(ly, LG_H - 1 - ly);
+		int ey = math::min(ly, LG_H - 1 - ly);
 		for (int lx = 0; lx < LG_W; ++lx) {
-			int e = imin(imin(lx, LG_W - 1 - lx), ey);
+			int e = math::min(math::min(lx, LG_W - 1 - lx), ey);
 			if (e < 3) {
 				int i = ly * LG_W + lx;
 				LG[i] = LG[i] * (5 + e) / 8;
@@ -244,8 +244,8 @@ void fx_world_life(ClientView& v, int camx, int camy, int amb) {
 	for (int i = 0; i < CR_KIND.size(); ++i) {
 		if (CR_KIND[i] == 0) { continue; }
 		if (CR_X[i] < vx0 - 2.0 || CR_X[i] > vx1 + 2.0 || CR_Y[i] < vy0 - 3.0 || CR_Y[i] > vy1 + 2.0) { CR_KIND[i] = 0; continue; }
-		if (CR_KIND[i] == CRK_FIREFLY && !night) { CR_T[i] = imin(CR_T[i], 8); }
-		if (CR_KIND[i] == CRK_BUTTERFLY && !day) { CR_T[i] = imin(CR_T[i], 8); }
+		if (CR_KIND[i] == CRK_FIREFLY && !night) { CR_T[i] = math::min(CR_T[i], 8); }
+		if (CR_KIND[i] == CRK_BUTTERFLY && !day) { CR_T[i] = math::min(CR_T[i], 8); }
 	}
 	// birds sit in the open by day and scatter from anyone who walks up
 	if (day || w == 6) {
@@ -362,7 +362,7 @@ void draw_critters(int camx, int camy) {
 			if (!firefly_lit(i)) { continue; }
 			pset(sx, sy, c);
 			if (math::sin((FRAME + i * 37) * 0.13) > 0.6) {
-				int halo = rgb(PAL_R[c] / 3, PAL_G[c] / 3, PAL_B[c] / 4);
+				int halo = rgb_of(PAL_RGB[c] / math::ivec3(3, 3, 4));
 				pset(sx - 1, sy, halo);
 				pset(sx + 1, sy, halo);
 			}
@@ -428,7 +428,7 @@ array<string> GUARD_BARKS = ["HALT!", "MOVE ALONG.", "ALL QUIET.", "STAY SAFE.",
 array<string> NIGHT_BARKS = ["ZZZ...", "LATE OUT?", "*YAWN*", "SPOOKY NIGHT."];
 
 string bark_for(ClientView& v, int i) {
-	MonDef md = MONS[v.m_kind[i]];
+	const MonDef& md = MONS[v.m_kind[i]];
 	bool late = outdoor_sky(v) && ambient_level(v) <= 5;
 	if (late && prand(3) == 0) { return NIGHT_BARKS[prand(NIGHT_BARKS.size())]; }
 	int role = v.m_role.size() > i ? v.m_role[i] : -1;
@@ -451,12 +451,10 @@ void fx_barks(ClientView& v) {
 	float bestd = 40.0;
 	for (int i = 0; i < v.m_ser.size(); ++i) {
 		if (v.m_slot[i] >= 0) { continue; }
-		MonDef md = MONS[v.m_kind[i]];
+		const MonDef& md = MONS[v.m_kind[i]];
 		if (md.fac != Fac.npc && md.fac != Fac.guard) { continue; }
 		if (FRAME - BARK_F.get(v.m_ser[i], -10000) < 420) { continue; }
-		float dx = v.m_x[i] - fx;
-		float dy = v.m_y[i] - fy;
-		float d = dx * dx + dy * dy;
+		float d = math::distance_squared(v.m_x[i], v.m_y[i], fx, fy);
 		if (d < bestd) { bestd = d; best = i; }
 	}
 	BARK_NEXT = FRAME + 45 + prand(90);
@@ -471,7 +469,7 @@ void draw_bubble(string text, int cx, int top) {
 	int w = text_px_width(text, 1) - 1;
 	int bw = w + 4;
 	int bh = 9;
-	int x0 = iclamp(cx - bw / 2, 1, VW - bw - 1);
+	int x0 = math::clamp(cx - bw / 2, 1, VW - bw - 1);
 	int y0 = top - bh - 2;
 	if (y0 < 1) { y0 = 1; }
 	int ink = rgb(30, 28, 40);
@@ -485,7 +483,7 @@ void draw_bubble(string text, int cx, int top) {
 			pset(x0 + x, y0 + y, edge ? rim : paper);
 		}
 	}
-	int tail = iclamp(cx, x0 + 2, x0 + bw - 3);
+	int tail = math::clamp(cx, x0 + 2, x0 + bw - 3);
 	pset(tail, y0 + bh, rim);
 	pset(tail + 1, y0 + bh, paper);
 	pset(tail + 1, y0 + bh - 1, paper);
@@ -503,7 +501,7 @@ void fx_alerts(ClientView& v) {
 	int my = v.m_y[me];
 	for (int i = 0; i < v.m_ser.size(); ++i) {
 		if (v.m_slot[i] >= 0) { continue; }
-		MonDef md = MONS[v.m_kind[i]];
+		const MonDef& md = MONS[v.m_kind[i]];
 		if (md.fac != Fac.monster) { continue; }
 		int d = cheb(v.m_x[i], v.m_y[i], mx, my);
 		if (d > 8 || d <= 1) { continue; }
@@ -535,12 +533,12 @@ void slash_add(int ax, int ay, int vx, int vy, bool hit) {
 
 void hitstop(ClientView& v, int frames) {
 	if (HITSTOP_F <= 0) { HITSTOP_VT = render_tick(v); }
-	HITSTOP_F = imax(HITSTOP_F, frames);
+	HITSTOP_F = math::max(HITSTOP_F, frames);
 }
 
 // a monster bursts into the pixels it was drawn with
 void shatter(int kind, int x, int y, bool boss) {
-	MonDef md = MONS[kind];
+	const MonDef& md = MONS[kind];
 	int off = sprite_compiled(sprite_of(md.spr), md.col, -1, -1, -1);
 	int S = TS;
 	float size = boss ? 2.0 : 1.0;
@@ -571,13 +569,13 @@ void fx_event(ClientView& v, int kind, int x, int y, int a, int b, int c) {
 	if (kind == Ev.dmg) {
 		bool crit = (c & 16) != 0;
 		if (a == v.my_ser) {
-			HURT_F = imax(HURT_F, crit ? 12 : 8);
-			SHAKE_F = imax(SHAKE_F, crit ? 8 : 5);
-			SHAKE_P = imax(SHAKE_P, crit ? 3 : 1);
+			HURT_F = math::max(HURT_F, crit ? 12 : 8);
+			SHAKE_F = math::max(SHAKE_F, crit ? 8 : 5);
+			SHAKE_P = math::max(SHAKE_P, crit ? 3 : 1);
 			return;
 		}
-		int dx = isign(x - mx);
-		int dy = isign(y - my);
+		int dx = math::sign(x - mx);
+		int dy = math::sign(y - my);
 		if (me >= 0 && cheb(x, y, mx, my) <= 1) {
 			slash_add(mx, my, x, y, true);
 			if (crit) { hitstop(v, 3); }
@@ -595,8 +593,8 @@ void fx_event(ClientView& v, int kind, int x, int y, int a, int b, int c) {
 		bool boss = MONS[b].boss;
 		shatter(b, x, y, boss);
 		if (me >= 0 && cheb(x, y, mx, my) <= 2) { hitstop(v, boss ? 8 : 4); }
-		SHAKE_F = imax(SHAKE_F, 4);
-		SHAKE_P = imax(SHAKE_P, 1);
+		SHAKE_F = math::max(SHAKE_F, 4);
+		SHAKE_P = math::max(SHAKE_P, 1);
 	}
 }
 
@@ -611,7 +609,7 @@ void draw_slashes(int camx, int camy) {
 		float by = SL_VY[s] + 0.5;
 		float dx = bx - ax;
 		float dy = by - ay;
-		float len = math::sqrt(dx * dx + dy * dy);
+		float len = math::distance(ax, ay, bx, by);
 		if (len < 0.01) { continue; }
 		dx = dx / len;
 		dy = dy / len;
@@ -656,14 +654,14 @@ void draw_barks(ClientView& v, int camx, int camy) {
 	int sy = math::itrunc(mob_vy(v, i, vt) * S) - camy + VH / 2;
 	if (sx < 0 || sx >= VW || sy < 0 || sy >= VH) { return; }
 	int age = FRAME - BARK_T;
-	string text = age < 12 ? BARK_TEXT.substr(0, imin(BARK_TEXT.size(), 1 + age * 2)) : BARK_TEXT;
+	string text = age < 12 ? BARK_TEXT.substr(0, math::min(BARK_TEXT.size(), 1 + age * 2)) : BARK_TEXT;
 	draw_bubble(text, sx, sy);
 }
 
 // hurt: the screen's rim flashes red, strongest on the hit
 void draw_hurt() {
 	if (HURT_F <= 0) { return; }
-	int depth = imin(4, 1 + HURT_F / 3);
+	int depth = math::min(4, 1 + HURT_F / 3);
 	int c = rgb(230, 30, 30);
 	int c2 = rgb(130, 10, 16);
 	for (int d = 0; d < depth; ++d) {
@@ -714,7 +712,7 @@ string reload_kept_line(ClientView& v) {
 	return `WORLD KEPT: TICK ${v.tick}|${v.m_ser.size()} IN VIEW${where}`;
 }
 
-void fx_reload_notice(ClientView& v, array<string> msgs) {
+void fx_reload_notice(ClientView& v, const array<string>& msgs) {
 	if (msgs.size() == 0) { return; }
 	bool ok = true;
 	array<string> names;
@@ -756,7 +754,7 @@ void draw_reload(ClientView& v) {
 	int w = text_px_width(head, 1);
 	for (int i = 0; i < kept.size(); ++i) {
 		if (kept[i].size() > fit) { kept[i] = kept[i].substr(0, fit); }
-		w = imax(w, text_px_width(kept[i], 1));
+		w = math::max(w, text_px_width(kept[i], 1));
 	}
 	w = w + 5;
 	int h = 10 + kept.size() * 7;
@@ -800,9 +798,9 @@ void live_set(string key, string value) {
 		int s = SEASON_NAMES.index_of(string::to_lower(string::trim(value)));
 		if (s >= 0) { LIVE_SEASON = s; }
 	} else if (key == "torch") {
-		LIVE_TORCH = iclamp(value.to_int(5), 1, 12);
+		LIVE_TORCH = math::clamp(value.to_int(5), 1, 12);
 	} else if (key == "fireflies") {
-		LIVE_FIREFLIES = iclamp(value.to_int(16), 0, 60);
+		LIVE_FIREFLIES = math::clamp(value.to_int(16), 0, 60);
 	}
 }
 
@@ -823,7 +821,7 @@ void live_start(string dir) {
 	LIVE_SEASON = SEASON;
 	if (!file::exists(LIVE_PATH)) {
 		file::make_directories(dir);
-		file::write(LIVE_PATH, live_text(SEASON_NAMES[SEASON], LIVE_TORCH, LIVE_FIREFLIES));
+		auto _ = file::write(LIVE_PATH, live_text(SEASON_NAMES[SEASON], LIVE_TORCH, LIVE_FIREFLIES));
 	}
 	// the file's tweaks hold from the start; a broken file waits for its fix like any other reload
 	try {
@@ -842,7 +840,7 @@ void live_next_season() {
 	string from = `live_set("season", "${SEASON_NAMES[SEASON]}");`;
 	if (text.contains(from)) { text.replace(from, `live_set("season", "${next}");`); }
 	else { text = live_text(next, LIVE_TORCH, LIVE_FIREFLIES); }
-	file::write(LIVE_PATH, text);
+	if (!file::write(LIVE_PATH, text)) { toast("gq_live.jai cannot be written: " + LIVE_PATH); }
 }
 
 // ------------------------------------------------------------------ title ---
@@ -872,7 +870,7 @@ void draw_logo(string text, int x, int y, int scale, int t) {
 			if (k < 0) { continue; }
 			int dy = 0;
 			if (k < 9) { dy = -(9 - k) * (9 - k) * 2 / 3; }
-			else if (k < 13) { dy = -(2 - iabs(k - 11)); }
+			else if (k < 13) { dy = -(2 - math::abs(k - 11)); }
 			else { dy = math::itrunc(math::sin((t + i * 5) * 0.08) * 1.5); }
 			string bits = FONT_BITS[FONT_INDEX[ch]];
 			int ox = x + i * adv;

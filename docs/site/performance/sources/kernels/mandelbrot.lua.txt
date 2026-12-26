@@ -1,0 +1,35 @@
+-- z as two float locals; mandelbrot_complex.lua computes the same with a complex type and its operators
+
+local function level(x, y)
+	local zr, zi = x, y
+	local l = 0
+	while true do
+		local nr = zr * zr - zi * zi + x
+		zi = zr * zi + zi * zr + y
+		zr = nr
+		l = l + 1
+		if math.sqrt(zr * zr + zi * zi) > 2.0 or l > 255 then break end
+	end
+	return l - 1
+end
+
+local function mandelbrot()
+	local xmin, xmax, ymin, ymax = -2.0, 2.0, -2.0, 2.0
+	local n = 64
+	local dx, dy = (xmax - xmin) / n, (ymax - ymin) / n
+	local s = 0
+	for i = 1, n do
+		local x = xmin + (i - 1) * dx
+		for j = 1, n do
+			local y = ymin + (j - 1) * dy
+			s = s + level(x, y)
+		end
+	end
+	return s
+end
+
+loadfile("profile.lua")()
+
+local result
+io.write(string.format("\"mandelbrot\", %.8f, %d\n", profile_it(PROFILE_RUNS, function () result = mandelbrot() end), PROFILE_N))
+print("checksum " .. string.format("%.0f", result))

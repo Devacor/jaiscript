@@ -1,0 +1,59 @@
+-- String building: renders a paged inventory report, each row formatted from padded fields and appended to its page's
+-- text, each page closed with a totals line. Lua strings are immutable, so a page collects its rows in a table and
+-- table.concat joins them.
+local PAGES <const> = 750
+local ROWS <const> = 100
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+	return setmetatable({state = seed}, Rng)
+end
+
+function Rng:next()
+	self.state = (self.state * 1103515245 + 12345) & 0x7FFFFFFF
+	return self.state >> 16
+end
+
+local function make_name(rng, syllables)
+	local name = ""
+	for _ = 1, 1 + rng:next() % 4 do
+		name = name .. syllables[rng:next() % #syllables + 1]
+	end
+	return name
+end
+
+local function render_page(rng, page_number, syllables, statuses)
+	local lines = {string.format("Inventory page %d\n", page_number)}
+	local total_cents = 0
+	for row = 0, ROWS - 1 do
+		local id = page_number * ROWS + row
+		local name = make_name(rng, syllables)
+		local quantity = rng:next() % 100000
+		local cents = rng:next() % 1000000
+		local status = statuses[rng:next() % #statuses + 1]
+		lines[#lines + 1] = string.format("| %6d | %-16s | %7d | %6d.%02d | %-4s |\n", id, name, quantity, cents // 100,
+			cents % 100, status)
+		total_cents = total_cents + cents
+	end
+	lines[#lines + 1] = string.format("Total: %d.%02d\n", total_cents // 100, total_cents % 100)
+	return table.concat(lines)
+end
+
+local start = os.clock()
+local rng = Rng.new(20261126)
+local syllables = {"ka", "lo", "mi", "ra", "tu", "sen", "dor", "vel", "an", "is", "or", "eth", "qua", "zim", "pol", "ri"}
+local statuses = {"ok", "late", "void", "held"}
+local result = 0
+for p = 0, PAGES - 1 do
+	local page = render_page(rng, p, syllables, statuses)
+	local size = #page
+	result = (result * 31 + size) & 0xFFFFFFFF
+	result = (result * 31 + page:byte(size // 3 + 1)) & 0xFFFFFFFF
+	result = (result * 31 + page:byte(size // 2 + 1)) & 0xFFFFFFFF
+	result = (result * 31 + page:byte(size - 1)) & 0xFFFFFFFF
+end
+local elapsed = (os.clock() - start) * 1000.0
+print(string.format("result %d", result))
+print(string.format("time_ms %.3f", elapsed))

@@ -8,6 +8,7 @@
 #include <jaiscript/detail/string_symbolizer.hpp>
 #include <jaiscript/detail/environment.hpp>
 #include <jaiscript/detail/expr_children.hpp>
+#include <jaiscript/detail/format_spec.hpp>
 #include <jaiscript/detail/ref_lvalue.hpp>
 #include <jaiscript/detail/value_text.hpp>
 
@@ -40,6 +41,23 @@ void collect_stop_lines(const statement* s, stop_line_map& out);
 // A refused store raises the text the script's own store would, its names substituted
 [[noreturn]] JAI_NOINLINE void throw_store_failure(const checked_result<void>& a_stored, engine& a_engine) {
     throw runtime_error(format_error(a_stored, *detail::engine_access::get_symbolizer(a_engine)));
+}
+
+std::string variable_kind(const script_value& value);
+
+// A debugger's store into a variable as the script's own assignment to it stores: through a reference (a typed element into its buffer,
+// a declared reference's type), else by the variable's own rules. a_shown is the variable as its frame's names give it: a var over a slot
+// that is none is a number the statement under way reads by its kind, which any other would be a wrong one of
+checked_result<void> debugger_store(script_value& a_storage, const script_value& a_shown, script_value& a_value, engine& a_engine, const std::string& a_name) {
+    if (detail::var_slot(a_shown.get_type_info().get()) && !detail::var_slot(a_storage.get_type_info().get()) &&
+        a_value.header_word() != a_shown.header_word() && a_value.header_word() != a_storage.header_word()) {
+        throw runtime_error("Cannot assign " + variable_kind(a_value) + " to '" + a_name + "' at this stop: the statement its frame is in reads it as " +
+                            variable_kind(a_storage) + " (set it at the frame's next stop)");
+    }
+    if (a_storage.is_reference()) {
+        return detail::ref_store_through(a_storage, a_value, &a_engine, detail::engine_access::get_symbolizer(a_engine), nullptr, 0, a_name);
+    }
+    return detail::variable_store(a_storage, a_value, &a_engine, detail::slot_site{detail::slot_kind::assignment, a_name});
 }
 
 // Lambda bodies inside an expression hold statements of their own
@@ -296,16 +314,19 @@ void controller::step_out() {
     cv_.notify_all();
 }
 
-void controller::post_command(std::function<void()> fn) {
+std::future<void> controller::post_command(std::function<void()> fn) {
+    std::packaged_task<void()> command(std::move(fn));
+    std::future<void> ran = command.get_future();
     std::lock_guard<std::mutex> lk(mtx_);
-    commands_.push_back(std::move(fn));
+    commands_.push_back(std::move(command));
     cv_.notify_all();
+    return ran;
 }
 
 bool controller::post_command_while_paused(std::function<void()> fn) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (!paused_.load(std::memory_order_relaxed)) { return false; }
-    commands_.push_back(std::move(fn));
+    commands_.emplace_back(std::move(fn));
     cv_.notify_all();
     return true;
 }
@@ -325,33 +346,49 @@ void controller::detach() {
 // Inspection (parked thread only)
 // ---------------------------------------------------------------------------
 
-script_value* controller::variable_storage(const std::string& name) const {
+script_value* controller::scope_storage(const std::string& name) const {
     auto* backend = detail::engine_access::get_execution_backend(*engine_);
-    if (!backend) { return nullptr; }
-    if (script_value* local = backend->debug_local_storage(name, 0)) { return local; }
-    const auto env = backend->get_current_environment();
+    const auto env = backend ? backend->get_current_environment() : nullptr;
     return env ? env->get_env_var_ptr(detail::engine_access::get_symbolizer(*engine_)->intern(name)) : nullptr;
 }
 
 script_value controller::get_variable(const std::string& name) const {
-    if (const script_value* storage = variable_storage(name)) { return storage->deref(); }
-    if (auto* backend = detail::engine_access::get_execution_backend(*engine_)) {
-        for (const auto& [local, value] : backend->get_frame_locals(0)) {   // a lowered aggregate: its components folded back
-            if (local == name) { return value; }
-        }
+    auto* backend = detail::engine_access::get_execution_backend(*engine_);
+    if (const script_value* local = backend ? backend->debug_local_storage(name, 0) : nullptr) { return local->deref(); }
+    for (const auto& [named, value] : frame_names(0)) {   // a lowered aggregate's components folded back, `this`, its fields
+        if (named == name) { return value; }
     }
+    if (const script_value* outer = scope_storage(name)) { return outer->deref(); }
     throw runtime_error("No variable '" + name + "' is in scope at this stop");
 }
 
 void controller::set_variable(const std::string& name, const script_value& value) {
-    script_value* storage = variable_storage(name);
+    auto* backend = detail::engine_access::get_execution_backend(*engine_);
+    if (backend) { backend->debug_own_aliases(); }   // a user operator= assigns into the object
+    script_value* storage = backend ? backend->debug_local_storage(name, 0) : nullptr;
+    size_t own = 0;
+    size_t fields = 0;
+    const auto names = frame_names(0, &own, &fields);
+    const auto named = std::find_if(names.begin(), names.end(), [&](const auto& entry) { return entry.first == name; });
+    if (!storage) {
+        if (const auto member = std::find_if(names.begin() + own, names.end(), [&](const auto& entry) { return entry.first == name; }); member != names.end()) {
+            if (static_cast<size_t>(member - names.begin()) >= fields) {
+                store_static(0, name, value);
+                return;
+            }
+            const auto self = std::find_if(names.begin(), names.begin() + own, [](const auto& entry) { return entry.first == "this"; });
+            store_field(self->second, name, value);
+            return;
+        }
+        storage = scope_storage(name);
+    }
     if (!storage) { throw runtime_error("No variable '" + name + "' is in scope at this stop"); }
     const auto program = detail::engine_access::get_global_environment(*engine_);
     if (detail::engine_access::is_const_global(*engine_, name) && program && storage == program->get_env_var_ptr(detail::engine_access::get_symbolizer(*engine_)->intern(name))) {
         throw runtime_error("Cannot assign to '" + name + "': it is read-only");
     }
     script_value assigned = value;
-    auto stored = detail::variable_store(storage->deref(), assigned, engine_, detail::slot_site{detail::slot_kind::assignment, name});
+    auto stored = debugger_store(*storage, named == names.end() ? *storage : named->second, assigned, *engine_, name);
     if (!stored) { throw_store_failure(stored, *engine_); }
 }
 
@@ -460,6 +497,7 @@ std::string call_refusal(const call_expr* call) {
     }
     const std::string name = qualified_callee(callee);
     if (name.empty()) { return "a call of a computed function"; }
+    if (name == detail::k_splice_formatter) { return {}; }   // a template splice's spec: format_value's builtin
     if (!detail::isObservingBuiltin(name, false)) { return "a call of '" + name + "'"; }
     return {};
 }
@@ -697,28 +735,111 @@ std::vector<variable_info> controller::list_children(uint32_t reference, size_t 
     return out;
 }
 
-// A frame's names as an evaluation sees them: its locals, then `this` (as k_this_name) and the fields it names bare
-std::vector<std::pair<std::string, script_value>> controller::frame_scope(size_t frame) const {
+// A frame's names as its statement resolves them: its locals (`this` among them in a method), then the fields `this` names bare that no
+// local hides; `locals` gets how many are the frame's own
+std::vector<std::pair<std::string, script_value>> controller::frame_names(size_t frame, size_t* locals, size_t* fields) const {
     auto* backend = detail::engine_access::get_execution_backend(*engine_);
     std::vector<std::pair<std::string, script_value>> out;
-    if (!backend || !backend->is_executing()) return out;
-    out = backend->get_frame_locals(frame);
-    const auto self = std::find_if(out.begin(), out.end(), [](const auto& entry) { return entry.first == "this"; });
-    if (self == out.end()) return out;
-    self->first = k_this_name;
-    const script_value instance = expansion_target(self->second);
-    if (instance.raw_storage_index() == script_value::TYPEID_OBJECT) {
-        for (auto& [field, value] : detail::shown_fields(instance, engine_)) {
-            if (std::none_of(out.begin(), out.end(), [&](const auto& entry) { return entry.first == field; })) { out.emplace_back(std::move(field), std::move(value)); }
+    const bool executing = backend && backend->is_executing();
+    if (executing) { out = backend->get_frame_locals(frame); }
+    if (locals) { *locals = out.size(); }
+    const auto absent = [&out](const std::string& name) { return std::none_of(out.begin(), out.end(), [&](const auto& entry) { return entry.first == name; }); };
+    string_symbolizer& symbols = *detail::engine_access::get_symbolizer(*engine_);
+    const auto add_member = [&](std::string name, script_value value, const type_info_ptr& declared) {   // its class says it is a var; named bare, the value has to
+        if (declared && declared->base_type == script_value_type::jai_any_type) { detail::var_stamp(value, declared, engine_); }
+        out.emplace_back(std::move(name), std::move(value));
+    };
+    if (const auto self = std::find_if(out.begin(), out.end(), [](const auto& entry) { return entry.first == "this"; }); self != out.end()) {
+        const script_value instance = expansion_target(self->second);
+        if (instance.raw_storage_index() == script_value::TYPEID_OBJECT) {
+            const auto held = const_cast<script_value&>(instance).get_class_instance();
+            const class_definition* cls = held ? held->get_class_definition() : nullptr;
+            for (auto& [field, value] : detail::shown_fields(instance, engine_)) {
+                if (absent(field)) { add_member(field, std::move(value), cls ? cls->get_field_declared_type(symbols.intern(field)) : nullptr); }
+            }
+        }
+    }
+    if (fields) { *fields = out.size(); }
+    // the statics a bare name of the frame reaches, its class's and its bases', as the frame's own code finds them
+    std::vector<class_definition*> levels;
+    if (class_definition* statics = executing ? backend->debug_frame_statics(frame) : nullptr) { levels.push_back(statics); }
+    for (size_t i = 0; i < levels.size(); ++i) {
+        std::vector<std::string_view> names = levels[i]->get_static_field_names();
+        std::sort(names.begin(), names.end());
+        for (const std::string_view field : names) {
+            const std::string name(field);
+            if (!absent(name)) { continue; }
+            const uint64_t id = symbols.intern(name);
+            if (const script_value* value = levels[i]->find_static_field_in_chain(id)) { add_member(name, value->deref(), levels[i]->get_static_declared_type(id)); }
+        }
+        for (const auto& parent : levels[i]->get_parent_classes()) {
+            if (parent && std::find(levels.begin(), levels.end(), parent.get()) == levels.end()) { levels.push_back(parent.get()); }
         }
     }
     return out;
 }
 
+// A frame's names as an evaluation sees them: frame_names, `this` spelled k_this_name
+std::vector<std::pair<std::string, script_value>> controller::frame_scope(size_t frame, size_t* statics) const {
+    auto out = frame_names(frame, nullptr, statics);
+    if (const auto self = std::find_if(out.begin(), out.end(), [](const auto& entry) { return entry.first == "this"; }); self != out.end()) { self->first = k_this_name; }
+    return out;
+}
+
+// Runs `source` over `names` as an evaluation runs: no statement of it stops, a watch's only read, and the script's error state and budget
+// stand as they were; a failure throws its text
+script_value controller::run_bracketed(const std::string& source, instance_variables& names, evaluation_mode mode) {
+    auto* backend = detail::engine_access::get_execution_backend(*engine_);
+    ++evaluating_;
+    const bool outer_read_only = evaluation_read_only_;
+    evaluation_read_only_ = mode == evaluation_mode::watch;
+    hot_step_or_pause_.store(true);   // every statement the evaluation runs reaches on_statement
+    const auto budget = std::chrono::nanoseconds(evaluation_budget_.load(std::memory_order_relaxed));
+    backend->begin_debug_evaluation(budget);
+    script_value result(std::monostate{}, engine_);
+    std::string failure;
+    try {
+        result = detail::engine_access::debug_evaluate(*engine_, source, names);
+    } catch (const std::exception& e) {
+        failure = e.what();
+        if (failure.find("execution budget exceeded") != std::string::npos) {
+            failure = "The evaluation ran past its budget of " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(budget).count()) + " ms";
+        }
+    }
+    backend->end_debug_evaluation();
+    evaluation_read_only_ = outer_read_only;
+    --evaluating_;
+    hot_step_or_pause_.store(pending_pause_.load(std::memory_order_relaxed) != 0
+        || step_mode_.load(std::memory_order_relaxed) != static_cast<int>(step_mode::none) || sync_requested_.load());
+    if (!failure.empty()) { throw runtime_error(failure); }
+    return result;
+}
+
+// A field of `self` stored as the script's own assignment to it stores
+void controller::store_field(const script_value& self, const std::string& name, const script_value& value) {
+    instance_variables field_write{{std::string(k_this_name), self}, {"__jai_value", value}};
+    run_bracketed(std::string(k_this_name) + "." + name + " = __jai_value;", field_write, evaluation_mode::console);
+}
+
+// A static the frame names bare, stored as the script's own `Owner::name = value` stores it
+void controller::store_static(size_t frame, const std::string& name, const script_value& value) {
+    auto* backend = detail::engine_access::get_execution_backend(*engine_);
+    class_definition* statics = backend ? backend->debug_frame_statics(frame) : nullptr;
+    const uint64_t id = detail::engine_access::get_symbolizer(*engine_)->intern(name);
+    class_definition* owner = nullptr;
+    if (!statics || !statics->find_static_field_in_chain(id, &owner) || !owner) { throw runtime_error("No variable '" + name + "' is in scope at this stop"); }
+    if (owner->is_const_static(id)) { throw runtime_error("Cannot assign to '" + name + "': it is read-only"); }
+    instance_variables static_write{{"__jai_value", value}};
+    run_bracketed(owner->get_name() + "::" + name + " = __jai_value;", static_write, evaluation_mode::console);
+}
+
 script_value controller::run_evaluation(const std::string& text, size_t frame, evaluation_mode mode) {
     auto* backend = detail::engine_access::get_execution_backend(*engine_);
     if (!backend) { throw runtime_error("No script is running"); }
-    const auto scope = frame_scope(frame);
+    backend->debug_settle_frames();   // a condition or a logpoint runs without a stop: a parked block's values go to the slots it reads first
+    if (mode == evaluation_mode::console) { backend->debug_own_aliases(); }   // the names below share the slots' objects
+    size_t statics_from = 0;
+    const auto scope = frame_scope(frame, &statics_from);
     const auto self = std::find_if(scope.begin(), scope.end(), [](const auto& entry) { return entry.first == k_this_name; });
     const class_definition* self_class = nullptr;
     if (self != scope.end()) {
@@ -744,38 +865,18 @@ script_value controller::run_evaluation(const std::string& text, size_t frame, e
     }
     instance_variables names(scope.begin(), scope.end());
     const instance_variables before = names;
-    ++evaluating_;
-    const bool outer_read_only = evaluation_read_only_;
-    evaluation_read_only_ = mode == evaluation_mode::watch;
-    hot_step_or_pause_.store(true);   // every statement the evaluation runs reaches on_statement
-    const auto budget = std::chrono::nanoseconds(evaluation_budget_.load(std::memory_order_relaxed));
-    backend->begin_debug_evaluation(budget);
-    script_value result(std::monostate{}, engine_);
-    std::string failure;
-    try {
-        result = detail::engine_access::debug_evaluate(*engine_, source, names);
-    } catch (const std::exception& e) {
-        failure = e.what();
-        if (failure.find("execution budget exceeded") != std::string::npos) {
-            failure = "The evaluation ran past its budget of " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(budget).count()) + " ms";
-        }
-    }
-    backend->end_debug_evaluation();
-    evaluation_read_only_ = outer_read_only;
-    --evaluating_;
-    hot_step_or_pause_.store(pending_pause_.load(std::memory_order_relaxed) != 0
-        || step_mode_.load(std::memory_order_relaxed) != static_cast<int>(step_mode::none) || sync_requested_.load());
-    if (!failure.empty()) { throw runtime_error(failure); }
+    script_value result = run_bracketed(source, names, mode);
     if (mode == evaluation_mode::console) {
         const auto self = names.find(std::string(k_this_name));
         for (auto& [name, now] : names) {
             if (name == k_this_name || same_value(now, before.at(name))) continue;
             if (script_value* storage = backend->debug_local_storage(name, frame)) {
-                auto stored = detail::variable_store(storage->deref(), now, engine_, detail::slot_site{detail::slot_kind::assignment, name});
+                auto stored = debugger_store(*storage, before.at(name), now, *engine_, name);
                 if (!stored) { throw_store_failure(stored, *engine_); }
-            } else if (self != names.end()) {   // a field the frame's `this` names bare: the script's own field store takes it
-                instance_variables field_write{{std::string(k_this_name), self->second}, {"__jai_value", now}};
-                detail::engine_access::debug_evaluate(*engine_, std::string(k_this_name) + "." + name + " = __jai_value;", field_write);
+            } else if (std::find_if(scope.begin() + statics_from, scope.end(), [&](const auto& entry) { return entry.first == name; }) != scope.end()) {
+                store_static(frame, name, now);
+            } else if (self != names.end()) {   // a field the frame's `this` names bare
+                store_field(self->second, name, now);
             }
         }
     }
@@ -1089,6 +1190,8 @@ void controller::park(const stop_info& si, uint64_t detaches_at_entry) {
         resume_requested_ = false;
         notify = on_stopped_;
     }
+    // what the stop reads, evaluates and writes is the frames' slots: a parked block's values go there first
+    if (auto* backend = detail::engine_access::get_execution_backend(*engine_)) { backend->debug_settle_frames(); }
     current_stop_ = si;   // read by list_frames/list_locals via posted closures (this thread)
     expandables_.clear();
     current_stop_depth_.store(si.depth, std::memory_order_relaxed);
@@ -1103,7 +1206,7 @@ void controller::park(const stop_info& si, uint64_t detaches_at_entry) {
             commands_.pop_front();
             lk.unlock();
             in_command_ = true;
-            fn();               // inspection/edit against live engine state, on this thread
+            fn();               // inspection/edit against live engine state, on this thread; what it raises is its future's, never the script's
             in_command_ = false;
             lk.lock();
         }

@@ -609,14 +609,14 @@
     {
       "owner": "map<K,V>",
       "name": "keys",
-      "signature": "keys() -> array<var>",
+      "signature": "keys() -> array<K>",
       "provider": "core",
       "effect": "copy",
-      "notes": "Key order; keys become detached values. Value results copy, while shared_ptr/weak_ptr handles retain identity.",
+      "notes": "Key order; the keys become detached values in an array<K> (array<var> for a var key), so auto ks = m.keys() is typed. Value results copy, while shared_ptr/weak_ptr handles retain identity.",
       "source": "source/implementation/builtin_methods.cpp",
       "form": "method",
       "availability": "Every engine",
-      "display": "map<K,V>.keys() -> array<var>",
+      "display": "map<K,V>.keys() -> array<K>",
       "example": {
         "code": "map<string, int> stock = {\"bow\": 1, \"axe\": 2};\nprint(to_json(stock.keys()), \" \", to_json(stock.values()));",
         "output": "[\"axe\",\"bow\"] [2,1]"
@@ -625,14 +625,14 @@
     {
       "owner": "map<K,V>",
       "name": "values",
-      "signature": "values() -> array<var>",
+      "signature": "values() -> array<V>",
       "provider": "core",
       "effect": "copy",
-      "notes": "Values in key order. Value results copy, while shared_ptr/weak_ptr handles retain identity.",
+      "notes": "Values in key order, in an array<V> (array<var> for a var value), so auto vs = m.values() is typed. Value results copy, while shared_ptr/weak_ptr handles retain identity.",
       "source": "source/implementation/builtin_methods.cpp",
       "form": "method",
       "availability": "Every engine",
-      "display": "map<K,V>.values() -> array<var>"
+      "display": "map<K,V>.values() -> array<V>"
     },
     {
       "owner": "map<K,V>",
@@ -2120,7 +2120,7 @@
       "signature": "use_count() -> int",
       "provider": "core",
       "effect": "observe",
-      "notes": "",
+      "notes": "The object's script owners: the handles, fields, elements and captures that hold it (a weak_ptr owns nothing; a host object's C++ shares are cpp_ref_count's); 0 for a null handle. Read inside a call running on the object itself (this.use_count(), shared_from_this().use_count(), a handle taken from the object in its own method or accessor, a [this] lambda or a method coroutine reading its instance), the count is unspecified: whether the running call holds the object is not fixed. The object is destroyed when its last owner lets it go, in such a call as anywhere else.",
       "source": "source/implementation/builtin_methods.cpp",
       "form": "method",
       "availability": "Every engine",
@@ -2132,7 +2132,7 @@
       "signature": "cpp_ref_count() -> int",
       "provider": "core",
       "effect": "observe",
-      "notes": "",
+      "notes": "A host object's C++ owners: the std::shared_ptr copies sharing it (the host's own and each as<std::shared_ptr<T>>() extraction); for a script instance, every owner, script handles and C++ shares alike; 0 for a null handle. Read inside a call running on the object itself, unspecified, as use_count() is there.",
       "source": "source/implementation/builtin_methods.cpp",
       "form": "method",
       "availability": "Every engine",
@@ -2144,7 +2144,7 @@
       "signature": "unique() -> bool",
       "provider": "core",
       "effect": "observe",
-      "notes": "",
+      "notes": "Whether one script handle owns the object (use_count() is 1); false for a null handle. Read inside a call running on the object itself, unspecified, as use_count() is there.",
       "source": "source/implementation/builtin_methods.cpp",
       "form": "method",
       "availability": "Every engine",
@@ -2332,6 +2332,18 @@
     },
     {
       "owner": "global",
+      "name": "parallel_spinup",
+      "signature": "parallel_spinup() -> void",
+      "provider": "core",
+      "effect": "configure",
+      "notes": "Keeps the pool workers awake for the host's spinup window from now (a later call extends it), waking the parked ones, so the parallel regions in it find them awake: nothing with one thread or inside a parallel body. Never changes a result.",
+      "source": "source/implementation/engine.cpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "parallel_spinup() -> void"
+    },
+    {
+      "owner": "global",
       "name": "sleep",
       "signature": "sleep(seconds: number) -> void",
       "provider": "core",
@@ -2341,6 +2353,70 @@
       "form": "function",
       "availability": "Every engine",
       "display": "sleep(seconds: number) -> void"
+    },
+    {
+      "owner": "profile",
+      "name": "scoped",
+      "signature": "scoped(name: text) -> profile::section",
+      "provider": "core",
+      "effect": "mutate",
+      "notes": "Starts a section of the script profile and returns it; the section ends when the value does (the end of its scope, a return, an error unwinding past it). Does nothing unless the host is profiling. The result must be kept: a statement that drops it fails the load.",
+      "source": "source/implementation/profile_markers.cpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "profile::scoped(name: text) -> profile::section",
+      "example": {
+        "code": "int load(int n) {\n    auto s = profile::scoped(\"load\");\n    return n * 2;\n}\nprint(load(21));",
+        "output": "42"
+      }
+    },
+    {
+      "owner": "profile",
+      "name": "count",
+      "signature": "count(name: text, n: int = 1) -> void",
+      "provider": "core",
+      "effect": "mutate",
+      "notes": "Adds n to the profile's counter of that name: exact, and nothing unless the host is profiling. An n below 1 adds nothing; the sum stops at the largest count it can hold.",
+      "source": "source/implementation/profile_markers.cpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "profile::count(name: text, n: int = 1) -> void"
+    },
+    {
+      "owner": "profile",
+      "name": "section",
+      "signature": "section() -> profile::section",
+      "provider": "core",
+      "effect": "construct",
+      "notes": "The inert section: in no profile, its stop() and start() do nothing. A declaration profile::section s; holds it until it is given a section.",
+      "source": "source/implementation/profile_markers.cpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "profile::section() -> profile::section"
+    },
+    {
+      "owner": "profile::section",
+      "name": "stop",
+      "signature": "stop() -> void",
+      "provider": "core",
+      "effect": "mutate",
+      "notes": "Takes the section off the profiled stack and stops its stopwatch; on a stopped section it does nothing.",
+      "source": "source/implementation/profile_markers.cpp",
+      "form": "method",
+      "availability": "Every engine",
+      "display": "profile::section.stop() -> void"
+    },
+    {
+      "owner": "profile::section",
+      "name": "start",
+      "signature": "start() -> void",
+      "provider": "core",
+      "effect": "mutate",
+      "notes": "Puts a stopped section back, the same entry; on a running section it does nothing.",
+      "source": "source/implementation/profile_markers.cpp",
+      "form": "method",
+      "availability": "Every engine",
+      "display": "profile::section.start() -> void"
     },
     {
       "owner": "global",
@@ -5058,7 +5134,7 @@
       "availability": "register_all() or area registration",
       "display": "reflect::bind(object: var, method: string) -> function",
       "example": {
-        "code": "class Orc { int hp = 7; void hit() { hp -= 1; } }\nauto o = new Orc();\nauto hit = reflect::bind(o, \"hit\");\nhit();\nhit();\nprint(o.hp);",
+        "code": "class Orc { int hp = 7; void hit() { hp -= 1; } }\nauto o = new Orc();\nauto strike = reflect::bind(o, \"hit\");\nstrike();\nstrike();\nprint(o.hp);",
         "output": "5"
       }
     },
@@ -5948,7 +6024,7 @@
       "signature": "write(path: string, content: string) -> bool",
       "provider": "runner",
       "effect": "filesystem",
-      "notes": "Creates missing parent folders.",
+      "notes": "Creates missing parent folders. False when the file cannot be written, and [[nodiscard]]: check the result, or keep it in the placeholder (auto _ = file::write(path, content);); a statement that drops it fails the load.",
       "source": "tools/jaiscript/file_io.hpp",
       "form": "namespace",
       "availability": "Standalone jaiscript.exe",
@@ -6149,14 +6225,14 @@
     {
       "owner": "net_channel",
       "name": "listen",
-      "signature": "listen(port: int) -> bool",
+      "signature": "listen(port: int, host: string = \"0.0.0.0\") -> bool",
       "provider": "runner",
       "effect": "network",
-      "notes": "",
+      "notes": "host is the IPv4 address of this machine to listen on, by default every one; \"127.0.0.1\" is reached from this machine only. False when the port is taken or host is no IPv4 address, with the reason in status().",
       "source": "tools/jaiscript/main.cpp",
       "form": "method",
       "availability": "Standalone jaiscript.exe",
-      "display": "net_channel.listen(port: int) -> bool"
+      "display": "net_channel.listen(port: int, host: string = \"0.0.0.0\") -> bool"
     },
     {
       "owner": "net_channel",
@@ -6233,14 +6309,14 @@
     {
       "owner": "net_server",
       "name": "listen",
-      "signature": "listen(port: int) -> bool",
+      "signature": "listen(port: int, host: string = \"0.0.0.0\") -> bool",
       "provider": "runner",
       "effect": "network",
-      "notes": "",
+      "notes": "host is the IPv4 address of this machine to listen on, by default every one; \"127.0.0.1\" is reached from this machine only. False when the port is taken or host is no IPv4 address.",
       "source": "tools/jaiscript/main.cpp",
       "form": "method",
       "availability": "Standalone jaiscript.exe",
-      "display": "net_server.listen(port: int) -> bool"
+      "display": "net_server.listen(port: int, host: string = \"0.0.0.0\") -> bool"
     },
     {
       "owner": "net_server",
@@ -6740,7 +6816,7 @@
       "signature": "map(values: array<T>, callback: function(T[, int]) -> R) -> array<R>",
       "provider": "core",
       "effect": "copy; callback",
-      "notes": "A declared callback return type R gives array<R>; an undeclared return gives an array of the results' type when they all share one, and array<var> when they differ. Reference callbacks can mutate input elements.",
+      "notes": "A declared callback return type R gives array<R>. With none declared the array itself carries no element type: an auto declared from it takes the type its values share, or is an array<var> when they differ, and a var holds it as it is and takes any element. Reference callbacks can mutate input elements.",
       "source": "include/jaiscript/detail/array_namespace.hpp",
       "form": "namespace",
       "availability": "Every engine",
@@ -6845,6 +6921,38 @@
       "form": "function",
       "availability": "register_all() or area registration",
       "display": "string::append(value: text, part: text, parts: text...) -> Self"
+    },
+    {
+      "owner": "web",
+      "name": "attr",
+      "signature": "attr(name: string, value: var) -> web::html",
+      "provider": "core",
+      "effect": "copy",
+      "notes": "One HTML attribute for a tag's text: ' name=\"value\"' with the value escaped, ' name' for true, nothing for false or null; for class an array or a map of names to bools joins the names. It refuses what escaping cannot protect: an on* event attribute, style, srcdoc, a javascript: or vbscript: URL in a URL attribute (href, src, action, formaction ...), and a data: URL but an image other than SVG in src or srcset (every srcset candidate is checked).",
+      "source": "source/implementation/templates.cpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "web::attr(name: string, value: var) -> web::html",
+      "example": {
+        "code": "print(web::attr(\"title\", \"Tom & Jerry\"), web::attr(\"checked\", true), web::attr(\"class\", [\"card\", \"active\"]));",
+        "output": " title=\"Tom &amp; Jerry\" checked class=\"card active\""
+      }
+    },
+    {
+      "owner": "web",
+      "name": "classes",
+      "signature": "classes(values: var...) -> string",
+      "provider": "core",
+      "effect": "copy",
+      "notes": "Class names joined with single spaces: text, arrays of text, and maps of names to bools (a name whose bool is true).",
+      "source": "source/implementation/templates.cpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "web::classes(values: var...) -> string",
+      "example": {
+        "code": "print(web::classes(\"card\", [\"wide\"], {\"active\": true, \"hidden\": false}));",
+        "output": "card wide active"
+      }
     },
     {
       "owner": "web",
@@ -7139,6 +7247,30 @@
       "display": "spider::response.clear_cookie(name: string, options: map = {}) -> void"
     },
     {
+      "owner": "mail",
+      "name": "smtp",
+      "signature": "smtp(options: map) -> mail::smtp",
+      "provider": "stdlib",
+      "effect": "construct",
+      "notes": "A relay: host, port (587; 465 for tls, 25 for none), security (\"starttls\", \"tls\" or \"none\", which reaches loopback only), username and password, from, from_name, reply_to, timeout (30 s).",
+      "source": "include/jaiscript/stdlib/mail.hpp",
+      "form": "function",
+      "availability": "register_mail() + a host transport; send needs the network permission",
+      "display": "mail::smtp(options: map) -> mail::smtp"
+    },
+    {
+      "owner": "mail::smtp",
+      "name": "send",
+      "signature": "send(message: map) -> string",
+      "provider": "stdlib",
+      "effect": "network",
+      "notes": "One message (to, to_name, cc, bcc, from, from_name, reply_to, subject, text, html) over SMTP; returns the relay's answer (\"250 2.0.0 queued as 4F3B2\") and raises on any failure.",
+      "source": "include/jaiscript/stdlib/mail.hpp",
+      "form": "method",
+      "availability": "register_mail() + a host transport; send needs the network permission",
+      "display": "mail::smtp.send(message: map) -> string"
+    },
+    {
       "owner": "atomic<int>",
       "name": "load",
       "signature": "load() -> int",
@@ -7247,6 +7379,42 @@
       "display": "atomic<int>.fetch_xor(bits: int) -> int"
     },
     {
+      "owner": "atomic<int>",
+      "name": "to_int",
+      "signature": "to_int() -> int",
+      "provider": "stdlib",
+      "effect": "observe",
+      "notes": "The value, as load() reads it.",
+      "source": "include/jaiscript/stdlib/atomic.hpp",
+      "form": "method",
+      "availability": "register_atomics()",
+      "display": "atomic<int>.to_int() -> int"
+    },
+    {
+      "owner": "atomic<int>",
+      "name": "to_bool",
+      "signature": "to_bool() -> bool",
+      "provider": "stdlib",
+      "effect": "observe",
+      "notes": "Whether the value is not 0.",
+      "source": "include/jaiscript/stdlib/atomic.hpp",
+      "form": "method",
+      "availability": "register_atomics()",
+      "display": "atomic<int>.to_bool() -> bool"
+    },
+    {
+      "owner": "atomic<int>",
+      "name": "to_string",
+      "signature": "to_string() -> string",
+      "provider": "stdlib",
+      "effect": "observe",
+      "notes": "The value as text.",
+      "source": "include/jaiscript/stdlib/atomic.hpp",
+      "form": "method",
+      "availability": "register_atomics()",
+      "display": "atomic<int>.to_string() -> string"
+    },
+    {
       "owner": "atomic<float>",
       "name": "load",
       "signature": "load() -> float",
@@ -7319,6 +7487,42 @@
       "display": "atomic<float>.fetch_sub(n: float) -> float"
     },
     {
+      "owner": "atomic<float>",
+      "name": "to_float",
+      "signature": "to_float() -> float",
+      "provider": "stdlib",
+      "effect": "observe",
+      "notes": "The value, as load() reads it.",
+      "source": "include/jaiscript/stdlib/atomic.hpp",
+      "form": "method",
+      "availability": "register_atomics()",
+      "display": "atomic<float>.to_float() -> float"
+    },
+    {
+      "owner": "atomic<float>",
+      "name": "to_bool",
+      "signature": "to_bool() -> bool",
+      "provider": "stdlib",
+      "effect": "observe",
+      "notes": "Whether the value is not 0.0.",
+      "source": "include/jaiscript/stdlib/atomic.hpp",
+      "form": "method",
+      "availability": "register_atomics()",
+      "display": "atomic<float>.to_bool() -> bool"
+    },
+    {
+      "owner": "atomic<float>",
+      "name": "to_string",
+      "signature": "to_string() -> string",
+      "provider": "stdlib",
+      "effect": "observe",
+      "notes": "The value as text, as to_string(float) writes it.",
+      "source": "include/jaiscript/stdlib/atomic.hpp",
+      "form": "method",
+      "availability": "register_atomics()",
+      "display": "atomic<float>.to_string() -> string"
+    },
+    {
       "owner": "atomic<bool>",
       "name": "load",
       "signature": "load() -> bool",
@@ -7365,6 +7569,30 @@
       "form": "method",
       "availability": "register_atomics()",
       "display": "atomic<bool>.compare_exchange(expected: bool&, desired: bool) -> bool"
+    },
+    {
+      "owner": "atomic<bool>",
+      "name": "to_bool",
+      "signature": "to_bool() -> bool",
+      "provider": "stdlib",
+      "effect": "observe",
+      "notes": "The value, as load() reads it.",
+      "source": "include/jaiscript/stdlib/atomic.hpp",
+      "form": "method",
+      "availability": "register_atomics()",
+      "display": "atomic<bool>.to_bool() -> bool"
+    },
+    {
+      "owner": "atomic<bool>",
+      "name": "to_string",
+      "signature": "to_string() -> string",
+      "provider": "stdlib",
+      "effect": "observe",
+      "notes": "true or false.",
+      "source": "include/jaiscript/stdlib/atomic.hpp",
+      "form": "method",
+      "availability": "register_atomics()",
+      "display": "atomic<bool>.to_string() -> string"
     },
     {
       "owner": "web::url",
@@ -7972,7 +8200,7 @@
       "signature": "untrusted_template(path: string, args: map) -> web::html",
       "provider": "core",
       "effect": "execute",
-      "notes": "Renders an untrusted template file over a copy of args, which is the only name it sees; it calls only built-in methods of built-in values and the string::, array:: and map:: functions, always escapes, and writes at most engine::untrusted_template_output_limit bytes. The file is read only from engine::untrusted_template_dirs(): a relative path with no .., the first folder in order that holds it, never through a link out.",
+      "notes": "Renders an untrusted template file over a copy of args, which is the only name it sees; it calls only built-in methods of built-in values and the string::, array::, map::, web::attr and web::classes functions, always escapes, and writes at most engine::untrusted_template_output_limit bytes. The file is read only from engine::untrusted_template_dirs(): a relative path with no .., the first folder in order that holds it, never through a link out.",
       "source": "source/implementation/parser.cpp",
       "form": "function",
       "availability": "The untrusted_template permission (on by default)",
@@ -8065,6 +8293,18 @@
       "form": "function",
       "availability": "Every engine",
       "display": "reflect::untrusted_template_output_limit() -> int"
+    },
+    {
+      "owner": "reflect",
+      "name": "untrusted_template_step_limit",
+      "signature": "untrusted_template_step_limit() -> int",
+      "provider": "core",
+      "effect": "observe",
+      "source": "source/implementation/engine.cpp",
+      "notes": "The evaluation steps one untrusted_template / untrusted_template_text render may take, as the host set it (default 10000000; 0 = no limit); scripts read it, hosts change it.",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "reflect::untrusted_template_step_limit() -> int"
     },
     {
       "owner": "reflect",
@@ -8988,7 +9228,7 @@
       "type": "string",
       "provider": "stdlib",
       "access": "read-only",
-      "notes": "The source file's format: \"jpeg\", \"png\" or \"gif\"; \"\" for an empty image."
+      "notes": "The source file's format: \"jpeg\", \"png\", \"gif\" or \"webp\"; \"\" for an empty image."
     }
   ]
 }

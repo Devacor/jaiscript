@@ -70,7 +70,7 @@ namespace jai::detail {
 
         V* find(uint64_t key) noexcept {
             for (size_t i = index_of(key, mask_);; i = (i + 1) & mask_) {
-                if (keys_[i] == key) { return values_ + i; }
+                if (keys_[i] == key) { return key < k_gone ? values_ + i : nullptr; }   // UINT64_MAX, a name without an id, is an empty slot's mark
                 if (keys_[i] == k_empty) { return nullptr; }
             }
         }
@@ -216,6 +216,12 @@ namespace jai::detail {
                 count_ = 0;
             }
             (*big_)[key];
+        }
+        void erase(uint64_t key) noexcept {
+            if (big_) { big_->erase(key); return; }
+            for (uint32_t i = 0; i < count_; ++i) {
+                if (inline_[i] == key) { inline_[i] = inline_[--count_]; return; }
+            }
         }
         void clear() noexcept {
             count_ = 0;

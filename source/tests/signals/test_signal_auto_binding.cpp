@@ -384,6 +384,21 @@ public:
 			check_eq(json, jai::to_json(*eng, from_text), "a loaded function receiver saves what it loaded");
 		});
 
+		// A function a body or a block declares is none of the program's, whatever the program calls its own
+		test("a_local_function_receiver_is_not_saved_as_the_programs_function_of_its_name", [this]() {
+			auto eng = make_beacon_engine();
+			eng->execute(R"(
+				int got = 0;
+				void on_flash(int n) { got = got + n; }
+				var in_body() { void on_flash(int n) { print(n); } var b = new Beacon(); b.on_flash.connect("own", on_flash); return b; }
+				var in_block() { var b = new Beacon(); if (got == 0) { void on_flash(int n) { print(n); } b.on_flash.connect("own", on_flash); } return b; }
+			)");
+			for (const char* made : { "in_body()", "in_block()" }) {
+				const std::string json = jai::to_json(*eng, eng->execute<std::shared_ptr<beacon>>(made));
+				check_true(json.find("own") == std::string::npos, std::string(made) + ": " + json);
+			}
+		});
+
 		// A method receiver saves its object as an archive reference: the object the payload holds before the signal (the owner
 		// itself) or after it, and the load connects that object's method
 		test("a_method_receiver_saves_its_object_by_reference", [this]() {

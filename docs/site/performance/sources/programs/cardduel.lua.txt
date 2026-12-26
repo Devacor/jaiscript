@@ -1,0 +1,804 @@
+-- A card battler and the league that balances it. Every player brings a deck and a way to choose cards; a duel is a
+-- coroutine that yields between phases, so the league runs all tables of a round at once. Cards are closures over two
+-- fighters, minions are classes with their own triggers, and what a card sets off later waits in the arena's queue.
+-- Between seasons the players trade the cards that did badly.
+--
+-- An object's fields are private to its class: other code goes through the methods. Plain records are the exception.
+
+local START_HEALTH <const> = 60
+local TURN_LIMIT <const> = 60
+local DECK_SIZE <const> = 18
+
+local function class(base)
+	local new_class = {}
+	new_class.__index = new_class
+	if base then setmetatable(new_class, { __index = base }) end
+	return new_class
+end
+
+local function sorted_keys(map)
+	local keys = {}
+	for key in pairs(map) do keys[#keys + 1] = key end
+	table.sort(keys)
+	return keys
+end
+
+local function truncate(list, count)
+	for i = #list, count + 1, -1 do list[i] = nil end
+end
+
+local Random = class()
+
+function Random.new(seed) return setmetatable({ state = seed % 1000003 + 17 }, Random) end
+function Random:below(limit)
+	self.state = (self.state * 1664525 + 1013904223) % 2147483648
+	return self.state // 1024 % limit
+end
+
+-- What the two fighters of a duel share: chance, the queue of effects still to run, and the record of what happened.
+local Arena = class()
+
+function Arena.new(seed)
+	return setmetatable({ random = Random.new(seed), pending = {}, scheduled = {}, counts = {}, lines = {}, turn = 0 }, Arena)
+end
+function Arena:dice() return self.random end
+function Arena:current_turn() return self.turn end
+function Arena:later(effect) self.pending[#self.pending + 1] = effect end
+function Arena:after_turns(turns, effect)
+	local due = self.turn + turns
+	if not self.scheduled[due] then self.scheduled[due] = {} end
+	table.insert(self.scheduled[due], effect)
+end
+function Arena:next_turn()
+	self.turn = self.turn + 1
+	if not self.scheduled[self.turn] then return end
+	for _, effect in ipairs(self.scheduled[self.turn]) do self.pending[#self.pending + 1] = effect end
+	self.scheduled[self.turn] = nil
+end
+-- Runs what waits, and what that sets off in turn.
+function Arena:settle()
+	local next = 1
+	while next <= #self.pending do
+		local effect = self.pending[next]
+		effect()
+		next = next + 1
+	end
+	truncate(self.pending, 0)
+end
+function Arena:count(what, amount) self.counts[what] = (self.counts[what] or 0) + amount end
+function Arena:all_counts() return self.counts end
+function Arena:note(line) self.lines[#self.lines + 1] = string.format("%2d %s", self.turn, line) end
+function Arena:all_lines() return self.lines end
+
+-- A minion fights beside its owner. The base is a plain one; the others add what they do each turn or when they die.
+local Minion = class()
+
+function Minion.new(name, strength, life, kind)
+	return setmetatable({ title = name, power = strength, health = life }, kind or Minion)
+end
+function Minion:name() return self.title end
+function Minion:attack_power() return self.power end
+function Minion:life() return self.health end
+function Minion:is_dead() return self.health <= 0 end
+function Minion:hurt(amount) self.health = self.health - amount end
+function Minion:rally(amount) self.power = self.power + amount end
+function Minion:guards() return false end
+function Minion:act(_, foe) foe:take_hit(self.power) end
+function Minion:on_death() end
+
+local Golem = class(Minion)
+
+function Golem.new() return Minion.new("golem", 2, 14, Golem) end
+function Golem:guards() return true end
+
+local Cleric = class(Minion)
+
+function Cleric.new() return Minion.new("cleric", 1, 7, Cleric) end
+function Cleric:act(owner, foe)
+	Minion.act(self, owner, foe)
+	owner:heal(3)
+end
+
+local Bomber = class(Minion)
+
+function Bomber.new() return Minion.new("bomber", 2, 3, Bomber) end
+function Bomber:on_death(owner, foe)
+	owner:arena():later(function() foe:take_hit(9) end)
+end
+
+local Swarm = class(Minion)
+
+function Swarm.new() return Minion.new("swarm", 3, 6, Swarm) end
+function Swarm:on_death(owner)
+	for _ = 1, 2 do
+		owner:arena():later(function() owner:summon(Minion.new("mite", 1, 2)) end)
+	end
+end
+
+local Vampire = class(Minion)
+
+function Vampire.new() return Minion.new("vampire", 4, 5, Vampire) end
+function Vampire:act(owner, foe)
+	local before = foe:health()
+	Minion.act(self, owner, foe)
+	owner:heal((before - foe:health()) // 2)
+end
+
+-- A relic works for its fighter through the whole duel.
+local Relic = class()
+
+function Relic:name() error("a relic has a name") end
+function Relic:at_turn_start() end
+function Relic:after_card() end
+
+local Lantern = class(Relic)
+
+function Lantern.new() return setmetatable({}, Lantern) end
+function Lantern:name() return "lantern" end
+function Lantern:at_turn_start(owner, turn)
+	if turn % 3 == 0 then owner:gain_energy(1) end
+end
+
+local Quill = class(Relic)
+
+function Quill.new() return setmetatable({ written = 0 }, Quill) end
+function Quill:name() return "quill" end
+function Quill:after_card(owner)
+	self.written = self.written + 1
+	if self.written % 5 == 0 then owner:draw(1) end
+end
+
+local Whetstone = class(Relic)
+
+function Whetstone.new() return setmetatable({ attacks = 0 }, Whetstone) end
+function Whetstone:name() return "whetstone" end
+function Whetstone:after_card(owner, card)
+	if not card:traits().damage then return end
+	self.attacks = self.attacks + 1
+	if self.attacks % 6 == 0 then owner:add_status("strength", 1) end
+end
+
+local Chalice = class(Relic)
+
+function Chalice.new() return setmetatable({}, Chalice) end
+function Chalice:name() return "chalice" end
+function Chalice:at_turn_start(owner) owner:heal(#owner:minions()) end
+
+local function make_relic(name)
+	if name == "lantern" then return Lantern.new() end
+	if name == "quill" then return Quill.new() end
+	if name == "whetstone" then return Whetstone.new() end
+	if name == "chalice" then return Chalice.new() end
+	error("there is no relic " .. name)
+end
+
+-- A card is shared by every deck that holds it. Its traits say in numbers what its effect does, for the players' eyes;
+-- their names are kept in order, since a sum over them must not depend on how a table is laid out.
+local Card = class()
+
+function Card.new(name, cost, traits, action)
+	return setmetatable({ title = name, price = cost, features = traits, feature_names = sorted_keys(traits), effect = action }, Card)
+end
+function Card:name() return self.title end
+function Card:cost() return self.price end
+function Card:traits() return self.features end
+function Card:trait_names() return self.feature_names end
+function Card:play(me, foe) self.effect(me, foe) end
+
+local CardLibrary = class()
+
+function CardLibrary.new()
+	local self = setmetatable({ cards = {}, names = {} }, CardLibrary)
+	self:define_attacks()
+	self:define_skills()
+	self:define_summons()
+	return self
+end
+function CardLibrary:define(name, cost, traits, action)
+	self.cards[name] = Card.new(name, cost, traits, action)
+	self.names[#self.names + 1] = name
+end
+function CardLibrary:define_attacks()
+	self:define("slash", 1, { damage = 7 }, function(me, foe) me:strike(foe, 7) end)
+	self:define("heavy blow", 2, { damage = 15 }, function(me, foe) me:strike(foe, 15) end)
+	self:define("flurry", 1, { damage = 9 }, function(me, foe)
+		for _ = 1, 3 do me:strike(foe, 3) end
+	end)
+	self:define("fireball", 2, { damage = 9, burn = 4 }, function(me, foe)
+		me:strike(foe, 9)
+		foe:add_status("burn", 4)
+	end)
+	self:define("venom dart", 1, { poison = 4 }, function(_, foe) foe:add_status("poison", 4) end)
+	self:define("toxic cloud", 2, { poison = 4, sweep = 3 }, function(_, foe)
+		foe:add_status("poison", 4)
+		foe:sweep(3)
+	end)
+	self:define("drain", 2, { damage = 8, heal = 5 }, function(me, foe)
+		me:strike(foe, 8)
+		me:heal(5)
+	end)
+	self:define("execute", 2, { damage = 10, finish = 10 }, function(me, foe) me:strike(foe, foe:health() < 20 and 20 or 10) end)
+	self:define("catalyst", 1, { ["double poison"] = 1 }, function(_, foe) foe:add_status("poison", foe:status("poison")) end)
+	self:define("time bomb", 1, { damage = 14 }, function(me, foe)
+		me:arena():after_turns(3, function() foe:take_hit(14) end)
+	end)
+end
+function CardLibrary:define_skills()
+	self:define("guard up", 1, { armor = 8 }, function(me) me:gain_armor(8) end)
+	self:define("fortress", 2, { armor = 18 }, function(me) me:gain_armor(18) end)
+	self:define("mend", 1, { heal = 7 }, function(me) me:heal(7) end)
+	self:define("meditate", 1, { regen = 4 }, function(me) me:add_status("regen", 4) end)
+	self:define("war cry", 1, { strength = 2 }, function(me) me:add_status("strength", 2) end)
+	self:define("cripple", 1, { damage = 3, weak = 2 }, function(me, foe)
+		me:strike(foe, 3)
+		foe:add_status("weak", 2)
+	end)
+	self:define("insight", 0, { draw = 1 }, function(me) me:draw(1) end)
+	self:define("study", 1, { draw = 3 }, function(me) me:draw(3) end)
+	self:define("last stand", 1, { armor = 6, desperate = 1 }, function(me)
+		me:gain_armor(4 + (START_HEALTH - me:health()) // 4)
+	end)
+end
+function CardLibrary:define_summons()
+	self:define("call golem", 2, { minion = 14 }, function(me) me:summon(Golem.new()) end)
+	self:define("call cleric", 2, { minion = 11 }, function(me) me:summon(Cleric.new()) end)
+	self:define("call bomber", 1, { minion = 8 }, function(me) me:summon(Bomber.new()) end)
+	self:define("call swarm", 2, { minion = 13 }, function(me) me:summon(Swarm.new()) end)
+	self:define("call vampire", 2, { minion = 14 }, function(me) me:summon(Vampire.new()) end)
+	self:define("rally", 1, { rally = 1 }, function(me)
+		for _, minion in ipairs(me:minions()) do minion:rally(1) end
+	end)
+end
+function CardLibrary:find(name) return self.cards[name] end
+function CardLibrary:any_name(random) return self.names[random:below(#self.names) + 1] end
+
+-- The cards a fighter does not hold: a draw pile and a discard pile that is shuffled back when the first is empty.
+local Deck = class()
+
+function Deck.new(names, library, random)
+	local self = setmetatable({ pile = {}, discarded = {} }, Deck)
+	for i, name in ipairs(names) do self.pile[i] = library:find(name) end
+	self:shuffle(random)
+	return self
+end
+function Deck:shuffle(random)
+	local pile = self.pile
+	for i = #pile, 2, -1 do
+		local j = random:below(i) + 1
+		pile[i], pile[j] = pile[j], pile[i]
+	end
+end
+function Deck:draw(random)
+	if #self.pile == 0 then
+		self.pile = self.discarded
+		self.discarded = {}
+		self:shuffle(random)
+	end
+	return table.remove(self.pile)
+end
+function Deck:discard(card) self.discarded[#self.discarded + 1] = card end
+function Deck:size() return #self.pile + #self.discarded end
+
+-- The statuses are "poison", "burn", "regen", "strength" and "weak".
+local Fighter = class()
+Fighter.HAND_LIMIT = 8
+Fighter.MINION_LIMIT = 5
+
+function Fighter.new(name, place, relic, cards, library)
+	return setmetatable({
+		title = name, shared_arena = place, relic = relic, deck = Deck.new(cards, library, place:dice()), held_cards = {}, crew = {},
+		statuses = {}, life = START_HEALTH, armor = 0, energy = 0,
+	}, Fighter)
+end
+function Fighter:wear_off(kind)
+	local left = self:status(kind) - 1
+	if left > 0 then self.statuses[kind] = left else self.statuses[kind] = nil end
+end
+function Fighter:lose_health(amount, cause)
+	self.life = self.life - amount
+	self.shared_arena:count(cause, amount)
+end
+function Fighter:name() return self.title end
+function Fighter:arena() return self.shared_arena end
+function Fighter:health() return self.life end
+function Fighter:armor_left() return self.armor end
+function Fighter:energy_left() return self.energy end
+function Fighter:is_beaten() return self.life <= 0 end
+function Fighter:hand() return self.held_cards end
+function Fighter:minions() return self.crew end
+function Fighter:card_count() return self.deck:size() + #self.held_cards end
+function Fighter:status(kind) return self.statuses[kind] or 0 end
+function Fighter:add_status(kind, amount)
+	if amount > 0 then self.statuses[kind] = self:status(kind) + amount end
+end
+function Fighter:gain_armor(amount) self.armor = self.armor + amount end
+function Fighter:gain_energy(amount) self.energy = self.energy + amount end
+function Fighter:heal(amount)
+	local healed = math.min(amount, START_HEALTH - self.life)
+	if healed <= 0 then return end
+	self.life = self.life + healed
+	self.shared_arena:count("healed", healed)
+end
+function Fighter:draw(count)
+	for _ = 1, count do
+		if #self.held_cards >= Fighter.HAND_LIMIT then return end
+		local card = self.deck:draw(self.shared_arena:dice())
+		if not card then return end
+		self.held_cards[#self.held_cards + 1] = card
+	end
+end
+function Fighter:summon(minion)
+	if #self.crew >= Fighter.MINION_LIMIT then return end
+	self.crew[#self.crew + 1] = minion
+	self.shared_arena:count("summoned", 1)
+end
+-- A blow of this fighter: strength adds to it, weakness takes a quarter.
+function Fighter:strike(foe, amount)
+	local damage = amount + self:status("strength")
+	if self:status("weak") > 0 then damage = damage * 3 // 4 end
+	foe:take_hit(damage)
+end
+-- A blow lands on the first guard, else on the armor and then on the fighter.
+function Fighter:take_hit(amount)
+	for _, minion in ipairs(self.crew) do
+		if minion:guards() and not minion:is_dead() then
+			minion:hurt(amount)
+			return
+		end
+	end
+	local blocked = math.min(self.armor, amount)
+	self.armor = self.armor - blocked
+	if amount > blocked then self:lose_health(amount - blocked, "blows") end
+end
+function Fighter:sweep(amount)
+	for _, minion in ipairs(self.crew) do minion:hurt(amount) end
+end
+function Fighter:bury_dead(foe)
+	local crew = self.crew
+	local count, kept = #crew, 0
+	for _, minion in ipairs(crew) do
+		if minion:is_dead() then
+			minion:on_death(self, foe)
+		else
+			kept = kept + 1
+			crew[kept] = minion
+		end
+	end
+	truncate(crew, kept)
+	local buried = count - kept
+	if buried > 0 then self.shared_arena:count("buried", buried) end
+end
+function Fighter:begin_turn()
+	self.armor = 0
+	self.energy = 3
+	local venom = self:status("poison")
+	if venom > 0 then
+		self:lose_health(venom, "poison")
+		self:wear_off("poison")
+	end
+	if self:status("burn") > 0 then
+		self:lose_health(3, "burn")
+		self:wear_off("burn")
+	end
+	if self:status("regen") > 0 then
+		self:heal(self:status("regen"))
+		self:wear_off("regen")
+	end
+	self:draw(4)
+	self.relic:at_turn_start(self, self.shared_arena:current_turn())
+end
+function Fighter:play_card(index, foe)
+	local card = table.remove(self.held_cards, index)
+	self.energy = self.energy - card:cost()
+	card:play(self, foe)
+	self.relic:after_card(self, card)
+	self.deck:discard(card)
+end
+function Fighter:end_turn()
+	self:wear_off("weak")
+	while #self.held_cards > 2 do self.deck:discard(table.remove(self.held_cards)) end
+end
+
+-- How a player chooses: every affordable card gets a score and the best one above zero is played.
+local Strategy = class()
+
+function Strategy:weigh(card)
+	local total = 0.0
+	local traits = card:traits()
+	for _, trait in ipairs(card:trait_names()) do total = total + (self.weights[trait] or 0.5) * traits[trait] end
+	return total / (1.0 + card:cost())
+end
+function Strategy:style() error("a strategy names its style") end
+function Strategy:score() error("a strategy scores cards") end
+function Strategy:learn() end
+function Strategy:choose(me, foe)
+	local best
+	local best_score = 0.0
+	for i, card in ipairs(me:hand()) do
+		if card:cost() <= me:energy_left() then
+			local value = self:score(card, me, foe)
+			if value > best_score then
+				best = i
+				best_score = value
+			end
+		end
+	end
+	return best
+end
+
+local Aggressive = class(Strategy)
+
+function Aggressive.new()
+	local likes = { damage = 1.0, burn = 1.6, poison = 1.8, strength = 3.0, minion = 0.7, armor = 0.2, heal = 0.1 }
+	return setmetatable({ weights = likes }, Aggressive)
+end
+function Aggressive:style() return "aggressive" end
+function Aggressive:score(card, _, foe)
+	local value = self:weigh(card)
+	if foe:health() < 20 then value = value + (card:traits().damage or 0) + (card:traits().finish or 0) end
+	return value
+end
+
+local Cautious = class(Strategy)
+
+function Cautious.new()
+	local likes = { damage = 0.6, burn = 1.2, poison = 1.8, regen = 2.0, minion = 0.9, armor = 0.8, heal = 0.8, weak = 2.5 }
+	return setmetatable({ weights = likes }, Cautious)
+end
+function Cautious:style() return "cautious" end
+function Cautious:score(card, me)
+	local fear = 1.0 - me:health() / START_HEALTH
+	local traits = card:traits()
+	local comfort = (traits.armor or 0) + (traits.heal or 0) + (traits.regen or 0)
+	if me:armor_left() > 15 then fear = fear * 0.3 end
+	return self:weigh(card) + fear * comfort
+end
+
+-- Plays for the board: minions first, then what makes them stronger.
+local Commander = class(Strategy)
+
+function Commander.new()
+	local likes = { damage = 0.7, poison = 1.2, minion = 1.4, armor = 0.5, heal = 0.5, draw = 1.5 }
+	return setmetatable({ weights = likes }, Commander)
+end
+function Commander:style() return "commander" end
+function Commander:score(card, me)
+	local followers = #me:minions()
+	if card:traits().minion and followers >= 4 then return 0.0 end
+	return self:weigh(card) + 1.5 * followers * (card:traits().rally or 0)
+end
+
+-- Trusts what won before: remembers for each card how often its duels were won, and is curious about new ones.
+local Learner = class(Strategy)
+
+function Learner.new()
+	local likes = { damage = 0.8, poison = 1.5, minion = 0.8, armor = 0.5, heal = 0.5 }
+	return setmetatable({ weights = likes, memories = {} }, Learner)
+end
+function Learner:style() return "learner" end
+function Learner:score(card)
+	local memory = self.memories[card:name()]
+	if not memory then return 2.0 * self:weigh(card) end
+	return self:weigh(card) * (0.5 + memory.value) + 2.0 / (1.0 + memory.uses)
+end
+function Learner:learn(played, won)
+	for _, name in ipairs(played) do
+		if not self.memories[name] then self.memories[name] = { value = 0.5, uses = 0 } end
+		local memory = self.memories[name]
+		memory.uses = memory.uses + 1
+		memory.value = memory.value + ((won and 1.0 or 0.0) - memory.value) / (memory.uses + 2.0)
+	end
+end
+
+-- One duel between two fighters. run yields the number of the turn between the phases of a turn.
+local Duel = class()
+
+function Duel.new(arena, pair, thinkers)
+	return setmetatable({ place = arena, fighters = pair, minds = thinkers, played_cards = { {}, {} }, winning_side = nil }, Duel)
+end
+function Duel:is_over() return self.fighters[1]:is_beaten() or self.fighters[2]:is_beaten() end
+function Duel:clean_up()
+	self.place:settle()
+	self.fighters[1]:bury_dead(self.fighters[2])
+	self.fighters[2]:bury_dead(self.fighters[1])
+	self.place:settle()
+end
+function Duel:play_cards(side)
+	local me = self.fighters[side]
+	local foe = self.fighters[3 - side]
+	while not self:is_over() do
+		local index = self.minds[side]:choose(me, foe)
+		if not index then break end
+		local name = me:hand()[index]:name()
+		local before = foe:health()
+		me:play_card(index, foe)
+		self:clean_up()
+		table.insert(self.played_cards[side], name)
+		self.place:note(string.format("%s plays %s (%d to %d)", me:name(), name, before, foe:health()))
+	end
+end
+function Duel:take_turns()
+	local place = self.place
+	local side = place:dice():below(2) + 1
+	while place:current_turn() < TURN_LIMIT do
+		local me = self.fighters[side]
+		local foe = self.fighters[3 - side]
+		place:next_turn()
+		me:begin_turn()
+		self:clean_up()
+		coroutine.yield(place:current_turn())
+		self:play_cards(side)
+		if self:is_over() then break end
+		coroutine.yield(place:current_turn())
+		for _, minion in ipairs(me:minions()) do minion:act(me, foe) end
+		me:end_turn()
+		self:clean_up()
+		if self:is_over() then break end
+		side = 3 - side
+	end
+	local first, second = self.fighters[1]:health(), self.fighters[2]:health()
+	if first == second then self.winning_side = side else self.winning_side = first > second and 1 or 2 end
+end
+function Duel:run()
+	return coroutine.wrap(function() self:take_turns() end)
+end
+function Duel:winner() return self.winning_side end
+function Duel:length() return self.place:current_turn() end
+function Duel:arena() return self.place end
+function Duel:played_by(side) return self.played_cards[side] end
+function Duel:outcome()
+	local winner, loser = self.fighters[self.winning_side], self.fighters[3 - self.winning_side]
+	return string.format("%s beats %s in %d turns", winner:name(), loser:name(), self:length())
+end
+function Duel:cards_are_complete()
+	return self.fighters[1]:card_count() == DECK_SIZE and self.fighters[2]:card_count() == DECK_SIZE
+end
+
+local function win_rate(record) return (record.won + 2.0) / (record.played + 4.0) end
+
+local Player = class()
+
+function Player.new(name, strategy, relic, deck)
+	return setmetatable({
+		title = name, mind = strategy, relic = relic, cards = deck, points = 1000.0, win_count = 0, loss_count = 0,
+	}, Player)
+end
+function Player:name() return self.title end
+function Player:strategy() return self.mind end
+function Player:relic_name() return self.relic end
+function Player:deck() return self.cards end
+function Player:rating() return self.points end
+function Player:wins() return self.win_count end
+function Player:losses() return self.loss_count end
+function Player:record(won, change)
+	self.points = self.points + change
+	if won then self.win_count = self.win_count + 1 else self.loss_count = self.loss_count + 1 end
+end
+-- Trades the card with the worst record for another one.
+function Player:trade(records, offered)
+	local worst = 1
+	local worst_rate = 2.0
+	for i, card in ipairs(self.cards) do
+		local rate = records[card] and win_rate(records[card]) or 0.5
+		if rate < worst_rate then
+			worst = i
+			worst_rate = rate
+		end
+	end
+	self.cards[worst] = offered
+end
+function Player:deck_summary()
+	local copies = {}
+	for _, card in ipairs(self.cards) do copies[card] = (copies[card] or 0) + 1 end
+	local parts = {}
+	for _, card in ipairs(sorted_keys(copies)) do
+		if copies[card] > 1 then parts[#parts + 1] = string.format("%s x%d", card, copies[card]) end
+	end
+	return table.concat(parts, ", ")
+end
+
+local League = class()
+
+function League.new(seed, player_count)
+	local self = setmetatable({
+		library = CardLibrary.new(), random = Random.new(seed), players = {}, records = {}, totals = {}, lengths = {},
+		style_wins = {}, duel_count = 0, broken_duels = 0, last_lines = {},
+	}, League)
+	local names = { "Ada", "Bram", "Cleo", "Dirk", "Esme", "Finn", "Greta", "Hugo", "Iris", "Jory", "Kaya", "Lars" }
+	local minds = { Aggressive, Cautious, Commander, Learner }
+	local relics = { "lantern", "quill", "whetstone", "chalice" }
+	for i = 1, player_count do
+		local mind = minds[(i - 1) % #minds + 1].new()
+		local relic = relics[self.random:below(#relics) + 1]
+		self.players[i] = Player.new(names[i], mind, relic, self:random_deck())
+	end
+	return self
+end
+function League:random_deck()
+	local cards = {}
+	for i = 1, DECK_SIZE do cards[i] = self.library:any_name(self.random) end
+	return cards
+end
+function League:set_up(seats)
+	local arena = Arena.new(self.random:below(1000000))
+	local fighters = {}
+	local minds = {}
+	for i, player in ipairs(seats) do
+		fighters[i] = Fighter.new(player:name(), arena, make_relic(player:relic_name()), player:deck(), self.library)
+		minds[i] = player:strategy()
+	end
+	return Duel.new(arena, fighters, minds)
+end
+-- The points a win brings: more against a stronger player.
+function League:stake(winner, loser)
+	local gap = (loser - winner) / 200.0
+	return 16.0 * (1.0 + gap / (1.0 + math.abs(gap)))
+end
+function League:count_style_win(winner, loser)
+	if not self.style_wins[winner] then self.style_wins[winner] = {} end
+	local row = self.style_wins[winner]
+	row[loser] = (row[loser] or 0) + 1
+end
+function League:finish(seats, duel)
+	local winner = seats[duel:winner()]
+	local loser = seats[3 - duel:winner()]
+	local change = self:stake(winner:rating(), loser:rating())
+	winner:record(true, change)
+	loser:record(false, -change)
+	self:count_style_win(winner:strategy():style(), loser:strategy():style())
+	for side = 1, 2 do
+		local won = side == duel:winner()
+		for _, name in ipairs(duel:played_by(side)) do
+			if not self.records[name] then self.records[name] = { played = 0, won = 0 } end
+			local record = self.records[name]
+			record.played = record.played + 1
+			if won then record.won = record.won + 1 end
+		end
+		seats[side]:strategy():learn(duel:played_by(side), won)
+	end
+	for what, amount in pairs(duel:arena():all_counts()) do self.totals[what] = (self.totals[what] or 0) + amount end
+	local bucket = duel:length() // 10 * 10
+	self.lengths[bucket] = (self.lengths[bucket] or 0) + 1
+	self.duel_count = self.duel_count + 1
+	if not duel:cards_are_complete() then self.broken_duels = self.broken_duels + 1 end
+	self.last_lines = duel:arena():all_lines()
+	table.insert(self.last_lines, duel:outcome())
+end
+-- Runs every table of a round a phase at a time, until the last one has finished.
+function League:play_round(tables)
+	while #tables > 0 do
+		local playing = 0
+		for _, seating in ipairs(tables) do
+			if seating.steps() then
+				playing = playing + 1
+				tables[playing] = seating
+			else
+				self:finish(seating.seats, seating.duel)
+			end
+		end
+		truncate(tables, playing)
+	end
+end
+function League:pair_up(round)
+	local tables = {}
+	local count = #self.players
+	for i = 0, count // 2 - 1 do
+		local a = i == 0 and 0 or 1 + (round + i - 1) % (count - 1)
+		local b = 1 + (round + count - i - 2) % (count - 1)
+		local seats = { self.players[a + 1], self.players[b + 1] }
+		local duel = self:set_up(seats)
+		tables[#tables + 1] = { duel = duel, steps = duel:run(), seats = seats }
+	end
+	return tables
+end
+function League:play_season()
+	for round = 0, #self.players - 2 do self:play_round(self:pair_up(round)) end
+	for _, player in ipairs(self.players) do player:trade(self.records, self.library:any_name(self.random)) end
+end
+function League:standings()
+	local ordered = table.move(self.players, 1, #self.players, 1, {})
+	table.sort(ordered, function(a, b)
+		if a:rating() ~= b:rating() then return a:rating() > b:rating() end
+		return a:name() < b:name()
+	end)
+	return ordered
+end
+-- A knock-out among the best players: the first against the last, and two won duels take a pairing.
+function League:play_finals(entrants)
+	local remaining = table.move(self:standings(), 1, entrants, 1, {})
+	while #remaining > 1 do
+		local winners = {}
+		local results = {}
+		for i = 1, #remaining // 2 do
+			local seats = { remaining[i], remaining[#remaining + 1 - i] }
+			local won = { 0, 0 }
+			local turns = 0
+			while won[1] < 2 and won[2] < 2 do
+				local duel = self:set_up(seats)
+				for turn in duel:run() do turns = math.max(turns, turn) end
+				won[duel:winner()] = won[duel:winner()] + 1
+			end
+			winners[i] = seats[won[1] > won[2] and 1 or 2]
+			results[i] = string.format("%s %d-%d %s (%d)", seats[1]:name(), won[1], won[2], seats[2]:name(), turns)
+		end
+		print(string.format("last %d: %s", #remaining, table.concat(results, ", ")))
+		remaining = winners
+	end
+	print(string.format("champion: %s, with %s", remaining[1]:name(), remaining[1]:deck_summary()))
+end
+function League:print_standings()
+	print(string.format("%-7s%-12s%-11s%7s%6s%8s", "player", "style", "relic", "rating", "wins", "losses"))
+	for _, player in ipairs(self:standings()) do
+		print(string.format("%-7s%-12s%-11s%7.1f%6d%8d", player:name(), player:strategy():style(), player:relic_name(),
+			player:rating(), player:wins(), player:losses()))
+	end
+	for _, winner in ipairs(sorted_keys(self.style_wins)) do
+		local row = self.style_wins[winner]
+		local parts = {}
+		for i, loser in ipairs(sorted_keys(row)) do parts[i] = string.format("%s %d", loser, row[loser]) end
+		print(string.format("%s beat %s", winner, table.concat(parts, ", ")))
+	end
+end
+function League:print_cards(limit)
+	local records = self.records
+	local names = sorted_keys(records)
+	table.sort(names, function(a, b)
+		if win_rate(records[a]) ~= win_rate(records[b]) then return win_rate(records[a]) > win_rate(records[b]) end
+		return a < b
+	end)
+	for i = 1, limit do
+		local best = records[names[i]]
+		local low = names[#names + 1 - i]
+		local worst = records[low]
+		print(string.format("%-13s%6d %.3f   %-13s%6d %.3f", names[i], best.played, win_rate(best), low, worst.played, win_rate(worst)))
+	end
+end
+function League:print_totals()
+	local parts = {}
+	for i, what in ipairs(sorted_keys(self.totals)) do parts[i] = string.format("%s %d", what, self.totals[what]) end
+	print("totals: " .. table.concat(parts, ", "))
+	parts = {}
+	for i, length in ipairs(sorted_keys(self.lengths)) do parts[i] = string.format("%d+: %d", length, self.lengths[length]) end
+	print("turns: " .. table.concat(parts, ", "))
+	print("the end of the last duel:")
+	for i = #self.last_lines - 4, #self.last_lines do print("  " .. self.last_lines[i]) end
+end
+function League:check()
+	local sum = 0.0
+	for _, player in ipairs(self.players) do sum = sum + player:rating() end
+	if math.abs(sum - 1000.0 * #self.players) > 0.001 then print(string.format("FAILED: the ratings add up to %.3f", sum)) end
+	if self.broken_duels > 0 then print(string.format("FAILED: %d duels lost or made cards", self.broken_duels)) end
+end
+function League:checksum()
+	local sum = self.duel_count
+	for _, player in ipairs(self:standings()) do
+		sum = (sum * 31 + math.floor(player:rating() * 100.0) + player:wins()) % 1000000007
+	end
+	for _, name in ipairs(sorted_keys(self.records)) do
+		local record = self.records[name]
+		sum = (sum * 31 + record.played * 7 + record.won) % 1000000007
+	end
+	for _, what in ipairs(sorted_keys(self.totals)) do sum = (sum * 31 + self.totals[what]) % 1000000007 end
+	return sum
+end
+function League:duels() return self.duel_count end
+
+local function main()
+	local SEASONS = 28
+	local league = League.new(321, 12)
+	for season = 1, SEASONS do
+		league:play_season()
+		if season % 7 == 0 then
+			local leader = league:standings()[1]
+			print(string.format("season %d: %d duels, %s leads with %.1f", season, league:duels(), leader:name(), leader:rating()))
+		end
+	end
+	league:print_standings()
+	league:play_finals(8)
+	league:print_cards(6)
+	league:print_totals()
+	league:check()
+	print(string.format("checksum %d", league:checksum()))
+end
+
+main()

@@ -153,7 +153,7 @@ public:
 	void spawn_shot(int kind, float ax, float ay, float tx, float ty, float speed) {
 		float dx = tx - ax;
 		float dy = ty - ay;
-		float len = math::sqrt(dx * dx + dy * dy);
+		float len = math::distance(ax, ay, tx, ty);
 		if (len < 0.001) { return; }
 		shots.push(new Shot(kind, ax + dx / len * 0.4, ay + dy / len * 0.4, dx / len * speed, dy / len * speed));
 	}
@@ -314,7 +314,7 @@ private:
 			float best_d = 12.0;
 			for (auto& e : G.enemies) {
 				if (!e.alive) { continue; }
-				float d = math::sqrt(dist2(e.x, e.y, G.player.px, G.player.py));
+				float d = math::distance(e.x, e.y, G.player.px, G.player.py);
 				if (d < best_d && G.world.los_clear(G.player.px, G.player.py, e.x, e.y)) {
 					best_d = d;
 					tgt_x = e.x;
@@ -410,7 +410,7 @@ private:
 			// a door/secret in the way? use it when close and mostly facing
 			int front_t = G.world.tile_at(nx, ny);
 			bool use2 = false;
-			if (front_t != 0 && dist2(G.player.px, G.player.py, wx, wy) < 2.1 && fwd2) { use2 = true; }
+			if (front_t != 0 && math::distance_squared(G.player.px, G.player.py, wx, wy) < 2.1 && fwd2) { use2 = true; }
 			yield command(fwd2, false, false, false, turn2, false, use2, -1, false);
 		}
 	}
@@ -442,7 +442,7 @@ private:
 		float hd = 9999.0;
 		for (auto& e : G.enemies) {
 			if (!e.alive) { continue; }
-			float d = dist2(e.x, e.y, G.player.px, G.player.py);
+			float d = math::distance_squared(e.x, e.y, G.player.px, G.player.py);
 			if (d < hd) {
 				hd = d;
 				hunt = math::ivec2(math::ifloor(e.x), math::ifloor(e.y));
@@ -458,7 +458,7 @@ private:
 		return exit_tile();
 	}
 
-	math::ivec2 nearest_item(array<int> kinds) {
+	math::ivec2 nearest_item(const array<int>& kinds) {
 		math::ivec2 best = math::ivec2(-1, -1);
 		float bd = 9999.0;
 		for (auto& it : G.items) {
@@ -476,7 +476,7 @@ private:
 			// keys we already carry are not loot
 			if (k == 6 && G.player.key_r) { continue; }
 			if (k == 7 && G.player.key_b) { continue; }
-			float d = dist2(it.x, it.y, G.player.px, G.player.py);
+			float d = math::distance_squared(it.x, it.y, G.player.px, G.player.py);
 			if (d < bd) {
 				bd = d;
 				best = math::ivec2(math::ifloor(it.x), math::ifloor(it.y));
@@ -491,7 +491,7 @@ private:
 		for (int ty = 0; ty < G.world.mh; ++ty) {
 			for (int tx = 0; tx < G.world.mw; ++tx) {
 				if (G.world.tiles[ty * G.world.mw + tx] != 7) { continue; }
-				float d = dist2(tx + 0.5, ty + 0.5, G.player.px, G.player.py);
+				float d = math::distance_squared(tx + 0.5, ty + 0.5, G.player.px, G.player.py);
 				if (d < bd) {
 					bd = d;
 					best = math::ivec2(tx, ty);

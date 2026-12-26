@@ -5,6 +5,7 @@
 // own encoders so a test's file never comes from the code under test.
 
 #include <jaiscript/detail/image_codec.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -22,6 +23,21 @@ namespace image_test {
 			hash *= 1099511628211ull;
 		}
 		return hash;
+	}
+
+	// A RIFF field: a_count bytes little-endian at a_at
+	inline size_t little_32(const bytes& a_bytes, size_t a_at) {
+		return size_t {a_bytes[a_at]} | (size_t {a_bytes[a_at + 1]} << 8) | (size_t {a_bytes[a_at + 2]} << 16) | (size_t {a_bytes[a_at + 3]} << 24);
+	}
+	inline void set_little(bytes& a_bytes, size_t a_at, uint32_t a_value, int a_count) {
+		for (int i = 0; i < a_count; ++i) { a_bytes[a_at + static_cast<size_t>(i)] = static_cast<uint8_t>(a_value >> (8 * i)); }
+	}
+	// Where a WebP file's chunk with a_tag begins (its header), or 0
+	inline size_t webp_chunk(const bytes& a_file, const char* a_tag) {
+		for (size_t at = 12; at + 8 <= a_file.size(); at += 8 + little_32(a_file, at + 4) + (little_32(a_file, at + 4) & 1)) {
+			if (std::equal(a_tag, a_tag + 4, a_file.begin() + static_cast<ptrdiff_t>(at))) { return at; }
+		}
+		return 0;
 	}
 
 	inline std::string hex(const bytes& a_bytes) {

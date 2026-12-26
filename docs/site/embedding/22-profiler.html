@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Script Profiler</title>
+<meta name="description" content="engine::profile(true) and profile_report(): what the VM's sampling profiler measures and costs, host functions and builtins named and counted automatically, parallel regions, step budgets, and the report's rows, text and speedscope document.">
+<meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="JaiScript docs">
+<meta property="og:title" content="The Script Profiler">
+<meta property="og:description" content="engine::profile(true) and profile_report(): what the VM's sampling profiler measures and costs, host functions and builtins named and counted automatically, parallel regions, step budgets, and the report's rows, text and speedscope document.">
+<meta property="og:image" content="https://jaiscript.com/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://jaiscript.com/assets/og-card.png">
+<link rel="canonical" href="https://jaiscript.com/embedding/22-profiler.html">
+<meta property="og:url" content="https://jaiscript.com/embedding/22-profiler.html">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&amp;family=Chakra+Petch:wght@500;600;700&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap">
+<link rel="stylesheet" href="../assets/style.css">
+<script>(function(){var t=null;try{t=localStorage.getItem("jai-theme")}catch(e){}
+if(!t)t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";
+document.documentElement.setAttribute("data-theme",t);}())</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html" class="active" aria-current="page">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
+<div class="header-tools">
+<div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
+<a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
+<button id="theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">&#9681;</button>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Embedding<span class="sidebar-current">The Script Profiler</span></summary><ol class="chapter-list"><li><a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a></li><li><a href="../embedding/02-dynamic-binder.html">dynamic_binder: Binding C++ Classes</a></li><li><a href="../embedding/03-backends.html">Backends: Interpreter vs VM</a></li><li><a href="../embedding/04-jaibite.html">jaibite: Parse Once, Ship Precompiled</a></li><li><a href="../embedding/05-safety-rails.html">Safety Rails</a></li><li><a href="../embedding/06-static-checking.html">Static Checking</a></li><li><a href="../embedding/07-hot-reload.html">Hot Reload</a></li><li><a href="../embedding/08-serialization.html">Serialization</a></li><li><a href="../embedding/09-coroutine-hosting.html">Coroutine Hosting</a></li><li><a href="../embedding/10-signals-properties.html">Signals &amp; Observable Properties</a></li><li><a href="../embedding/11-performance.html">Performance for Hosts</a></li><li><a href="../embedding/12-debugging.html">Debugging</a></li><li><a href="../embedding/13-script-extensible.html">Script-Extensible Objects: extend</a></li><li><a href="../embedding/14-language-server.html">Editor Support: the Language Server</a></li><li><a href="../embedding/15-math-adapters.html">Math Adapters: Host Vector Types</a></li><li><a href="../embedding/16-thread-pool.html">Thread Pool for Host Work</a></li><li><a href="../embedding/17-host-api.html">Host API in Depth</a></li><li><a href="../embedding/18-build-integration.html">Building JaiScript into a Host</a></li><li><a href="../embedding/19-jai-spider.html">jai_spider: a Web Application Host</a></li><li><a href="../embedding/20-foundry.html">Foundry: Testing a Host</a></li><li><a href="../embedding/21-visual-studio.html">Visual Studio, Step by Step</a></li><li class="current"><a href="../embedding/22-profiler.html" aria-current="page">The Script Profiler</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../embedding/23-snapshot-and-clone.html">Snapshots &amp; Engine Cloning</a></li></ol></details></aside>
+<script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
+var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
+<main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span><a href="index.html">Embedding</a><span class="sep" aria-hidden="true">/</span>22</nav><article class="chapter"><h1 id="the-script-profiler">The Script Profiler<a class="hlink" href="#the-script-profiler" aria-label="link">&#8203;</a></h1>
+<p>The VM profiles the script it runs: where the time goes, by call path, function and line, and every host function and builtin the script calls, timed and counted. The host switches it on and off around any part of its run and keeps the result, a <code>jai::profile_report</code>, as a value. Off, the profiler costs nothing measurable; on, a percent or two of the script&#x27;s time and a few nanoseconds a host call. The standalone runner&#x27;s <code>--profile</code> is this API (<a href="../guide/22-profiling.html">Profiling a Script</a> reads its table).</p>
+<h2 id="switching-it-on">Switching it on<a class="hlink" href="#switching-it-on" aria-label="link">&#8203;</a></h2>
+<div class="codeblock cb-cpp"><span class="cb-label">C++</span><pre><code class="lang-cpp">#include &lt;jaiscript/jaiscript.hpp&gt;
+#include &lt;fstream&gt;
+
+eng-&gt;profile(true);                                    // clears the last profile and starts a new one
+for (int frame = 0; frame &lt; 600; ++frame) {
+    // whatever the host runs: execute, script functions, a run it steps
+    update(dt);
+}
+eng-&gt;profile(false);                                   // stops; the profile stays
+jai::profile_report report = eng-&gt;profile_report();
+std::fputs(report.text().c_str(), stderr);             // the tables jaiscript --profile prints
+std::ofstream("frames.speedscope.json") &lt;&lt; report.speedscope();
+bool on = eng-&gt;profile();                              // the switch, read back</code></pre></div>
+<ul>
+<li><code>profile(true)</code> clears the previous profile; there is no reset of its own. <code>profile_report()</code> while profiling is a snapshot of the profile so far.</li>
+<li>The switch applies at once. A host function the script calls may switch it: a call in progress closes against the profile it opened in.</li>
+<li>The report is a value with no tie to the engine: keep it, compare two, write it out after the engine is gone.</li>
+<li>Switch and read from the engine&#x27;s own thread, while no parallel region runs, as every other engine call (<a href="17-host-api.html">Host API in Depth</a>).</li>
+<li>The interpreter accepts the switch and takes no samples: its report&#x27;s <code>sampled()</code> is false and its text says so, and it holds the entries and counts of the script&#x27;s markers. The tree-walking interpreter is the VM&#x27;s parity oracle (<a href="03-backends.html">Backends</a>), not a backend to profile.</li>
+</ul>
+<h2 id="what-it-measures">What it measures<a class="hlink" href="#what-it-measures" aria-label="link">&#8203;</a></h2>
+<p>The VM checks its execution budget once every 1024 loop back edges and call entries, whether a budget is set or not. While profiling, the check reads the clock it already reads and, once a millisecond of script time has passed since the last sample, takes a sample of the stack: every frame from the top level down, the functions the compiler inlined where the frame stands, and the host call in progress. The sample goes to a moment, not to the check it fell due at: the VM times the stretches between the next 128 back edges and call entries and the returns between them, and picks one, a longer one more often, so a caller&#x27;s straight code and a short callee each get their share. The check after a sample falls at a varying point, so a loop of any length reads right. A small function the compiler inlines into its caller is counted with the caller. No thread runs beside the script, nothing is shared, and nothing is timed per instruction.</p>
+<ul>
+<li><strong>Script time, not the host&#x27;s.</strong> The clock starts again at each host entry outside a host call, so the host&#x27;s own work between entries is not counted. A host that calls a script function thousands of times a frame, each call far shorter than 1024 checks, is sampled in proportion to the time the calls run: an entry keeps the count of checks it inherits instead of starting from zero.</li>
+<li><strong>Host functions and builtins are named.</strong> Every call of a bound function or method, a builtin method of a string, array or map, or <code>sleep</code> is counted while profiling, and its time read from a coarse clock the system keeps current (a read is a load: exact to a tick for a long call, the average over many short ones). The call is a row of its own (kind <code>host</code> or <code>builtin</code>) under the function that called it, its time is not charged again to the script around it, and script it calls back (a callback, a nested <code>execute</code>) stands under it. A binding marked <code>jai::exclude_execution_time</code> is named and timed like any other. Host constructors, operators and property reads on host objects are not rows: their time is their caller&#x27;s.</li>
+<li><strong>Markers.</strong> A script names its own stretches and counts with <code>profile::scoped</code> and <code>profile::count</code> (<a href="../guide/22-profiling.html#sections-and-counters">sections and counters</a>). A section is a row of kind <code>section</code> above the frame that opened it, and its start and end are sample points; entries and counters are exact. A marker is a call of a host function also while the engine is not profiling, when it records nothing (<a href="../guide/22-profiling.html#marker-cost">what a marker costs</a>). The engine registers the markers itself, so a script that carries them loads on every host. No script call switches the profiler or reads a profile: the switch is the host&#x27;s.</li>
+<li><strong>Parallel regions.</strong> Each worker backend samples into its own state, rooted under the call path that ran the region and a <code>[parallel worker]</code> row; the calling thread&#x27;s wait is <code>[parallel join]</code>. Nothing is shared between threads while a region runs; the report merges the workers&#x27; rows by name. The times are summed over threads, so they exceed the wall time, which the report keeps beside them.</li>
+<li><strong>A step budget.</strong> <code>execution_step_budget</code> counts the checks the sampler samples at. While one is set, the profiler keeps their cadence exactly, so a program&#x27;s steps are the same profiled or not, and charges each sample to the stack its check stands on, a call&#x27;s entry to the caller; <code>exact_cadence()</code> says so.</li>
+<li><strong>A debugger.</strong> A session armed during the run takes the hooked dispatcher, which the profile measures as it runs; <code>debugger_armed()</code> says so.</li>
+<li><strong>Bounds.</strong> A sample walks at most 256 frames (the outermost 32 and the innermost 224, a <code>[...]</code> row between); a profile holds at most 65,536 call paths (past them a <code>[truncated]</code> row takes the time) and 4,096 distinct names of rows, of sections and of counters (past them an <code>[other]</code> row); a marker&#x27;s name is cut at 256 bytes. A profile grows with the program&#x27;s distinct call paths, not with time.</li>
+</ul>
+<h2 id="the-report">The report<a class="hlink" href="#the-report" aria-label="link">&#8203;</a></h2>
+<div class="tablewrap"><table><thead><tr><th>Member</th><th>What it holds</th></tr></thead><tbody><tr><td><code>sampled()</code></td><td>Whether any sample was taken: false on the interpreter, or when the script never ran a millisecond.</td></tr>
+<tr><td><code>samples()</code>, <code>sampled_ns()</code></td><td>The samples and the time they cover, host calls&#x27; time included.</td></tr>
+<tr><td><code>late_samples()</code>, <code>late_ns()</code></td><td>The samples whose time arrived in one gap longer than the interval, with nothing sampled inside it: native code no row names, or a busy machine.</td></tr>
+<tr><td><code>wall_ns()</code>, <code>interval_ns()</code>, <code>threads()</code></td><td>From <code>profile(true)</code> to <code>profile(false)</code> (or to the report); the interval, a millisecond; the backends that profiled, the engine&#x27;s and its parallel workers&#x27;.</td></tr>
+<tr><td><code>exact_cadence()</code>, <code>debugger_armed()</code>, <code>backend()</code></td><td>A step budget kept the cadence; a debugger session was armed; <code>"vm"</code> or <code>"interpreter"</code>.</td></tr>
+<tr><td><code>functions()</code></td><td>The rows: <code>name</code>, <code>file</code> and <code>line</code> (where the body starts), <code>kind</code> (<code>profile_kind::script</code>, <code>host</code>, <code>builtin</code>, <code>section</code>, <code>marker</code>), and <code>calls</code>, a host function&#x27;s or builtin&#x27;s exact calls while profiling.</td></tr>
+<tr><td><code>tree()</code></td><td>The call paths: <code>parent</code> and <code>function</code> (indexes), and the time sampled with the path as the stack, <code>self_ns</code>, <code>late_ns</code> and <code>samples</code>. Row 0 is the root.</td></tr>
+<tr><td><code>sections()</code></td><td>One row for each name a script gave <code>profile::scoped</code>, by name: <code>entries</code> (exact), <code>wall_ns</code> (the sections&#x27; stopwatches, summed over threads) and <code>sampled_ns</code> (the time sampled with the section on the stack).</td></tr>
+<tr><td><code>counters()</code></td><td>One row for each name a script gave <code>profile::count</code>, by name: its exact <code>count</code>.</td></tr>
+<tr><td><code>lines()</code></td><td>Self time by <code>function</code> and <code>line</code>, largest first: where each sample stood in its innermost script function, or the line that made a host call.</td></tr>
+<tr><td><code>text(top = 25)</code></td><td>The tables, each with its <code>top</code> rows.</td></tr>
+<tr><td><code>speedscope()</code></td><td>One document in speedscope&#x27;s file format (<code>https://www.speedscope.app/file-format-schema.json</code>): every row a frame, every call path a sample weighted in nanoseconds.</td></tr>
+</tbody></table></div>
+<p>Identity is text: a row is its name, file, line and kind, so a function keeps its row across a hot reload of an unchanged body and in a program loaded from a <a href="04-jaibite.html">jaibite</a>.</p>
+<nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../embedding/21-visual-studio.html"><span>&larr; previous</span>Visual Studio, Step by Step</a><a class="next" rel="next" href="../embedding/23-snapshot-and-clone.html"><span>next &rarr;</span>Snapshots &amp; Engine Cloning</a></nav></article>
+</main>
+</div>
+<footer class="site-footer">
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
+</footer>
+<script src="../assets/search-index.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

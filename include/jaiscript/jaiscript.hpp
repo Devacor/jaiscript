@@ -33,6 +33,7 @@
 // 7. Execution backends (depends on value)
 // 8. Engine (depends on all above)
 #include "core/engine.hpp"
+#include "core/profile_report.hpp"
 #include "core/records.hpp"
 
 // 9. Class building system (depends on engine) - LAST!
@@ -46,14 +47,14 @@
 
 // Version information
 #define JAISCRIPT_VERSION_MAJOR 0
-#define JAISCRIPT_VERSION_MINOR 5
-#define JAISCRIPT_VERSION_PATCH 3
+#define JAISCRIPT_VERSION_MINOR 8
+#define JAISCRIPT_VERSION_PATCH 0
 
 namespace jai {
     
     // Version string
     inline const std::string& version() {
-        static const std::string version_string = "0.6.0-beta";
+        static const std::string version_string = "0.8.0-beta";
         return version_string;
     }
     

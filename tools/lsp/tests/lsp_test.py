@@ -429,6 +429,52 @@ def run_keyword_members(exe, checks):
         client.close()
 
 
+def run_destructuring(exe, checks):
+    """a destructured name shows the keyword that declared it: var [a, b] names are vars, auto [a, b] names autos"""
+    print("destructuring")
+    root = HERE / "destructure_fixture"
+    client = Client(exe, root)
+    try:
+        uri = client.open(root / "destructure.jai")
+        client.settle()
+        checks.check(not client.wait_diagnostics(uri)["diagnostics"], "destructuring: no diagnostics", str(client.diagnostics.get(uri)))
+        text = client.texts[uri]
+
+        def hover(needle, occurrence=1, delta=0):
+            r = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": position_of(text, needle, occurrence, delta)})
+            return r["contents"]["value"] if r else ""
+
+        for needle, shown in (("la, lb] = [1, 2]", "var la"), ("lb] = [1, 2]", "var lb"), ("ta, tb]", "auto ta"), ("ga = 3.5", "var ga")):
+            h = hover(needle)
+            checks.check(shown in h, "destructuring: hover " + needle.split(",")[0].split("]")[0].split(" ")[0] + " shows " + shown, h)
+    finally:
+        client.close()
+
+
+def run_flags_enum(exe, checks):
+    """an enum_flags declaration is a type and its flags are values: no diagnostics, the type's hover names its kind, a flag's its bit; an
+    enum value's hover gives its number, an explicit one too"""
+    print("flags enum")
+    root = HERE / "flags_fixture"
+    client = Client(exe, root)
+    try:
+        uri = client.open(root / "flags.jai")
+        client.settle()
+        checks.check(not client.wait_diagnostics(uri)["diagnostics"], "flags enum: no diagnostics", str(client.diagnostics.get(uri)))
+        text = client.texts[uri]
+
+        def hover(needle, occurrence=1, delta=0):
+            r = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": position_of(text, needle, occurrence, delta)})
+            return r["contents"]["value"] if r else ""
+
+        for needle, occurrence, shown in (("Direction d", 1, "enum_flags Direction { north, east, south, west }"), ("east;", 1, "Direction.east = 2 (bit 1)"),
+                                          ("south)", 1, "Direction.south = 4 (bit 2)"), ("high;", 1, "Level.high = 10")):
+            h = hover(needle, occurrence)
+            checks.check(shown in h, "flags enum: hover " + needle + " shows " + shown, h)
+    finally:
+        client.close()
+
+
 def run_generics(exe, checks):
     """generic code answers what its twin written without type parameters answers (generics_fixture: generic.jai beside
     plain.jai, line for line), instances by their written names; two programs that each declare a generic never see the
@@ -545,11 +591,13 @@ def run_gatorquest(exe, checks):
         client.wait_diagnostics(root_uri)
         status = client.settle()
         print("  program checked in %.0f ms (%d units)" % ((time.perf_counter() - start) * 1000, len(status["units"])))
-        noisy = [(relativize(u["uri"], GATORQUEST.parent), u["diagnostics"]) for u in status["units"] if u["diagnostics"]]
+        # browser.jai starts the game on another host, a web page: it declares the network types the runner has and a page has not
+        ours = lambda uri: not uri.endswith("/browser.jai")
+        noisy = [(relativize(u["uri"], GATORQUEST.parent), u["diagnostics"]) for u in status["units"] if u["diagnostics"] and ours(u["uri"])]
         checks.check(len(status["units"]) >= 33, "every unit of the program is checked", str(len(status["units"])))
         checks.check(not noisy, "zero diagnostics on the clean program", str(noisy))
         for uri, params in client.diagnostics.items():
-            checks.check(not params["diagnostics"], "no published diagnostics: " + relativize(uri, GATORQUEST.parent), str(params["diagnostics"])[:300])
+            checks.check(not params["diagnostics"] or not ours(uri), "no published diagnostics: " + relativize(uri, GATORQUEST.parent), str(params["diagnostics"])[:300])
 
         text = client.texts[root_uri]
 
@@ -1060,6 +1108,8 @@ def main():
     if args.only in (None, "fixtures"):
         run_fixtures(exe, args.update, checks)
         run_keyword_members(exe, checks)
+        run_destructuring(exe, checks)
+        run_flags_enum(exe, checks)
         run_generics(exe, checks)
     if args.only in (None, "gatorquest"):
         run_gatorquest(exe, checks)

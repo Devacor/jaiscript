@@ -544,12 +544,12 @@ namespace jai::binary {
 		}
 
 	private:
-		// a 4 KiB step at a time, so small writes charge rarely
+		// a 4 KiB step at a time, so small writes check rarely: the whole buffer must fit beside what the script's values hold
 		void charge_growth(size_t a_end) {
 			if (!engine_) { return; }
 			const size_t step = std::max<size_t>(a_end - charged_, 4096);
 			auto& limits = detail::engine_access::execution_limits(*engine_);
-			if (!limits.memory_charge(step)) [[unlikely]] { jai::detail::throw_memory_cap(limits); }
+			if (!limits.memory_admits(charged_ + step)) [[unlikely]] { jai::detail::throw_memory_cap(limits); }
 			charged_ += step;
 		}
 
@@ -674,7 +674,7 @@ namespace jai::binary {
 			.build();
 		auto reader_def = detail::engine_access::get_class_definition(eng, "binary::reader");
 		const uint64_t reader_id = reader_def->get_type_id();
-		reader_def->add_method("unpack", [reader_id, width_id, layout_id](const std::vector<script_value>& args) -> checked_result<script_value> {
+		reader_def->add_host_method("unpack", /*writes=*/true, [reader_id, width_id, layout_id](const std::vector<script_value>& args) -> checked_result<script_value> {
 			reader* r = jai::detail::extract_cpp_object_ptr<reader>(args[0], reader_id);
 			if (args.size() == 2) {
 				if (const layout* lay = as_layout(args[1], layout_id)) { return r->unpack(*lay); }
@@ -710,47 +710,50 @@ namespace jai::binary {
 			.method("little_endian", [](writer& w) -> writer& { w.set_big(false); return w; })
 			.method("to_string", [](const writer& w) -> std::string { return w.data(); })
 			.build();
+		for (const char* name : {"binary::width", "binary::layout", "binary::reader", "binary::writer"}) { detail::engine_access::library_class(eng, name); }
 
-		auto& ns = detail::engine_access::script_namespaces(eng)[detail::engine_access::symbolize(eng, "binary")];
+		const uint64_t space_id = detail::engine_access::symbolize(eng, "binary");
+		auto& ns = detail::engine_access::script_namespaces(eng)[space_id];
 		if (!ns) { ns = std::make_shared<script_namespace_data>(); }
 		engine* e = &eng;
 		auto global = detail::engine_access::get_global_environment(eng);
 		for (const char* cls : {"reader", "writer"}) {
 			auto ctor = global->get(std::string("binary::") + cls);
-			if (ctor) { ns->variables[detail::engine_access::symbolize(eng, cls)] = ctor.value(); }
+			if (ctor) { detail::engine_access::set_namespace_entry(eng, space_id, detail::engine_access::symbolize(eng, cls), ctor.value()); }
 		}
 		auto width_value = [e](kind k, uint64_t length) { return detail::engine_access::make_value_object(*e, std::make_shared<width>(width{k, length})); };
 		const std::pair<const char*, kind> widths[] = {
 			{"int8", kind::int8}, {"int16", kind::int16}, {"int32", kind::int32}, {"int64", kind::int64}, {"uint8", kind::uint8},
 			{"uint16", kind::uint16}, {"uint32", kind::uint32}, {"float32", kind::float32}, {"float64", kind::float64}};
-		for (const auto& [name, k] : widths) { ns->variables[detail::engine_access::symbolize(eng, name)] = width_value(k, 0); }
-		ns->variables[detail::engine_access::symbolize(eng, "text")] = script_value::make_function([width_value](const std::vector<script_value>& args) -> checked_result<script_value> {
+		for (const auto& [name, k] : widths) { detail::engine_access::set_namespace_entry(eng, space_id, detail::engine_access::symbolize(eng, name), width_value(k, 0)); }
+		detail::engine_access::set_namespace_entry(eng, space_id, detail::engine_access::symbolize(eng, "text"), script_value::make_function([width_value](const std::vector<script_value>& args) -> checked_result<script_value> {
 			if (args.size() != 1 || !args[0].deref().is_int()) { raise("binary::text expects one int length"); }
 			const script_int n = args[0].deref().as_int();
 			if (n < 0) { raise("binary::text expects a length of 0 or more, got " + std::to_string(n)); }
 			return width_value(kind::text, static_cast<uint64_t>(n));
-		}, &eng);
-		ns->variables[detail::engine_access::symbolize(eng, "bytes")] = script_value::make_function([width_value](const std::vector<script_value>& args) -> checked_result<script_value> {
+		}, &eng));
+		detail::engine_access::set_namespace_entry(eng, space_id, detail::engine_access::symbolize(eng, "bytes"), script_value::make_function([width_value](const std::vector<script_value>& args) -> checked_result<script_value> {
 			if (args.size() != 1 || !args[0].deref().is_int()) { raise("binary::bytes expects one int length"); }
 			const script_int n = args[0].deref().as_int();
 			if (n < 0) { raise("binary::bytes expects a length of 0 or more, got " + std::to_string(n)); }
 			return width_value(kind::bytes, static_cast<uint64_t>(n));
-		}, &eng);
+		}, &eng));
 		add_lanes(eng);
-		ns->variables[detail::engine_access::symbolize(eng, "layout")] = script_value::make_function([e, width_id](const std::vector<script_value>& args) -> checked_result<script_value> {
+		detail::engine_access::set_namespace_entry(eng, space_id, detail::engine_access::symbolize(eng, "layout"), script_value::make_function([e, width_id](const std::vector<script_value>& args) -> checked_result<script_value> {
 			return detail::engine_access::make_value_object(*e, std::make_shared<layout>(make_layout(args.data(), args.size(), "binary::layout", e, width_id)));
-		}, &eng);
+		}, &eng));
 
-		auto& strings = detail::engine_access::script_namespaces(eng)[detail::engine_access::symbolize(eng, "string")];
+		const uint64_t string_id = detail::engine_access::symbolize(eng, "string");
+		auto& strings = detail::engine_access::script_namespaces(eng)[string_id];
 		if (!strings) { strings = std::make_shared<script_namespace_data>(); }
-		strings->variables[detail::engine_access::symbolize(eng, "from_bytes")] = script_value::make_function([e](const std::vector<script_value>& args) -> checked_result<script_value> {
+		detail::engine_access::set_namespace_entry(eng, string_id, detail::engine_access::symbolize(eng, "from_bytes"), script_value::make_function([e](const std::vector<script_value>& args) -> checked_result<script_value> {
 			if (args.size() != 1) { raise("string::from_bytes expects exactly 1 argument"); }
 			const script_value& a = args[0].deref();
 			if (!a.is_array()) { raise("string::from_bytes expects an array of bytes, got " + value_kind_name(a)); }
 			const script_array* node = a.unchecked_array_node();
 			const size_t n = node ? node->size() : 0;
 			auto bad = [](size_t i, const std::string& what) { raise("string::from_bytes expects bytes (0 to 255): element " + std::to_string(i) + " is " + what); };
-			if (!detail::engine_access::execution_limits(*e).memory_charge(n)) [[unlikely]] { return jai::detail::raise_memory_cap(detail::engine_access::execution_limits(*e)); }
+			if (!detail::engine_access::execution_limits(*e).memory_admits(n)) [[unlikely]] { return jai::detail::raise_memory_cap(detail::engine_access::execution_limits(*e)); }
 			std::string out(n, '\0');
 			if (n == 0) { return script_value(std::move(out), e); }
 			if (node->kind() == script_array::kind_t::u8 || node->kind() == script_array::kind_t::c8) {
@@ -778,10 +781,15 @@ namespace jai::binary {
 				});
 			}
 			return script_value(std::move(out), e);
-		}, &eng);
+		}, &eng));
 	}
 
-	inline script_value make_reader(engine& eng, const script_value& source) { return detail::engine_access::make_value_object(eng, std::make_shared<reader>(&eng, source)); }
+	// string's reader(): a new object each call, so on a parallel chunk it is the chunk's own as a constructor's is
+	inline script_value make_reader(engine& eng, const script_value& source) {
+		script_value made = detail::engine_access::make_value_object(eng, std::make_shared<reader>(&eng, source));
+		if (detail::engine_access::parallel_region_active(eng)) [[unlikely]] { detail::note_region_made(made, &eng); }
+		return made;
+	}
 
 	// The direct lanes (class_definition::native_method) for the members hot loops call: exact int / float / string
 	// arguments only, anything else declines to the bound method
@@ -912,7 +920,7 @@ namespace jai::detail {
 					symbols->intern(range), symbols->intern(std::to_string(size)));
 			}
 			engine* eng = ctx.get_engine();
-			if (!engine_access::execution_limits(*eng).memory_charge(static_cast<size_t>(count))) [[unlikely]] {
+			if (!engine_access::execution_limits(*eng).memory_admits(static_cast<size_t>(count))) [[unlikely]] {
 				return raise_memory_cap(engine_access::execution_limits(*eng));
 			}
 			return binary::byte_array(eng, reinterpret_cast<const unsigned char*>(s.data()) + offset, static_cast<size_t>(count));

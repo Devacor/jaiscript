@@ -5,16 +5,22 @@
 
 // `base.x = v` on a math value, shared VERBATIM by both backends: a math value is
 // a value, so the store lands in the storage the base NAMES, never in the evaluated copy. The base resolves by
-// shape: an evaluated reference (a subscript read, a ref alias) writes through; an identifier is its variable's
+// shape: an evaluated reference (a subscript read, a ref alias, a member over an evaluated base:
+// transient_read_marker::stamp_place_read) writes through; an identifier is its variable's
 // cell (the backend's own ladder: slot, member scope, environment); a pure lvalue path (members and literal or
 // identifier subscripts over an identifier or this) binds through the ref-lvalue kernel exactly like `f(obj.pos)`
 // binds a reference parameter - pure resolution, so nothing the base names runs twice; anything else is a
 // temporary, which C++ rejects ([expr.ass]: assignment to a member of a class prvalue).
 
+#include <jaiscript/detail/arg_capture.hpp>
 #include <jaiscript/detail/math_values.hpp>
 #include <jaiscript/detail/namespace_scope.hpp>
 #include <jaiscript/detail/ref_lvalue.hpp>
 #include <jaiscript/detail/static_store.hpp>
+#include <jaiscript/detail/structural_equality.hpp>
+#include <jaiscript/detail/transient_read.hpp>
+#include <algorithm>
+#include <vector>
 
 namespace jai::detail::math {
 
@@ -66,7 +72,7 @@ namespace jai::detail::math {
 				}
 			}
 		} else if (base_expr && is_ref_bindable_lvalue(base_expr)) {
-			auto resolved = resolve_ref_lvalue(base_expr, caller, caller_env, eng, symbolizer);
+			auto resolved = resolve_ref_lvalue(base_expr, caller, caller_env, eng, symbolizer, class_definition::k_user_getter);
 			if (resolved && resolved.value().is_reference()) {
 				t.pin = std::move(resolved.value());
 				t.storage = final_referent(t.pin);
@@ -149,21 +155,23 @@ namespace jai::detail::math {
 		}
 		const auto* m = static_cast<const member_expr*>(e);
 		const expression* base_expr = m->object.get();
-		if (!base_expr || m->is_static || m->null_safe || m->is_arrow || !any_component_name(m->member)) {
+		if (!base_expr || m->is_static || m->null_safe || !any_component_name(m->member)) {
 			return none;
 		}
 		script_value base(std::monostate{}, eng);
 		if (base_expr->get_type() == node_type::identifier_expr) {
 			std::optional<checked_result<void>> access_error;
-			const script_value* storage = ref_identifier_storage(static_cast<const identifier_expr*>(base_expr), caller, caller_env, eng,
-			                                                     symbolizer, access_error);
+			class_instance* field_owner = nullptr;
+			const auto* ident = static_cast<const identifier_expr*>(base_expr);
+			const script_value* storage = ref_identifier_storage(ident, caller, caller_env, eng, symbolizer, access_error, &field_owner);
 			if (access_error) {
 				return access_error->error_value();
 			}
 			if (!storage) {
 				return none;
 			}
-			base = share(*const_cast<script_value*>(storage));
+			auto field = field_owner ? bare_field_reference(field_owner, ident->symbol_id, *storage, eng) : std::nullopt;
+			base = field ? std::move(*field) : share(*const_cast<script_value*>(storage));
 		} else if (base_expr->get_type() == node_type::member_expr && static_cast<const member_expr*>(base_expr)->is_static) {
 			if (!caller_env) {
 				return none;
@@ -177,7 +185,7 @@ namespace jai::detail::math {
 			}
 			base = share(*cell->value());
 		} else if (is_ref_bindable_lvalue(base_expr)) {
-			auto resolved = resolve_ref_lvalue(base_expr, caller, caller_env, eng, symbolizer);
+			auto resolved = resolve_ref_lvalue(base_expr, caller, caller_env, eng, symbolizer, class_definition::k_user_getter);
 			if (!resolved) {
 				return resolved.error() == make_error_code(runtime_error_code::invalid_reference) ? checked_result<script_value>(none) : resolved;
 			}
@@ -216,11 +224,17 @@ namespace jai::detail::math {
 
 namespace jai::detail {
 
+	// A script class value, no handle, that only the `held` copies in the caller's hand hold (the object's one count is every holder's)
+	inline bool sole_class_value(const script_value& value, long held) {
+		if (value.raw_storage_index() != script_value::TYPEID_OBJECT || value.is_shared_ptr_type()) { return false; }
+		const auto& holder = value.unchecked_object_handle();
+		return holder && holder->is_instance() && holder->object_use_count() == held;
+	}
+
 	// `base.f = v` where base is a script class VALUE no storage holds (a by-value call result, a constructor call, an
 	// operator's or a value cast's result): C++ rejects built-in assignment to a member of a class prvalue, so the store
 	// raises the math temporary's text. A handle, a reference or an object something else owns (a host shared_ptr's
 	// layer) names its object; a name, member, element or conditional of lvalues (its arms read as references) names storage.
-	// held: the copies of the value the caller itself holds (the object's one count is every holder's)
 	inline bool class_temporary_member_store(const member_expr* m, const script_value& base_raw, long held = 1) {
 		const expression* base = m->object.get();
 		switch (base->get_type()) {
@@ -230,15 +244,119 @@ namespace jai::detail {
 				break;
 			default: break;
 		}
-		if (base_raw.raw_storage_index() != script_value::TYPEID_OBJECT) { return false; }
-		const type_info* tag = base_raw.type_info_raw();
-		if (tag && tag->base_type == script_value_type::jai_shared_ptr_type) { return false; }
-		const auto& holder = base_raw.unchecked_object_handle();
-		return holder && holder->is_instance() && holder->object_use_count() == held;
+		return sole_class_value(base_raw, held);
+	}
+
+	inline constexpr std::string_view temporary_element_text = "Cannot assign to rvalue expression: store the value in a variable first";
+
+	// The property's getter hands back a part of its object by reference, whichever body runs (receiver_write_analysis::hands_back_part)
+	bool getter_hands_own_part(const class_definition& cls, uint64_t getter_id, engine* eng, string_symbolizer* symbols);
+
+	// make().w += v, where an operator of w's class would take it: `current`, the class value read from w, is held by w alone or by nothing (a getter's
+	// result), or is the object's own part by a T& getter, so what the operator writes goes with the temporary. A handle or another reference there
+	// names an object that stays
+	inline bool class_temporary_compound_store(const member_expr* m, const script_value& base_raw, const script_value& current, engine* eng, string_symbolizer* symbols) {
+		if (current.is_shared_ptr_type() || !class_temporary_member_store(m, base_raw)) { return false; }
+		const uint64_t getter_id = symbols->get_getter_id_with_view(m->member_id).first;
+		if (const script_value* const field = plain_field_cell(base_raw, m->member_id, getter_id)) { return sole_class_value(*field, 2); }
+		return sole_class_value(current, 1) || getter_hands_own_part(*operand_instance_class(base_raw), getter_id, eng, symbols);
 	}
 
 	JAI_NOINLINE inline checked_result<void> class_temporary_member_error() {
 		return checked_result<void>(make_error_code(runtime_error_code::invalid_assignment_target), math::temporary_member_text);
+	}
+
+	// The property's getter is a script's that declares a result of its own: no T&, no handle and no var, which may hold one
+	inline bool getter_gives_value(const class_definition& cls, uint64_t getter_id) {
+		const script_value* const getter = cls.user_accessor(getter_id);
+		const script_method_dispatch* const method = getter ? method_dispatch_of(*getter) : nullptr;
+		const function_decl* const decl = method ? method->cls->single_method_overload(getter_id) : nullptr;
+		const type_info* const returned = decl ? decl->return_type.get() : nullptr;
+		return returned && returned->base_type != script_value_type::jai_any_type && !returns_a_place(returned);
+	}
+
+	// o.h op= v over a getter with no setter beside it
+	inline bool property_without_setter(const script_value& object, uint64_t member_id, string_symbolizer* symbols) {
+		const class_definition* const cls = operand_instance_class(object);
+		return cls && cls->user_accessor(symbols->get_getter_id_with_view(member_id).first) && !cls->user_accessor(symbols->get_setter_id_with_view(member_id).first);
+	}
+
+	// and no field of its name either: = raises there
+	inline bool property_takes_no_store(const script_value& object, uint64_t member_id, string_symbolizer* symbols) {
+		return object.raw_storage_index() == script_value::TYPEID_OBJECT && property_without_setter(object, member_id, symbols) && !object.unchecked_object_handle()->unchecked_instance()->find_field_value(member_id);
+	}
+
+	// What the links from `link` to the store's own, `last`, name in `part`, whichever element a computed index takes: `part` alone where it holds all of it by
+	// value, something else where a reference, handle, getter or other holder is on the way of one element, nothing where no element has the link. A
+	// compound writes what its last link holds: past a handle there, the object the handle names
+	enum class store_reach : uint8_t { nothing, part, beyond };
+	inline store_reach stores_within(const script_value& part, long held, const expression* const* link, const expression* const* last, bool compound, engine* eng, string_symbolizer* symbols) {
+		const size_t kind = part.raw_storage_index();
+		const bool reference = kind == script_value::TYPEID_REFERENCE || kind == script_value::TYPEID_CPP_BOUND || kind == script_value::TYPEID_PARALLEL_BORROW;
+		if (link > last) { return reference || (kind == script_value::TYPEID_OBJECT && !sole_class_value(part, held)) ? store_reach::beyond : store_reach::part; }
+		const bool subscript = (*link)->get_type() == node_type::binary_expr, replaces = link == last && !compound;
+		if (kind == script_value::TYPEID_OBJECT) {
+			if (subscript || !sole_class_value(part, held)) { return store_reach::beyond; }
+			if (replaces) { return store_reach::part; }
+			const uint64_t id = static_cast<const member_expr*>(*link)->member_id, getter_id = symbols->get_getter_id_with_view(id).first;
+			const script_value* field = plain_field_cell(part, id, getter_id);
+			if (field) { return stores_within(*field, 1, link + 1, last, compound, eng, symbols); }
+			const class_definition& cls = *part.unchecked_object_handle()->unchecked_instance()->get_class_definition();
+			return link == last && (getter_gives_value(cls, getter_id) || getter_hands_own_part(cls, getter_id, eng, symbols)) ? store_reach::part : store_reach::beyond;
+		}
+		const bool array = kind == script_value::TYPEID_ARRAY, map = kind == script_value::TYPEID_MAP;
+		if (link == last && (subscript ? (replaces && (array || map)) || kind == script_value::TYPEID_STRING : math::is_kind(kind))) { return store_reach::part; }
+		if (reference) { return store_reach::beyond; }
+		if (!subscript || !(array || map)) { return store_reach::nothing; }
+		store_reach result = link == last ? store_reach::part : store_reach::nothing;
+		const auto reaches_beyond = [&](const script_value& element, long holders) {
+			const store_reach reach = stores_within(element, holders, link + 1, last, compound, eng, symbols);
+			result = std::max(result, reach);
+			return reach == store_reach::beyond;
+		};
+		const expression* const key = static_cast<const binary_expr*>(*link)->right.get();
+		const script_value* const written = key->get_type() == node_type::literal_expr ? &static_cast<const literal_expr*>(key)->value : nullptr;   // `["p"]` takes that one,
+		const bool text = written && written->is_string();   // and names nothing in a map without it or in an array
+		if (map) {
+			const script_map& entries = part.unchecked_as_map();
+			if (const auto* const entry = written ? entries.lookup(*written) : nullptr) { reaches_beyond(entry->second, 1); return result; }
+			if (text && (entries.empty() || entries.begin()->first.is_string())) { return result; }
+			(void)std::any_of(entries.begin(), entries.end(), [&](const auto& entry) { return reaches_beyond(entry.second, 1); });
+			return result;
+		}
+		if (text) { return result; }
+		const script_array& elements = *part.unchecked_array_node();
+		if (const script_int at = written && written->is_int() ? written->unchecked_as_int() : -1; at >= 0 && at < static_cast<script_int>(elements.size())) {
+			reaches_beyond(elements.get(static_cast<size_t>(at), eng), 2);
+			return result;
+		}
+		for (size_t i = 0; i < elements.size() && !reaches_beyond(elements.get(i, eng), 2); ++i) {}   // the array's and the copy in hand
+		return result;
+	}
+
+	// An array or a map the `held` copies in the caller's hand do not hold alone: (a ?? b) and (c ? a : [2]) hand over the variable's own
+	inline bool container_held_elsewhere(const script_value& value, long held) {
+		const size_t kind = value.raw_storage_index();
+		if (kind == script_value::TYPEID_ARRAY) { return static_cast<long>(value.unchecked_get_array_storage().use_count()) > held; }
+		return kind == script_value::TYPEID_MAP && static_cast<long>(value.unchecked_get_map_storage().use_count()) > held;
+	}
+
+	// make().size.x = v and make().items[i] = v: the same store with links below its own. `root` is the value of the temporary the target's chain starts
+	// at (held_chain_root), judged as it is made: what the chain names in it by value alone dies with it. `from`: the link that gave it, where one did
+	JAI_NOINLINE inline checked_result<void> temporary_part_store_guard(const assignment_expr& store, const script_value& root, long held, engine* eng, string_symbolizer* symbols, const expression* from = nullptr) {
+		if (container_held_elsewhere(root, held)) { return {}; }
+		const expression* const target = store.target.get();
+		std::vector<const expression*> links;
+		for (const expression* e = target; e != from && read_chain_link(e); e = link_base(e)) { links.push_back(e); }
+		std::reverse(links.begin(), links.end());
+		if (stores_within(root, held, links.data(), &links.back(), store.op.type != token_type::equal, eng, symbols) != store_reach::part) { return {}; }
+		return target->get_type() == node_type::member_expr ? class_temporary_member_error()
+		       : checked_result<void>(make_error_code(runtime_error_code::invalid_assignment_target), temporary_element_text);
+	}
+
+	// o.size.x = v and o.items[i] = v over a getter the script declares, `read` the target's link: the same store, in the value the getter returned
+	inline checked_result<void> getter_part_store_guard(const assignment_expr& store, const expression* read, uint64_t getter_id, const class_definition& cls, const script_value& result, engine* eng, string_symbolizer* symbols) {
+		return cls.script_declares_user_accessor(getter_id) ? temporary_part_store_guard(store, result, 1, eng, symbols, read) : checked_result<void>();
 	}
 
 } // namespace jai::detail

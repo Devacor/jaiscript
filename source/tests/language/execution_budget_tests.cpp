@@ -1,3 +1,4 @@
+#include <atomic>
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/coroutine.hpp>
@@ -6,8 +7,11 @@
 #include <jaiscript/core/dynamic_binder.hpp>
 #include <jaiscript/core/execution_backend.hpp>
 #include <jaiscript/detail/host_time.hpp>
+#include <jaiscript/detail/work_budget.hpp>
 #include "../case_table.hpp"
+#include <algorithm>
 #include <chrono>
+#include <sstream>
 #include <thread>
 
 using namespace jai;
@@ -85,6 +89,10 @@ namespace {
 			pass_time(*eng, 5000.0);
 			return a_values.empty() ? script_int(0) : a_values.front();
 		}, jai::exclude_execution_time);
+		a_engine.add_function("host_builds", [eng](double a_seconds) {
+			pass_time(*eng, a_seconds);
+			return detail::charge_work(*eng, size_t{1} << 30);   // a builtin's work, which checks the budget as it goes
+		}, jai::exclude_execution_time);
 		dynamic_binder<slow_loader>(a_engine, "Loader")
 			.constructor<double, const slow_loader&>(jai::exclude_execution_time)
 			.constructor<const slow_loader&, double>()
@@ -122,12 +130,32 @@ public:
 				"for (int i = 0; i < 4; i++) { if (i == 0) { auto f = [&]() { i = 0; }; f(); } i = i - 1; }",
 				// no catch clause takes the budget's error
 				"try { while (true) { } } catch (error e) { } catch (e) { }",
+				"using math::vec3; float reads(vec3 v) { return v.x * 2.0 + v.y; } void spin() { float t = 0.0; for (int i = 0; i < 2; i += 0) { vec3 p = vec3(t, 1.0, 2.0) * 0.5; t = reads(p) * 0.25; } } spin();",
 			};
 			check_each(loops, [&](const char* loop) {
 				auto e = make_engine();
 				e->execution_budget(0.05);
 				check_throws([&]() { e->execute(loop); });
+				e->execution_budget(jai::foundry::k_test_budget_seconds);   // the follow-up's check and compile run on the deadline too: a loaded machine can spend 50 ms on them
 				check_eq((int64_t)4, e->execute("2 + 2").as_int());
+			});
+		});
+
+		// an overrun found at a loop's back edge names the loop's own line, whatever statement of the body ran last
+		test("an_overrun_at_a_loops_back_edge_names_the_loop", [this]() {
+			const std::pair<const char*, const char*> loops[] = {
+				{ "int spin(int n) {\n\tint s = 0;\n\tfor (int i = 0; i < n; ++i) {\n\t\ts = s + 1;\n\t\tif (i == 5) { i = 0; continue; }\n\t\ts = s + 2;\n\t}\n\treturn s;\n}\nspin(10);", "at spin (<script>:3)" },
+				{ "int spin(int n) {\n\tint s = 0;\n\tfor (var i = 0; i < n; i = i + 1) {\n\t\ts = s + 1;\n\t\tif (i == 5) { i = 0; }\n\t}\n\treturn s;\n}\nspin(10);", "at spin (<script>:3)" },
+				{ "int spin(int n) {\n\tint s = 0;\n\tint i = 0;\n\twhile (i < n) {\n\t\ts = s + 1;\n\t\ti = i + 1;\n\t\tif (i == 5) { i = 0; continue; }\n\t\ts = s + 2;\n\t}\n\treturn s;\n}\nspin(10);", "at spin (<script>:4)" },
+				{ "int spin(int n) {\n\tint s = 0;\n\tint i = 0;\n\tdo {\n\t\ts = s + 1;\n\t\ti = i + 1;\n\t\tif (i == 5) { i = 0; }\n\t} while (i < n);\n\treturn s;\n}\nspin(10);", "at spin (<script>:4)" },
+				{ "int s = 0;\nfor (int i = 0; i < 100; ++i) {\n\ts = s + 1;\n\tif (i == 99) { i = 0; }\n}", "at <script> (<script>:2)" },
+			};
+			check_each(loops, [&](const std::pair<const char*, const char*>& loop) {
+				auto e = make_engine();
+				e->execution_budget(0.05);
+				std::string trace;
+				try { e->execute(loop.first); } catch (const std::exception&) { trace = e->format_stack_trace(); }
+				check_true(trace.find(loop.second) != std::string::npos, std::string(loop.first) + ": " + trace);
 			});
 		});
 
@@ -180,6 +208,7 @@ public:
 			}
 			check_true(threw);
 			check_true(msg.find("execution budget") != std::string::npos);
+			e->execution_budget(jai::foundry::k_test_budget_seconds);
 			check_eq((int64_t)4, e->execute("2 + 2").as_int());
 		});
 
@@ -196,6 +225,7 @@ public:
 				auto e = make_engine();
 				e->execution_budget(0.05);
 				check_throws([&]() { e->execute(spin); });
+				e->execution_budget(jai::foundry::k_test_budget_seconds);
 				check_eq((int64_t)4, e->execute("2 + 2").as_int());
 			});
 		});
@@ -214,6 +244,7 @@ public:
 			check_throws([&]() {
 				e->execute("var got = 0; try { got = inner_spin(); } catch (err) { got = -1; } got;");
 			});
+			e->execution_budget(jai::foundry::k_test_budget_seconds);
 			check_eq((int64_t)4, e->execute("2 + 2").as_int());
 		});
 
@@ -414,6 +445,7 @@ public:
 				{"loader.pick(\"one\");", false},
 				{"try { host_work(5000.0); } catch (e) { }", true},
 				{"host_work(5000.0); counted_work(900.0);", true},
+				{"if (host_builds(5000.0)) { throw \"spent inside the call\"; } counted_work(900.0);", true},
 				{"host_work(5000.0); counted_work(1100.0);", false},
 				{"for (int i = 0; i < 300; i++) { host_work(0.0); counted_work(5.0); }", false},
 				{"for (int i = 0; i < 300; i++) { host_work(50.0); loader.load(50.0); counted_work(2.0); }", true},
@@ -502,7 +534,7 @@ public:
 			check_eq((int64_t)4, e->execute("2 + 2").as_int());
 		});
 
-		// ===== engine::memory_cap (approximate high-water accounting) =====
+		// ===== engine::memory_cap (live accounting: what the script's values hold at once) =====
 
 		test("memory_cap_defaults_to_zero_and_zero_is_unlimited", [this]() {
 			auto e = make_engine();
@@ -521,7 +553,7 @@ public:
 		});
 
 		// The first raise per execute is an ordinary catchable error, whatever grew: array pushes, a map's subscript auto-insert (raised
-		// at the loop back-edge) and environment storage for names defined in fresh scopes
+		// at the loop back-edge) and arrays a loop's fresh scopes keep
 		test("memory_cap_first_raise_is_catchable_for_every_growth_kind", [this]() {
 			struct growth_case { const char* code; size_t cap; };
 			const growth_case growths[] = {
@@ -541,10 +573,11 @@ public:
 					caught;
 				)", 128 * 1024},
 				{R"(
+					var keep = [];
 					var caught = 0;
 					try {
-						while (true) { var x = [1]; }
-					} catch (err) { caught = 1; }
+						while (true) { var x = [1]; keep.push(x); }
+					} catch (err) { caught = 1; keep = []; }
 					caught;
 				)", 128 * 1024},
 			};
@@ -604,7 +637,7 @@ public:
 					try { while (true) { b.push("xxxxxxxxxx"); } } catch (e2) { }
 				)");
 			});
-			// Fresh execute: fresh allowance and raise count
+			// Fresh execute: the cap's allowance and a fresh raise count (what a and b still hold counts on)
 			auto r = e->execute(R"(
 				var a = [];
 				var caught = 0;
@@ -612,6 +645,31 @@ public:
 				caught;
 			)");
 			check_eq((int64_t)1, r.as_int());
+		});
+
+		// The count lasts across executes: what one execute keeps in a global holds its share in the next until it is let go
+		test("memory_cap_counts_what_globals_keep_across_executes", [this]() {
+			auto e = make_engine();
+			e->memory_cap(256 * 1024);
+			check_eq((int64_t)1, e->execute(R"(
+				var kept = [];
+				int full = 0;
+				try { while (true) { kept.push("xxxxxxxxxx"); } } catch (err) { full = 1; }
+				full;
+			)").as_int());
+			check_eq((int64_t)1, e->execute(R"(
+				var more = [];
+				int refused = 0;
+				try { for (int i = 0; i < 1000; ++i) { more.push("yyyyyyyyyy"); } } catch (err) { refused = 1; }
+				more = [];
+				refused;
+			)").as_int());
+			check_eq((int64_t)1000, e->execute(R"(
+				kept = [];
+				var grown = [];
+				for (int i = 0; i < 1000; ++i) { grown.push("yyyyyyyyyy"); }
+				grown.size();
+			)").as_int());
 		});
 
 		// Every builtin that grows a value past its inputs is a chokepoint: the growth is denied before it exists
@@ -631,6 +689,8 @@ public:
 				"var a = [1]; for (int i = 0; i < 30; i++) { a.append(a); }",
 				"var a = [\"a\", \"b\", \"c\"]; string sep = \"x\"; sep.repeat(500000); a.join(sep);",
 				"var a = [\"a\", \"b\", \"c\"]; string sep = \"x\"; sep.repeat(500000); string::join(a, sep);",
+				"array<string> a = [\"a\", \"b\", \"c\"]; string sep = \"x\"; sep.repeat(500000); string::join(a, sep);",
+				"string s = \"x \"; s.repeat(500000); var parts = s.split();",
 				"string s = \"x\"; s.repeat(500000); s.replace(\"x\", \"yyyy\");",
 				"string s = \"x\"; s.repeat(500000); string::replace(s, \"x\", \"yyyy\");",
 				"string s = \"x\"; s.repeat(500000); var parts = s.split(\"\");",
@@ -693,6 +753,109 @@ public:
 			check_eq(std::string("a-b-c"), e->execute("string s = \"a, b, c\"; s.replace(\", \", \"-\"); s").as<std::string>());
 			check_eq(std::string("xxyxxy"), e->execute("string s = \"xyxy\"; s.replace(\"x\", \"xx\"); s").as<std::string>());
 			check_eq(std::string("q"), e->execute("string s = \"aaaa\"; s.replace(\"aa\", \"\"); s + \"q\"").as<std::string>());
+		});
+
+		// After a budget overrun the destructor bodies the unwind runs share ONE cleanup allowance (engine::cleanup_budget_fraction of the
+		// budget, default 0.1): printing, nested, raising and coroutine-held destructors run, a destructor's own try catches its own raise,
+		// a runaway body stops at the allowance with the cleanup text and the objects after it go without their bodies; the host's error
+		// stays the budget's. Deterministic on the step budget; the same lines on every backend
+		test("a_budget_overrun_runs_destructors_on_one_cleanup_allowance", [this]() {
+			struct outcome { std::string out, reports, error; };
+			const auto run = [this](const std::string& src, double fraction, const std::string& after) {
+				auto e = make_engine();
+				jai::stdlib::register_all(e);
+				e->execution_budget(0);
+				e->execution_step_budget(40);
+				e->cleanup_budget_fraction(fraction);
+				e->parallel_thread_count(1);
+				auto sink = std::make_shared<std::ostringstream>();
+				e->set_output_stream(sink);
+				outcome o;
+				e->set_script_error_handler([&o](const std::string& a_message) { o.reports += a_message.substr(0, a_message.find('\n')) + "|"; });
+				try { e->execute(src); o.error = "returned"; } catch (const std::exception& ex) { o.error = std::string(ex.what()).substr(0, std::string(ex.what()).find('\n')); }
+				o.out = sink->str();
+				if (!after.empty()) { o.out += e->execute(after).to_string(); }
+				return o;
+			};
+			const std::string budget = "Script execution budget exceeded - raise engine::execution_step_budget or break up the work";
+			const std::string cleanup = "Script cleanup budget exceeded - raise engine::cleanup_budget_fraction or keep destructors short";
+			const std::string named = "class D { string n; D(string s) { n = s; } ~D() { print(\"dtor \" + n); } }\n";
+			struct probe { std::string name, src; double fraction; std::string out, reports, after; };
+			const std::vector<probe> probes = {
+				{"printing", named + "function work() { D a = D(\"a\"); D b = D(\"b\"); while (true) { } }\nwork();", 0.1, "dtor b\ndtor a\n", "", ""},
+				{"runaway", "class D { string n; D(string s) { n = s; } ~D() { print(\"dtor start \" + n); while (true) { } } }\nfunction work() { D a = D(\"a\"); D b = D(\"b\"); D c = D(\"c\"); while (true) { } }\nwork();",
+				 0.1, "dtor start c\n", cleanup + "|", ""},
+				{"many", "int DIED = 0;\nclass D { ~D() { DIED += 1; } }\nfunction work() { array<D> many = []; for (int i = 0; i < 200; ++i) { many.push(D()); } while (true) { } }\nwork();",
+				 0.1, "400", "", "to_string(DIED)"},   // the 200 temporaries the pushes made died in the loop
+				{"nested", "class Inner { string n; Inner(string s) { n = s; } ~Inner() { print(\"inner \" + n); } }\nclass Outer { Inner i = Inner(\"x\"); ~Outer() { print(\"outer\"); Inner t = Inner(\"in-dtor\"); } }\nfunction work() { Outer o = Outer(); while (true) { } }\nwork();",
+				 0.1, "outer\ninner in-dtor\ninner x\n", "", ""},
+				{"raising", "class D { string n; D(string s) { n = s; } ~D() { print(\"dtor \" + n); throw \"from \" + n; } }\nfunction work() { D a = D(\"a\"); D b = D(\"b\"); while (true) { } }\nwork();",
+				 0.1, "dtor b\ndtor a\n", "from b|from a|", ""},
+				{"coroutine", named + "coroutine int gen() { D held = D(\"coro\"); int i = 0; while (true) { i += 1; if (i % 1000 == 0) { yield i; } } }\nfunction work() { var c = gen(); D a = D(\"a\"); c.next(); while (true) { } }\nwork();",
+				 0.1, "dtor a\ndtor coro\n", "", ""},
+				{"parallel", named + "function work() { array<int> xs = [0, 1, 2, 3]; parallel_for (int x : xs) { D w = D(\"w\" + to_string(x)); while (true) { } } }\nwork();", 0.1, "dtor w0\n", "", ""},
+				{"own catch", "class D { string n; D(string s) { n = s; } ~D() { try { throw \"inner \" + n; } catch (e) { print(\"caught \" + e); } print(\"after \" + n); } }\nfunction work() { D a = D(\"a\"); while (true) { } }\nwork();",
+				 0.1, "caught inner a\nafter a\n", "", ""},
+				{"fraction 0", named + "function work() { D a = D(\"a\"); D b = D(\"b\"); while (true) { } }\nwork();", 0.0, "", "", ""},
+				{"fraction 1", "class D { string n; D(string s) { n = s; } ~D() { print(\"dtor start \" + n); while (true) { } } }\nfunction work() { D a = D(\"a\"); D b = D(\"b\"); while (true) { } }\nwork();",
+				 1.0, "dtor start b\n", cleanup + "|", ""},
+			};
+			for (const auto& p : probes) {
+				const outcome o = run(p.src, p.fraction, p.after);
+				check_eq(p.out, o.out, p.name + ": output");
+				check_eq(p.reports, o.reports, p.name + ": reports");
+				check_eq(budget, o.error, p.name + ": the host's error");
+			}
+			auto e = make_engine();
+			check_eq(0.1, e->cleanup_budget_fraction());
+			for (const double invalid : {-0.5, 1.5}) { check_throws([&]() { e->cleanup_budget_fraction(invalid); }); }
+			check_eq(0.1, e->cleanup_budget_fraction(), "an invalid fraction leaves the setting as it was");
+		});
+
+		// A parallel worker counts the step budget the entry has left, as it runs under what is left of its deadline: a runaway body
+		// ends at the step budget alone. The wall clock is the harness's timeout only: a worker that counted no steps would end on it
+		test("a_runaway_parallel_body_ends_at_the_step_budget", [this]() {
+			for (const size_t workers : {size_t(1), size_t(4)}) {
+				auto e = make_engine();
+				jai::stdlib::register_all(e);
+				e->execution_budget(30);
+				e->execution_step_budget(40);
+				e->parallel_thread_count(workers);
+				std::string error;
+				try { e->execute("array<int> xs = [0, 1, 2, 3]; int k = 0; for (int i = 0; i < 2000; ++i) { k += i; } parallel_for (int x : xs) { int n = 0; while (true) { n += x; } }"); }
+				catch (const std::exception& ex) { error = ex.what(); }
+				check_true(error.starts_with("Script execution budget exceeded - raise engine::execution_step_budget"), std::to_string(workers) + " workers: " + error);
+				check_eq((int64_t)3, e->execute("1 + 2").as_int(), "the engine recovers");
+			}
+		});
+
+		// A parallel worker's cleanup allowance is its own, as its budget is: every worker's dying local runs its destructor (each one's
+		// throw is reported), while the region's output stays the serial order's: element 0 never finishes, so only its print is kept
+		test("a_parallel_workers_cleanup_allowance_is_its_own", [this]() {
+			std::vector<std::string> reports;
+			auto e = make_engine();
+			jai::stdlib::register_all(e);
+			e->execution_budget(jai::foundry::k_test_budget_seconds);
+			e->execution_step_budget(200);
+			e->parallel_thread_count(4);
+			auto sink = std::make_shared<std::ostringstream>();
+			e->set_output_stream(sink);
+			// no worker spends its budget before all four hold their local: the region calls off a worker that has not started
+			std::atomic<int> arrived{0};
+			e->add_function("wait_for_all", [&arrived]() {
+				arrived.fetch_add(1);
+				for (int waited = 0; arrived.load() < 4 && waited < 10000; ++waited) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+			});
+			e->set_script_error_handler([&reports](const std::string& a_message) { reports.push_back(a_message.substr(0, a_message.find('\n'))); });
+			std::string error;
+			try { e->execute("class D { string n; D(string s) { n = s; } ~D() { print(\"dtor \" + n); throw \"from \" + n; } }\nfunction work() { array<int> xs = [0, 1, 2, 3]; parallel_for (int x : xs) { D w = D(\"w\" + to_string(x)); wait_for_all(); while (true) { } } }\nwork();"); }
+			catch (const std::exception& ex) { error = ex.what(); }
+			check_true(error.starts_with("Script execution budget exceeded - raise engine::execution_step_budget"), error);
+			std::sort(reports.begin(), reports.end());
+			std::string joined;
+			for (const auto& r : reports) { joined += r + "|"; }
+			check_eq(std::string("from w0|from w1|from w2|from w3|"), joined);
+			check_eq(std::string("dtor w0\n"), sink->str());
 		});
 	}
 };

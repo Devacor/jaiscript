@@ -1,0 +1,12 @@
+int run(int n) {
+	int s = 0;
+	string x = "ab";
+	string y = "cd";
+	for (int i = 0; i < n; ++i) {
+		string t = x + y;
+		s += t.size();
+	}
+	return s;
+}
+
+print(run(10000000));

@@ -182,13 +182,13 @@
       "comment": "a reserved word declared as a class or namespace member's name after its type (int default = 0; void catch(function f) {})",
       "patterns": [
         {
-          "match": "(?<=[A-Za-z0-9_>&])(?<!\\breturn|\\belse|\\bthrow|\\byield|\\bdo|\\bnew|\\bcase)\\s+(bool|break|char|class|const|continue|else|false|float|for|function|if|int|map|array|namespace|null|nullptr|override|private|public|return|static|string|true|void|while|auto|var|let|weak_ptr|shared_ptr|try|catch|throw|switch|case|default|fallthrough|include|import|coroutine|yield|enum|new|protected|parallel_for|nocopy|cast|extern|inline)(?=\\s*\\()",
+          "match": "(?<=[A-Za-z0-9_>&])(?<!\\breturn|\\belse|\\bthrow|\\byield|\\bdo|\\bnew|\\bcase)\\s+(bool|break|char|class|const|continue|else|false|float|for|function|if|int|map|array|namespace|null|nullptr|override|private|public|return|static|string|true|void|while|auto|var|let|weak_ptr|shared_ptr|try|catch|throw|switch|case|default|fallthrough|include|import|coroutine|yield|enum|enum_flags|new|protected|parallel_for|nocopy|cast|extern|inline)(?=\\s*\\()",
           "captures": {
             "1": { "name": "entity.name.function.member.jaiscript" }
           }
         },
         {
-          "match": "(?<=[A-Za-z0-9_>&])(?<!\\breturn|\\belse|\\bthrow|\\byield|\\bdo|\\bnew|\\bcase)\\s+(bool|break|char|class|const|continue|else|false|float|for|function|if|int|map|array|namespace|null|nullptr|override|private|public|return|static|string|true|void|while|auto|var|let|weak_ptr|shared_ptr|try|catch|throw|switch|case|default|fallthrough|include|import|coroutine|yield|enum|new|protected|parallel_for|nocopy|cast|extern|inline)(?=\\s*(?:=(?!=)|;))",
+          "match": "(?<=[A-Za-z0-9_>&])(?<!\\breturn|\\belse|\\bthrow|\\byield|\\bdo|\\bnew|\\bcase)\\s+(bool|break|char|class|const|continue|else|false|float|for|function|if|int|map|array|namespace|null|nullptr|override|private|public|return|static|string|true|void|while|auto|var|let|weak_ptr|shared_ptr|try|catch|throw|switch|case|default|fallthrough|include|import|coroutine|yield|enum|enum_flags|new|protected|parallel_for|nocopy|cast|extern|inline)(?=\\s*(?:=(?!=)|;))",
           "captures": {
             "1": { "name": "variable.other.property.jaiscript" }
           }
@@ -233,7 +233,7 @@
         },
         {
           "name": "storage.type.class.jaiscript",
-          "match": "\\b(class|coroutine|enum|namespace|function)\\b"
+          "match": "\\b(class|coroutine|enum_flags|enum|namespace|function)\\b"
         },
         {
           "name": "storage.modifier.jaiscript",
@@ -253,7 +253,7 @@
       ]
     },
     "class-declaration": {
-      "match": "\\b(class|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "match": "\\b(class|enum_flags|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
       "captures": {
         "1": { "name": "storage.type.class.jaiscript" },
         "2": { "name": "entity.name.type.class.jaiscript" }

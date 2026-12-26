@@ -14,6 +14,13 @@ import sys
 SITE = pathlib.Path(__file__).resolve().parent.parent / "site"
 
 OLD_TEXTS = [
+    r"is the container being mutated",
+    r"has non-public members",
+    r"beyond the slot it writes",
+    r"is not a JPEG, PNG or GIF \(",
+    r"time:: calls are not allowed in a parallel body",
+    r"requires homogeneous class types",
+    r"crypto::sha256_file cannot be called in a parallel body",
     r"time::now expects no arguments",
     r"to_base64 expects exactly",
     r"Insufficient permission: scoped_template",
@@ -81,6 +88,9 @@ OLD_TEXTS = [
     r"\bResponse\.(?:header|set_cookie):",
     r"\bDatabase(?:\.[a-z_]+| [a-z_]+ =)",
     r"\bSqlFragment\b",
+    r"type shape was not pre-warmed",
+    r"values made before keep their (?:bits|numbers)",
+    r"a save holds no static",
 ]
 
 

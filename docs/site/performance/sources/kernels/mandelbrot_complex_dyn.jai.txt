@@ -1,0 +1,71 @@
+// dasProfile's sampling model: one call calibrates, each batch under the budget regrows the
+// count (1.2x the projection, at most 100x); the batch that meets the budget is reported.
+float PROFILE_BUDGET_MS = 500.0;
+
+function profile_it(string name, function fn) -> float {
+	int n = 1;
+	float total = 0.0;
+	time::stopwatch batch;
+	while (true) {
+		batch.start();
+		for (int i = 0; i < n; ++i) { fn(); }
+		total = batch.elapsed() * 1000.0;
+		if (total >= PROFILE_BUDGET_MS || n >= 1000000000) { break; }
+		float per = math::max(total / n, 0.000001);
+		int next = cast<int>(PROFILE_BUDGET_MS / per * 1.2);
+		next = math::min(next, 100 * n);
+		next = math::max(next, n + 1);
+		n = math::min(next, 1000000000);
+	}
+	float seconds = total / 1000.0 / n;
+	print("\"{}\", {:.8f}, {}", name, seconds, n);
+	return seconds;
+}
+
+// z as a Complex value, every operator making a new one
+class Complex {
+	var re = 0.0;
+	var im = 0.0;
+	Complex(var x, var y) { re = x; im = y; }
+	function conj() { return Complex(re, -im); }
+	function operator+(var& o) { return Complex(re + o.re, im + o.im); }
+	function operator*(var& o) { return Complex(re * o.re - im * o.im, re * o.im + im * o.re); }
+	function norm2() { return (this * conj()).re; }
+}
+
+function abs(var& x) { return math::sqrt(x.norm2()); }
+
+function level(var x, var y) {
+	var c = Complex(x, y);
+	var l = 0;
+	var z = c;
+	while (true) {
+		z = z * z + c;
+		l = l + 1;
+		if (abs(z) > 2.0 || l > 255) { break; }
+	}
+	return l - 1;
+}
+
+function mandelbrot() {
+	var xmin = -2.0;
+	var xmax = 2.0;
+	var ymin = -2.0;
+	var ymax = 2.0;
+	var n = 64;
+	var dx = (xmax - xmin) / n;
+	var dy = (ymax - ymin) / n;
+	var s = 0;
+	for (var i = 1; i <= n; ++i) {
+		var x = xmin + (i - 1) * dx;
+		for (var j = 1; j <= n; ++j) {
+			var y = ymin + (j - 1) * dy;
+			s += level(x, y);
+		}
+	}
+	return s;
+}
+
+var result = 0;
+profile_it("mandelbrot complex", []() { result = mandelbrot(); });
+print("checksum {}", result);

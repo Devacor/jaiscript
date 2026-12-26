@@ -13,6 +13,8 @@
 #include <jaiscript/detail/foreign_keyword.hpp>
 #include <jaiscript/detail/generics.hpp>
 #include <jaiscript/detail/less_than.hpp>
+#include <array>
+#include <deque>
 #include <filesystem>
 #include <jaiscript/detail/inline_variable.hpp>
 #include <jaiscript/detail/ast.hpp>
@@ -20,6 +22,8 @@
 #include <jaiscript/detail/body_walker.hpp>
 #include <jaiscript/detail/method_value.hpp>
 #include <jaiscript/detail/construction.hpp>
+#include <jaiscript/detail/enum_value.hpp>
+#include <jaiscript/detail/enum_flags.hpp>
 #include <jaiscript/detail/map_entry_binding.hpp>
 #include <jaiscript/detail/null_member_diagnostic.hpp>
 #include <jaiscript/core/engine.hpp>
@@ -37,7 +41,9 @@
 #include <jaiscript/detail/numeric_conversion.hpp>
 #include <jaiscript/detail/parallel_transform.hpp>
 #include <jaiscript/detail/run_texts.hpp>
+#include <jaiscript/detail/ast_serializer.hpp>
 #include <jaiscript/detail/ref_param_writes.hpp>
+#include <jaiscript/detail/transient_read.hpp>
 #include <jaiscript/detail/const_rules.hpp>
 #include <jaiscript/detail/lvalue_shape.hpp>
 #include <cctype>
@@ -125,7 +131,8 @@ struct ctype {
         enum_ref_k,    // an enum name (member access checks its values)
         utf8_k,
         math_k,        // a native math kind; cls names it ("math::vec3")
-        coroutine_k    // the handle a coroutine call returns
+        coroutine_k,   // the handle a coroutine call returns
+        section_k      // profile::section (profile::scoped's result)
     };
     kind_t kind = unknown;
     std::string_view cls{};   // object_k / class_ref_k / enum_ref_k; int_k: the enum whose value it is (empty: a plain int)
@@ -148,6 +155,12 @@ struct ctype {
     // a reference alias of a declared typed container (var& x = G): its element reads may prove while
     // diagnostics still see a reference
     bool alias_proof = false;
+    // a builtin method's result on a proven builtin receiver, of the kind its catalog rule gives: a proof source (the engine owns
+    // what the method returns, and the typed rows guard it) that diagnostics and the lost-write analysis never read
+    bool result_proof = false;
+    // a container read as an element of a declared typed array (`ROWS[i]` over array<array<int>> ROWS): a reference that binds it
+    // without a type of its own (auto&, var&) aliases a typed container as one bound to the table's name does
+    bool element_container = false;
     // A map key read through a range-for pair (`kv.first`, C++ `const Key`): copies freely,
     // never mutated or aliased (reference, shared_ptr, T& parameter, T& return, cast<T&>)
     bool const_key = false;
@@ -164,6 +177,13 @@ struct ctype {
     const std::vector<const function_decl*>* fns = nullptr;
     // a result that is null where its coroutine hands out nothing (next()): typed for diagnostics, and an auto declared with it is a var
     bool nullable_result = false;
+    // A kind only the operand-class stamps read (the typed rows guard it): an untyped parameter of a builtin's callback the builtin
+    // hands the receiver's elements, and arithmetic over it. Diagnostics, deductions and every other proof see the kind above
+    kind_t proof = unknown;
+    // A call's: the scalar kind (static_kind_*) its declaration, a signature or a lambda states of its result, where nothing may rest on it
+    // but the kind the call is predicted to leave (agree_static_kind), which its reader tests: through a reference, of another unit's class
+    uint8_t called = static_kind_none;
+    bool by_reference = false;   // read off a T&: a call typed so hands back the reference (static_kind_by_reference)
 
     bool is_unknown() const { return kind == unknown; }
     static ctype make(kind_t k) { return ctype{k, {}}; }
@@ -190,6 +210,7 @@ std::string ctype_name(const ctype& t) {
         case ctype::enum_ref_k: return "enum " + std::string(t.cls);
         case ctype::math_k: return std::string(t.cls);
         case ctype::coroutine_k: return "coroutine<" + (t.yields ? t.yields->canonical_name() : std::string("var")) + ">";
+        case ctype::section_k: return "profile::section";
         default: return "unknown";
     }
 }
@@ -230,7 +251,9 @@ ctype spelled_ctype_from_type_info(const type_info* ti) {
             t = ctype::object(ti->type_name);
             break;
         case script_value_type::jai_reference_type:
-            return spelled_ctype_from_type_info(ti->type_params.empty() ? nullptr : ti->type_params[0].get());
+            t = spelled_ctype_from_type_info(ti->type_params.empty() ? nullptr : ti->type_params[0].get());
+            t.by_reference = true;
+            return t;
         case script_value_type::jai_vec2_type:
         case script_value_type::jai_vec3_type:
         case script_value_type::jai_vec4_type:
@@ -239,6 +262,7 @@ ctype spelled_ctype_from_type_info(const type_info* ti) {
         case script_value_type::jai_ivec3_type:
             t = math_ctype(ti->base_type);
             break;
+        case script_value_type::jai_profile_section_type: t = ctype::make(ctype::section_k); break;
         default:
             return {};   // cpp_bound, invalid: lenient
     }
@@ -257,6 +281,10 @@ bool is_numeric_or_char(ctype::kind_t k) { return is_numeric(k) || k == ctype::c
 bool char_beside_text(const ctype& l, const ctype& r) {
     const auto text = [](ctype::kind_t k) { return k == ctype::string_k || k == ctype::utf8_k; };
     return (l.kind == ctype::char_k && text(r.kind)) || (text(l.kind) && r.kind == ctype::char_k);
+}
+// A bool beside an int compares as 0 or 1 (structural_ordering.hpp bool_beside_int)
+bool bool_compares_with_int(const ctype& l, const ctype& r) {
+    return (l.kind == ctype::bool_k && r.kind == ctype::int_k) || (l.kind == ctype::int_k && r.kind == ctype::bool_k);
 }
 // A char slot takes a string (one character), a string or utf8_string slot a char: the typed-slot table's text rows
 bool char_text_slot(const ctype& src, const ctype& dst) {
@@ -311,10 +339,25 @@ ctype binary_result_kind(const ctype& l, token_type op, const ctype& r) {
     }
 }
 
+// what the operand-class stamp reads of an operand: its proof kind, standing as an element read does, when the operand has no kind of its
+// own or only the tentative one its proof names (a typed map's value)
+ctype operand_proof_view(const ctype& t) {
+    if (t.proof == ctype::unknown || (!t.is_unknown() && (t.kind != t.proof || !t.tentative || t.element_proof || t.result_proof))) { return t; }
+    ctype view = ctype::make(t.proof);
+    view.tentative = true;
+    view.element_proof = true;
+    return view;
+}
+
 ctype binary_result(const ctype& l, token_type op, const ctype& r) {
     ctype out = binary_result_kind(l, op, r);
+    if (l.proof != ctype::unknown || r.proof != ctype::unknown) {
+        const ctype::kind_t proven = binary_result_kind(operand_proof_view(l), op, operand_proof_view(r)).kind;
+        if (out.is_unknown() || out.kind == proven) { out.proof = proven == ctype::int_k || proven == ctype::float_k || (proven == ctype::string_k && out.is_unknown()) ? proven : ctype::unknown; }
+    }
     out.tentative = l.tentative || r.tentative;
     out.element_proof = (l.tentative || r.tentative) && (!l.tentative || l.element_proof) && (!r.tentative || r.element_proof);
+    out.result_proof = out.tentative && !out.element_proof && (!l.tentative || l.element_proof || l.result_proof) && (!r.tentative || r.element_proof || r.result_proof);
     out.declared_result = out.tentative && !out.is_unknown() && (!l.tentative || l.declared_result) && (!r.tentative || r.declared_result);
     return out;
 }
@@ -325,7 +368,7 @@ ctype binary_result(const ctype& l, token_type op, const ctype& r) {
 // (check_options::outside) hands them back sorted, the names its verdict depends on beyond its own text.
 class outside_engine {
 public:
-    outside_engine(engine& eng, bool recording) : engine_(eng), recording_(recording) {}
+    outside_engine(engine& eng, bool recording, include_place* place) : engine_(eng), recording_(recording), place_(place) {}
 
     void note(std::string_view name) const {
         if (recording_ && !names_.count(std::string(name))) { names_.emplace(name); }
@@ -337,18 +380,41 @@ public:
         return result;
     }
 
-    bool has_variable(const std::string& name) const { note(name); return engine_.has_variable(name); }
+    // what the unit's run finds: a variable of the program scope, or of the place its include stands at, never one of the code running now
+    bool has_variable(const std::string& name) const {
+        if (place_variable(name)) { return true; }
+        const auto env = engine_access::get_global_environment(engine_);
+        return env && env->contains(name);
+    }
+    // a parse asks as it reads the text, for whatever stands where that is
+    bool variable_here(const std::string& name) const { note(name); return engine_.has_variable(name); }
+    bool place_variable(const std::string& name) const {
+        note(name);
+        const include_place::found there = place_ ? place_->holds(engine_, name) : include_place::found{};
+        if (there.held) { place_->names.emplace(name, there); }
+        return there.held;
+    }
+    bool place_constant(const std::string& name) const { return place_->names.at(name).constant; }
+    bool place_declares(const std::string& name) const { return place_variable(name) && place_->names.at(name).declared; }
     const std::vector<generic_definition_ptr>* find_generics(const std::string& qualified) const { note(qualified); return engine_access::find_generics(engine_, qualified); }
     bool declares_generics() const { return engine_access::declares_generics(engine_); }
     bool names_generic_method(const std::string& name) const { note(name); return engine_access::names_generic_method(engine_, name); }
     bool generic_instance(const std::string& name, std::string& generic, std::vector<type_info_ptr>& arguments) const { return engine_access::generic_instance(engine_, name, generic, arguments); }
     string_symbolizer& symbols() const { return *engine_access::get_symbolizer(engine_); }
+    void note_const_writer() const { engine_access::note_const_writer(engine_); }
+    bool const_writers_possible() const { return engine_access::const_writers_possible(engine_); }
+    void note_operand_writers(const std::vector<const function_decl*>& methods) const { detail::note_operand_writers(engine_, methods); }
+    bool operand_placed(const expression& operation) const { return detail::binds_operand(engine_, operation); }
+    bool operand_is_argument(const expression& operation) const { return detail::operand_is_argument(engine_, operation); }
+    detail::ref_write_resolver operand_writes(detail::ref_write_resolver resolver = nullptr) const { return detail::operand_writes(engine_, std::move(resolver)); }
+    bool register_vm() const { return engine_access::register_vm(engine_); }
     uint64_t intern(std::string_view text, std::string_view& view) const {
         const auto interned = engine_access::get_symbolizer(engine_)->intern_with_view(text);
         view = interned.second;
         return interned.first;
     }
     bool has_function(const std::string& name) const { note(name); return engine_.has_function(name); }
+    bool host_function_registered(const std::string& name) const { note(name); return engine_access::host_function_registered(engine_, name); }
     bool is_type_name(const std::string& name) const { note(name); return engine_access::is_type_name(engine_, name); }
     // an enum a declaration that ran named (engine::note_enum)
     bool is_enum_name(const std::string& name) const {
@@ -357,6 +423,17 @@ public:
         return id && engine_access::is_enum_name(engine_, *id);
     }
     bool is_const_global(const std::string& name) const { note(name); return engine_access::is_const_global(engine_, name); }
+    // a C++ enum its registrar declared: fixed for the engine's life, so nothing is noted
+    const type_info* host_enum_type(std::type_index type) const { return engine_access::host_enum_type(engine_, type); }
+    bool is_host_enum_name(const std::string& name) const {
+        const auto id = engine_access::get_symbolizer(engine_)->find(name);
+        return id && engine_access::is_host_enum_name(engine_, *id);
+    }
+    // the type of the enum an earlier run declared under the name, null for none; unnoted: only a warning reads it, never the verdict
+    const type_info* earlier_enum(const std::string& name) const {
+        const auto id = engine_access::get_symbolizer(engine_)->find(name);
+        return id && engine_access::is_enum_name(engine_, *id) ? engine_access::get_type_info_object(engine_, name) : nullptr;
+    }
     // The script class of the object an instance variable of the debugger's evaluation holds now (detail: the receiver of a
     // generic method's instance); empty for any other name or value
     std::string_view evaluation_receiver_class(const std::string& name) const {
@@ -405,8 +482,11 @@ public:
         const auto env = engine_access::get_global_environment(engine_);
         return id && env ? env->declaring_units(*id) : std::vector<uint32_t>{};
     }
-    bool host_function_result(const std::string& name, script_value_type& out) const { note(name); return engine_access::host_function_result(engine_, name, out); }
+    bool host_function_result(const std::string& name, script_value_type& out, const type_info** object = nullptr, size_t arity = SIZE_MAX) const { note(name); return engine_access::host_function_result(engine_, name, out, object, arity); }
+    const type_info* local_only_type() const noexcept { return engine_access::local_only_type(engine_); }
+    bool is_rollback_hook_id(uint64_t id) const noexcept { return engine_access::is_rollback_hook_id(engine_, id); }
     bool host_nodiscard(const std::string& callable) const { note(callable); return engine_.is_nodiscard_function(callable); }
+    bool library_class(const std::string& name) const { note(name); return engine_access::is_library_class(engine_, name); }
     uint8_t type_argument_result(const std::string& callable) const { note(callable); return engine_.type_argument_result(callable); }
     // array<T> and shared_ptr<T> as the engine interns them (a typed host result: jai::returns<jai::array_of<jai::type_arg>>)
     const type_info* array_type_of(const type_info* element) const { return engine_access::get_type_info_array(engine_, const_cast<type_info*>(element)); }
@@ -432,10 +512,10 @@ public:
     bool has_constant_arguments() const { return engine_access::has_constant_arguments(engine_); }
     bool sleep_callee(const void* fn) const noexcept { return engine_access::sleep_callee(engine_, fn); }
     bool format_literal_callee(const void* fn) const noexcept { return engine_access::format_literal_for(engine_, fn) != nullptr; }
-    uint8_t math_alias_fn(uint64_t symbol) const { return engine_access::math_alias_fn(engine_, symbol); }
     const std::unordered_set<uint64_t>& builtin_method_ids(int kind) const { return engine_access::builtin_method_ids(engine_, kind); }
     type_info* get_type_info_object(const std::string& cls) const { return engine_access::get_type_info_object(engine_, cls); }
     type_info* get_type_info_shared_ptr(type_info* pointee) const { return engine_access::get_type_info_shared_ptr(engine_, pointee); }
+    type_info* get_type_info_weak_ptr(type_info* pointee) const { return engine_access::get_type_info_weak_ptr(engine_, pointee); }
     type_info* get_type_info_int() const { return engine_access::get_type_info_int(engine_); }
     type_info* get_type_info_float() const { return engine_access::get_type_info_float(engine_); }
     type_info* get_type_info_bool() const { return engine_access::get_type_info_bool(engine_); }
@@ -446,6 +526,7 @@ public:
     type_info* get_type_info_string() const { return engine_access::get_type_info_string(engine_); }
     type_info* get_type_info_utf8_string() const { return engine_access::get_type_info_utf8_string(engine_); }
     type_info* get_type_info_math(script_value_type kind) const { return engine_access::get_type_info_math(engine_, kind); }
+    type_info* get_type_info_profile_section() const { return engine_access::get_type_info_profile_section(engine_); }
     type_info* type_named(std::string_view canonical_name) const { return engine_access::type_named(engine_, canonical_name); }
     type_info* get_type_info_map(type_info* key, type_info* value) const { return engine_access::get_type_info_map(engine_, key, value); }
     type_info* get_type_info_coroutine(type_info* yields) const { return engine_access::get_type_info_coroutine(engine_, yields); }
@@ -460,6 +541,7 @@ private:
     engine& engine_;
     bool recording_;
     mutable std::unordered_set<std::string> names_;
+    include_place* place_;
 };
 
 // A namespace's members by their qualified names ("ns::f", "a::b::C"), and every path it opens marked with a trailing "::"
@@ -498,7 +580,7 @@ class static_checker {
 public:
     static_checker(engine& eng, const std::vector<declaration_ptr>& decls,
                    const std::vector<std::string>* extra_globals, const check_options& opts)
-        : eng_(eng, opts.outside != nullptr), decls_(decls), proofs_(opts.proofs), collect_diagnostics_(opts.diagnostics), stats_out_(opts.stats) {
+        : eng_(eng, opts.outside != nullptr, opts.place), decls_(decls), proofs_(opts.proofs), collect_diagnostics_(opts.diagnostics), stats_out_(opts.stats) {
         if (extra_globals) {
             for (const auto& n : *extra_globals) {
                 extra_globals_.insert(n);
@@ -512,27 +594,44 @@ public:
         program_enums_ = opts.program_enums;
         deferred_out_ = opts.deferred_classes;
         reload_dependent_ = opts.reload_dependent;
+        old_shape_reads_ = opts.old_shape_reads;
+        const_undo_ = opts.const_undo;
+        unit_ran_ = opts.unit_ran;
         observer_ = opts.observer;
         outside_out_ = opts.outside;
         generic_requests_ = opts.generic_requests;
         remade_failures_ = opts.remade_failures;
         kept_instances_ = opts.kept_instances;
+        unit_run_chain_ = opts.unit_run_chain;
+        load_ = opts.load;
+        unit_path_ = opts.unit_path;
+        if (opts.unit_file) { unit_file_ = *opts.unit_file; }
+        placed_ = opts.place != nullptr;
+        around_ = placed_ ? opts.place->around.get() : nullptr;
+        sandbox_scope_ti_ = eng_.local_only_type();
     }
 
     check_report run() {
         stack_.arm();
         try {
             collect_top_level();
+            note_unit_writers();
             for (const auto& d : decls_) {   // the unit's own text (an include spliced into a body keeps its file's places)
                 if (unit_file_.empty() && d && !instance_node(*d) && !d->location.filename.empty()) { unit_file_ = d->location.filename; }
             }
             scopes_.emplace_back();
+            if (around_ && !around_->enclosing_class.empty()) { enter_class_around(); }
             mode_guard unit(mode_stack_, leading_mode(decls_), /*scoped=*/true);
             warn_duplicate_top_level_functions();   // under the unit's [[warn_mode]] / [[strict_mode]]
             warn_kept_instances();
             lw_open_region();
             for (const auto& d : decls_) {
+                if (class_around_.decl) {   // a generic's instance that stands beside the text is no code of that class
+                    class_ctx_ = d && instance_node(*d) ? nullptr : &class_around_;
+                    class_ctx_name_ = class_ctx_ ? class_ctx_->decl->name : std::string_view{};
+                }
                 walk_listed(d.get());
+                if (sandbox_scope_ti_ && d && d->get_type() == node_type::variable_decl) [[unlikely]] { check_program_variable(static_cast<const variable_decl*>(d.get())); }
             }
             lw_close_region(nullptr, &decls_, nullptr);
             scopes_.pop_back();
@@ -569,6 +668,18 @@ public:
     }
 
 private:
+    // The text an include runs in a class's code is that code: its bare names reach the members, and no proof rests on one
+    void enter_class_around() {
+        const auto held = engine_class(around_->enclosing_class);
+        if (!held) { return; }
+        class_around_decl_ = std::make_unique<class_decl>(source_location{}, held->get_name());
+        for (const auto& base : held->get_parent_classes()) { if (base) { class_around_decl_->base_classes.push_back(base->get_name()); } }
+        class_around_.decl = class_around_decl_.get();
+        class_around_.foreign = true;
+        class_around_.provable = false;
+        has_scoped_include_ = true;
+    }
+
     char less_answer(const less_query& q) {
         switch (q.form) {
             case less_head::member:
@@ -664,7 +775,7 @@ private:
         if (const auto* held = eng_.find_generics(spelled); held && !held->empty()) { return k_less_declared; }
         if (builtin_type_name(name) || engine_access::get_registered_template_types(eng_.asking(name)).count(spelled) || engine_class(name) ||
             eng_.is_enum_name(spelled) || eng_.has_function(spelled) || extra_global(spelled + "::") || eng_.find_namespace(spelled)) { return k_less_declared; }
-        if (eng_.has_variable(spelled) || extra_global(spelled)) { return k_less_variable; }
+        if (eng_.variable_here(spelled) || extra_global(spelled)) { return k_less_variable; }
         return k_less_nothing;
     }
     // A::B::x: A::B as a namespace, a class or an enum, found from the enclosing namespace outward, and x in it
@@ -704,7 +815,18 @@ private:
         // source, and its member types seed proofs only once the engine has registered it.
         bool foreign = false;
         bool provable = true;
+        // the pure methods it leaves without an override, worked out once while class_models_ stands (abstract_shape_of)
+        mutable uint64_t abstract_models = 0;
+        mutable const function_decl* abstract_first = nullptr;
+        mutable std::string_view abstract_declarer;
+        mutable size_t abstract_missing = 0;
+        mutable uint64_t unfilled_models = 0;   // unfilled_field's answer, kept the same way
+        mutable const variable_decl* unfilled_first = nullptr;
     };
+
+    const include_names* around_ = nullptr;   // the names around the include that runs this text in a block (check_options::place)
+    sclass class_around_;                     // the class whose code that include stands in
+    std::unique_ptr<class_decl> class_around_decl_;
 
     outside_engine eng_;
     std::vector<std::string>* outside_out_ = nullptr;
@@ -725,6 +847,9 @@ private:
     bool capped_ = false;
     bool has_includes_ = false;           // include/import present (any form): proof gates stay shut
     bool has_dynamic_includes_ = false;   // a path the closure cannot read: undeclared identifiers downgrade to warnings
+    bool has_dynamic_types_ = false;      // such a path at program scope, or a computed import: unknown types downgrade too. A file a block includes declares no type its code can name
+    bool has_scoped_include_ = false;     // an include below the unit's top level declares into that scope's environment, which its code and what it calls read ahead of the program's names
+    bool has_textual_include_ = false;    // an include (not an import): its declarations write the includer's program variables in place, maybe with another type
     // [[warn_mode]] / [[strict_mode]] regions, innermost on top. A statement-level frame stops
     // at nested function/lambda bodies (they re-push the nearest scoped mode); a block/unit
     // frame flows into them.
@@ -768,10 +893,14 @@ private:
     }
 
     std::unordered_map<std::string_view, sclass> classes_;
+    uint64_t class_models_ = 1;   // bumped when the unit's own class table changes; the program table only gains classes no walk could name before
     // Program-closure classes, modeled on first use from the engine's table (a same-unit class
     // always wins over its table entry).
     const program_class_map* program_classes_ = nullptr;
     const program_function_map* program_functions_ = nullptr;
+    const std::vector<std::pair<size_t, size_t>>* (*unit_run_chain_)(void*, const std::string&) = nullptr;
+    void* load_ = nullptr;
+    const std::string* unit_path_ = nullptr;
     const program_global_map* program_globals_ = nullptr;
     struct top_var_decl { const variable_decl* decl = nullptr; size_t count = 0; };
     std::unordered_map<std::string_view, top_var_decl> top_var_decls_;   // the unit's program-scope variables, ahead of the walk that meets them
@@ -789,12 +918,19 @@ private:
     std::unordered_set<std::string> namespace_members_;   // this unit's namespace members and paths (collect_namespace_members)
     std::unordered_map<std::string, const variable_decl*> namespace_vars_;   // "path::name" -> its declaration (null: two spellings)
     std::unordered_map<std::string, ctype> namespace_inferred_types_;   // "path::name" -> what the walk inferred for an auto namespace variable it has passed
+    std::unordered_map<const call_expr*, std::vector<const function_decl*>> namespace_call_ov_;   // `space::f(...)` -> the declarations it names
+    std::unordered_set<const call_expr*> host_result_calls_;   // a bare call of a host function every registration of which returns one scalar kind
     std::unordered_map<std::string, std::vector<const function_decl*>> namespace_fns_;   // "path::name" -> the unit's declarations of it
     // [[nodiscard]] (docs/site/guide/06-functions.html): what resolving the call being inferred found, and every such call the walk met;
-    // twin names the in-place method a builtin namespace copy pairs with (empty for everything else)
-    struct nodiscard_callee { std::string name; std::string twin; };
+    // twin names the in-place method a builtin namespace copy pairs with (empty for everything else); a builtin method that only
+    // returns a value names its receiver as written and whether the result is of the receiver's type
+    struct nodiscard_callee { std::string name; std::string twin; std::string receiver; bool result_only = false; bool keeps_type = false; };
     nodiscard_callee nodiscard_hit_;
     std::unordered_map<const call_expr*, nodiscard_callee> nodiscard_calls_;
+    // Discarded calls of a script method that only stores into its receiver, a class value a call returned by value: each holds an
+    // entry of nodiscard_calls_ (nameless unless its callee is [[nodiscard]] too), where the statement's discard check finds it
+    std::unordered_set<const call_expr*> lost_copy_writes_;
+    bool discarded_arm_ = false;   // check_discarded is inside a ternary's arm: the statement's own call alone reports a lost copy write
     // A callee declared to return nothing (docs/site/guide/06-functions.html#returning-nothing) that resolving the call being
     // inferred found: its name as the error quotes it ('f', 'C.m', or the callee), and for a method beside a copying static of
     // its name the twin text (detail::in_place_result_text) and the call's member
@@ -824,11 +960,11 @@ private:
     int collect_depth_ = 0;   // collect_names: 0 at program scope
     native_stack_mark stack_;
     bool collecting_namespace_names_ = false;
-    void collect_program_name(std::string_view name) {
-        if (collect_depth_ == 0 && !collecting_namespace_names_) { all_names_.insert(name); }   // a namespace's names: enclosing_namespace_member
+    void collect_program_name(std::string_view name, const statement* declared = nullptr) {
+        if (collect_depth_ == 0 && !collecting_namespace_names_ && !(declared && block_variable(declared))) { all_names_.insert(name); }   // a namespace's names: enclosing_namespace_member
     }
-    std::unordered_map<std::string_view, source_location> program_decls_;   // this unit's program-scope variables, functions and classes: each name's first declaration
-    std::unordered_map<std::string, source_location> namespace_decls_;   // this unit's namespace functions and variables by qualified name: each one's first declaration
+    std::unordered_map<std::string_view, source_location> program_decls_;   // this unit's program-scope variables, functions, classes and enums: each name's first declaration
+    std::unordered_map<std::string, source_location> namespace_decls_;   // what this unit's namespaces declare, by qualified name: each one's first declaration
     void note_program_decl(std::string_view name, const source_location& at) {
         if (collect_depth_ == 0 && !collecting_namespace_names_) { program_decls_.emplace(name, at); }
     }
@@ -838,11 +974,10 @@ private:
     // names an assignment expression or a reference declaration targets, and each variable declaration's binary::layout(...)
     // initializer (null for any other initializer): a layout variable declared once and never assigned is statically known
     std::unordered_set<std::string_view> assigned_names_;
-    // the names a call may rebind: an identifier or a namespace path passed as an argument to anything but the library's own
-    // value-taking forms (array::, map::, parallel_transform, parallel_reduce), and a namespace path assigned (a name is a known
-    // callee only while nothing can rebind it)
+    // the variable names a call may rebind: an identifier passed as an argument to anything but the library's own value-taking
+    // forms (array::, map::, parallel_transform, parallel_reduce): a lambda variable is a known callee only while nothing can rebind it
     std::unordered_set<std::string_view> passed_names_;
-    std::unordered_set<std::string> rebindable_paths_;
+    std::vector<std::pair<std::string_view, std::string_view>> callback_names_;   // ... as the callback of a method an array has too: (the name, the method)
     std::unordered_map<std::string_view, std::vector<const expression*>> layout_inits_;
     std::unordered_set<std::string> extra_globals_;
     const std::unordered_set<std::string>* program_names_ = nullptr;   // the program's names, consulted beside extra_globals_ (never copied per check)
@@ -859,29 +994,42 @@ private:
     std::unordered_set<std::string_view> global_var_names_;
     // Classes this unit declares that the engine already holds with a different field set:
     // a hot-reload redefinition. Instances made under the old shape are live while the unit
-    // runs (migrate hooks read retired fields, probes expect the runtime error), so member
-    // misses on those receivers stay silent (stale_shape_receiver).
+    // runs, so a read of a member the unit's text drops stays silent where such an instance
+    // answers it (stale_shape_receiver, stale_bare_name).
     std::unordered_set<std::string_view> open_classes_;
     bool reload_dependent_ = false;   // check_options::reload_dependent: no class is open
+    std::vector<check_diagnostic>* old_shape_reads_ = nullptr;
+    struct flag_guard {
+        bool& slot;
+        bool was;
+        flag_guard(bool& a_slot, bool a_value) : slot(a_slot), was(std::exchange(a_slot, a_value)) {}
+        ~flag_guard() { slot = was; }
+    };
+    bool old_shape_read_ = false;   // the diagnostic being raised is one the old shape answers: kept in old_shape_reads_, not raised
+    const_undo_log* const_undo_ = nullptr;
+    bool unit_ran_ = false;   // check_options::unit_ran
     // extend(x, Class) re-classes x IN PLACE: every name passed to extend anywhere in the unit
     // reads as unknown from then on (flow-insensitive, by name).
     std::unordered_set<std::string_view> extended_names_;
     std::unordered_set<std::string_view> extended_members_;
 
-    // Mixed-branch ternary stash: infer()'s ternary case records the two known-but-
-    // different branch types so walk_variable_decl can warn when an auto decl would
-    // lock its type from whichever branch RUNTIME takes. Stashed rather than re-inferred
-    // at the decl site - re-running infer() on the arms would duplicate sub-diagnostics.
+    // A conditional whose sides are of two known types, and whether those may have a common one (common_type)
     struct mixed_ternary_note {
-        const expression* node = nullptr;
         ctype then_type{};
         ctype else_type{};
-    } last_mixed_ternary_;
-    std::unordered_map<const expression*, mixed_ternary_note> mixed_ternaries_;   // every mixed conditional, for the reference bindings
+        bool one_type = false;
+    };
+    struct {
+        const expression* node = nullptr;
+        const type_info* type = nullptr;
+    } container_ternary_;
+    std::unordered_map<const expression*, mixed_ternary_note> mixed_ternaries_;
 
     // A reference bound to a conditional names the arm the condition picks; arms of two types make a converted temporary in C++,
     // which a non-const reference cannot bind
     std::unordered_map<const call_expr*, ctype> call_results_;   // what each call the walk inferred yields
+    // a bare call in a namespace's code of the namespace's own function: the unit's declarations of it (note_namespace_sibling)
+    std::unordered_map<const call_expr*, const std::vector<const function_decl*>*> namespace_sibling_ov_;
     std::unordered_set<const function_decl*> auto_value_returns_;   // auto functions whose every return yields a value (names_a_value)
     // A value the checker knows, which names no storage once a call returns it: not a handle, a function or a coroutine
     static bool names_a_value(const ctype& r) {
@@ -896,12 +1044,13 @@ private:
         for (const auto* fn : it->second) { if (!auto_value_returns_.count(fn)) { return false; } }
         return true;
     }
-    // call_returns_by_value, also for a program function named at program scope (its name is a variable holding the function)
+    // call_returns_by_value, also for a program function named at program scope (its name is a variable holding the function) and for a
+    // method called on an object whose class the walk knows
     bool call_certainly_by_value(const call_expr* c) {
-        if (call_returns_by_value(c)) { return true; }
+        if (call_returns_by_value(c) || every_method_called(c, [](const function_decl* fn) { return !fn->return_type || !fn->return_type->is_reference(); })) { return true; }
         if (!c->callee || c->callee->get_type() != node_type::identifier_expr || class_ctx_) { return false; }
         const auto* id = static_cast<const identifier_expr*>(c->callee.get());
-        if (id->global_qualified) { return false; }
+        if (id->binding.global_qualified) { return false; }
         const var_entry* v = find_local(id->name);
         if (!v || v->type.kind != ctype::function_k || !v->type.fns || v->type.fns->empty()) { return false; }
         for (const auto* fn : *v->type.fns) {
@@ -944,6 +1093,16 @@ private:
                 return false;
         }
     }
+    // `(a = b)` and `++a` name a to a further store alone, (a = b) = c: a reference binds neither, but the T& a class's own ++ or += returns.
+    // cast<T&> of one names a copy as well
+    std::unordered_set<const expression*> stored_value_casts_;
+    bool yields_stored_value(const expression* e, const ctype& t) {
+        if (e && e->get_type() == node_type::cast_expr) { return stored_value_casts_.count(e) != 0; }
+        const auto* a = e && e->get_type() == node_type::assignment_expr ? static_cast<const assignment_expr*>(e) : nullptr;
+        if (!(a ? !a->yields_reference : e && detail::is_prefix_incdec(e)) || (t.tentative && !t.element_proof)) { return false; }
+        if (t.kind == ctype::object_k) { return a && a->op.type == token_type::equal && class_value(t) && find_sclass(t.cls); }
+        return !t.is_unknown() && t.kind != ctype::null_k;
+    }
     // an operand of a builtin arithmetic operator: a literal or a variable the checker knows holds a number (a class
     // operator may return a reference)
     bool certainly_temporary_operand(const expression* e) {
@@ -953,39 +1112,141 @@ private:
         return v && !v->dynamic && !v->is_reference && !v->type.tentative && (v->type.kind == ctype::int_k || v->type.kind == ctype::float_k);
     }
     // A chain of member reads and subscripts whose base is a temporary: the element or field of an object that dies with
-    // its statement
+    // its statement. What a handle, a var or a class's own operator[] or getter returning T& on the way names may live on;
+    // a cast<T&> of one names that one
     bool rooted_in_temporary(const expression* e) {
-        bool stepped = false;
-        while (e) {
-            if (e->get_type() == node_type::member_expr) {
-                const auto* m = static_cast<const member_expr*>(e);
-                if (m->is_static || m->null_safe || m->is_arrow) { return false; }
-                e = m->object.get();
-            } else if (e->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket) {
-                e = static_cast<const binary_expr*>(e)->left.get();
-            } else {
-                return stepped && certainly_temporary(e);
-            }
-            stepped = true;
+        if (const cast_expr* cast = e && !detail::read_chain_link(e) ? detail::chain_cast(e) : nullptr) { e = cast->operand.get(); }
+        if (!e || !detail::read_chain_link(e)) { return false; }
+        while (detail::read_chain_link(e)) {
+            const auto* m = e->get_type() == node_type::member_expr ? static_cast<const member_expr*>(e) : nullptr;
+            if (m && (m->null_safe || m->is_arrow)) { return false; }
+            e = detail::link_base(e);
+            const auto found = lw_types_.find(e);
+            const ctype of = found == lw_types_.end() ? ctype{} : found->second;
+            if (detail::read_chain_link(e) && (of.is_unknown() || handle_type(of.ti))) { return false; }
+            if (of.kind != ctype::object_k || of.cls.empty()) { continue; }
+            const std::string run = m ? "_get_" + std::string(m->member) : "[]";
+            if ((!m || lookup_member(of.cls, run, /*want_static=*/false).found || !overrides_of(of.cls, run).empty()) && !method_returns_by_value(of.cls, run)) { return false; }
         }
-        return false;
+        return certainly_temporary(e);
+    }
+
+    // An argument that dies with its statement, or is the value a store left: no T& writes through it. cast<T&>(e) names what e names
+    bool passes_temporary(const expression* argument, const ctype& type) {
+        const cast_expr* cast = detail::read_chain_link(argument) ? nullptr : detail::chain_cast(argument);
+        const expression* named = cast ? cast->operand.get() : argument;
+        return certainly_temporary(named) || rooted_in_temporary(named) || yields_stored_value(argument, type);
+    }
+
+    // a reference bound to a function's or a class's name (a namespace's function as ns::f too): C++ gives it no lvalue
+    void report_nonlvalue_reference(const expression* e) {
+        if (!e) { return; }
+        if (e->get_type() == node_type::member_expr && static_cast<const member_expr*>(e)->is_static) {
+            const auto* m = static_cast<const member_expr*>(e);
+            if (const std::string path = member_path(m); !path.empty()) {
+                if (const auto fns = namespace_functions_named(path, m->member); !fns.empty()) {
+                    diag(diag_level::error, m->location, "'" + qualified_spelling(m) + "' is a function (declared at " + declaration_place(fns.front()->location, m->location) +
+                         "): it cannot bind to a reference; pass a function variable (function g = " + qualified_spelling(m) + ";)", declared_at{}, true);
+                }
+            }
+            return;
+        }
+        if (e->get_type() != node_type::identifier_expr) { return; }
+        const auto* named = static_cast<const identifier_expr*>(e);
+        if (const std::string held = nonlvalue_name(named, named->location); !held.empty()) {
+            diag(diag_level::error, named->location, held + ": it cannot bind to a reference" + nonlvalue_remedy(named, held), declared_at{}, true);
+        }
+    }
+
+    // A reference return naming the function's own automatic storage: a local it declares (not static), or a field or element of one
+    // reached through values. The run time keeps that storage alive for the reference, but nothing else names it
+    void warn_local_reference_return(const expression* e) {
+        if (!e || !capture_stack_.empty() || fn_stack_.empty()) { return; }   // a lambda's body may name its enclosing frame's locals
+        const expression* root = e;
+        while (root->get_type() == node_type::member_expr || (root->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(root)->op.type == token_type::left_bracket)) {
+            root = root->get_type() == node_type::member_expr ? static_cast<const member_expr*>(root)->object.get() : static_cast<const binary_expr*>(root)->left.get();
+        }
+        if (root->get_type() != node_type::identifier_expr || static_cast<const identifier_expr*>(root)->binding.global_qualified) { return; }
+        const auto* id = static_cast<const identifier_expr*>(root);
+        size_t scope = 0;
+        const var_entry* v = find_local(id->name, &scope);
+        if (!v || !v->narrow_key || v->parameter_decl || v->is_reference || v->capture_copy || v->capture_alias || scope < fn_stack_.back().first_scope) { return; }
+        // the slot is the value itself: a lost-write candidate (a by-value copy of a judged type) or a declared value type. A var, an
+        // auto bound from a handle or a host class's object may name an object something else keeps
+        const ctype& held = v->lw >= 0 ? lw_cands_[size_t(v->lw)].type : v->type;
+        bool inside = v->lw >= 0;
+        if (!inside && !v->dynamic && !v->is_handle && !v->lw_handle && (!held.tentative || held.element_proof || held.alias_proof)) {
+            switch (held.kind) {
+                case ctype::int_k: case ctype::float_k: case ctype::bool_k: case ctype::char_k: case ctype::string_k: case ctype::utf8_k:
+                case ctype::math_k: case ctype::array_k: case ctype::map_k:
+                    inside = true;
+                    break;
+                case ctype::object_k:
+                    inside = find_sclass(held.cls) && !(held.ti && held.ti->base_type == script_value_type::jai_shared_ptr_type);
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (inside && root != e) {
+            inside = held.ti != nullptr;
+            if (inside) { value_path_type(e, held.ti, inside); }
+        }
+        if (!inside) { return; }
+        const std::string local(id->name);
+        diag(diag_level::warning, e->location, "'" + std::string(fn_stack_.back().name) + "' returns a reference " + (root == e ? "to" : "into") + " its local '" + local +
+             "': the caller's reference keeps '" + local + "' alive, but nothing else names it; return by value, or a reference to a field, a global or a parameter");
     }
 
     void report_mixed_reference_conditional(const expression* e) {
         if (!detail::conditional_names_storage(e)) { return; }
         auto found = mixed_ternaries_.find(e);
-        if (found == mixed_ternaries_.end()) { return; }
+        if (found == mixed_ternaries_.end()) {
+            report_mixed_reference_conditional(static_cast<const ternary_expr*>(e)->then_expression.get());
+            report_mixed_reference_conditional(static_cast<const ternary_expr*>(e)->else_expression.get());
+            return;
+        }
         diag(diag_level::error, e->location, "cannot bind a reference to a conditional of '" + ctype_name(found->second.then_type) + "' and '" +
              ctype_name(found->second.else_type) + "': its arms must have one type");
+    }
+
+    // One type is needed of e (an auto, an operand, a receiver): a conditional whose sides share none has none to give
+    void refuse_typeless_conditional(const expression* e) {
+        if (!e || e->get_type() != node_type::ternary_expr) { return; }
+        if (auto found = mixed_ternaries_.find(e); found != mixed_ternaries_.end() && !found->second.one_type) {
+            diag(diag_level::error, e->location, "cannot deduce one type for a conditional of '" + ctype_name(found->second.then_type) + "' and '" +
+                 ctype_name(found->second.else_type) + "': cast one side, or declare a 'var' to take either");
+            return;
+        }
+        refuse_typeless_conditional(static_cast<const ternary_expr*>(e)->then_expression.get());
+        refuse_typeless_conditional(static_cast<const ternary_expr*>(e)->else_expression.get());
+    }
+
+    // The value of e may be of another class than e's type says, for a conditional in it picks one of two
+    bool picks_a_class(const expression* e) const {
+        if (!e || e->get_type() != node_type::ternary_expr) { return false; }
+        const auto* t = static_cast<const ternary_expr*>(e);
+        return mixed_ternaries_.count(e) || picks_a_class(t->then_expression.get()) || picks_a_class(t->else_expression.get());
     }
 
     struct var_entry {
         ctype type;
         bool dynamic = false;             // var (or untyped) — assignments never checked
         bool is_reference = false;        // T&/auto&/var& decl, & parameter, auto& loop variable
+        bool names_object = false;        // a class T& decl or parameter: over a handle its object, never the handle (detail::bind_handle_object)
         bool is_handle = false;           // declared shared_ptr<T> / shared_ptr<auto>
         bool map_pair = false;            // range-for variable over a map: .first is the read-only key
+        bool over_map = false;            // range-for variable: the range is predicted a map (member_expr::names_map_entry)
+        bool maybe_pair = false;          // range-for variable over a container the checker cannot type: .first is the key when it is a map's
+        bool key_root = false;            // a map's key a range-for names (a binding's first name, an auto& over a key): const, the key texts
+        bool maybe_key = false;           // the same over a container the checker cannot type: the run time decides
+        bool maybe_const = false;         // an auto& over a const's path the checker cannot type: const where the run time finds no handle on it
+        const ast_node* origin = nullptr; // maybe_key: what holds the key at run time (detail::const_origin_names_key); maybe_const: what binds the name
+        size_t origin_frame = 0;          // the function depth origin belongs to
+        const var_entry* origin_root = nullptr;   // maybe_const: the variable the path starts from
+        const type_info* pair_key = nullptr;      // a range-for map entry: the map's declared key type, a map&'s referent's too
         ctype alias;                      // a reference alias of a declared typed container: the type its element reads may prove
+        const type_info* literal_hint = nullptr;   // a loop variable's type when spelled or a typed array's element, for auto_literal_type alone
         ctype::kind_t builtin_alias = ctype::unknown;   // a range-for reference over a typed array's elements: the element kind, for builtin receivers only
         const type_info* declared = nullptr;   // for message text; null for auto-inferred
         std::string display;              // declared-type text for messages
@@ -993,31 +1254,50 @@ private:
         const lambda_expr* lambda = nullptr;   // a frame-slot local declared with a lambda literal (its calls' graft declaration)
         const lambda_expr* declared_lambda = nullptr;   // any local declared with a lambda literal, which a call through it runs unless it is assigned
         const enum_decl* enum_def = nullptr;   // an enum declared in a function or block: local to that scope
+        bool rests_on_names = false;   // an auto over a name a later run may bind again (rebind_free): its first value's type is the run's
         bool is_const = false;            // const T x / const T& p / a const reference (auto& over a const)
         ctype referent;                   // the class (or typed container) a reference or an auto range-for variable holds: member diagnostics only
+        ctype names;                      // what a reference or a loop variable is declared to hold: read by infer_taken alone
+        ctype bound_builtin;              // an auto& certainly bound to a string, an array or a map (what auto x = ... would hold): its builtin calls' receiver
         bool has_const_text = false;      // a const declared with a literal text (a + of them): a regex pattern the load can check
         std::string const_text;
         int lw = -1;                      // its lost-write candidate (lw_cands_), -1 for none
         bool lw_handle = false;           // a class-typed slot that may hold a handle (an auto from one, a by-value class parameter)
-        parameter* reference_parameter = nullptr;   // a reference parameter's own declaration
+        parameter* parameter_decl = nullptr;   // a parameter's own declaration
+        bool unset_auto = false;          // an auto declared with no initializer: the first store to run gives it its type
         bool placeholders = false;        // this scope declares '_' more than once: naming it is ambiguous (C++26 [basic.scope.scope])
-        const type_info* const_element = nullptr;   // a const range-for variable or binding over value elements of a known class: that class
+        const type_info* const_element = nullptr;   // a const range-for variable, binding or auto& over a part of a known type: that type
         const type_info* pair_value = nullptr;      // a range-for map entry: the map's declared value type
+        ctype halves[2];                  // for (auto [k, v] : c)'s loop variable: each name's static type, where its container gives one
         bool shared_name = false;         // an extern's or an inline declaration's name: the unit's top level may declare it again
-        ctype::kind_t literal_elem = ctype::unknown;   // an auto declared with a uniform scalar array literal: the element kind the run types the array by
+        ctype::kind_t callback_element = ctype::unknown;   // a var parameter of a builtin's callback holding its receiver's int or float elements (or their index): its reads' proof kind
         const void* narrow_key = nullptr;   // a local's, parameter's or loop variable's own declaration: the variable a flow test may narrow
         bool capture_copy = false;          // a lambda's named by-value capture: its own snapshot of the variable
         bool capture_alias = false;         // a lambda's named by-reference capture: the enclosing frame's storage
         bool namespace_function = false;    // a namespace's function in its body's scope: the namespace's member (enclosing_namespace_member), never a local
+        bool local_function = false;        // a named function a body or a block declares
+        // an auto, auto& or const auto& local's type as its initializer certainly holds it (a typed name, an element read over one, a scalar
+        // literal, a construction), and the program variable or field that rests on, if any (certain_deduction)
+        const type_info* deduced = nullptr;
+        uint8_t deduced_origin = 0;
+        uint8_t deduced_depth = 0;
+        uint64_t deduced_symbol = UINT64_MAX;
+        std::shared_ptr<var_entry> past_include;   // what a block of a computed include it stands outside of sees of it
     };
+    const var_entry* named_entry_ = nullptr;   // what infer_identifier_impl resolved the name to: a variable and its scope, another unit's
+    size_t named_scope_ = 0;                   // program variable, a bare field's declared type
+    const variable_decl* named_global_ = nullptr;
+    const type_info* named_field_ = nullptr;
+    const type_info* named_type_ = nullptr;   // what every read of the name last resolved gives (certain_declared)
 
     // What a call's arguments may bind to, for flow narrowing: a reference parameter may let the callee write the variable
     struct narrow_callee {
         bool copies = false;         // a library builtin: every argument is taken as a value
         std::string_view host;       // a free function the engine holds under this name
-        bool resolved = false;       // a namespace entry: its declarations and its host write-back mask say it all
-        uint64_t writeback = 0;
+        bool resolved = false;       // a namespace entry: its declarations and what the host registered under its name say it all
+        std::string entry;           // a class's constructors, or a namespace's function: the host's registered name
         std::vector<const function_decl*> declarations;
+        std::string_view cls;   // the class whose method it names, also where no proof may rest on that (a T& parameter's object, a class an earlier run declared)
     };
 
     // A reference's (or an auto loop variable's) known class or typed container, for member diagnostics alone
@@ -1029,15 +1309,43 @@ private:
         result.tentative = true;
         result.diagnostic_only = true;
         result.element_proof = false;
+        result.result_proof = false;
         result.alias_proof = false;
         result.const_key = false;
         result.origin = nullptr;
         return result;
     }
-    std::vector<std::unordered_map<std::string_view, var_entry>> scopes_;
+    std::deque<std::unordered_map<std::string_view, var_entry>> scopes_;   // an entry stays where it is while scopes open: origin_root names one (a vector that grows copies MSVC's maps)
     std::vector<size_t> namespace_scopes_;   // indices into scopes_ that are namespace bodies (their enums are the namespace's)
     std::vector<std::string_view> namespace_walk_names_;   // the namespace each of those bodies declares into
     std::unordered_map<std::string, var_entry> qualified_externs_;   // "ns::x" -> what its extern declares, from the extern on
+
+    // What a computed include declares joins the block it stands in: a name read there that a scope outside declares may be the file's. The
+    // block's mark is an entry no declaration can make
+    static constexpr std::string_view k_computed_include = "include";
+    bool behind_computed_include(size_t outside = 0) const {
+        for (size_t i = has_scoped_include_ ? outside + 1 : scopes_.size(); i < scopes_.size(); ++i) {
+            if (scopes_[i].count(k_computed_include)) { return true; }
+        }
+        return false;
+    }
+    // Then the name is of any type, a const one still never written, and its uses are uses of the declaration
+    var_entry& past_include(var_entry& declared, size_t scope) {
+        const bool own_parameter = declared.parameter_decl && !capture_stack_.empty() && capture_stack_.back().base == scope;   // its body declares it no more
+        if (declared.enum_def || declared.namespace_function || !behind_computed_include(own_parameter ? scope + 1 : scope)) { return declared; }
+        narrow_end(declared, scope, /*escape=*/true);
+        if (!declared.past_include) {
+            auto seen = std::make_shared<var_entry>();
+            seen->dynamic = seen->is_reference = true;
+            seen->is_const = declared.is_const; seen->key_root = declared.key_root;
+            seen->maybe_key = declared.maybe_key; seen->maybe_const = declared.maybe_const;
+            seen->origin = declared.origin; seen->origin_frame = declared.origin_frame; seen->origin_root = declared.origin_root;
+            seen->line = declared.line; seen->column = declared.column;
+            seen->lw = declared.lw; seen->parameter_decl = declared.parameter_decl; seen->shared_name = declared.shared_name; seen->placeholders = declared.placeholders;
+            declared.past_include = std::move(seen);
+        }
+        return *declared.past_include;
+    }
 
     const enum_decl* find_enum(std::string_view name) {
         for (size_t i = scopes_.size(); i-- > 0;) {
@@ -1051,8 +1359,8 @@ private:
     // An enum declared in a function or a block is local to that scope at run time (both backends): when the program
     // scope already names it, the declaration leaves that enum unchanged - say so.
     void warn_scoped_enum(const enum_decl* e) {
-        const std::string name(e->name);
-        auto top = enums_.find(e->name);
+        const std::string name(e->written());
+        auto top = enums_.find(e->written());
         if (top == enums_.end() && !extra_global(name) && !eng_.has_variable(name)) { return; }
         std::string where = "a block";
         if (!fn_stack_.empty()) {
@@ -1065,7 +1373,7 @@ private:
 
     // An include inside a function body is the function's own text, so a function it declares is a nested one: when the
     // program scope names it too, the include hides that function for the body and replaces nothing - the likely mistake
-    void warn_spliced_function(const function_decl* fn) {
+    JAI_NOINLINE void warn_spliced_function(const function_decl* fn) {
         if (fn_stack_.empty() || !fn_stack_.back().file || *fn_stack_.back().file == fn->location.filename) { return; }
         const std::string name(fn->name);
         auto top = functions_.find(fn->name);
@@ -1089,6 +1397,8 @@ private:
         const lambda_expr* lambda = nullptr;
     };
     std::vector<capture_ctx> capture_stack_;
+    bool scope_name_read_ = false;   // the identifier being inferred is the name before :: (infer_member_impl)
+    std::string_view dot_member_read_;   // or the object of a dot: the member it reads
 
     struct fn_ctx {
         const type_info* ret = nullptr;   // null = auto
@@ -1105,6 +1415,7 @@ private:
         // "declaration shadows a global used earlier in the same scope chain").
         std::unordered_set<std::string_view> globals_used;
         uint8_t inferred_return = 0;      // auto: the kind every return so far certainly yields (1 int, 2 float, 3 bool)
+        std::vector<proof_global> return_records;   // auto: the program-scope names that kind rests on (function_decl::graft_return_records)
         bool inferred_mixed = false;      // auto: a return of another kind, of an uncertain kind, or without a value
         bool returns_seen = false;        // auto: a return with a value was walked
         bool returns_values = true;       // auto: every return yields a value the checker knows (no handle, no reference, no function)
@@ -1117,13 +1428,21 @@ private:
         bool stated_mixed = false;
         bool returns_nothing = false;
         bool gives_value = false;   // a return gave a value
+        uint8_t returned_kind = static_kind_none;   // auto: the one kind every return so far is predicted to give (expression::static_kind)
         bool dispatched = false;    // a non-static method with a deduced result: its calls dispatch, so its return is checked instead
         std::vector<const call_expr*> nothing_returns;   // returns of calls that return nothing (an error once another return gives a value)
         const std::string* file = nullptr;   // the file the body is written in (a declaration from another one was spliced by an include)
+        size_t first_scope = 0;   // a named function's own scope (scopes_), its locals' and parameters'; a lambda counts every scope it sees
+        block_stmt* body = nullptr;   // the body whose identifiers' facts it lists (block_stmt::declared_facts)
+        lambda_expr* lambda = nullptr;   // the lambda whose body it is
     };
     std::vector<fn_ctx> fn_stack_;
     sclass* class_ctx_ = nullptr;
     std::string_view class_ctx_name_{};
+    // Inside a named function declared in a function body (at any depth below it): such a function captures nothing, so a bare
+    // name in it is the program's where the program declares one, whatever the enclosing class's members are called
+    int nested_function_depth_ = 0;
+    std::vector<const std::vector<declaration_ptr>*> block_declarations_;   // the statement lists being walked, innermost last
     enum class cdtor_ctx : uint8_t { none, construction, destruction };
     cdtor_ctx cdtor_ctx_ = cdtor_ctx::none;   // code the class's constructor, field initializers or destructor run (not a lambda they create)
     // C++ [class.base.init]: fields initialize in declaration order, so an instance field's initializer (not a lambda it creates)
@@ -1205,13 +1524,27 @@ private:
     }
     std::string_view ov_class_{};   // the class whose methods infer_call_impl resolved the call to (empty: not a method call)
 
-    static ref_write_callee ref_write_callee_of(const function_decl* f) {
-        return ref_write_callee{&f->parameters, f->body.get(), f->name, false, f->is_coroutine};
+    static ref_write_callee ref_write_callee_of(const function_decl* f, std::string_view space = {}) {
+        return detail::callee_of(*f, space);
+    }
+    // a bare callee in a namespace's code: the nearest enclosing namespace's function of the name (C++ [basic.lookup.unqual]), none
+    // to read when it declares the name otherwise; nullopt when no enclosing namespace declares it
+    std::optional<bool> namespace_ref_write_callee(const identifier_expr& id, std::string_view space, std::vector<ref_write_callee>& out) {
+        for (std::string level(id.binding.global_qualified ? std::string_view() : space); !level.empty(); level.resize(level.rfind("::") == std::string::npos ? 0 : level.rfind("::"))) {
+            if (!namespace_member_declared(level, id.name)) { continue; }
+            const std::vector<const function_decl*> fns = namespace_functions_named(level, id.name);
+            if (fns.size() != 1) { return false; }
+            out.push_back(ref_write_callee_of(fns.front(), level));
+            return true;
+        }
+        return std::nullopt;
     }
     // detail/ref_param_writes.hpp with the checker's names: this unit's function, then the program's, then the engine's;
     // an overloaded name is not seen (the backends' global lookup cannot see an overload set either)
-    ref_param_write ref_writes(const function_decl* fn, size_t i) {
-        ref_write_analysis analysis([this](const identifier_expr& id, std::vector<ref_write_callee>& out) {
+    ref_param_write ref_writes(const function_decl* fn, size_t i) { return ref_writes(ref_write_callee_of(fn), i); }
+    ref_param_write ref_writes(const ref_write_callee& callee, size_t i) {
+        ref_write_analysis analysis(eng_.operand_writes([this](const identifier_expr& id, std::string_view space, std::vector<ref_write_callee>& out) {
+            if (auto in_space = namespace_ref_write_callee(id, space, out)) { return *in_space; }
             if (auto it = functions_.find(id.name); it != functions_.end()) {
                 if (it->second.size() != 1) { return false; }
                 out.push_back(ref_write_callee_of(it->second.front()));
@@ -1225,34 +1558,24 @@ private:
                     return true;
                 }
             }
-            return resolve_global_ref_write_callee(eng_.asking(id.name), id, out);
-        });
-        return analysis.analyze(ref_write_callee_of(fn), i);
+            return resolve_global_ref_write_callee(eng_.asking(id.name), id, {}, out);
+        }));
+        return analysis.analyze(callee, i);
     }
     // every method named `name` a class derived from `cls` declares (a call through a `cls` receiver may reach any)
     std::vector<const function_decl*> overrides_of(std::string_view cls, std::string_view name) {
         std::vector<const function_decl*> out;
         if (cls.empty()) { return out; }   // no method call: no class is asked
-        for (const auto* table : {&classes_, &program_sclasses_}) {
-            for (const auto& [cname, sc] : *table) {
-                if (cname == cls || class_relation(cname, cls) != 1) { continue; }
-                if (auto m = sc.methods.find(name); m != sc.methods.end()) {
-                    for (const auto* f : m->second) { out.push_back(f); }
-                }
-            }
+        for (const sclass* sc : derived_from(cls)) {
+            if (auto m = sc->methods.find(name); m != sc->methods.end()) { out.insert(out.end(), m->second.begin(), m->second.end()); }
         }
         return out;
     }
     // a bare name in a body that sees this-fields, declared by a class derived from the enclosing one: `this` may be one of those
     bool derived_class_member(std::string_view name) {
         if (!class_ctx_ || fn_stack_.empty() || !fn_stack_.back().sees_fields) { return false; }
-        for (const auto* table : {&classes_, &program_sclasses_}) {
-            for (const auto& [cname, sc] : *table) {
-                if (cname == class_ctx_name_ || class_relation(cname, class_ctx_name_) != 1) { continue; }
-                if (sc.fields.count(name) || sc.static_fields.count(name) || sc.methods.count(name) || sc.static_methods.count(name)) { return true; }
-            }
-        }
-        return false;
+        const auto& below = derived_from(class_ctx_name_);
+        return std::any_of(below.begin(), below.end(), [&](const sclass* sc) { return declares_member(*sc, name); });
     }
 
     // C++ [class.cdtor]: a constructor, field initializer or destructor reaches its own class's members only, so a call there to a
@@ -1283,6 +1606,10 @@ private:
     // always_error: a program no run survives, an error under [[warn_mode]] too
     void diag(diag_level severity, const source_location& loc, std::string message, const declared_at& related, bool always_error = false) {
         if (!collect_diagnostics_) { return; }
+        if (old_shape_read_) {
+            if (old_shape_reads_) { old_shape_reads_->push_back({severity, loc.line, loc.column, std::move(message)}); }
+            return;
+        }
         const uint8_t mode = region_mode();
         // an error in an instance the unit only makes again is that instance's, which keeps its earlier declaration: under
         // [[warn_mode]] too, where the unit's own errors are warnings
@@ -1425,7 +1752,7 @@ private:
     // A generic's own declaration: its name is the unit's once per shape. A host template's name stays the template's, since
     // Name<Args> spells the host's instantiation; a generic class cannot take a host-bound class's name, as no script class
     // can; a generic function may, as a plain function may (a method's name is its class's own)
-    void walk_generic(const generic_definition& g) {
+    JAI_NOINLINE void walk_generic(const generic_definition& g) {
         const std::string qualified = g.qualified_name();
         if (g.kind != generic_kind::method) {
             if (eng_.is_template_type(qualified)) {
@@ -1503,6 +1830,7 @@ private:
         }
         sclass* const enclosing = class_ctx_;
         const std::string_view enclosing_name = class_ctx_name_;
+        const int enclosing_depth = std::exchange(nested_function_depth_, 0);
         class_ctx_ = owner;
         class_ctx_name_ = cd->name;
         for (const auto& m : cd->members) {
@@ -1516,11 +1844,12 @@ private:
         }
         class_ctx_ = enclosing;
         class_ctx_name_ = enclosing_name;
+        nested_function_depth_ = enclosing_depth;
     }
 
     // The request ahead of an instance's declarations: its bounds, checked where the instance was asked for, then whatever kept
     // the instance from being made
-    void walk_instance_request(const generic_instance_decl* request) {
+    JAI_NOINLINE void walk_instance_request(const generic_instance_decl* request) {
         const generic_instance_decl* asker = request->within.empty() ? nullptr : instance_request(request->asker());
         bool bounded = true;
         {
@@ -1654,7 +1983,7 @@ private:
         expression* callee = c->callee.get();
         if (callee->get_type() == node_type::identifier_expr) {
             auto* id = static_cast<identifier_expr*>(callee);
-            if (!id->global_qualified) {
+            if (!id->binding.global_qualified) {
                 if (size_t scope_index = 0; callable_variable(id, &scope_index)) { return {}; }
                 if (class_ctx_) {
                     auto found = class_generics(class_ctx_name_, id->name);
@@ -1764,6 +2093,7 @@ private:
             case ctype::utf8_k: return eng_.get_type_info_utf8_string();
             case ctype::math_k: return eng_.get_type_info_math(math_type_from_name(arg.cls));   // a math constructor's result, a math-typed value
             case ctype::coroutine_k: return arg.yields ? eng_.get_type_info_coroutine(const_cast<type_info*>(arg.yields)) : nullptr;
+            case ctype::section_k: return eng_.get_type_info_profile_section();
             case ctype::object_k: return arg.cls.empty() ? nullptr : eng_.get_type_info_object(std::string(arg.cls));
             case ctype::array_k: {   // a literal of one element type: [1, 2] is an array<int>
                 if (!arg.origin || arg.origin->get_type() != node_type::array_literal_expr) { return nullptr; }
@@ -1991,6 +2321,10 @@ private:
                 if (!actual[i] && args[i].is_unknown()) {   // a reference names what it was declared to name
                     actual[i] = deduction_type(referent_receiver(c->arguments[c->type_argument_count + i].get()));
                 }
+                if (!actual[i] && untyped_container(args[i]) && !narrow_dry_) {   // and so does an array::slice of it
+                    const flag_guard values{taking_value_, true};
+                    actual[i] = deduction_type(narrow_declared_type(c->arguments[c->type_argument_count + i].get()));
+                }
             }
             d.argument = i + 1;
             unify(d, g.values[i].type.get(), actual[i]);
@@ -2149,8 +2483,8 @@ private:
             const bool made = instance_declared(*overload, instance);
             declared = declared && made;
             // asked for when the unit does not declare it, and when the unit's own text names an instance it was only making
-            // again (the instance is the unit's from here)
-            const bool claims = remade_root(standing) && !remade_root(instance_ctx_);
+            // again, or one only an instance's text had asked for (the instance is the unit's own from here)
+            const bool claims = (remade_root(standing) && !remade_root(instance_ctx_)) || (standing && !instance_ctx_ && !standing->within.empty());
             if (!generic_requests_ || (made ? !claims : standing && !claims) || !requested_now_.emplace(instance, asked.stamp).second) { continue; }
             generic_request request;
             request.name = instance;
@@ -2171,7 +2505,7 @@ private:
         if (c->callee->get_type() == node_type::identifier_expr) {
             auto* was = static_cast<identifier_expr*>(c->callee.get());
             auto named = std::make_shared<identifier_expr>(was->location, simple, id);
-            named->global_qualified = was->global_qualified;
+            named->binding.global_qualified = was->binding.global_qualified;
             c->callee = std::move(named);
         } else {
             auto* was = static_cast<member_expr*>(c->callee.get());
@@ -2219,6 +2553,10 @@ private:
         }
         return found;
     }
+    // Whether the method of that name is a class's an earlier run declared: what it does to a const the run time reads, as of a var's object
+    bool method_held(std::string_view cls, std::string_view member) {
+        return !lookup_member(cls, member, /*want_static=*/false).methods && !class_methods_named(cls, member, /*want_static=*/false).empty();
+    }
     // A namespace's functions of a name: every declaration a call of space::member may reach, typed or not
     std::vector<const function_decl*> namespace_functions_named(const std::string& space, std::string_view member) {
         namespace_overloads fns = namespace_function_overloads(space, member);
@@ -2234,8 +2572,8 @@ private:
         expression* callee = c->callee.get();
         if (callee->get_type() == node_type::identifier_expr) {
             auto* id = static_cast<identifier_expr*>(callee);
-            if (class_ctx_ && !id->global_qualified) { overloads = class_methods_named(class_ctx_name_, id->name, /*want_static=*/false); }
-            if (overloads.empty() && !id->global_qualified) {
+            if (bare_name_reaches_members(id)) { overloads = class_methods_named(class_ctx_name_, id->name, /*want_static=*/false); }
+            if (overloads.empty() && !id->binding.global_qualified) {
                 if (const std::string space = enclosing_namespace_member(id->name); !space.empty()) { overloads = namespace_functions_named(space, id->name); }
             }
             if (overloads.empty()) {
@@ -2263,13 +2601,24 @@ private:
         return std::any_of(overloads.begin(), overloads.end(), [&](const function_decl* fn) { return script_fn_viable(fn, args, overloads.size() > 1); });
     }
 
+    // C++ [basic.scope.block]: a function's outermost block declares no parameter's name again, and a lambda's neither. A code
+    // template's parameters are its caller's names, which its text may declare for itself
+    auto& declaring_scope(std::string_view name) {
+        if (!capture_stack_.empty() && scopes_.size() == capture_stack_.back().base + 2 && capture_stack_.back().lambda != code_template_) {
+            const std::vector<parameter>& parameters = capture_stack_.back().lambda->parameters;
+            if (std::any_of(parameters.begin(), parameters.end(), [name](const parameter& p) { return p.name == name; })) { return scopes_[scopes_.size() - 2]; }
+        }
+        return scopes_.back();
+    }
+
     // C++ [basic.scope]: a block, a parameter list or one unit's top level declares a name once; a later run of the program
     // declares it again (each run is checked alone), and so does the definition of an extern or an inline declaration. C++26's
     // placeholder: a later '_' that names a local variable or a structured binding (name_independent) redeclares freely, and
     // the name then names none of them
     void declare_local(std::string_view name, var_entry entry, const source_location& at, bool name_independent = false) {
         entry.type.fns = nullptr;
-        auto [held, fresh] = scopes_.back().emplace(name, entry);
+        refuse_enums_name(name, at);
+        auto [held, fresh] = declaring_scope(name).emplace(name, entry);
         if (fresh) { return; }
         if (name == "_" && (name_independent || scopes_.size() == 1)) {
             held->second = std::move(entry);
@@ -2277,34 +2626,53 @@ private:
             return;
         }
         if (scopes_.size() > 1 || !(held->second.shared_name || entry.shared_name)) {
-            diag(diag_level::error, at, "redeclaration of '" + std::string(name) + "' in the same scope", held->second.line, held->second.column);
+            const bool enums = entry.type.kind == ctype::enum_ref_k && held->second.type.kind == ctype::enum_ref_k;
+            const bool read_again = enums && entry.type.cls == held->second.type.cls;   // its type is its place in its file (parser::local_enum_type)
+            diag(diag_level::error, at, redeclaration_text(name, read_again ? std::string_view(at.filename) : std::string_view{}), held->second.line, held->second.column,
+                 /*always_error=*/enums);
         }
         if (scopes_.size() == 1) { held->second = std::move(entry); }   // the later declaration stands for the name from here on, as it does at run time
     }
 
+    // ... nor has a program-scope variable the name of an enum its unit declares there, above it or below
+    void refuse_enums_name(std::string_view name, const source_location& at) {
+        const auto found = scopes_.size() == 1 ? enums_.find(name) : enums_.end();
+        if (found == enums_.end()) { return; }
+        const source_location* first = &found->second->location;
+        const source_location* second = &at;
+        if (std::pair(at.line, at.column) < std::pair(first->line, first->column)) { std::swap(first, second); }
+        diag(diag_level::error, *second, redeclaration_text(name), first->line, first->column);
+    }
+
     // C++ [class.mem]: a class declares a member name once (methods overload with one another, never with a field)
     void check_member_names(const class_decl* cd) {
-        std::unordered_map<std::string_view, const declaration*> fields;
-        std::unordered_map<std::string_view, const declaration*> methods;
+        std::unordered_map<std::string_view, const source_location*> fields;   // and the classes and enums it declares
+        std::unordered_map<std::string_view, const source_location*> methods;
+        const size_t cut = class_qualifier_cut(cd->name);
+        const std::string_view own_name = cd->name.substr(cut == std::string_view::npos ? 0 : cut + 2);
+        const auto repeated = [&](std::string_view name, const source_location* at, const source_location* earlier) {
+            if (std::pair(at->line, at->column) < std::pair(earlier->line, earlier->column)) { std::swap(at, earlier); }   // what it declares as types is listed apart
+            diag(diag_level::error, *at, "redeclaration of member '" + std::string(name) + "' in class '" + std::string(cd->name) + "'", *earlier);
+        };
+        for (const auto& type : cd->nested_types) {
+            const auto [earlier, fresh] = fields.emplace(type.name, type.name == own_name ? &cd->location : &type.location);
+            if (earlier->second != &type.location) { repeated(type.name, &type.location, earlier->second); }
+        }
         for (const auto& m : cd->members) {
             if (!m.declaration) { continue; }
             const declaration* d = m.declaration.get();
             if (d->get_type() == node_type::variable_decl) {
                 const std::string_view name = static_cast<const variable_decl*>(d)->name;
-                const declaration* earlier = fields.count(name) ? fields[name] : methods.count(name) ? methods[name] : nullptr;
+                const source_location* earlier = fields.count(name) ? fields[name] : methods.count(name) ? methods[name] : nullptr;
                 if (earlier) {
-                    diag(diag_level::error, d->location, "redeclaration of member '" + std::string(name) + "' in class '" + std::string(cd->name) + "'",
-                         earlier->location);
+                    repeated(name, &d->location, earlier);
                 } else {
-                    fields.emplace(name, d);
+                    fields.emplace(name, &d->location);
                 }
             } else if (d->get_type() == node_type::function_decl) {
                 const std::string_view name = static_cast<const function_decl*>(d)->name;
-                if (auto field = fields.find(name); field != fields.end()) {
-                    diag(diag_level::error, d->location, "redeclaration of member '" + std::string(name) + "' in class '" + std::string(cd->name) + "'",
-                         field->second->location);
-                }
-                methods.emplace(name, d);
+                if (auto field = fields.find(name); field != fields.end()) { repeated(name, &d->location, field->second); }
+                methods.emplace(name, &d->location);
             }
         }
     }
@@ -2347,7 +2715,7 @@ private:
     }
 
     // THE class model - same-unit classes and program-table classes are built by this one walk.
-    static void model_class(const class_decl* cd, sclass& c) {
+    void model_class(const class_decl* cd, sclass& c) {
         c = sclass{};   // redefinition: last one wins, don't merge members
         c.decl = cd;
         for (const auto& m : cd->members) {
@@ -2359,7 +2727,10 @@ private:
                 if (access) { c.nonpublic[f->name] = access; }
             } else if (m.declaration->get_type() == node_type::function_decl) {
                 auto* fn = static_cast<const function_decl*>(m.declaration.get());
-                if (access && fn->name != cd->name) { c.nonpublic[fn->name] = access; }
+                if (access && fn->name != cd->name) {
+                    c.nonpublic[fn->name] = access;
+                    hidden_operators_ = hidden_operators_ || detail::operator_method_name(fn->name);
+                }
                 if (fn->name == cd->name) {
                     add_overload(c.ctors, fn);
                     if (access) { c.private_ctors.push_back(fn); }
@@ -2374,16 +2745,18 @@ private:
 
     void collect_class(const class_decl* cd) {
         if (cd->method_instances) { return; }   // no class of its own: its members join the class it names
+        ++class_models_;   // a name may now find another class: every abstract_shape_of is worked out again
         sclass& c = classes_[cd->name];
         model_class(cd, c);
         attach_method_instances(c);
+        if (declares_operator_ == 0 && class_declares_operator(c)) { declares_operator_ = 1; }
     }
     // the instances of a class's generic methods this unit declares are members of its model
     void attach_method_instances(sclass& c) {
         for (const auto& [name, instance] : method_instances_) {
             if (instance.owner != c.decl->name) { continue; }
             for (const function_decl* fn : instance.fns) {
-                add_overload((instance.is_static ? c.static_methods : c.methods)[fn->name], fn);
+                if (instance.is_static) { add_overload(c.static_methods[fn->name], fn); } else { add_overload(c.methods[fn->name], fn); }
                 if (instance.access) { c.nonpublic[fn->name] = instance.access; }
             }
         }
@@ -2403,6 +2776,7 @@ private:
         model_class(cd, c);
         attach_method_instances(c);
         c.foreign = true;
+        unplaced_.push_back(&c);
         c.provable = engine_class(cd->name) != nullptr;
         if (!c.provable) { deferred_ = true; if (deferred_out_) { deferred_out_->push_back(std::string(cd->name)); } }
         if (unit_redefines(cd)) { open_classes_.insert(cd->name); }
@@ -2516,13 +2890,17 @@ private:
         for (const auto* fn : decls) { if (script_fn_viable(fn, args, rivals)) { return; } }
         report_no_overload(name, decls, args, loc, /*foreign=*/true);
     }
+    // The variable find_local gave for a name is the program's or a namespace's. In a text an include runs in a block, what the text declares
+    // and what stands around the include are locals
+    bool program_level(std::string_view name, size_t scope_index) const {
+        if (scope_index != 0) { return std::find(namespace_scopes_.begin(), namespace_scopes_.end(), scope_index) != namespace_scopes_.end(); }
+        return !around_ || (!scopes_.front().count(name) && !eng_.place_declares(std::string(name)));
+    }
     // A bare name in a method resolves locals, then members, then program-scope (and namespace) variables: a member of the
     // class being walked hides a program-scope name, as at run time
     bool member_hides_program_name(std::string_view name, size_t scope_index) {
-        if (!class_ctx_) { return false; }
-        const bool program_scope = scope_index == 0 ||
-            std::find(namespace_scopes_.begin(), namespace_scopes_.end(), scope_index) != namespace_scopes_.end();
-        return program_scope && lookup_member(class_ctx_name_, name, /*want_static=*/false).found;
+        if (!class_ctx_ || (nested_function_depth_ > 0 && (fn_stack_.empty() || !fn_stack_.back().sees_fields))) { return false; }   // a nested function holding the object sees its members
+        return program_level(name, scope_index) && lookup_member(class_ctx_name_, name, /*want_static=*/false).found;
     }
     // A bare name's entry in the walk's scopes is the variable it names unless a member of the class being walked or a nearer
     // namespace's member takes the name first; a namespace's function is its member wherever its body declared it
@@ -2531,9 +2909,9 @@ private:
     }
     // a bare name nothing nearer than the program scope takes: no local, no member of the class being walked, no namespace's member
     bool reaches_program_scope(const identifier_expr* id) {
-        if (id->global_qualified) { return true; }
+        if (id->binding.global_qualified) { return true; }
         size_t scope_index = 0;
-        if (const var_entry* local = find_local(id->name, &scope_index); scope_index != 0 && names_variable(local, id->name, scope_index)) { return false; }
+        if (const var_entry* local = find_local(id->name, &scope_index); local && !(scope_index == 0 && program_level(id->name, 0)) && names_variable(local, id->name, scope_index)) { return false; }
         if (class_ctx_) {
             const member_hit hit = lookup_member(class_ctx_name_, id->name, /*want_static=*/false);
             if (hit.found || hit.unresolved) { return false; }
@@ -2543,7 +2921,7 @@ private:
     // the variable a call's bare callee names (::name: the unit's program scope only)
     const var_entry* callable_variable(const identifier_expr* id, size_t* scope_index) {
         *scope_index = 0;
-        if (id->global_qualified) {
+        if (id->binding.global_qualified) {
             if (scopes_.empty()) { return nullptr; }
             const auto found = scopes_.front().find(id->name);
             return found != scopes_.front().end() ? &found->second : nullptr;
@@ -2553,7 +2931,7 @@ private:
     }
     // ::name reaches the unit's program scope only: locals and fields never shadow it
     var_entry* find_named(const identifier_expr* id, size_t* scope_index = nullptr) {
-        if (!id->global_qualified) {
+        if (!id->binding.global_qualified) {
             size_t at = 0;
             var_entry* local = find_local(id->name, &at);
             if (local && !names_variable(local, id->name, at)) { return nullptr; }
@@ -2576,9 +2954,14 @@ private:
         return t;
     }
 
+    // A variable at the top of a file an include runs in a block is that block's own: the program declares none of its name
+    bool block_variable(const statement* d) const {
+        return around_ && (d->get_type() == node_type::variable_decl || d->get_type() == node_type::destructuring_decl);
+    }
+
     void collect_scope_decls(const std::vector<declaration_ptr>& decls) {
         for (const auto& d : decls) {
-            if (!d) { continue; }
+            if (!d || (!collecting_namespace_ && block_variable(d.get()))) { continue; }
             switch (d->get_type()) {
                 case node_type::function_decl:
                     if (!collecting_namespace_) { add_overload(functions_[static_cast<const function_decl*>(d.get())->name], static_cast<const function_decl*>(d.get())); }
@@ -2684,11 +3067,22 @@ private:
         }
         return declarations == 1 ? namespace_variable_hit{only, true} : namespace_variable_hit{};
     }
-    // the unit's own declaration of `ns::x` (a const verdict is stamped for the run: it rests on this unit's text alone)
-    const variable_decl* own_namespace_variable(const member_expr* m) const {
-        const std::string path = member_path(m);
-        const auto it = path.empty() ? namespace_vars_.end() : namespace_vars_.find(path + "::" + std::string(m->member));
-        return it == namespace_vars_.end() ? nullptr : it->second;
+    // Whether the namespace variable `space::member` is const: as this unit's own declaration, which is still to run, or the program's one
+    // declares it, else as the mark of its cell, which the namespace's units share; declared: the declaration that says so, if one does
+    struct namespace_constness {
+        bool is_const = false, own = false;
+        const variable_decl* declared = nullptr;
+    };
+    namespace_constness namespace_const(const std::string& space, std::string_view member) {
+        const std::string qualified = space + "::" + std::string(member);
+        const auto own = namespace_vars_.find(qualified);
+        namespace_constness result;
+        result.own = own != namespace_vars_.end();
+        result.declared = result.own ? own->second : program_const_global(qualified);
+        result.is_const = result.declared && result.declared->is_const;
+        if ((unit_ran_ || !result.declared) && namespace_cell(space, member)) { result.is_const = eng_.is_const_global(qualified); }
+        if (result.declared && result.declared->is_const != result.is_const) { result.declared = nullptr; }
+        return result;
     }
 
     // The namespace variable `path::member` declared with a spelled type, `ns::x` and a bare x in the namespace's code alike: the
@@ -2710,12 +3104,20 @@ private:
         a_type.tentative = true;
         a_type.declared_slot = true;
         a_type.element_proof = false;
+        a_type.result_proof = false;
         a_type.alias_proof = false;
         return a_type;
     }
     static bool kind_certain(const ctype& a_type) { return !a_type.tentative || a_type.declared_slot; }
     // a kind the program states: a certain one, or a result a declaration gives
     static bool kind_stated(const ctype& a_type) { return kind_certain(a_type) || a_type.declared_result; }
+    static bool holds_no_instance(const ctype& a_type) {
+        if (!kind_stated(a_type) && !a_type.result_proof) { return false; }
+        return a_type.kind == ctype::string_k || a_type.kind == ctype::math_k || (builtin_receiver_kind(a_type) && a_type.ti && !a_type.ti->may_hold_instance());
+    }
+    static bool holds_no_container(const ctype& a_type) {
+        return kind_stated(a_type) && !a_type.is_unknown() && a_type.kind != ctype::array_k && a_type.kind != ctype::map_k;
+    }
     // a store to it: the declared type the right side must fit, unknown when no spelled declaration is in sight
     ctype check_namespace_variable_store(const std::string& path, std::string_view member, const ctype& rhs, bool compound, token_type base_op,
                                          const source_location& loc) {
@@ -2731,17 +3133,20 @@ private:
     void collect_namespace_declarations(const namespace_decl* n) {
         stack_.guard(n->location);
         const auto note = [&](std::string_view member, const source_location& at) {
+            if (const size_t cut = member.rfind("::"); cut != std::string_view::npos) { member.remove_prefix(cut + 2); }   // a class or an enum has its qualified name
             auto [it, fresh] = namespace_decls_.try_emplace(std::string(n->name) + "::" + std::string(member), at);
             if (!fresh && declared_after(it->second, at)) { it->second = at; }
         };
         for (const auto& d : n->declarations) {
-            if (!d) { continue; }
+            if (!d || !own_text(*d)) { continue; }
             switch (d->get_type()) {
                 case node_type::function_decl: note(static_cast<const function_decl*>(d.get())->name, d->location); break;
                 case node_type::variable_decl: note(static_cast<const variable_decl*>(d.get())->name, d->location); break;
                 case node_type::destructuring_decl:
                     for (const auto& [name, _] : static_cast<const destructuring_decl*>(d.get())->names) { note(name, d->location); }
                     break;
+                case node_type::class_decl: note(static_cast<const class_decl*>(d.get())->name, d->location); break;
+                case node_type::enum_decl: note(static_cast<const enum_decl*>(d.get())->name, d->location); break;
                 case node_type::namespace_decl: collect_namespace_declarations(static_cast<const namespace_decl*>(d.get())); break;
                 default: break;
             }
@@ -2783,7 +3188,8 @@ private:
         for (const auto& d : decls_) {
             if (d && (d->get_type() == node_type::include_decl || d->get_type() == node_type::import_decl)) {
                 has_includes_ = true;
-                if (!literal_unit_path(d.get())) { has_dynamic_includes_ = true; }
+                if (d->get_type() == node_type::include_decl) { has_textual_include_ = true; }
+                if (!literal_unit_path(d.get())) { has_dynamic_includes_ = has_dynamic_types_ = true; }
                 continue;
             }
             collect_names(d.get());
@@ -2791,6 +3197,7 @@ private:
         for (const auto& [name, c] : classes_) {
             if (unit_redefines(c.decl)) { open_classes_.insert(name); }
         }
+        for (const auto& [name, c] : classes_) { type_members_by_their_text(c); }
     }
 
     // The engine already holds a script class of this name with a different instance/static
@@ -2898,8 +3305,8 @@ private:
     }
 
     // The base class whose chain declares the instance method `name` (script_class_definition::find_method's walk); a base
-    // field's synthesized _get_/_set_ accessor counts only when `accessors` (an override may take it, a plain method is not
-    // redefining it); found = false with certain = false when a base is out of the checker's sight
+    // field's _get_/_set_ counts only when `accessors` (an override may take it, a plain method is not redefining it); found =
+    // false with certain = false when a base is out of the checker's sight
     struct base_method { bool found = false; bool certain = true; std::string owner; };
     base_method find_base_method(const class_decl* cd, std::string_view name, bool accessors, int depth = 0) {
         base_method result;
@@ -2918,8 +3325,11 @@ private:
             auto def = engine_class(base);
             if (!def) { result.certain = false; continue; }
             auto info = def->find_method(name);
-            if (info.owner_class && (accessors || !info.owner_class->owns_auto_accessor(eng_.symbolize(name)))) {
-                return {true, true, std::string(info.owner_class->get_name())};
+            if (info.owner_class) { return {true, true, std::string(info.owner_class->get_name())}; }
+            if (accessors && (name.starts_with("_get_") || name.starts_with("_set_"))) {
+                if (const class_definition* owner = def->find_field_declaring_class(eng_.symbolize(std::string(name.substr(5))))) {
+                    return {true, true, std::string(owner->get_name())};
+                }
             }
         }
         return result;
@@ -2933,8 +3343,16 @@ private:
             if (fn->is_static || fn->name == cd->name || (fn->name.size() > 1 && fn->name[0] == '~')) { continue; }
             const base_method base = cd->base_classes.empty() ? base_method{} : find_base_method(cd, fn->name, fn->is_override);
             std::string text;
-            if (!fn->is_override && base.found) { text = detail::missing_override_text(fn->name, base.owner); }
+            if (!fn->is_override && base.found) {
+                if (!eng_.is_rollback_hook_id(fn->name_id)) { text = detail::missing_override_text(fn->name, base.owner); }
+            }
             else if (fn->is_override && !base.found && base.certain) { text = detail::override_without_base_text(fn->name); }
+            else if (fn->is_override && base.found) {
+                if (const sclass* owner = find_sclass(base.owner); owner && owner->methods.count(fn->name)) { text = detail::override_passing_change_text(*fn, base.owner, owner->methods.at(fn->name)); }
+                else if (auto def = engine_class(base.owner); def && def->script_method_overloads().count(eng_.symbolize(fn->name))) {
+                    text = detail::override_passing_change_text(*fn, base.owner, def->script_method_overloads().at(eng_.symbolize(fn->name)));
+                }
+            }
             if (text.empty()) { continue; }
             text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
             diag(diag_level::error, fn->location, text);
@@ -2956,7 +3374,45 @@ private:
         }
     }
 
+    // whether `fn` runs before `other` (of `other_unit`) in the load that gathered both units (check_options::unit_run_chain)
+    bool runs_before_in_load(const function_decl* fn, const std::string& other_unit, const function_decl* other) const {
+        if (!unit_run_chain_ || !unit_path_) { return false; }
+        const auto* mine = unit_run_chain_(load_, *unit_path_);
+        const auto* theirs = unit_run_chain_(load_, other_unit);
+        if (!mine || !theirs) { return false; }
+        auto place = [](std::vector<std::pair<size_t, size_t>> chain, const function_decl* f) {
+            chain.emplace_back(f->location.line, f->location.column);
+            return chain;
+        };
+        return place(*mine, fn) < place(*theirs, other);
+    }
+
+    // C++ [basic.def.odr]: one scope of a unit declares a class or an enum once, the blocks of one namespace being one scope; a later
+    // run, another unit and another scope declare the name again. A class's own classes and enums are its members (check_member_names)
+    void report_type_redeclarations(const std::vector<declaration_ptr>& decls, std::unordered_map<std::string_view, const source_location*>& declared) {
+        for (const auto& d : decls) {
+            if (!d || !own_text(*d)) { continue; }
+            if (d->get_type() == node_type::namespace_decl) {
+                stack_.guard(d->location);
+                report_type_redeclarations(static_cast<const namespace_decl*>(d.get())->declarations, declared);
+                continue;
+            }
+            if (d->get_type() != node_type::class_decl && d->get_type() != node_type::enum_decl) { continue; }
+            const std::string_view name = d->get_type() == node_type::class_decl ? static_cast<const class_decl*>(d.get())->name : static_cast<const enum_decl*>(d.get())->name;
+            if (member_type(name)) { continue; }
+            const auto [first, fresh] = declared.emplace(name, &d->location);
+            if (!fresh) { diag(diag_level::error, d->location, redeclaration_text(name), *first->second, /*always_error=*/true); }
+        }
+    }
+    bool member_type(std::string_view name) const {
+        const size_t cut = class_qualifier_cut(name);
+        const class_decl* outer = cut == std::string_view::npos ? nullptr : unit_plain_class(name.substr(0, cut));
+        return outer && std::any_of(outer->nested_types.begin(), outer->nested_types.end(), [&](const auto& type) { return type.name == name.substr(cut + 2); });
+    }
+
     void warn_duplicate_top_level_functions() {
+        std::unordered_map<std::string_view, const source_location*> types;
+        report_type_redeclarations(decls_, types);
         std::vector<const function_decl*> fns;
         std::map<std::string, std::vector<const function_decl*>> namespace_fns;
         for (const auto& d : decls_) {
@@ -2982,6 +3438,7 @@ private:
                     if (d && parameter_signature(d.get()) == parameter_signature(fn)) { other = d.get(); break; }
                 }
                 if (!other || other->location.filename == fn->location.filename) { continue; }
+                if (runs_before_in_load(fn, unit, other)) { continue; }   // the other runs later and replaces this one: its unit warns
                 diag(diag_level::warning, fn->location, "'" + std::string(fn->name) + "' redefines the function defined in " +
                      other->location.filename + ":" + std::to_string(other->location.line));
                 break;
@@ -2991,16 +3448,79 @@ private:
 
     // -------------------------------------------------------------- name resolution
 
+    // a map key that holds a string when it is read: its type, or a reference declared a string or bound to a typed buffer's string
+    // element (var_entry::builtin_alias): what admits the VM's text map rows, which test the key's kind themselves
+    bool text_key(const expression* a_key, const ctype& a_type) {
+        if (a_type.kind == ctype::string_k) { return true; }
+        if (!a_key || a_key->get_type() != node_type::identifier_expr) { return false; }
+        const var_entry* v = find_local(static_cast<const identifier_expr*>(a_key)->name);
+        return v && v->is_reference && (v->builtin_alias == ctype::string_k || (v->declared && v->declared->base_type == script_value_type::jai_string_type));
+    }
+
     var_entry* find_local(std::string_view name, size_t* scope_index = nullptr) {
         for (size_t i = scopes_.size(); i-- > 0;) {
             auto found = scopes_[i].find(name);
             if (found != scopes_[i].end()) {
                 if (scope_index) { *scope_index = i; }
-                return &found->second;
+                return &past_include(found->second, i);
             }
         }
-        return nullptr;
+        if (!placed_ || functions_.count(name) || enums_.count(name)) { return nullptr; }
+        std::string spelled(name);
+        if (!eng_.place_variable(spelled)) { return nullptr; }
+        if (scope_index) { *scope_index = 0; }
+        const bool constant = eng_.place_constant(spelled);
+        var_entry& result = place_variables_[std::move(spelled)];
+        result.dynamic = result.is_reference = true;
+        result.is_const = constant;
+        return &result;
     }
+    static include_names::barrier past_lambda(include_names::barrier held_out, const lambda_expr& lambda, std::string_view name) {
+        using barrier = include_names::barrier;
+        if (std::any_of(lambda.captures.begin(), lambda.captures.end(), [name](const auto& c) { return c.name == name; })) { return barrier::none; }
+        if (held_out == barrier::named_function || held_out == barrier::capture_list) { return held_out; }
+        return lambda.default_capture == lambda_expr::capture_default::none ? barrier::capture_list : barrier::default_capture;
+    }
+    // What the file of an include finds in the functions, the blocks and the class around it, for the parse and the check of that file
+    void note_include_names(include_names& around) {
+        if (reload_dependent_) { return; }
+        using kind_t = include_names::kind_t;
+        around.seen.clear();
+        const auto add = [&](size_t scope, include_names::name seen) {
+            if (seen.kind == kind_t::variable && seen.held_out == include_names::barrier::none) {
+                const auto between = std::find_if(fn_stack_.begin(), fn_stack_.end(), [scope](const fn_ctx& f) { return f.first_scope > scope; });
+                if (between != fn_stack_.end()) { seen.held_out = include_names::barrier::named_function; seen.of = std::string(between->name); }
+            }
+            for (const capture_ctx& lambda : capture_stack_) {
+                if (lambda.base > scope && (seen.kind == kind_t::variable || seen.kind == kind_t::function)) { seen.held_out = past_lambda(seen.held_out, *lambda.lambda, seen.spelled); }
+            }
+            around.seen.push_back(std::move(seen));
+        };
+        if (around_) {   // an include in a file that one runs here: what stands around that one, and the file's own
+            for (const include_names::name& seen : around_->seen) { add(0, seen); }
+            for (const auto& [name, declared] : functions_) { add(0, {std::string(name), kind_t::function}); }
+            for (const auto& d : decls_) {
+                if (!d || d->get_type() != node_type::enum_decl) { continue; }
+                const auto& e = static_cast<const enum_decl&>(*d);
+                add(0, {std::string(e.written()), kind_t::enumeration, false, {}, std::string(e.name)});
+            }
+        }
+        for (size_t i = around_ ? 0 : 1; i < scopes_.size(); ++i) {
+            const bool of_namespace = std::find(namespace_scopes_.begin(), namespace_scopes_.end(), i) != namespace_scopes_.end();
+            for (const auto& [name, held] : scopes_[i]) {
+                if (name == "_" || name == k_computed_include || name.starts_with('\x01') || held.enum_def) { continue; }   // an enum stands under its written name too
+                const bool enumeration = held.type.kind == ctype::enum_ref_k && scopes_[i].count(held.type.cls);
+                add(i, {std::string(name), of_namespace ? kind_t::namespace_member : enumeration ? kind_t::enumeration : held.local_function ? kind_t::function : kind_t::variable,
+                        held.is_const, {}, enumeration ? std::string(held.type.cls) : std::string()});
+            }
+        }
+        around.enclosing_class = class_ctx_ ? std::string(class_ctx_name_) : std::string();
+        around.static_code = (around_ && around_->static_code) || std::any_of(fn_stack_.begin(), fn_stack_.end(), [](const fn_ctx& f) { return f.is_static_method; });
+        around.object = around_ ? around_->object : include_names::barrier::none;
+        for (const capture_ctx& lambda : capture_stack_) { around.object = past_lambda(around.object, *lambda.lambda, "this"); }
+    }
+    bool placed_ = false;
+    std::unordered_map<std::string, var_entry> place_variables_;   // check_options::place's: of any type, as the include finds them
 
     // A program-scope name (a global or a function), for the shadowing warnings; a bare name in a method resolves locals,
     // then members, then globals (docs/site/guide/07-classes.html), so a member hit is never degraded by one
@@ -3064,9 +3584,10 @@ private:
             }
         }
         // Shadows an outer local/param (any enclosing non-global scope)
+        const auto* declaring = &declaring_scope(name);
         for (size_t i = scopes_.size() - 1; i-- > 1;) {
             auto found = scopes_[i].find(name);
-            if (found != scopes_[i].end()) {
+            if (found != scopes_[i].end() && &scopes_[i] != declaring) {
                 std::string msg = std::string(kind) + " '" + std::string(name) +
                     "' shadows a declaration in an enclosing scope";
                 if (found->second.line != 0) {
@@ -3113,7 +3634,8 @@ private:
         if (v.is_cpp_bound() || v.is_reference() || (v.get_type_info() && v.get_type_info()->dynamic_slot)) {
             return {};   // write-through bindings convert on their own terms; a var holding a typed array is a var
         }
-        ctype t = ctype_from_type_info(v.get_type_info());
+        const type_info* stamp = v.get_type_info();
+        ctype t = ctype_from_type_info(stamp && stamp->is_enum ? eng_.get_type_info_object(std::string(stamp->type_name)) : stamp);   // an enum's value is its enum's, not an int
         t.tentative = true;   // value-tag derived (a later redeclaration retags): never a proof source
         return t;
     }
@@ -3140,6 +3662,47 @@ private:
         return 2;   // src class not visible: relationship unknowable
     }
 
+    // The modeled classes that derive from each, at any depth. One modeled since the last call joins the rows of its bases, which are modeled for that
+    std::unordered_map<std::string_view, std::vector<const sclass*>> derived_;
+    std::vector<const sclass*> unplaced_;
+    uint64_t derived_models_ = 0;
+    const std::vector<const sclass*>& derived_from(std::string_view cls) {
+        if (derived_models_ != class_models_) {
+            derived_models_ = class_models_;
+            derived_.clear();
+            unplaced_.clear();
+            for (const auto* table : {&classes_, &program_sclasses_}) {
+                for (const auto& held : *table) { unplaced_.push_back(&held.second); }
+            }
+        }
+        for (size_t at = 0; at < unplaced_.size(); ++at) {
+            const sclass* const c = unplaced_[at];
+            std::vector<std::pair<std::string_view, const class_definition*>> above;   // with its definition: a base of a class only the engine has
+            const auto bases_of = [&](const sclass& of) { for (const auto base : of.decl->base_classes) { above.emplace_back(base, nullptr); } };
+            for (bases_of(*c); !above.empty();) {
+                const auto [name, defined] = above.back();
+                above.pop_back();
+                auto& row = derived_[name];
+                if (name == c->decl->name || (!row.empty() && row.back() == c)) { continue; }
+                row.push_back(c);
+                const sclass* const modeled = defined ? nullptr : find_sclass(name);
+                if (modeled) { bases_of(*modeled); continue; }
+                const auto held = defined ? nullptr : engine_class(name);
+                const class_definition* const def = defined ? defined : held.get();
+                if (!def) { continue; }
+                for (const auto& parent : def->get_parent_classes()) { if (parent) { above.emplace_back(parent->get_name(), parent.get()); } }
+                if (const auto base = def->get_cpp_base_class()) { above.emplace_back(base->get_name(), base.get()); }
+            }
+        }
+        unplaced_.clear();
+        static const std::vector<const sclass*> none;
+        const auto row = derived_.find(cls);
+        return row == derived_.end() ? none : row->second;
+    }
+    static bool declares_member(const sclass& c, std::string_view name) {
+        return c.fields.count(name) || c.static_fields.count(name) || c.methods.count(name) || c.static_methods.count(name);
+    }
+
     // An enum's name spells the type of its values: ints the checker keeps apart from plain ints by the enum's name
     ctype ctype_from_type_info(const type_info* ti) {
         ctype t = spelled_ctype_from_type_info(ti);
@@ -3150,6 +3713,7 @@ private:
     }
     bool enum_type_name(const type_info& ti) {
         if (ti.is_enum || find_enum(ti.type_name)) { return true; }
+        if (!find_sclass(ti.type_name) && eng_.is_enum_name(ti.type_name)) { return true; }
         if (!program_enums_) { return false; }
         eng_.note(ti.type_name);
         return program_enums_->count(ti.type_name) != 0;
@@ -3230,16 +3794,44 @@ private:
         return def && base_def && def->derives_from(base_def.get());
     }
 
+    // class_definition::reaches_private_of for the class the walk stands in
+    bool reaches_private_of(std::string_view declarer) {
+        for (std::string_view ctx = class_ctx_ ? class_ctx_name_ : std::string_view{}; !ctx.empty();) {
+            if (class_is_or_derives(ctx, declarer)) { return true; }
+            const sclass* c = find_sclass(ctx);
+            ctx = c && c->decl->nested ? ctx.substr(0, class_qualifier_cut(ctx)) : std::string_view{};
+        }
+        return false;
+    }
+
+    bool may_reach(const member_hit& hit) { return hit.access == 0 || reaches_private_of(hit.declarer); }
+
     // Access control as the runtime applies it (detail::enforce_member_access): a private
-    // (or protected, its synonym) member is reachable inside its declaring class and every class derived from it; the
-    // same text as the raise
+    // (or protected, its synonym) member is reachable inside its declaring class, every class derived from it and the
+    // classes declared in these; the same text as the raise
     bool access_denied(const member_hit& hit, std::string_view member, const source_location& loc) {
-        if (!hit.found || hit.access == 0) { return false; }
-        const std::string_view ctx = class_ctx_ ? class_ctx_name_ : std::string_view{};
-        if (!ctx.empty() && class_is_or_derives(ctx, hit.declarer)) { return false; }
+        if (!hit.found || may_reach(hit)) { return false; }
         diag(diag_level::error, loc,
              "Cannot access private member '" + std::string(member_display_name(member)) + "' of class '" + std::string(hit.declarer) + "'");
         return true;
+    }
+
+    // The runtime's chain rule (class_definition::find_nonpublic_declarer): a public redeclaration opens no base's non-public member
+    void base_nonpublic_declarer(const sclass& c, std::string_view member, member_hit& h, int depth) {
+        if (depth > 32) { return; }
+        for (auto base : c.decl->base_classes) {
+            if (const sclass* b = find_sclass(base)) {
+                if (auto a = b->nonpublic.find(member); a != b->nonpublic.end()) {
+                    h.access = a->second;
+                    h.declarer = b->decl->name;
+                    return;
+                }
+                base_nonpublic_declarer(*b, member, h, depth + 1);
+            } else if (auto def = engine_class(base)) {
+                engine_member_access(*def, eng_.symbolize(member), h);
+            }
+            if (h.access != 0) { return; }
+        }
     }
 
     // instance_only: a dotted receiver's view (obj.name), which reaches no static of a script class
@@ -3254,6 +3846,8 @@ private:
                 if (auto a = c->nonpublic.find(member); a != c->nonpublic.end()) {
                     h.access = a->second;
                     h.declarer = c->decl->name;
+                } else {
+                    base_nonpublic_declarer(*c, member, h, depth);
                 }
                 return h;
             };
@@ -3303,15 +3897,15 @@ private:
         // only while no script layer was ever extended over it.
         bool closed = def->is_cpp_class() && !def->extended_ever();
         if (want_static) {
-            if (def->has_static_method(id) || def->is_static_field(id) || def->has_static_field(id)) {
+            if (def->find_static_method_in_chain(id) || def->is_static_field(id) || def->has_static_field(id)) {
                 member_hit h{true, true, nullptr, nullptr};
                 engine_member_access(*def, id, h);
                 return h;
             }
             // a host static property: _get_x reads it, _set_x (when bound) stores it
             auto* sym = eng_.get_symbolizer();
-            const bool static_getter = def->has_static_method(sym->get_getter_id_with_view(id).first);
-            const bool static_setter = def->has_static_method(sym->get_setter_id_with_view(id).first);
+            const bool static_getter = def->find_static_method_in_chain(sym->get_getter_id_with_view(id).first) != nullptr;
+            const bool static_setter = def->find_static_method_in_chain(sym->get_setter_id_with_view(id).first) != nullptr;
             if (static_getter || static_setter) {
                 member_hit h{true, true, nullptr, nullptr};
                 h.read_only = closed && !static_setter;
@@ -3391,6 +3985,13 @@ private:
         return def->user_accessor(eng_.symbolize(std::string(name))) == nullptr;
     }
 
+    // A property spelling runs its accessor, so the accessor's access decides (a read the getter's, a store the setter's); the
+    // text names the property as written, the same as the raise (detail::enforce_accessor_access)
+    bool accessor_access_denied(std::string_view cls, std::string_view member, bool store, const source_location& loc) {
+        const member_hit hit = lookup_member(cls, (store ? "_set_" : "_get_") + std::string(member), /*want_static=*/false);
+        return access_denied(hit, member, loc);
+    }
+
     // An accessor-bearing member reads as the getter's declared return type when the chain has
     // exactly one user _get_x, parameterless, non-coroutine, declaring a non-var type; tentative,
     // so nothing downstream is proven from it.
@@ -3407,6 +4008,7 @@ private:
     // parameter's declared type; a compound store needs the getter's type too (x op= v is x = T(x op v)).
     void check_accessor_store(std::string_view cls, std::string_view member, const ctype& rhs, bool compound,
                               token_type base_op, const source_location& loc) {
+        if ((compound && accessor_access_denied(cls, member, /*store=*/false, loc)) || accessor_access_denied(cls, member, /*store=*/true, loc)) { return; }
         const std::string setter = "_set_" + std::string(member);
         const function_decl* fn = single_user_accessor(cls, setter);
         if (!fn || fn->parameters.size() != 1 || fn->parameters[0].is_reference || !fn->parameters[0].type) { return; }
@@ -3417,7 +4019,7 @@ private:
         if (compound) {
             ctype gt = accessor_read_type(cls, member);
             if (gt.is_unknown()) { return; }
-            stored = binary_result(gt, base_op, rhs);
+            stored = operator_result(gt, base_op, rhs);
         }
         check_store(stored, /*compound=*/false, base_op, target, pt->canonical_name(),
                     "property '" + std::string(member) + "'", loc, {});
@@ -3442,18 +4044,65 @@ private:
         return t;
     }
 
-    // Instances shaped by an EARLIER definition of a class this unit redefines: values
-    // that predate the unit (engine globals, value-tag typed) and `this` inside the
-    // class's own methods (migration hooks run on the old shape). A fresh instance of the
-    // new definition is checked against it.
-    bool stale_shape_receiver(const ctype& recv, const expression* object) {
-        if (recv.kind != ctype::object_k || !chain_open(recv.cls)) { return false; }
-        return recv.tentative || (object && object->get_type() == node_type::this_expr);
+    // Instances shaped by an EARLIER definition of a class this unit redefines answer the members it declared: values that predate
+    // the unit (engine globals, value-tag typed), and `this` in the code a migration runs, whose fields alone are the old shape's.
+    // Anything else, a fresh instance of the new definition included, is checked against the unit's text.
+    bool stale_shape_receiver(const ctype& recv, const expression* object, std::string_view member) {
+        if (recv.kind != ctype::object_k) { return false; }
+        if (object && object->get_type() == node_type::this_expr) {
+            return migration_code() && chain_held(recv.cls, member, [](const class_definition& def, uint64_t id, uint64_t) { return def.find_field_declaring_class(id) != nullptr; });
+        }
+        return recv.tentative && chain_held(recv.cls, member, engine_instance_member);
+    }
+    bool stale_bare_name(std::string_view name) {
+        return class_ctx_ && migration_code() && chain_held(class_ctx_name_, name, [](const class_definition& def, uint64_t id, uint64_t) {
+            return def.find_field_declaring_class(id) != nullptr || def.is_static_field(id) || def.has_static_field(id);
+        });
     }
 
-    bool stale_field_context() {
-        return class_ctx_ && !fn_stack_.empty() && fn_stack_.back().sees_fields && chain_open(class_ctx_name_);
+    // an open class of the chain whose definition in the engine, the earlier one, answers the member
+    template <typename F>
+    bool chain_held(std::string_view cls, std::string_view member, const F& answers, int depth = 0) {
+        if (depth > 32) { return true; }
+        const sclass* c = find_sclass(cls);
+        if (open_classes_.count(cls)) {
+            const auto def = eng_.find_script_class(std::string(cls));
+            if (!def || answers(*def, eng_.symbolize(member), eng_.symbolize("_get_" + std::string(member)))) { return true; }
+        }
+        return c && std::any_of(c->decl->base_classes.begin(), c->decl->base_classes.end(), [&](std::string_view base) { return chain_held(base, member, answers, depth + 1); });
     }
+
+    // The code being walked may run while a reload migrates the live instances: a field's initializer, hot_reload_migrate, or a
+    // method either calls, by name (a superset: a name reached through any object counts)
+    bool migration_code() {
+        if (initializing_field_ || std::all_of(fn_stack_.begin(), fn_stack_.end(), [](const fn_ctx& f) { return f.name == "lambda"; })) { return true; }
+        if (migration_calls_.empty()) {
+            std::vector<std::string_view> due;
+            const auto reach = [&](std::string_view name) { if (migration_calls_.insert(name).second) { due.push_back(name); } };
+            detail::body_walker walker;
+            walker.on_expression = [&](expression* e) {
+                if (e->get_type() == node_type::identifier_expr) { reach(static_cast<const identifier_expr*>(e)->name); }
+                else if (e->get_type() == node_type::member_expr) { reach(static_cast<const member_expr*>(e)->member); }
+            };
+            walker.on_lambda = [&](const lambda_expr& l) { walker.stmt(l.body); };
+            reach("hot_reload_migrate");
+            for (const auto& [name, c] : classes_) { for (const auto& [field, f] : c.fields) { walker.expr(f->initializer); } }
+            while (!due.empty()) {
+                const std::string name(due.back());
+                due.pop_back();
+                for (const auto& [cls, c] : classes_) {
+                    for (const std::string& method : {name, "_get_" + name, "_set_" + name}) {
+                        const auto it = c.methods.find(method);
+                        if (it == c.methods.end()) { continue; }
+                        migration_calls_.insert(it->first);
+                        for (const function_decl* fn : it->second) { walker.stmt(fn->body); }
+                    }
+                }
+            }
+        }
+        return std::any_of(fn_stack_.begin(), fn_stack_.end(), [&](const fn_ctx& f) { return migration_calls_.count(f.name) != 0; });
+    }
+    std::unordered_set<std::string_view> migration_calls_;
 
     static bool engine_instance_member(const class_definition& def, uint64_t id, uint64_t getter_id) {
         return def.method_ptr(id) != nullptr || def.find_field_declaring_class(id) != nullptr ||
@@ -3461,33 +4110,20 @@ private:
                def.is_static_field(id) || def.has_static_field(id) || def.has_static_method(id);
     }
 
-    static bool derived_defines_member(const class_definition& def, uint64_t id, uint64_t getter_id, int depth = 0) {
-        if (depth > 32) { return true; }
-        for (const auto& weak : def.derived_classes()) {
-            auto derived = weak.lock();
-            if (!derived) { continue; }
-            if (engine_instance_member(*derived, id, getter_id) || derived_defines_member(*derived, id, getter_id, depth + 1)) {
-                return true;
-            }
-        }
-        return false;
+    static bool derived_defines_member(const class_definition& def, uint64_t id, uint64_t getter_id) {
+        const auto family = def.class_family();
+        return std::any_of(family.begin() + 1, family.end(), [&](const class_definition* derived) { return engine_instance_member(*derived, id, getter_id); });
     }
 
     // A registered subclass owning a _set_ for id that is not its own read-only rejection (a
-    // writable re-registration, a script override, a shadowing field's synthesized setter):
-    // the store dispatches there through a base-typed handle, so the base's read-only answer
-    // is not certain.
-    static bool derived_opens_property(const class_definition& def, uint64_t id, uint64_t setter_id, int depth = 0) {
-        if (depth > 32) { return true; }
-        for (const auto& weak : def.derived_classes()) {
-            auto derived = weak.lock();
-            if (!derived) { continue; }
-            if ((derived->has_method(setter_id) && !derived->owns_read_only_property(id)) ||
-                derived_opens_property(*derived, id, setter_id, depth + 1)) {
-                return true;
-            }
-        }
-        return false;
+    // writable re-registration, a script override) or a script field of the name, which shadows
+    // the property: the store dispatches there through a base-typed handle, so the base's
+    // read-only answer is not certain.
+    static bool derived_opens_property(const class_definition& def, uint64_t id, uint64_t setter_id) {
+        const auto family = def.class_family();
+        return std::any_of(family.begin() + 1, family.end(), [&](const class_definition* derived) {
+            return (derived->has_method(setter_id) && !derived->owns_read_only_property(id)) || derived->declares_field_accessor_id(setter_id);
+        });
     }
 
     void read_only_store(const source_location& loc, std::string_view name) {
@@ -3507,27 +4143,21 @@ private:
         return local && local->map_pair ? id->name : std::string_view{};
     }
 
-    void map_key_mutation(const source_location& loc, std::string_view pair_name) {
-        diag(diag_level::error, loc, "cannot mutate '" + std::string(pair_name) + ".first': map keys are read-only");
+    // a name a range-for gave a map's key (a binding's first name, an auto& over a key)
+    bool key_root_name(const expression* e) {
+        if (!e || e->get_type() != node_type::identifier_expr) { return false; }
+        const var_entry* v = find_local(static_cast<const identifier_expr*>(e)->name);
+        return v && v->key_root;
     }
 
-    // `kv.first` spelled directly, or any expression whose inferred type carries const_key
-    // (a ternary over keys); the text names the spelling when there is one
-    std::string map_key_text(const expression* e) {
-        std::string_view pair_name = map_key_operand(e);
-        return pair_name.empty() ? std::string("a map key") : "'" + std::string(pair_name) + ".first'";
-    }
-
-    void map_key_mutation(const source_location& loc, const expression* e) {
-        diag(diag_level::error, loc, "cannot mutate " + map_key_text(e) + ": map keys are read-only");
-    }
-
-    // Every mutable-alias spelling: T&/auto&/var& decl, shared_ptr<T> decl or store, cast<T&>,
-    // cast<shared_ptr<T>>, a T&/shared_ptr<T> parameter or return. Copying is the way out.
+    // Every mutable-alias spelling: T&/var& decl, shared_ptr<T> decl or store, cast<T&>, cast<shared_ptr<T>>, a non-const T& or
+    // shared_ptr<T> parameter or return. Copying is the way out; an auto& or a const T& takes the key as a const view.
     void map_key_alias(const source_location& loc, const expression* e) {
-        std::string_view pair_name = map_key_operand(e);
-        std::string copy_hint = pair_name.empty() ? std::string("var k = kv.first") : "var k = " + std::string(pair_name) + ".first";
-        diag(diag_level::error, loc, "cannot alias " + map_key_text(e) + ": map keys are read-only (copy it instead: " + copy_hint + ")");
+        if (!map_key_operand(e).empty() || key_root_name(e)) {
+            diag(diag_level::error, loc, detail::const_lowercase(detail::key_alias_text(e)));
+            return;
+        }
+        diag(diag_level::error, loc, "cannot alias a map key: map keys are read-only (copy it instead: var k = kv.first, or take it as const T&)");
     }
 
     static bool handle_type(const type_info* t) {
@@ -3555,12 +4185,17 @@ private:
         std::string final_cls;
         bool final_known = false;
         bool final_library = false;   // a string, array or map: the builtin library's methods
+        bool key = false;             // the root is a map's key (map keys): the key texts
+        bool maybe = false;           // ... over a container the checker cannot type (verdict const_key_runtime)
+        bool direct = false;          // the path is the key itself (the const_key sites report its aliases)
+        const ast_node* origin = nullptr;   // maybe: what holds the key at run time, in this frame; else the auto& the path starts from (var_entry::maybe_const)
+        bool through_alias() const { return origin && !key; }
+        bool owns_handle = false;   // no verdict, but the path ends on a handle the const holds (final_ti or final_cls says over what)
+        bool of_call = false;       // through what a call on a const the run time decides hands back: writes ask, a use does not
+        uint8_t place = place_none;   // where a bare name at the root resolved, whatever the verdict: the program-write and unresolved notes read it
     };
-
-    static const type_info* const_referent(const type_info* t) {
-        if (t && t->base_type == script_value_type::jai_reference_type) { return t->type_params.empty() ? nullptr : t->type_params[0].get(); }
-        return t;
-    }
+    // place_program: a program-scope entry of the scopes; place_elsewhere: no entry, member or namespace member answers the name
+    static constexpr uint8_t place_none = 0, place_local = 1, place_program = 2, place_member = 3, place_namespace = 4, place_elsewhere = 5;
 
     // the const program-scope declaration another unit of the program makes (one unit, once)
     const variable_decl* program_const_global(const std::string& name) {
@@ -3572,18 +4207,55 @@ private:
         return g && g->is_const ? g : nullptr;
     }
 
-    // Where a write lands, by C++'s top-level rule: through a const name and no handle, a write to the const
-    const_hit const_path(const expression* e, bool value_too = false) {
+    // The one declaration of a program-scope variable: this unit's, wherever it stands, else another unit's
+    const variable_decl* program_variable(std::string_view name) {
+        if (const auto top = top_var_decls_.find(name); top != top_var_decls_.end()) { return top->second.count == 1 ? top->second.decl : nullptr; }
+        if (!program_globals_) { return nullptr; }
+        const auto held = program_globals_->find(std::string(name));
+        return held == program_globals_->end() || held->second.size() != 1 || held->second.begin()->second.size() != 1 ? nullptr : held->second.begin()->second.front().get();
+    }
+    // The program's or a namespace's auto& that d declares over a const's path, met where the walk holds no entry of it (ahead of the declaration, from
+    // another unit, as ns::p): its cell says what it names (detail::declared_const)
+    std::vector<const variable_decl*> viewing_;
+    bool const_view(const variable_decl* d, const std::string& space) {
+        if (!d || d->is_const || !d->initializer || !d->type || d->type->base_type != script_value_type::jai_reference_type || detail::const_referent(d->type.get()) ||
+            std::find(viewing_.begin(), viewing_.end(), d) != viewing_.end()) { return false; }
+        viewing_.push_back(d);
+        const bool result = starts_at_const(d->initializer.get(), space);
+        viewing_.pop_back();
+        return result;
+    }
+    // Whether a path as written at the program scope or in `space` starts from a const
+    bool starts_at_const(const expression* path, const std::string& space) {
+        const expression* const root = detail::const_path_base(path, /*through_calls=*/true);
+        if (const auto arms = detail::arms_of(root)) { return starts_at_const(arms.first, space) || starts_at_const(arms.second, space); }
+        if (root && root->get_type() == node_type::member_expr) { return const_path(root).verdict != const_none; }
+        if (!root || root->get_type() != node_type::identifier_expr) { return false; }
+        const auto* const id = static_cast<const identifier_expr*>(root);
+        const std::string name(id->name);
+        for (std::string in = id->binding.global_qualified ? std::string() : space; !in.empty(); in.resize(in.rfind("::") == std::string::npos ? 0 : in.rfind("::"))) {
+            if (namespace_member_declared(in, name)) { return namespace_const(in, name).is_const || const_view(namespace_variable(in, name).decl, in); }
+        }
+        return top_consts_.count(id->name) || program_const_global(name) || eng_.is_const_global(name) || const_view(program_variable(id->name), {});
+    }
+
+    // Where a write lands, by C++'s top-level rule: through a const name and no handle, a write to the const;
+    // a range-for's map key is a const root, decided at run time over a container the checker cannot type. after: the steps a
+    // conditional's arm is followed by, the last first
+    const_hit const_path(const expression* e, bool value_too = false, const std::vector<const expression*>& after = {}) {
+        const_hit hit = const_path_walk(e, value_too, after);
+        if (hit.key && hit.maybe && hit.verdict != const_none) { hit.verdict = const_key_runtime; }
+        return hit;
+    }
+
+    static bool pair_step(const expression* step, std::string_view half) {
+        return step->get_type() == node_type::member_expr && !static_cast<const member_expr*>(step)->is_static &&
+               static_cast<const member_expr*>(step)->member == half;
+    }
+
+    const_hit const_path_walk(const expression* e, bool value_too, std::vector<const expression*> steps) {
         const_hit none;
         if (!e) { return none; }
-        if (e->get_type() == node_type::ternary_expr) {   // a conditional of lvalues is const when either arm is (C++)
-            auto* t = static_cast<const ternary_expr*>(e);
-            const_hit a = const_path(t->then_expression.get(), value_too), b = const_path(t->else_expression.get(), value_too);
-            if (a.verdict == const_raises) { return a; }
-            if (b.verdict == const_raises) { return b; }
-            return a.verdict ? a : b;
-        }
-        std::vector<const expression*> steps;
         const expression* base = e;
         while (base) {
             const node_type k = base->get_type();
@@ -3595,19 +4267,38 @@ private:
                 base = static_cast<const binary_expr*>(base)->left.get();
             } else if (k == node_type::cast_expr && static_cast<const cast_expr*>(base)->implicit_ref) {
                 base = static_cast<const cast_expr*>(base)->operand.get();
-            } else if (k == node_type::ternary_expr) {
-                return const_path(base, true).verdict ? const_hit{const_runtime, const_path(base, true).root} : none;
+            } else if (const auto arms = detail::arms_of(base)) {   // a conditional of lvalues is const when either arm is (C++), and so is a ??
+                stack_.guard(base->location);
+                const_hit a = const_path(arms.first, value_too, steps), b = const_path(arms.second, value_too, steps);
+                if (a.verdict == const_runtime || b.verdict == const_runtime) {   // the run time asks which of them starts from a const
+                    set_const_argument(arms.first, true, steps.empty() ? a : const_path(arms.first));
+                    set_const_argument(arms.second, true, steps.empty() ? b : const_path(arms.second));
+                }
+                a.place = b.place = place_none;
+                const auto weight = [](const const_hit& h) { return h.verdict == const_raises ? 4 : h.verdict ? (h.origin ? 2 : 3) : h.owns_handle ? 1 : 0; };
+                return weight(b) > weight(a) ? b : a;
             } else {
                 break;
             }
         }
         if (!base) { return none; }
+        if (!detail::method_of_result(base).receiver) { return const_path_from(base, value_too, std::move(steps), none, {}); }
+        detail::receiver_write_analysis::storage part;
+        const const_hit of = const_result(base, part);
+        return const_path_from(base, value_too, std::move(steps), of, part);
+    }
+
+    // The steps from what the path starts at. of, part: const_result's, where that is a call or an operator, taken by the caller: this frame is
+    // too large for a chain a.b().c() to hold one a link
+    JAI_NOINLINE const_hit const_path_from(const expression* base, bool value_too, std::vector<const expression*> steps, const const_hit& of,
+                                           const detail::receiver_write_analysis::storage& part) {
         const_hit hit;
+        const auto unjudged = [&hit]() { const_hit placed; placed.place = hit.place; return placed; };
         const type_info* cur = nullptr;
         std::string cur_cls;
         bool known = false, handle = false, is_const = false, library = false;
         auto from_type = [&](const type_info* t) {
-            t = const_referent(t);
+            t = detail::const_referent(t);
             cur = t;
             known = t && t->base_type != script_value_type::jai_any_type;
             handle = const_handle_type(t);
@@ -3615,11 +4306,21 @@ private:
                             t->base_type == script_value_type::jai_string_type || t->base_type == script_value_type::jai_utf8_string_type);
             if (t && t->base_type == script_value_type::jai_object_type) { cur_cls = t->type_name; }
         };
+        auto from_namespace = [&](const std::string& space, std::string_view member) {
+            const namespace_constness found = namespace_const(space, member);
+            is_const = found.is_const;
+            if (found.own && found.declared) { hit.line = found.declared->location.line; hit.column = found.declared->location.column; }
+            from_type(found.declared ? found.declared->type.get() : nullptr);
+            return is_const;
+        };
         if (base->get_type() == node_type::identifier_expr) {
             auto* id = static_cast<const identifier_expr*>(base);
             hit.root = std::string(id->name);
-            if (var_entry* v = find_named(id)) {
-                is_const = v->is_const;
+            size_t scope = 0;
+            member_hit member;
+            if (var_entry* v = find_named(id, &scope)) {
+                hit.place = scope == 0 ? place_program : place_local;
+                is_const = v->is_const || judged_as_const_;
                 hit.line = v->line; hit.column = v->column;
                 from_type(v->declared ? v->declared : v->type.ti);
                 if (!v->declared && !v->type.ti && !v->dynamic) {
@@ -3627,40 +4328,89 @@ private:
                     if (v->type.kind == ctype::object_k) { cur_cls = std::string(v->type.cls); }
                     library = v->type.kind == ctype::array_k || v->type.kind == ctype::map_k || v->type.kind == ctype::string_k || v->type.kind == ctype::utf8_k;
                 }
-                if (v->is_handle) { handle = true; known = true; }
+                if (v->is_handle || (!cur && v->type.kind == ctype::weak_k)) { handle = true; known = true; }
                 if (v->dynamic && !v->is_reference) { known = false; }
                 if (v->const_element && is_const) { from_type(v->const_element); }   // an element of a known class held by value
-                if (v->map_pair) { known = true; handle = false; }   // a range-for pair is a value: its halves are the pair's
-            } else if (class_ctx_ && !id->global_qualified && lookup_member(class_ctx_name_, id->name, false).found) {
-                member_hit h = lookup_member(class_ctx_name_, id->name, false);
-                if (!h.field) { return none; }
-                is_const = h.field->is_const;
-                if (!h.foreign) { hit.line = h.field->location.line; hit.column = h.field->location.column; }
-                from_type(h.field->type.get());
-            } else if (const std::string space = id->global_qualified ? std::string() : enclosing_namespace_member(id->name); !space.empty()) {
-                if (!namespace_host_entry(space, id->name)) { return none; }   // the namespace's own member: its declaration's rules
-                is_const = true;   // the host's entry, read-only from script as `ns::name` is
-                known = false;
-            } else if (const enum_decl* en = find_enum(id->name)) {   // an enum's name: a const map<string, int>
-                is_const = true;
-                known = true; library = true;
-                hit.line = en->location.line; hit.column = en->location.column;
-            } else if (auto tc = top_consts_.find(id->name); tc != top_consts_.end() && !id->global_qualified) {
-                is_const = true;
-                hit.line = tc->second->location.line; hit.column = tc->second->location.column;
-                from_type(tc->second->type.get());
-            } else if (const variable_decl* g = program_const_global(std::string(id->name))) {
-                is_const = true;
-                from_type(g->type.get());
-            } else if (eng_.is_const_global(std::string(id->name))) {
-                is_const = true;
-                known = false;
+                if (v->map_pair) {   // a range-for pair is a value: its halves are the pair's
+                    known = true; handle = false;
+                    if (is_const && v->pair_value && !steps.empty() && pair_step(steps.back(), "second")) {
+                        steps.pop_back();
+                        from_type(v->pair_value);
+                    }
+                }
+                if (const std::string space = namespace_of_scope(scope); !space.empty()) {
+                    hit.place = place_namespace;
+                    if (unit_ran_ && !v->is_reference && namespace_const(space, id->name).is_const != is_const) { is_const = !is_const; known = false; }
+                }
+                if (v->key_root || v->maybe_key) {
+                    is_const = true;
+                    hit.key = true;
+                    hit.maybe = v->maybe_key;
+                    if (v->maybe_key) {
+                        from_type(v->const_element);
+                        hit.origin = v->origin_frame == fn_stack_.size() ? v->origin : nullptr;
+                    }
+                } else if ((v->map_pair || (v->maybe_pair && !v->maybe_const)) && !v->is_const && !steps.empty() && pair_step(steps.back(), "first")) {
+                    is_const = true;
+                    hit.key = true;
+                    hit.maybe = !v->map_pair;
+                    hit.origin = steps.back();
+                    hit.root = std::string(id->name) + ".first";
+                    steps.pop_back();
+                    cur_cls.clear();
+                    from_type(v->pair_key);
+                } else if (const ast_node* const origin = v->maybe_const ? const_alias_origin(id, v, scope) : nullptr) {
+                    is_const = true;
+                    known = false;
+                    hit.origin = origin;
+                }
+                hit.direct = hit.key && steps.empty();
+            } else if (bare_name_reaches_members(id) && (member = lookup_member(class_ctx_name_, id->name, false)).found) {
+                hit.place = place_member;
+                if (!member.field) { return unjudged(); }
+                is_const = member.field->is_const || judged_as_const_;
+                if (!member.foreign) { hit.line = member.field->location.line; hit.column = member.field->location.column; }
+                from_type(member.field->type.get());
+            } else if (const std::string space = id->binding.global_qualified ? std::string() : enclosing_namespace_member(id->name); !space.empty()) {
+                hit.place = place_namespace;
+                if (namespace_host_entry(space, id->name)) {   // read-only from script, as `ns::name` is
+                    is_const = true;
+                    known = false;
+                } else if (!from_namespace(space, id->name)) {
+                    if (!const_view(namespace_variable(space, id->name).decl, space)) { return unjudged(); }
+                    is_const = true;
+                    known = false;
+                    hit.origin = id;
+                }
             } else {
-                return none;
+                hit.place = place_elsewhere;
+                if (const enum_decl* en = find_enum(id->name)) {   // an enum's name: a const map<string, int>
+                    is_const = true;
+                    known = true; library = true;
+                    hit.line = en->location.line; hit.column = en->location.column;
+                } else if (auto tc = top_consts_.find(id->name); tc != top_consts_.end() && !id->binding.global_qualified) {
+                    is_const = true;
+                    hit.line = tc->second->location.line; hit.column = tc->second->location.column;
+                    from_type(tc->second->type.get());
+                } else if (const variable_decl* g = program_const_global(std::string(id->name))) {
+                    is_const = true;
+                    from_type(g->type.get());
+                } else if (eng_.is_const_global(std::string(id->name))) {
+                    is_const = true;
+                    known = false;
+                } else if (const_view(program_variable(id->name), {})) {
+                    is_const = true;
+                    known = false;
+                    hit.origin = id;
+                } else {
+                    return unjudged();
+                }
             }
         } else if (base->get_type() == node_type::member_expr) {   // C::s, ns::x
             auto* m = static_cast<const member_expr*>(base);
             hit.root = detail::const_spelled(m);
+            const std::string space = member_path(m);
+            if (!space.empty() && namespace_known(space)) { hit.place = place_namespace; }
             if (const enum_decl* en = namespace_enum(m)) {   // ns::E, the enum's name: a const map<string, int>
                 is_const = true;
                 known = true; library = true;
@@ -3668,10 +4418,11 @@ private:
             } else if (eng_.is_enum_name(qualified_spelling(m))) {   // ns::E an earlier run declared
                 is_const = true;
                 known = true; library = true;
-            } else if (const variable_decl* nv = own_namespace_variable(m)) {
-                is_const = nv->is_const;
-                hit.line = nv->location.line; hit.column = nv->location.column;
-                from_type(nv->type.get());
+            } else if (hit.place == place_namespace && from_namespace(space, m->member)) {
+            } else if (hit.place == place_namespace && const_view(namespace_variable(space, m->member).decl, space)) {
+                is_const = true;
+                known = false;
+                hit.origin = m;
             } else if (const var_entry* x = qualified_extern(m)) {
                 is_const = x->is_const;
                 hit.line = x->line; hit.column = x->column;
@@ -3688,8 +4439,19 @@ private:
                     known = false;
                 }
             }
+        } else if (detail::method_of_result(base).receiver) {   // the part of a const a method or an operator hands back by reference
+            hit.place = of.place;
+            if (!of.verdict) { return unjudged(); }
+            is_const = true;
+            hit.root = of.root;
+            hit.line = of.line; hit.column = of.column;
+            hit.key = of.key;
+            hit.of_call = of.verdict == const_runtime;
+            if (hit.of_call) { hit.origin = of.origin; }
+            from_type(part.type);
+            if (!part.cls.empty()) { cur_cls = part.cls; known = true; }
         } else {
-            return none;
+            return {};
         }
         // a class constant reached through an instance (`obj.MAX = 1`, `this.MAX`) is the constant itself
         if (!is_const && !steps.empty() && steps.front()->get_type() == node_type::member_expr && !value_too) {
@@ -3719,16 +4481,32 @@ private:
                     }
                 }
             }
-            return none;
+            return unjudged();
         }
-        if (steps.empty() && !value_too) { hit.verdict = const_raises; return hit; }   // the const itself
-        uint8_t verdict = const_raises;
+        if (steps.empty() && !value_too) { hit.verdict = hit.through_alias() || hit.of_call ? const_runtime : const_raises; return hit; }   // the const itself
+        uint8_t verdict = hit.of_call ? const_runtime : const_raises;
         for (size_t i = steps.size(); i-- > 0;) {
             const bool last = i == 0 && !value_too;
-            if (known && handle) { return none; }
+            if (known && handle) { return unjudged(); }
             if (!known) { verdict = const_runtime; break; }
-            if (last) { break; }
             const expression* step = steps[i];
+            if (step->get_type() != node_type::member_expr && !cur_cls.empty()) {
+                detail::receiver_write_analysis analysis(checker_receiver_view());
+                if (analysis.subscripts(cur_cls)) {   // a class's operator[]: what it hands back, as of any method
+                    detail::receiver_write_analysis::storage part;
+                    if (analysis.hands_back_part(cur_cls, "[]", part) != 1) { return unjudged(); }
+                    if (last) { break; }
+                    cur = nullptr; cur_cls = part.cls; known = !part.cls.empty(); handle = false; library = false;
+                    if (part.type) { from_type(part.type); }
+                    continue;
+                }
+                if (method_held(cur_cls, "[]")) {
+                    cur = nullptr; cur_cls.clear(); known = false; handle = false; library = false;
+                    verdict = const_runtime;
+                    break;
+                }
+            }
+            if (last) { break; }
             if (step->get_type() == node_type::member_expr) {
                 auto* m = static_cast<const member_expr*>(step);
                 const std::string owner = cur_cls;
@@ -3751,40 +4529,179 @@ private:
                 from_type(el);
             }
         }
-        if (value_too && verdict == const_raises) {
-            if (known && handle) { return none; }
+        if (value_too) {
+            if (known && handle) {
+                const_hit held = unjudged();
+                held.owns_handle = !hit.key && !hit.of_call;
+                held.root = hit.root;
+                held.line = hit.line; held.column = hit.column;
+                held.final_ti = cur;
+                held.final_cls = cur_cls;
+                return held;
+            }
             if (!known) { verdict = const_runtime; }
         }
         hit.verdict = verdict;
         hit.final_ti = cur;
         hit.final_cls = cur_cls;
-        hit.final_known = known;
+        hit.final_known = known && !(hit.maybe && !cur_cls.empty() && !find_sclass(cur_cls));   // a bound C++ class's methods through a key the run time decides: the run time's too
         hit.final_library = library;
         return hit;
     }
 
-    void stamp_const(const_site& site, uint8_t verdict, const std::function<std::string()>& text) {
+    // The type of the part a const's path names (a handle the const holds included): what a name bound to it is judged by; null where a
+    // step has none. const_name: the name is const itself (const auto&), whatever the path starts from
+    bool judged_as_const_ = false;
+    std::unordered_map<std::string_view, bool> reference_methods_;   // hands_reference_anywhere, over reference_methods_of_ classes of the unit
+    size_t reference_methods_of_ = 0;
+    const type_info* const_part_type(const expression* path, bool const_name = false) {
+        const bool outer = std::exchange(judged_as_const_, const_name);
+        const const_hit h = const_path(path, /*value_too=*/true);
+        judged_as_const_ = outer;
+        if (!h.final_known && !h.owns_handle) { return nullptr; }
+        return h.final_ti ? settled_type(h.final_ti) : h.final_known && !h.final_cls.empty() ? eng_.get_type_info_object(h.final_cls) : nullptr;
+    }
+
+    // The const a call's or an operator's receiver path is a part of, and the part it certainly names: an element a builtin hands back
+    // (xs.back()), or what every method it may run returns by reference (M& self() { return this; }). const_runtime where the run time
+    // finds the receiver's class or whether get(key, fallback) has the key; no verdict for any other
+    const_hit const_result(const expression* e, detail::receiver_write_analysis::storage& part) {
+        const detail::result_method run = detail::method_of_result(e);
+        const bool or_fallback = e->get_type() == node_type::call_expr && detail::hands_element_or_fallback(static_cast<const call_expr*>(e));
+        const bool hands_element = or_fallback || detail::element_handing_receiver(e);
+        const node_type on = run.receiver->get_type();
+        const bool chained = on == node_type::unary_expr || (on == node_type::binary_expr && detail::method_of_result(run.receiver).name != "[]");
+        if (!hands_element && (run.name == "()" || chained) && !hands_reference_anywhere(run.name)) { return {}; }   // a + b + c + ... asks at every step
+        stack_.guard(e->location);
+        return const_handed_back(e, run, const_path(run.receiver, /*value_too=*/true), or_fallback, hands_element, part);
+    }
+    JAI_NOINLINE const_hit const_handed_back(const expression* e, const detail::result_method& run, const_hit of, bool or_fallback, bool hands_element,
+                                             detail::receiver_write_analysis::storage& part) {
+        const_hit none;
+        none.place = of.place;
+        if (of.verdict == const_none || (of.key && (or_fallback || of.verdict != const_raises))) { return none; }
+        if (of.final_ti && hands_element) {
+            part = detail::receiver_write_analysis::storage::of(of.final_ti).element();
+            if (part.handed_as_element()) {
+                if (or_fallback) { of.verdict = const_runtime; }
+                return of;
+            }
+            part = {};
+        }
+        if (of.verdict == const_runtime) {   // a name no class declares a method of may be a field's, whose operator() runs
+            const bool called = e->get_type() == node_type::call_expr && run.name != "()" && hands_reference_anywhere("()");
+            return hands_element || called || hands_reference_anywhere(run.name) ? of : none;
+        }
+        if (of.final_cls.empty()) { return none; }
+        if (method_held(of.final_cls, run.name)) {
+            of.verdict = const_runtime;
+            return hands_reference_anywhere(run.name) ? of : none;
+        }
+        const std::vector<detail::receiver_write_analysis::given_part> args(run.arguments.size());
+        return detail::receiver_write_analysis(checker_receiver_view()).hands_back_part(of.final_cls, run.name, part, nullptr, &args) == 1 ? of : none;
+    }
+
+    void stamp_const(const_site& site, uint8_t verdict, const std::function<std::string()>& text, const ast_node* origin = nullptr, uint16_t argument = UINT16_MAX) {
+        if (verdict == const_none && site.verdict == const_none && site.origin == origin) { return; }   // nothing moves: the common store
+        if (reload_dependent_) { return; }   // a reload's check of the loaded units: their code keeps its verdicts until the reload applies
+        if (const_undo_) { undo_site(site); }
         if (verdict == const_none) {
-            if (site.verdict != const_none) { site = const_site{}; }
+            site = const_site{};
+            site.origin = origin;
             return;
         }
         site.verdict = verdict;
+        site.argument = argument;
+        site.key = false;
+        site.by_arguments = false;
+        site.origin = origin;
         site.text = std::make_shared<const std::string>(text());
         site.text_id = eng_.symbolize(*site.text);   // the run time raises "{0}" with it: the text outlives every error object
     }
 
+    JAI_NOINLINE void undo_site(const_site& site) { const_undo_->sites.emplace_back(&site, site); }
+    JAI_NOINLINE void undo_use(const ast_node* node) { const_undo_->uses.emplace_back(node, node->const_use, node->const_use_arg, node->const_argument); }
+
+    // a write or alias through a map's key: the key texts, and over a container the checker cannot type what holds the key
+    void stamp_key(const_site& site, const const_hit& h, uint8_t verdict, const std::function<std::string()>& text, uint16_t argument = UINT16_MAX) {
+        stamp_const(site, verdict, text, nullptr, argument);
+        if (verdict == const_none || reload_dependent_) { return; }
+        site.key = true;
+        if (verdict == const_key_runtime) { site.origin = h.origin; }
+    }
+
+    // the name a path's steps start from (detail::const_path_base), `ns::x` included, or null
+    static const expression* path_root(const expression* path, bool through_calls = false) {
+        const expression* base = detail::const_path_base(path, through_calls);
+        return base && (base->get_type() == node_type::identifier_expr || base->get_type() == node_type::member_expr) ? base : nullptr;
+    }
+
+    // The program-scope or namespace name a write's path starts from, each arm's of a conditional, listed on the body whose own code holds the write
+    // (block_stmt::program_writes), or a judged use's (block_stmt::program_uses); walked: the path's const_path, which resolved its root
+    void note_program_write(const expression* path, const const_hit& walked, bool a_use = false) {
+        if (reload_dependent_ || fn_stack_.empty() || !fn_stack_.back().body) { return; }
+        if (const auto arms = detail::arms_of(detail::const_path_base(path, /*through_calls=*/true))) {
+            for (const expression* arm : {arms.first, arms.second}) { note_program_write(arm, const_path(arm), a_use); }
+            return;
+        }
+        if (walked.place != place_program && walked.place != place_elsewhere && walked.place != place_namespace) { return; }
+        const expression* root = path_root(path, /*through_calls=*/true);
+        if (!root) { return; }
+        const auto* id = root->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(root) : nullptr;
+        const uint64_t symbol = id ? id->symbol_id : static_cast<const member_expr*>(root)->member_id;
+        if ((id && id->binding.is_local()) || symbol == UINT64_MAX) { return; }
+        if (walked.place == place_program) {   // a program-scope entry the scopes hold: a member or namespace member of the name outranks it here
+            if (bare_name_reaches_members(id) && lookup_member(class_ctx_name_, id->name, false).found) { return; }
+            if (!id->binding.global_qualified && !enclosing_namespace_member(id->name).empty()) { return; }
+        }
+        std::vector<uint64_t>& writes = a_use ? fn_stack_.back().body->program_uses : fn_stack_.back().body->program_writes;
+        if (std::find(writes.begin(), writes.end(), symbol) == writes.end()) { writes.push_back(symbol); }
+    }
+
+    // A store's root the checker finds nothing of: no local, member, namespace member or enum, no program-scope declaration of this unit
+    // or the program, no engine variable or function (a name a dynamic import or another unit may declare); walked: the target's const_path
+    const identifier_expr* unresolved_root(const expression* target, const const_hit& walked) {
+        if (walked.place != place_elsewhere) { return nullptr; }
+        const expression* root = path_root(target);
+        const auto* id = root && root->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(root) : nullptr;
+        if (!id || id->binding.is_local()) { return nullptr; }
+        if (find_enum(id->name) || global_var_names_.count(id->name) || functions_.count(id->name)) { return nullptr; }
+        const std::string name(id->name);
+        if (program_globals_ && program_globals_->count(name)) { return nullptr; }
+        return eng_.has_variable(name) || eng_.has_function(name) ? nullptr : id;
+    }
+
     // a store, a compound store or ++/-- through `target`
     void check_const_store(const_site& site, const expression* target, const source_location& at) {
-        const const_hit h = const_path(target);
-        stamp_const(site, h.verdict, [&] { return detail::const_store_text(target, h.root); });
-        if (h.verdict == const_raises) { diag(diag_level::error, at, detail::const_store_diagnostic(target, h.root), h.line, h.column); }
+        const bool coalesced = target->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(target)->op.type == token_type::question_question;
+        const const_hit h = coalesced ? const_hit{} : const_path(target);   // no store reaches what a ?? itself gives
+        note_program_write(target, h);
+        if (h.key) {
+            stamp_key(site, h, h.verdict, [&] { return detail::key_store_text(target); });
+            if (h.verdict == const_raises) { diag(diag_level::error, at, detail::const_lowercase(detail::key_store_text(target))); }
+            return;
+        }
+        if (site.verdict == const_unresolved) { return; }   // first checked with its root unknown: the code compiled from it reads the mark
+        if (const identifier_expr* root = h.verdict ? nullptr : unresolved_root(target, h)) {
+            stamp_const(site, const_unresolved, [&] { return detail::const_store_text(target, root->name); });
+            return;
+        }
+        stamp_const(site, h.verdict, [&] { return detail::const_store_text(target, h.root); }, h.origin);
+        if (h.verdict == const_raises) { diag(diag_level::error, at, detail::const_store_diagnostic(target, h.root) + code_template_cause(h.root), h.line, h.column); }
+    }
+
+    // why a passed name is const in a template with code lines, said where its write fails the load (an error's path only)
+    JAI_NOINLINE std::string code_template_cause(std::string_view root) {
+        size_t scope = SIZE_MAX;
+        return find_local(root, &scope) && scope == code_template_scope_
+            ? ": a template with code lines reads the names passed to it as const; prepare the value in the caller" : std::string();
     }
 
     // the checker's receiver-writes view: this unit's and the program's classes, then the engine's
     detail::receiver_view checker_receiver_view() {
         detail::receiver_view v;
         v.field_type = [this](std::string_view cls, std::string_view field, bool& is_field) -> const type_info* {
-            member_hit h = lookup_member(cls, field, false);
+            member_hit h = lookup_member(cls, field, /*want_static=*/false, 0, /*instance_only=*/true);   // a static is no part of the receiver
             is_field = h.found && !h.methods;
             return h.field ? h.field->type.get() : nullptr;
         };
@@ -3795,14 +4712,74 @@ private:
             for (const auto* f : *h.methods) { out.push_back(f); }
             return true;
         };
-        v.functions = [this](const identifier_expr& id, std::vector<ref_write_callee>& out) {
-            if (auto it = functions_.find(id.name); it != functions_.end()) {
-                if (it->second.size() != 1) { return false; }
-                out.push_back(ref_write_callee_of(it->second.front()));
+        v.overrides = [this](std::string_view cls, std::string_view name, std::vector<const function_decl*>& out) {
+            for (const auto* f : overrides_of(cls, name)) { out.push_back(f); }
+        };
+        v.super_class = [this](std::string_view cls, std::string_view name, const statement* body) -> std::string {
+            if (!body) {
+                if (const sclass* own = find_sclass(cls)) { return own->decl->base_classes.empty() ? std::string() : std::string(own->decl->base_classes[0]); }
+                const auto declared = engine_class(cls);
+                return declared && declared->parent_ptr() ? std::string(declared->parent_ptr()->get_name()) : std::string();
+            }
+            for (const auto* table : {&classes_, &program_sclasses_}) {
+                for (const auto& [_, sc] : *table) {
+                    const auto m = sc.methods.find(name);
+                    if (m == sc.methods.end() || std::none_of(m->second.begin(), m->second.end(), [body](const auto* f) { return f->body.get() == body; })) { continue; }
+                    return sc.decl->base_classes.empty() ? std::string() : std::string(sc.decl->base_classes[0]);
+                }
+            }
+            const auto def = engine_class(cls);
+            return def ? detail::super_class_of(*def, eng_.symbolize(name), body) : std::string();
+        };
+        v.variable = [this](std::string_view cls, std::string_view name) -> const type_info* {
+            if (!cls.empty()) {
+                if (const member_hit h = lookup_member(cls, name, false); h.found) { return h.field && !h.methods ? h.field->type.get() : nullptr; }
+            }
+            size_t scope = SIZE_MAX;
+            if (const var_entry* held = find_local(name, &scope)) { return scope == 0 && program_level(name, scope) && !held->dynamic ? held->declared : nullptr; }
+            const ctype other = program_scope_store_type(std::string(name));
+            return other.kind == ctype::object_k ? eng_.get_type_info_object(std::string(other.cls)) : nullptr;
+        };
+        v.constructors = [this](std::string_view cls, std::vector<ref_write_callee>& out) {
+            if (const sclass* c = find_sclass(cls)) {
+                for (const auto* f : c->ctors) { out.push_back(detail::callee_of(*f)); }
                 return true;
             }
-            return resolve_global_ref_write_callee(eng_.asking(id.name), id, out);
+            const auto def = eng_.find_script_class(std::string(cls));
+            if (!def) { return false; }
+            for (const auto& f : def->get_constructor_asts()) { if (f) { out.push_back(detail::callee_of(*f)); } }
+            return true;
         };
+        // one declaration, else false: of an overload set or a path (space::f) with those the call may pick, none where one may be missing
+        v.functions = eng_.operand_writes([this](const identifier_expr& id, std::string_view space, std::vector<ref_write_callee>& out) {
+            if (const size_t cut = detail::qualifier_end(id.name); cut != std::string_view::npos) {
+                const std::string path(id.name.substr(0, cut));
+                for (std::string level(space);; level.resize(level.rfind("::") == std::string::npos ? 0 : level.rfind("::"))) {
+                    const std::string within = level.empty() ? path : level + "::" + path;
+                    for (const auto* f : namespace_functions_named(within, id.name.substr(cut + 2))) { out.push_back(ref_write_callee_of(f, within)); }
+                    if (level.empty() || !out.empty()) { return out.size() == 1; }
+                }
+            }
+            if (auto in_space = namespace_ref_write_callee(id, space, out)) { return *in_space; }
+            if (auto it = functions_.find(id.name); it != functions_.end()) {
+                if (it->second.size() == 1) { out.push_back(ref_write_callee_of(it->second.front())); return true; }
+                for (const auto* f : it->second) { out.push_back(ref_write_callee_of(f)); }
+                if (auto other = foreign_overloads_.find(id.name); other != foreign_overloads_.end()) {
+                    for (const auto* f : other->second) { out.push_back(ref_write_callee_of(f)); }
+                }
+                return false;
+            }
+            if (!scopes_.empty() && program_level(id.name, 0) && !rebindable(id.name)) {   // a variable of the program's nothing assigns, a lambda's
+                if (const auto held = scopes_.front().find(id.name); held != scopes_.front().end() && held->second.declared_lambda) {
+                    out.push_back(detail::callee_of(*held->second.declared_lambda));
+                    return true;
+                }
+            }
+            function_reads read;
+            const bool one = resolve_global_ref_write_callee(eng_.asking(id.name), id, {}, out, &read);
+            if (!read.empty()) { out.clear(); }   // what an earlier run left in a variable is the run's to judge
+            return one && read.empty();
+        });
         return v;
     }
 
@@ -3826,6 +4803,79 @@ private:
         else if (t && t->base_type == script_value_type::jai_utf8_string_type) { kind = 3; }
         return eng_.builtin_method_ids(kind).count(eng_.symbolize(member)) != 0;
     }
+    bool builtin_method_anywhere(std::string_view member) {
+        const uint64_t id = eng_.symbolize(member);
+        for (int kind = 0; kind < 4; ++kind) { if (eng_.builtin_method_ids(kind).count(id)) { return true; } }
+        return false;
+    }
+    // Some script class, of this unit, of the program's other units or of an earlier run, declares a method of the name that `takes` takes
+    template<class Takes>
+    bool method_anywhere(std::string_view member, const Takes& takes) {
+        for (const auto& [name, held] : classes_) {
+            const auto it = held.methods.find(member);
+            if (it != held.methods.end() && std::any_of(it->second.begin(), it->second.end(), [&](const function_decl* fn) { return takes(name, fn); })) { return true; }
+        }
+        if (program_classes_) {
+            for (const auto& [name, cd] : *program_classes_) {
+                for (size_t i = 0; cd && i < cd->members.size(); ++i) {
+                    const declaration* d = cd->members[i].declaration.get();
+                    const auto* fn = d && d->get_type() == node_type::function_decl ? static_cast<const function_decl*>(d) : nullptr;
+                    if (fn && !fn->is_static && fn->name == member && takes(cd->name, fn)) { return true; }
+                }
+            }
+        }
+        const uint64_t id = eng_.symbolize(member);
+        for (const std::string& name : eng_.registered_class_names()) {
+            const auto def = engine_class(name);
+            if (!def) { continue; }
+            const auto it = def->script_method_overloads().find(id);
+            if (it != def->script_method_overloads().end() && std::any_of(it->second.begin(), it->second.end(), [&](const auto& fn) { return takes(name, fn.get()); })) { return true; }
+        }
+        return false;
+    }
+    // ... and returns a T& there; asked once a name, since a chain of operators asks at every step
+    bool hands_reference_anywhere(std::string_view member) {
+        if (reference_methods_of_ != classes_.size()) { reference_methods_.clear(); reference_methods_of_ = classes_.size(); }
+        const auto [it, first] = reference_methods_.try_emplace(member, false);
+        if (first) { it->second = method_anywhere(member, [](std::string_view, const function_decl* fn) { return fn->return_type && fn->return_type->is_reference(); }); }
+        return it->second;
+    }
+    // ... and writes its receiver there
+    bool writing_method_anywhere(std::string_view member, size_t argc) {
+        detail::receiver_write_analysis analysis(checker_receiver_view());
+        return method_anywhere(member, [&](std::string_view cls, const function_decl*) { return analysis.analyze_methods(cls, member, argc).writes; });
+    }
+    // Whether some class has overloads of the method for argc arguments that differ in whether they write: the arguments say which one runs
+    bool arguments_decide_write(std::string_view member, size_t argc) {
+        const detail::receiver_view view = checker_receiver_view();
+        detail::receiver_write_analysis analysis(view);
+        return argc != 0 && method_anywhere(member, [&](std::string_view cls, const function_decl*) {
+            std::vector<const function_decl*> fns;
+            if (!view.methods(cls, member, fns)) { return false; }
+            size_t taking = 0, writing = 0, certain = 0;
+            for (const function_decl* fn : fns) {
+                if (!arity_accepts(fn->parameters, argc)) { continue; }
+                const detail::receiver_write w = analysis.analyze(fn, cls, argc);
+                ++taking;
+                writing += w.writes;
+                certain += w.certain;
+            }
+            return writing != 0 && certain != taking && taking > 1;
+        });
+    }
+    // Those of a method's overloads the call may run: the one its arguments settle, else each they may reach
+    std::vector<const function_decl*> overloads_reached(const std::vector<const function_decl*>& of, const call_expr* c, std::vector<ctype> given) {
+        if (of.size() < 2) { return of; }
+        given.resize(c->arguments.size());
+        for (size_t i = 0; i < given.size(); ++i) {   // a const T& reads as a T
+            if (given[i].is_unknown()) { given[i] = const_operand_type(const_path(c->arguments[i].get(), /*value_too=*/true), given[i]); }
+        }
+        if (const function_decl* const one = settled_overload(of, given, c->arguments)) { return {one}; }
+        const bool rivals = arity_rivals(of, given.size());
+        std::vector<const function_decl*> result;
+        std::copy_if(of.begin(), of.end(), std::back_inserter(result), [&](const function_decl* fn) { return script_fn_viable(fn, given, rivals); });
+        return result.empty() ? of : result;
+    }
     // E.v(...): an enum's value read with a dot is an int, and a call of it is the run time's text
     void enum_value_called(const member_expr* m) {
         const enum_decl* e = nullptr;
@@ -3841,52 +4891,199 @@ private:
     }
 
     // a method call on a const-rooted receiver: an error when the method writes its receiver
-    void check_const_call(call_expr* c) {
+    void check_const_call(call_expr* c, const std::vector<ctype>& args) {
         if (!c->callee || c->callee->get_type() != node_type::member_expr) { stamp_const(c->const_check, const_none, {}); return; }
         auto* m = static_cast<member_expr*>(c->callee.get());
-        if (m->is_static) { stamp_const(c->const_check, const_none, {}); return; }
-        const const_hit h = const_path(m->object.get(), /*value_too=*/true);
-        if (!h.verdict) { stamp_const(c->const_check, const_none, {}); return; }
+        const bool hands = !detail::namespace_element_callback(c).empty();   // array::map(c, f): judged as c.for_each(f)
+        if (m->is_static && !hands) { stamp_const(c->const_check, const_none, {}); return; }
+        const expression* const receiver = detail::const_call_receiver(c);
+        const std::string_view member = detail::const_called_name(c);
+        const const_hit h = const_path(receiver, /*value_too=*/true);
+        note_program_write(receiver, h);
+        const bool resets = member == k_handle_reset_name;
+        if (!h.verdict && !(resets && h.owns_handle)) { stamp_const(c->const_check, const_none, {}); return; }
         uint8_t verdict = h.verdict;
-        bool builtin = false;
+        bool builtin = false, functor = false;   // functor: the member is a field, whose operator() runs
         size_t line = 0;
-        if (h.final_known && h.final_library) {
+        if (h.owns_handle) {   // the handle is the const's own, and its reset() writes it; one the object's class declares is the object's
+            const detail::receiver_write_analysis handles(checker_receiver_view());
+            const uint8_t own = h.final_cls.empty() ? handles.handle_resets(h.final_ti) : handles.shared_handle_resets(h.final_cls);
+            verdict = own == 1 ? const_raises : own == 2 ? const_runtime : const_none;
             builtin = true;
-            if ((h.final_ti || enum_table(m->object.get())) && !library_method(h.final_ti, m->member)) {   // a key or an enum's value read with a dot and called: nothing is written
+        } else if (h.final_known && h.final_library) {
+            builtin = true;
+            if (!hands && (h.final_ti || enum_table(receiver)) && !library_method(h.final_ti, member)) {   // a key or an enum's value read with a dot and called: nothing is written
                 stamp_const(c->const_check, const_none, {});
                 if (!h.final_ti) { enum_value_called(m); }
                 return;
             }
-            if (ref_write_reading_method(m->member)) {
+            if (ref_write_reading_method(member)) {
                 verdict = const_none;
-            } else if (ref_write_element_callback(m->member)) {
+            } else if (hands || ref_write_element_callback(member)) {
                 const bool text = h.final_ti && (h.final_ti->base_type == script_value_type::jai_string_type || h.final_ti->base_type == script_value_type::jai_utf8_string_type);
-                const callback_write w = text ? callback_write::reads : element_callback_writes(c, m->member, checker_receiver_view().functions);
+                const expression* callback = detail::element_callback_of(c, member);
+                const auto* by = callback && callback->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(callback) : nullptr;
+                const callback_write w = text ? callback_write::reads : by && !names_no_variable(by) ? callback_write::unseen   // the run asks what a variable holds
+                                                                      : detail::receiver_write_analysis(checker_receiver_view()).element_callback(c, member, detail::receiver_write_analysis::storage::of(h.final_ti));
                 if (w == callback_write::reads) { verdict = const_none; }
-                else if (w == callback_write::unseen) { verdict = const_runtime; }
+                else if (w != callback_write::writes) { verdict = const_runtime; }
             }
         } else if (h.final_known && !h.final_cls.empty()) {
+            if (!find_sclass(h.final_cls)) {   // a bound C++ class: its binding knows each method's constness
+                if (const const_pick pick = checker_const_pick(h.final_cls, member, c->arguments.size(), nullptr); pick.host && !(h.of_call && pick.runs == const_runs::yes && pick.host_non_const)) {
+                    stamp_const(c->const_check, const_none, {});
+                    if (pick.runs == const_runs::yes && pick.host_non_const) { report_const_write(h, receiver, member, 0, c->location, /*host=*/true); }
+                    return;
+                }
+            }
             detail::receiver_write_analysis analysis(checker_receiver_view());
-            detail::receiver_write w = analysis.analyze_methods(h.final_cls, m->member);
+            const size_t argc = c->arguments.size();
+            std::vector<const function_decl*> reached;
+            const detail::receiver_view view = checker_receiver_view();
+            if (view.methods(h.final_cls, member, reached)) { reached = overloads_reached(reached, c, args); }
+            const auto judged = [&](detail::receiver_write_analysis& by) { return reached.empty() ? by.analyze_methods(h.final_cls, member, argc) : by.analyze_each(reached, h.final_cls, argc); };
+            detail::receiver_write w = judged(analysis);
+            detail::receiver_write_analysis::storage field;
+            functor = analysis.called_field(h.final_cls, member, {}, nullptr, field);
+            if (!w.writes && h.verdict == const_raises) {   // an operator or a conversion it runs on its receiver or a field writes it (3.4)
+                detail::receiver_write_analysis dispatching(view, /*dispatch=*/true);
+                const detail::receiver_write through = judged(dispatching);
+                if (through.writes && through.certain) { report_const_write(h, receiver, member, through.line, c->location); }
+            }
             if (!w.writes) {
                 // an override in a derived class may write (a by-value slot can hold a subclass): the run time decides then
-                bool any = false;
-                for (const auto* f : overrides_of(h.final_cls, m->member)) {
-                    if (analysis.analyze(f, h.final_cls).writes) { any = true; }
-                }
-                verdict = any ? const_runtime : const_none;
+                verdict = analysis.analyze_each(overrides_of(h.final_cls, member), h.final_cls, argc).writes ? const_runtime : const_none;
             } else {
                 line = w.line;
                 if (!w.certain) { verdict = const_runtime; }
             }
         } else if (h.final_known) {
             verdict = const_none;   // a primitive, a math value: its methods return values
-        } else {
-            verdict = const_runtime;
+        } else {   // through an auto& or on a call's result, only what a builtin or some class's method of the name may write is asked
+            const bool unasked = resets ? h.of_call : !hands && (h.of_call || h.through_alias()) &&
+                (ref_write_reading_method(member) || (!builtin_method_anywhere(member) && !writing_method_anywhere(member, c->arguments.size()) && !writing_method_anywhere("()", c->arguments.size())));
+            verdict = unasked ? const_none : const_runtime;
         }
-        stamp_const(c->const_check, verdict, [&] { return detail::const_call_text(m->object.get(), h.root, m->member, builtin, line); });
+        const auto decided_by_arguments = [&] {
+            if (reload_dependent_ || builtin || resets || !c->const_check || c->const_check.verdict == const_raises) { return; }   // stamp_const keeps a loaded unit's
+            c->const_check.by_arguments = arguments_decide_write(member, c->arguments.size()) || ((functor || !h.final_known) && arguments_decide_write("()", c->arguments.size()));
+        };
+        if (h.key) {
+            if (!h.maybe && !h.final_known && string_mutator_name(member)) {   // a key of a map whose key type the literal leaves open
+                verdict = const_raises;
+                builtin = true;
+            }
+            if (h.maybe && verdict != const_none) { verdict = const_key_runtime; }
+            stamp_key(c->const_check, h, verdict, [&] { return detail::key_call_text(receiver, member, builtin, line); });
+            decided_by_arguments();
+            if (verdict == const_raises) {
+                diag(diag_level::error, c->location, detail::const_lowercase(detail::key_call_text(receiver, member, builtin, line)));
+            }
+            return;
+        }
+        const expression* const on = functor ? c->callee.get() : receiver;
+        const std::string_view called = functor ? std::string_view("()") : std::string_view(member);
+        stamp_const(c->const_check, verdict, [&] {   // what the run judges ends the text itself (detail::const_guard)
+            return verdict == const_runtime ? detail::const_call_start(on, h.root, called) : detail::const_call_text(on, h.root, called, builtin, line);
+        }, h.origin);
+        c->const_check.host_text_id = verdict == const_runtime ? eng_.symbolize(detail::const_host_call_text(receiver, h.root, member)) : 0;
+        decided_by_arguments();
         if (verdict == const_raises) {
-            diag(diag_level::error, c->location, detail::const_lowercase(detail::const_call_text(m->object.get(), h.root, m->member, builtin, line)), h.line, h.column);
+            diag(diag_level::error, c->location, detail::const_lowercase(detail::const_call_text(on, h.root, called, builtin, line)) + code_template_cause(h.root), h.line, h.column);
+        }
+    }
+
+    // a structured binding's first name, as the parser spells it (`auto& k = entry#.first`): the declaration names the key
+    static bool binding_key_half(const expression* init) {
+        if (!init || init->get_type() != node_type::member_expr) { return false; }
+        const uint8_t half = static_cast<const member_expr*>(init)->entry_half;
+        return half == detail::entry_half_key || half == detail::entry_half_key_reference;
+    }
+
+    // a name that holds a map's key, or a part of one, as a const view: an auto& over it, a reference range-for variable over a
+    // container inside it
+    void note_key_alias(var_entry& entry, const const_hit& h, const expression* source) {
+        if (const const_hit whole = const_path(source, /*value_too=*/true); whole.final_known && whole.final_ti) { entry.const_element = whole.final_ti; }
+        if (h.maybe) {
+            entry.maybe_key = true;
+            entry.origin = h.origin;
+            entry.origin_frame = fn_stack_.size();
+            return;
+        }
+        entry.is_const = true;
+        entry.key_root = true;
+    }
+
+    // The variable an auto&'s path starts from (null for a static's). settled: the path names the same storage at the name's writes as where it was
+    // bound: its elements by literal index, the parts a method hands back (const_result). What back() or get(key, fallback) names is another
+    // once the container changed: only a const variable's own stands
+    std::optional<const var_entry*> alias_root(const expression* path, bool value_too, bool& settled) {
+        bool own = false;
+        settled = true;
+        for (;; value_too = true) {
+            if (path->get_type() == node_type::member_expr && !static_cast<const member_expr*>(path)->is_static) {
+                path = static_cast<const member_expr*>(path)->object.get();
+            } else if (path->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(path)->op.type == token_type::left_bracket) {
+                settled = settled && (!value_too || static_cast<const binary_expr*>(path)->right->get_type() == node_type::literal_expr);
+                path = static_cast<const binary_expr*>(path)->left.get();
+            } else if (const detail::result_method run = detail::method_of_result(path); run.receiver) {
+                const bool fallback = path->get_type() == node_type::call_expr && detail::hands_element_or_fallback(static_cast<const call_expr*>(path));
+                const bool element = fallback || detail::element_handing_receiver(path);
+                settled = settled && !(element && !run.arguments.empty() && run.arguments[0]->get_type() != node_type::literal_expr);
+                own = own || fallback || (element && run.arguments.empty());
+                path = run.receiver;
+            } else if (detail::arms_of(path)) {   // which arm it was is known where it was bound
+                settled = false;
+                return nullptr;
+            } else {
+                break;
+            }
+        }
+        const var_entry* const root = path->get_type() == node_type::identifier_expr ? find_named(static_cast<const identifier_expr*>(path)) : nullptr;
+        settled = settled && (!own || (root && root->is_const && !root->is_reference));
+        if (path->get_type() == node_type::identifier_expr) { return root; }
+        return path->get_type() == node_type::member_expr ? std::optional<const var_entry*>(nullptr) : std::nullopt;
+    }
+    // an auto& over a const's path through a var: its writes ask the run time (detail::const_alias_const). Its own site names the auto& the
+    // path starts from, if any. carried: the program's or a namespace's, whose cell answers other frames and units (detail::declared_const)
+    void note_const_alias(var_entry& entry, const const_hit& h, const ast_node* binds, const expression* path, const_site& site, bool carried = false) {
+        bool settled = true;
+        const auto root = h.verdict == const_runtime && !h.key ? alias_root(path, binds->get_type() == node_type::range_for_stmt, settled) : std::nullopt;
+        stamp_const(site, (carried ? h.verdict != const_none : root && !settled) ? const_bound : const_none, [] { return std::string(); }, root ? h.origin : nullptr);
+        if (!root) { return; }
+        entry.maybe_const = true;
+        entry.origin = binds;
+        entry.origin_frame = fn_stack_.size();
+        entry.origin_root = *root;
+    }
+    // What a write through v, an auto& over a const's path met as id, asks: the declaration or range-for that bound it here; in another frame the
+    // name itself, whose reference the lambda that took it marks as it is made. Null for a lambda's copy
+    const ast_node* const_alias_origin(const identifier_expr* id, const var_entry* v, size_t scope) {
+        if (!v->origin) { return id; }   // a parallel_for's variable, whose workers hold it in a frame of their own
+        if (v->origin_frame == fn_stack_.size()) {
+            keep_const_alias(v);
+            return v->origin;
+        }
+        if (!program_level(id->name, scope) && std::any_of(capture_stack_.begin(), capture_stack_.end(), [&](const capture_ctx& c) { return c.base > scope && c.lambda->copies(id->name); })) { return nullptr; }
+        if (lambda_expr* const taker = fn_stack_[v->origin_frame].lambda; taker && !reload_dependent_) {
+            if (std::find(taker->const_aliases.begin(), taker->const_aliases.end(), v->origin) == taker->const_aliases.end()) { taker->const_aliases.push_back(v->origin); }
+            stamp_const_bound(taker);
+            stamp_const_bound(v->origin);
+        }
+        return id;
+    }
+    void stamp_const_bound(const ast_node* node) {
+        const_site& site = *const_cast<const_site*>(detail::const_site_at(node));
+        if (site.verdict != const_bound) { stamp_const(site, const_bound, [] { return std::string(); }, site.origin); }
+    }
+    // An auto& whose path a name declared in between hides from the write, or the path of one it starts from, is judged where it is bound
+    void keep_const_alias(const var_entry* v) {
+        for (; v && v->maybe_const; v = v->origin_root) {
+            if (v->origin_frame != fn_stack_.size() || detail::const_site_at(v->origin)->verdict == const_bound) { return; }
+            const expression* path = v->origin->get_type() == node_type::range_for_stmt ? static_cast<const range_for_stmt*>(v->origin)->container.get()
+                                                                                        : static_cast<const variable_decl*>(v->origin)->initializer.get();
+            const expression* root = path_root(path, /*through_calls=*/true);
+            if (!root || (root->get_type() == node_type::identifier_expr && find_named(static_cast<const identifier_expr*>(root)) != v->origin_root)) { return stamp_const_bound(v->origin); }
         }
     }
 
@@ -3894,60 +5091,328 @@ private:
     void check_const_bind(variable_decl* decl, var_entry& entry) {
         if (decl->is_const) {
             entry.is_const = true;
+            if (decl->initializer && !entry.const_element && decl->type && decl->type->is_reference() && !detail::const_referent(decl->type.get())) {   // const auto&
+                entry.const_element = const_part_type(decl->initializer.get(), /*const_name=*/true);
+            }
             entry.has_const_text = decl->initializer && detail::regex_library::constant_text(decl->initializer.get(), entry.const_text);
             stamp_const(decl->const_check, const_none, {});
             return;
         }
         if (!decl->initializer || !decl->type) { stamp_const(decl->const_check, const_none, {}); return; }
-        if (decl->type->base_type != script_value_type::jai_reference_type) { stamp_const(decl->const_check, const_none, {}); return; }
-        const const_hit h = const_path(decl->initializer.get());
-        if (!h.verdict) { stamp_const(decl->const_check, const_none, {}); return; }
-        if (!const_referent(decl->type.get())) {   // auto& deduces const T& (C++)
-            entry.is_const = h.verdict == const_raises;
+        if (decl->type->base_type != script_value_type::jai_reference_type || (binding_key_half(decl->initializer.get()) && (entry.key_root || entry.maybe_key))) {
             stamp_const(decl->const_check, const_none, {});
+            return;
+        }
+        const const_hit h = const_path(decl->initializer.get());
+        note_program_write(decl->initializer.get(), h);
+        if (!h.verdict) { stamp_const(decl->const_check, const_none, {}); return; }
+        if (h.key) {
+            if (!detail::const_referent(decl->type.get())) {   // auto& over a key deduces a const view (C++)
+                note_key_alias(entry, h, decl->initializer.get());
+                stamp_const(decl->const_check, const_none, {});
+                return;
+            }
+            stamp_key(decl->const_check, h, h.verdict, [&] { return detail::key_alias_text(decl->initializer.get()); });
+            if (h.verdict == const_raises && !h.direct) {
+                diag(diag_level::error, decl->location, detail::const_lowercase(detail::key_alias_text(decl->initializer.get())));
+            }
+            return;
+        }
+        if (!detail::const_referent(decl->type.get())) {   // auto& deduces const T& (C++)
+            entry.is_const = h.verdict == const_raises;
+            if (entry.is_const) { entry.const_element = const_part_type(decl->initializer.get()); }
+            note_const_alias(entry, h, decl, decl->initializer.get(), decl->const_check, /*carried=*/fn_stack_.empty() && program_level(decl->name, scopes_.size() - 1));
             return;
         }
         const std::string declared = decl->type->canonical_name();
         auto text = [&] { return detail::const_bind_text(decl->name, declared, decl->initializer.get(), h.root, false); };
-        stamp_const(decl->const_check, h.verdict, text);
+        stamp_const(decl->const_check, h.verdict, text, h.origin);
         if (h.verdict == const_raises) { diag(diag_level::error, decl->location, detail::const_lowercase(text()), h.line, h.column); }
     }
 
     // cast<T&>(c) names the const as writable (no const_cast)
-    void check_const_cast(cast_expr* c) {
+    JAI_NOINLINE void check_const_cast(cast_expr* c) {
         if (c->implicit_ref || !c->by_reference) { stamp_const(c->const_check, const_none, {}); return; }
         const const_hit h = const_path(c->operand.get());
+        note_program_write(c->operand.get(), h);
         if (!h.verdict) { stamp_const(c->const_check, const_none, {}); return; }
+        if (h.key) {
+            stamp_key(c->const_check, h, h.verdict, [&] { return detail::key_alias_text(c->operand.get()); });
+            if (h.verdict == const_raises && !h.direct) { diag(diag_level::error, c->location, detail::const_lowercase(detail::key_alias_text(c->operand.get()))); }
+            return;
+        }
         const std::string target = c->target ? c->target->canonical_name() + (c->target->base_type != script_value_type::jai_reference_type ? "&" : "") : std::string("T&");
         auto text = [&] { return detail::const_cast_text(c->operand.get(), h.root, target); };
-        stamp_const(c->const_check, h.verdict, text);
+        stamp_const(c->const_check, h.verdict, text, h.origin);
         if (h.verdict == const_raises) { diag(diag_level::error, c->location, detail::const_lowercase(text()), h.line, h.column); }
     }
 
     // a const returned by reference
-    void check_const_return(return_stmt* r) {
+    JAI_NOINLINE void check_const_return(return_stmt* r) {
         if (!r->value || fn_stack_.empty()) { stamp_const(r->const_check, const_none, {}); return; }
         const fn_ctx& fn = fn_stack_.back();
         const bool by_reference = r->binds_reference || (fn.ret && fn.ret->base_type == script_value_type::jai_reference_type);
         if (!by_reference) { stamp_const(r->const_check, const_none, {}); return; }
         const const_hit h = const_path(r->value.get());
+        note_program_write(r->value.get(), h);
+        if (h.key) {
+            stamp_key(r->const_check, h, h.verdict, [&] { return detail::key_alias_text(r->value.get()); });
+            if (h.verdict == const_raises && !h.direct) { diag(diag_level::error, r->location, detail::const_lowercase(detail::key_alias_text(r->value.get()))); }
+            return;
+        }
         const std::string declared = fn.ret ? fn.ret->canonical_name() : std::string("auto&");
         auto text = [&] { return detail::const_return_text(r->value.get(), h.root, fn.name, declared); };
-        stamp_const(r->const_check, h.verdict, text);
+        stamp_const(r->const_check, h.verdict, text, h.origin);
         if (h.verdict == const_raises) { diag(diag_level::error, r->location, detail::const_lowercase(text()), h.line, h.column); }
     }
 
     // a const passed to a reference parameter the callee writes through (a const T& parameter takes it)
     void check_const_arguments(call_expr* c, const std::vector<const function_decl*>* ov, std::string_view ov_class, bool free_callee,
                                const std::vector<ctype>& args) {
-        if (c->const_check.verdict != const_none || !ov) { return; }
-        for (size_t i = 0; i < c->arguments.size() && i < args.size(); ++i) {
+        if (c->const_check.verdict != const_none) { return; }
+        // a map's key where every viable overload binds the parameter as a non-const reference or a shared_ptr: a mutable alias. A
+        // function another unit declared is read as the engine holds it
+        std::vector<detail::ref_write_callee> elsewhere;
+        if (!ov && c->callee && c->callee->get_type() == node_type::identifier_expr && !c->arguments.empty() && names_no_variable(static_cast<const identifier_expr*>(c->callee.get()))) {
+            checker_receiver_view().functions(*static_cast<const identifier_expr*>(c->callee.get()), {}, elsewhere);
+        }
+        for (size_t i = 0; i < c->arguments.size() && i < args.size() && i < UINT16_MAX && (ov || !elsewhere.empty()); ++i) {
             const const_hit h = const_path(c->arguments[i].get());
-            if (h.verdict != const_raises) { continue; }
+            if (!h.key || !h.verdict) { continue; }
+            auto binds_alias = [&](const std::vector<parameter>& params) {
+                return i < params.size() && ((params[i].is_reference && !params[i].is_const) || handle_type(params[i].type.get()));
+            };
+            bool aliasing = false, viable = false;
+            if (ov) {
+                for (const auto* fn : *ov) {
+                    if (!script_fn_viable(fn, args, !free_callee && arity_rivals(*ov, args.size()))) { continue; }
+                    viable = true;
+                    aliasing = binds_alias(fn->parameters);
+                    if (!aliasing) { break; }
+                }
+            } else {
+                viable = elsewhere.size() == 1 && elsewhere.front().params;
+                aliasing = viable && binds_alias(*elsewhere.front().params);
+            }
+            if (!viable || !aliasing) { continue; }
+            const expression* argument = c->arguments[i].get();
+            stamp_key(c->const_check, h, h.verdict, [&] { return detail::key_alias_text(argument); }, static_cast<uint16_t>(i));
+            if (h.verdict == const_raises && (!h.direct || !ov)) { diag(diag_level::error, argument->location, detail::const_lowercase(detail::key_alias_text(argument))); }
+            return;
+        }
+        if (ov) { refuse_const_writes(c->arguments, *ov, ov_class, !free_callee && arity_rivals(*ov, args.size()), args, &c->const_check); }
+    }
+
+    static bool binds_reference(const ref_write_callee& f, size_t i) { return !f.coroutine && i < f.params->size() && (*f.params)[i].is_reference && !(*f.params)[i].is_const; }
+
+    // An argument that starts from a const (h: its const_path), of a call whose T& the load does not settle: the binding asks (detail::const_argument_guard)
+    void stamp_const_argument(const expression* argument, bool asked, const const_hit& h) {
+        if (asked) { note_program_write(argument, h); }
+        set_const_argument(argument, asked, h);
+    }
+    // each arm of a conditional on its own as well: the binding asks which of them starts from a const (detail::const_owns)
+    void set_const_argument(const expression* argument, bool asked, const const_hit& h) {
+        if (reload_dependent_ || argument->const_argument == const_unresolved) { return; }   // as check_const_store keeps it
+        const bool judged = asked && h.verdict && !h.key && !find_enum(h.root) && !eng_.is_enum_name(h.root);
+        const uint8_t stamp = judged ? (h.through_alias() ? const_bound : h.verdict) : asked && !h.verdict && unresolved_root(argument, h) ? const_unresolved : const_none;
+        const expression* const base = detail::const_path_base(argument, /*through_calls=*/true);
+        if (const auto arms = detail::arms_of(base)) {
+            for (const expression* arm : {arms.first, arms.second}) { set_const_argument(arm, judged, judged ? const_path(arm) : const_hit{}); }
+        } else if (stamp == const_bound && base->get_type() == node_type::identifier_expr) {
+            static_cast<const identifier_expr*>(base)->const_alias = h.origin;   // the name's own declaration, whichever walk asks
+        }
+        if (argument->const_argument == stamp) { return; }
+        if (const_undo_) { undo_use(argument); }
+        argument->const_argument = stamp;
+    }
+    // Not where the callees in sight take a T& there and only read through it (a later definition may put a T& where none is)
+    bool const_binding_asks(const std::vector<ref_write_callee>& callees, std::string_view cls, size_t i) {
+        bool binds = false;
+        for (const ref_write_callee& f : callees) {
+            if (!binds_reference(f, i)) { continue; }
+            binds = true;
+            const auto held = detail::receiver_write_analysis::storage::of(detail::const_referent((*f.params)[i].type.get()));
+            if (detail::receiver_write_analysis(checker_receiver_view()).analyze_argument(f, cls, i, held, /*on_part=*/false).writes) { return true; }
+        }
+        return !binds;
+    }
+    // neither a variable nor a member
+    bool names_no_variable(const identifier_expr* id) {
+        size_t scope = 0;
+        return !callable_variable(id, &scope) && (!bare_name_reaches_members(id) || !lookup_member(class_ctx_name_, id->name, false).found);
+    }
+    // What a call no overload set resolves runs, where the load sees every declaration it may pick: a namespace's function, another unit's, the lambda
+    // a variable nothing assigns was declared with, one written in the call. Empty: the run decides
+    std::vector<ref_write_callee> declared_callees(const call_expr* c) {
+        std::vector<ref_write_callee> out;
+        const expression* const callee = c->callee.get();
+        const std::string space(namespace_walk_names_.empty() ? std::string_view() : namespace_walk_names_.back());
+        const auto lambda = [&](const lambda_expr* l) { out.push_back(detail::callee_of(*l, space)); };
+        if (callee->get_type() == node_type::lambda_expr) {
+            lambda(static_cast<const lambda_expr*>(callee));
+        } else if (callee->get_type() == node_type::identifier_expr) {
+            const auto* id = static_cast<const identifier_expr*>(callee);
+            size_t scope = 0;
+            const var_entry* const v = callable_variable(id, &scope);
+            if (v && v->declared_lambda && !rebindable(id->name)) { lambda(v->declared_lambda); }
+            else if (names_no_variable(id)) { checker_receiver_view().functions(*id, space, out); }
+        } else if (callee->get_type() == node_type::member_expr && static_cast<const member_expr*>(callee)->is_static) {
+            const std::string name = detail::const_spelled(callee);
+            checker_receiver_view().functions(identifier_expr(callee->location, name, UINT64_MAX), space, out);
+        }
+        return out;
+    }
+    // take(make().xs) where every function the call may run is in sight and takes a value there: the array or map leaves the temporary (ast_node::part_taken)
+    static void take_part(expression* argument, const std::vector<ref_write_callee>& callees, size_t i, size_t given) {
+        bool takes = false;
+        for (const ref_write_callee& f : callees) {
+            if (f.params->size() < given || (f.params->size() > given && !(*f.params)[given].default_value)) { continue; }   // it takes another count
+            if ((*f.params)[i].is_reference) { return; }
+            takes = true;
+        }
+        if (takes) { detail::transient_read_marker::stamp_part_taken(argument); }
+    }
+    // A const given to a T&: refused where each function the call may run is in sight and writes through it; else the binding asks the one that runs,
+    // unless the argument is judged ahead of the call (refuse_const_writes)
+    void judge_const_arguments(const call_expr* c, const std::vector<const function_decl*>* ov, std::string_view ov_class, const narrow_callee& seen) {
+        if (c->arguments.empty()) { return; }
+        std::vector<ref_write_callee> callees;
+        if (ov) {
+            for (const function_decl* fn : *ov) { callees.push_back(ref_write_callee_of(fn)); }
+            if (!ov_class.empty() && !ov->empty()) { for (const function_decl* fn : overrides_of(ov_class, ov->front()->name)) { callees.push_back(ref_write_callee_of(fn)); } }
+        } else if (!seen.copies) {
+            callees = declared_callees(c);
+        }
+        const std::string_view cls = ov ? ov_class : !callees.empty() && callees.front().name == "<lambda>" ? class_ctx_name_ : std::string_view();
+        for (size_t i = 0; i < c->arguments.size(); ++i) {
+            const expression* const argument = c->arguments[i].get();
+            const bool settled = seen.copies || (c->const_check && c->const_check.argument == i);
+            const const_hit h = settled ? const_hit{} : const_path(argument);
+            if (!ov && !callees.empty() && h.verdict == const_raises && !h.key) { refuse_written_const(c, callees, cls, i, h); }
+            if (!ov && callees.empty() && h.verdict && !c->const_check && host_writes(c, seen, i, const_object_class(argument))) {
+                if (h.key) { stamp_key(c->const_check, h, h.verdict, [&] { return detail::key_alias_text(argument); }, static_cast<uint16_t>(i)); }
+                refuse_host_write(argument, detail::const_callee_name(c), h);
+            }
+            stamp_const_argument(argument, !settled && (!h.verdict || const_binding_asks(callees, cls, i)), h);
+            take_part(c->arguments[i].get(), callees, i, c->arguments.size());
+        }
+    }
+    // What a function does to a const argument of the type it has: a write the untyped walk sees and the typed one does not deny, or one the typed one is
+    // certain of (e(5) runs an object's operator(), where the untyped walk takes it for a function's call)
+    detail::receiver_write writes_const_argument(const ref_write_callee& f, std::string_view cls, size_t i, const expression* argument) {
+        using analysis = detail::receiver_write_analysis;
+        const const_hit whole = const_path(argument, /*value_too=*/true);
+        const analysis::storage held = whole.final_ti ? analysis::storage::of(whole.final_ti) : analysis::storage{ nullptr, whole.final_cls, !whole.final_cls.empty(), false };
+        if (!held.known || !binds_reference(f, i)) { return {}; }
+        const detail::receiver_write w = analysis(checker_receiver_view()).analyze_argument(f, cls, i, held, /*on_part=*/false);
+        return w.certain || ref_writes(f, i).writes ? w : detail::receiver_write{};
+    }
+    void refuse_written_const(const call_expr* c, const std::vector<ref_write_callee>& callees, std::string_view cls, size_t i, const const_hit& h) {
+        size_t line = 0;
+        for (const ref_write_callee& f : callees) {
+            const detail::receiver_write w = writes_const_argument(f, cls, i, c->arguments[i].get());
+            if (!w.writes) { return; }
+            if (&f == &callees.front()) { line = w.line; }
+        }
+        const std::string shown = c->callee->get_type() == node_type::lambda_expr ? "the lambda" : "'" + detail::const_spelled(c->callee.get()) + "'";
+        diag(diag_level::error, c->arguments[i]->location, shown + " writes through parameter '" + (*callees.front().params)[i].name + "' (line " + std::to_string(line) +
+             "); '" + h.root + "' is const", h.line, h.column);
+    }
+
+    // The class of the object a const's path names as the const's own; empty for a value of no class and for what a handle on the way shares
+    std::string const_object_class(const expression* path) {
+        const_hit whole = const_path(path, /*value_too=*/true);
+        return whole.verdict == const_raises ? std::move(whole.final_cls) : std::string();
+    }
+    // Whether a C++ parameter is a T& that stores into argument i, of class `object` (const_object_class)
+    bool host_writes(const std::vector<param_type_info>& params, size_t i, std::string_view object) {
+        if (i >= params.size() || !params[i].written) { return false; }
+        if (params[i].base_type != script_value_type::jai_object_type) { return true; }
+        const auto bound = object.empty() ? nullptr : eng_.get_class_definition_by_type(params[i].cpp_type);
+        return bound && class_is_or_derives(object, bound->get_name());
+    }
+    // The same of every C++ overload of that count
+    bool host_writes(const std::string& name, size_t argc, size_t i, std::string_view object) {
+        std::vector<engine::host_overload_signature> overloads;
+        eng_.host_function_signatures(name, overloads);
+        bool result = false;
+        for (const auto& o : overloads) {
+            if (o.arity != argc && o.arity != SIZE_MAX) { continue; }
+            result = host_writes(o.param_types, i, object);
+            if (!result) { break; }
+        }
+        return result;
+    }
+    // The same of the C++ function a call runs; false where the load does not see which it is
+    bool host_writes(const call_expr* c, const narrow_callee& seen, size_t i, std::string_view object) {
+        const size_t argc = c->arguments.size();
+        if (!seen.entry.empty() || !seen.host.empty()) { return host_writes(seen.entry.empty() ? std::string(seen.host) : seen.entry, argc, i, object); }
+        const auto def = seen.cls.empty() ? nullptr : engine_class(seen.cls);
+        if (!def || !def->is_cpp_class() || def->extended_ever() || c->callee->get_type() != node_type::member_expr) { return false; }
+        const std::string_view name = static_cast<const member_expr*>(c->callee.get())->member;
+        const uint64_t id = eng_.symbolize(name);
+        if (const script_value* const method = def->method_ptr(id)) {
+            const auto* const host = method->is_function() ? method->as_function().target<class_definition::cpp_method_dispatch>() : nullptr;
+            if (!host || !host->overloads->contains(argc) || derived_defines_member(*def, id, id) || !overrides_of(seen.cls, name).empty()) { return false; }
+            const auto& bucket = host->overloads->at(argc);
+            return !bucket.empty() && std::all_of(bucket.begin(), bucket.end(), [&](const auto& entry) { return host_writes(entry.param_types, i, object); });
+        }
+        class_definition* owner = nullptr;
+        const auto* const params = def->find_static_method_in_chain(id, &owner) && owner ? owner->static_method_params(id) : nullptr;
+        return params && params->size() == argc && host_writes(*params, i, object);
+    }
+    void refuse_host_write(const expression* argument, const std::string& callee, const const_hit& h) {
+        if (h.verdict != const_raises) { return; }
+        diag(diag_level::error, argument->location, h.key ? detail::const_lowercase(detail::key_alias_text(argument)) : "'" + callee + "' writes through a T& parameter; '" + h.root + "' is const", h.line, h.column);
+    }
+
+    // The same for a construction no overload set resolves: `new C(...)`, `C x(...)`, `N::C(...)`, an initializer list's base or
+    // `this(...)` (whose own constructor, `delegating`, is no candidate). An implicit copy binds a const
+    void refuse_const_construction(std::string_view cls, const std::vector<expression_ptr>& arguments, const std::vector<ctype>& args,
+                                   const function_decl* delegating = nullptr) {
+        std::vector<ref_write_callee> makers;
+        if (!arguments.empty() && !checker_receiver_view().constructors(cls, makers)) { makers.clear(); }
+        for (size_t i = 0; i < arguments.size(); ++i) {
+            const const_hit h = const_path(arguments[i].get());
+            stamp_const_argument(arguments[i].get(), !h.verdict || const_binding_asks(makers, cls, i), h);
+            if (h.verdict && makers.empty() && host_writes(std::string(cls), arguments.size(), i, const_object_class(arguments[i].get()))) { refuse_host_write(arguments[i].get(), std::string(cls), h); }
+        }
+        const sclass* made = arguments.empty() ? nullptr : find_sclass(cls);
+        if (!made || !made->provable || implicit_copy_may_take(cls, *made, &arguments, args)) { return; }
+        std::vector<const function_decl*> ctors = made->ctors;
+        std::erase(ctors, delegating);
+        refuse_const_writes(arguments, ctors, {}, arity_rivals(ctors, args.size()), args, nullptr);
+        makers.clear();
+        for (const function_decl* ctor : ctors) { makers.push_back(ref_write_callee_of(ctor)); }
+        for (size_t i = 0; i < arguments.size(); ++i) { take_part(arguments[i].get(), makers, i, arguments.size()); }
+    }
+
+    // Whether fn writes a var's slot given to its parameter whatever the slot holds: a class's T& over a handle names the object behind it, which no
+    // const owns, and so does the step past a var& or an auto&
+    bool writes_open_slot(const function_decl* fn, std::string_view cls, size_t i) {
+        const type_info* const t = detail::const_referent(fn->parameters[i].type.get());
+        const auto slot = detail::receiver_write_analysis::storage::of(t);
+        if (slot.known) { return t->base_type != script_value_type::jai_object_type; }
+        return detail::receiver_write_analysis(checker_receiver_view()).analyze_argument(ref_write_callee_of(fn), cls, i, slot, /*on_part=*/false).certain;
+    }
+    // Where every overload the arguments may reach binds a const as T&, one that writes through it refuses the call (through a var,
+    // when the call runs)
+    void refuse_const_writes(const std::vector<expression_ptr>& arguments, const std::vector<const function_decl*>& ov, std::string_view ov_class,
+                             bool rivals, const std::vector<ctype>& args, const_site* site) {
+        for (size_t i = 0; i < arguments.size() && i < args.size(); ++i) {
+            const const_hit h = const_path(arguments[i].get());
+            if (std::any_of(ov.begin(), ov.end(), [&](const function_decl* fn) { return i < fn->parameters.size() && fn->parameters[i].is_reference && !fn->parameters[i].is_const; })) {
+                note_program_write(arguments[i].get(), h);
+            }
+            if (h.key || !(h.verdict == const_raises || (h.verdict == const_runtime && site))) { continue; }
+            std::vector<ctype> given = args;   // a const T& reads as a T or raises, which settles the overloads it may reach
+            for (size_t k = 0; k < arguments.size() && k < given.size(); ++k) {
+                if (given[k].is_unknown()) { given[k] = const_operand_type(const_path(arguments[k].get(), /*value_too=*/true), given[k]); }
+            }
             std::vector<const function_decl*> by_ref;
             bool all_ref = false;
-            for (const auto* fn : *ov) {
-                if (!script_fn_viable(fn, args, !free_callee && arity_rivals(*ov, args.size()))) { continue; }
+            for (const auto* fn : ov) {
+                if (!script_fn_viable(fn, given, rivals)) { continue; }
                 all_ref = !fn->is_coroutine && i < fn->parameters.size() && fn->parameters[i].is_reference && !fn->parameters[i].is_const;
                 if (!all_ref) { break; }
                 by_ref.push_back(fn);
@@ -3956,14 +5421,36 @@ private:
             if (!ov_class.empty()) {
                 for (const auto* fn : overrides_of(ov_class, by_ref.front()->name)) { by_ref.push_back(fn); }
             }
+            auto stamp = [&](const function_decl* fn, size_t line) {
+                stamp_const(*site, h.verdict, [&] { return detail::const_argument_text(arguments[i].get(), h.root, fn->parameters[i].name, fn->shown_name(), line); },
+                            h.origin, static_cast<uint16_t>(i));
+            };
+            if (h.verdict == const_runtime) {   // the run time asks only the path: each function the call may reach certainly writes
+                detail::receiver_write w;
+                for (auto it = by_ref.rbegin(); it != by_ref.rend(); ++it) {   // the first one's last: the text names it
+                    w = detail::receiver_write{};
+                    if (i < (*it)->parameters.size()) {
+                        w = detail::receiver_write_analysis(checker_receiver_view()).analyze_argument(ref_write_callee_of(*it), ov_class, i,
+                            detail::receiver_write_analysis::storage::of(detail::const_referent((*it)->parameters[i].type.get())), /*on_part=*/false);
+                    }
+                    if (!w.writes || !w.certain) { break; }
+                }
+                if (w.writes && w.certain && site->verdict == const_none) { stamp(by_ref.front(), w.line); }
+                continue;   // a later argument may be refused at load
+            }
+            const bool open = const_path(arguments[i].get(), /*value_too=*/true).verdict == const_runtime;   // what a var holds: the binding asks (judge_const_arguments)
             for (const auto* fn : by_ref) {
                 if (i >= fn->parameters.size() || !fn->parameters[i].is_reference || fn->parameters[i].is_const || fn->is_coroutine) { continue; }
-                const ref_param_write w = ref_writes(fn, i);
-                if (!w.writes) { continue; }
-                const std::string text = detail::const_argument_text(c->arguments[i].get(), h.root, fn->parameters[i].name, fn->shown_name(), w.line);
-                stamp_const(c->const_check, const_raises, [&] { return text; });
-                diag(diag_level::error, c->arguments[i]->location, "'" + std::string(fn->name) + "' writes through parameter '" + fn->parameters[i].name +
-                     "' (line " + std::to_string(w.line) + "); '" + h.root + "' is const", h.line, h.column);
+                if (open && !writes_open_slot(fn, ov_class, i)) { continue; }
+                size_t line = ref_writes(fn, i).line;
+                if (line == 0) {
+                    const detail::receiver_write w = writes_const_argument(ref_write_callee_of(fn), ov_class, i, arguments[i].get());
+                    if (!w.certain) { continue; }
+                    line = w.line;
+                }
+                if (site) { stamp(fn, line); }
+                diag(diag_level::error, arguments[i]->location, "'" + std::string(fn->name) + "' writes through parameter '" + fn->parameters[i].name +
+                     "' (line " + std::to_string(line) + "); '" + h.root + "' is const", h.line, h.column);
                 return;
             }
         }
@@ -3974,10 +5461,577 @@ private:
         check_const_store(u->const_check, u->operand.get(), u->location);
         if (!class_ctx_ || u->operand->get_type() != node_type::identifier_expr) { return; }
         auto* id = static_cast<identifier_expr*>(u->operand.get());
-        if (id->global_qualified || find_named(id)) { return; }
+        if (id->binding.global_qualified || find_named(id)) { return; }
         member_hit hit = lookup_member(class_ctx_name_, id->name, /*want_static=*/false);
         if (hit.found && access_denied(hit, id->name, id->location)) { return; }
         if (hit.found && hit.read_only) { read_only_store(u->location, id->name); }
+    }
+
+    // ++/-- through a name declared T& checks as its += 1 / -= 1 store through the reference does (infer_assignment_impl's T& row)
+    JAI_NOINLINE void check_reference_step(unary_expr* u) {
+        if (u->operand->get_type() != node_type::identifier_expr) { return; }
+        auto* id = static_cast<identifier_expr*>(u->operand.get());
+        const var_entry* local = find_named(id);
+        const type_info* referent = !local || !local->is_reference || !local->declared ? nullptr
+                                  : local->declared->is_reference() ? local->declared->element_type().get() : local->declared;
+        const ctype slot = referent ? ctype_from_type_info(referent) : ctype{};
+        if (!referent || !reference_store_checked(slot)) { return; }
+        const bool up = u->op.type == token_type::plus_plus;
+        struct step_scope { const char*& op; bool& postfix; const char* prev_op; bool prev_postfix; ~step_scope() { op = prev_op; postfix = prev_postfix; } }
+            scope{incdec_op_, incdec_postfix_, std::exchange(incdec_op_, up ? "++" : "--"), std::exchange(incdec_postfix_, u->is_postfix)};
+        check_store(ctype::make(ctype::int_k), true, up ? token_type::plus : token_type::minus, slot, referent->canonical_name() + "&",
+                    "'" + std::string(id->name) + "'", u->location, declared_at{local->line, local->column});
+    }
+
+    // -------------------------------------------------------------- operators and conversions on a const operand
+    // An operator or a conversion is a method for const purposes, judged at load only: a use is refused when the checker sees a const
+    // operand reached through no var and the method the use certainly runs writes it; any doubt leaves the use to run
+
+    // How a class answers a use's candidate: whether it runs it (maybe: an operand or a class the checker cannot settle), the script
+    // overloads it may pick, or a C++ binding (host_non_const: every overload of the arity is a non-const member, the one subscript
+    // accessor aside, which serves reads too)
+    enum class const_runs : uint8_t { no, maybe, yes };
+    struct const_pick {
+        const_runs runs = const_runs::no;
+        std::vector<const function_decl*> script;
+        size_t arity = 0;
+        bool host = false;
+        bool host_non_const = false;
+    };
+    static bool const_type_settled(const ctype& t) { return !t.is_unknown() && !t.tentative; }
+    // Only a class value runs a class's operator or conversion; an operand the checker cannot type (a reference parameter, a var) may be
+    // one of a class no code declares yet, so its use is stamped whatever classes there are
+    static bool may_run_class_method(const ctype& t) { return t.kind == ctype::object_k || t.is_unknown(); }
+    int8_t declares_operator_ = -1;   // scanned once; a class collected later is asked on its own
+    // A class of the unit some operator, conversion or hash() of which writes its receiver or a reference argument: the engine honors the
+    // const use stamps from before the unit compiles (a class defined at run time asks again: detail::note_class_writers)
+    void note_unit_writers() {
+        std::vector<const function_decl*> methods;
+        for (const auto& [name, c] : classes_) {
+            for (const auto& [method, fns] : c.methods) { for (const function_decl* fn : fns) { if (fn) { methods.push_back(fn); } } }
+        }
+        eng_.note_operand_writers(methods);
+        if (eng_.const_writers_possible()) { return; }
+        detail::receiver_write_analysis analysis(checker_receiver_view(), /*dispatch=*/true);
+        for (const auto& [name, c] : classes_) {
+            for (const auto& [method, fns] : c.methods) {
+                if (!detail::const_operator_method_name(method)) { continue; }
+                for (const function_decl* fn : fns) {
+                    bool writes = fn && analysis.analyze(fn, name, 0).writes;
+                    for (size_t p = 0; fn && !writes && p < fn->parameters.size(); ++p) {
+                        const parameter& param = fn->parameters[p];
+                        if (param.is_reference && !param.is_const && !fn->is_coroutine) {
+                            writes = detail::ref_write_analysis(eng_.operand_writes()).analyze(detail::ref_write_callee{ &fn->parameters, fn->body.get(), {} }, p).writes;
+                        }
+                    }
+                    if (writes) {
+                        eng_.note_const_writer();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    bool program_declares_operator() {
+        if (declares_operator_ < 0) { scan_declared_operators(); }
+        return declares_operator_ == 1;
+    }
+    static bool class_declares_operator(const sclass& c) {
+        for (const auto& [method, fns] : c.methods) { if (detail::operator_method_name(method)) { return true; } }
+        return false;
+    }
+    JAI_NOINLINE void scan_declared_operators() {
+        declares_operator_ = 0;
+        for (const auto& [name, c] : classes_) { if (class_declares_operator(c)) { declares_operator_ = 1; } }
+        if (!program_classes_) { return; }
+        for (const auto& [name, cd] : *program_classes_) {
+            if (!cd) { continue; }
+            for (const auto& m : cd->members) {
+                const auto* fn = m.declaration && m.declaration->get_type() == node_type::function_decl ? static_cast<const function_decl*>(m.declaration.get()) : nullptr;
+                if (fn && !fn->is_static && detail::operator_method_name(fn->name)) { declares_operator_ = 1; }
+            }
+        }
+    }
+    ctype assigned_type_, returned_type_;   // the value an assignment or a return converts, as inferred where it is
+    ctype compound_target_;                 // what the innermost compound's target is declared to hold, unknown where its walk met no declaration
+
+    using const_step = detail::const_step;
+    static std::string const_method_display(std::string_view name) { return detail::const_method_display(name); }
+    // The conversion a slot of type t runs on a class value (empty: none; an enum slot takes no class value)
+    static std::string_view const_conversion_name(const type_info* t) {
+        t = detail::const_referent(t);
+        return t && !t->is_enum ? detail::conversion_dispatch(t).names[0] : std::string_view{};
+    }
+
+    // An operator's parameter takes the other operand as the run time's candidate test does (parameter_admits): the class or a
+    // subclass, the same kind, an int for a float; no conversion
+    const_runs const_param_admits(const parameter& p, const ctype& arg) {
+        const type_info* t = detail::const_referent(p.type.get());
+        if (!t || t->type_name.empty() || t->type_name == "any" || t->base_type == script_value_type::jai_any_type) { return const_runs::yes; }
+        if (!const_type_settled(arg)) { return const_runs::maybe; }
+        const ctype want = ctype_from_type_info(t);
+        if (t->base_type == script_value_type::jai_object_type) {
+            if (arg.kind != ctype::object_k || arg.cls.empty()) { return const_runs::no; }
+            const int relation = class_relation(arg.cls, t->type_name);
+            return relation == 1 ? const_runs::yes : relation == 0 ? const_runs::no : const_runs::maybe;
+        }
+        if (want.is_unknown()) { return const_runs::maybe; }
+        if (want.kind == arg.kind || (want.kind == ctype::float_k && arg.kind == ctype::int_k)) { return const_runs::yes; }
+        return const_runs::no;
+    }
+
+    const_pick checker_const_pick(std::string_view cls, std::string_view name, size_t arity, const ctype* other) {
+        const_pick result;
+        result.arity = arity;
+        if (cls.empty()) { return result; }
+        bool sure = arity != 1 || !other || const_type_settled(*other);
+        if (find_sclass(cls)) {
+            const member_hit hit = lookup_member(cls, name, /*want_static=*/false);
+            if (!hit.found) {
+                if (!hit.certain) { result.runs = const_runs::maybe; }
+                return result;
+            }
+            if (!hit.methods) { result.runs = const_runs::maybe; return result; }
+            for (const function_decl* fn : *hit.methods) {
+                if (fn->is_static) { continue; }
+                const auto [lo, hi] = arity_range(fn);
+                if (arity < lo || arity > hi) { continue; }
+                if (arity == 1 && other && !fn->parameters.empty()) {
+                    const const_runs takes = const_param_admits(fn->parameters[0], *other);
+                    if (takes == const_runs::no) { continue; }
+                    if (takes == const_runs::maybe) { sure = false; }
+                }
+                result.script.push_back(fn);
+            }
+            if (!result.script.empty()) { result.runs = sure ? const_runs::yes : const_runs::maybe; }
+            return result;
+        }
+        auto def = engine_class(cls);
+        if (!def) { result.runs = const_runs::maybe; return result; }
+        const uint64_t id = eng_.symbolize(name);
+        for (const class_definition* c = def.get(); c; c = c->parent_ptr()) {
+            if (c->script_method_overloads().count(id)) { result.runs = const_runs::maybe; return result; }
+        }
+        const script_value* bound = def->method_ptr(id);
+        if (!bound || !bound->is_function()) { return result; }
+        result.host = true;
+        result.runs = sure ? const_runs::yes : const_runs::maybe;
+        bool any = false, every_non_const = true;
+        for (const class_definition* c = def.get(); c; c = c->parent_ptr()) {
+            const auto* host = c->host_overloads(id);
+            if (!host) { continue; }
+            for (const auto& o : *host) {
+                if (!o.takes(arity)) { continue; }
+                any = true;
+                every_non_const = every_non_const && !o.is_const;
+            }
+            break;
+        }
+        result.host_non_const = any && every_non_const && name != "[]";
+        return result;
+    }
+
+    bool hidden_operators_ = false;   // a modeled class keeps an operator, a conversion or hash() private
+    // A use, from outside the family, that surely runs the private method `name` of e's class: the method's own refusal. The run time judges what
+    // may be a handle, an operand no overload surely takes, and a program with a registered operator of that name
+    bool refuse_private_operator(const ctype& t, const expression* e, std::string_view name, size_t arity, const ctype* other, const source_location& at) {
+        if (!hidden_operators_ || !class_value(t) || t.tentative || (e && !names_no_handle(t, e)) ||
+            (detail::const_symbol_name(name) && eng_.has_function(std::string(name)))) { return false; }
+        const member_hit hit = lookup_member(t.cls, name, /*want_static=*/false);
+        return hit.found && hit.access != 0 && checker_const_pick(t.cls, name, arity, other).runs == const_runs::yes &&
+               access_denied(hit, detail::const_method_display(name), at);
+    }
+    // x = v, x op= v (the class's op=, else its op) and a step written as x += 1
+    void refuse_private_assignment(const assignment_expr* a, const ctype& rhs) {
+        const expression* const target = a->target.get();
+        if (a->op.type == token_type::equal) { refuse_private_operator(peek_type(target), target, "=", 1, &rhs, a->location); return; }
+        if (a->incdec_desugar) { refuse_private_step(compound_target_, target, a->op.type == token_type::plus_equal, a->postfix_old_result, a->location); return; }
+        const std::string name(detail::binary_op_name(compound_base(a->op.type))), in_place = name + "=";
+        refuse_private_operator(compound_target_, target, in_place_operator_may_take(compound_target_, in_place, &rhs, false) ? in_place : name, 1, &rhs, a->location);
+    }
+    bool refuse_private_step(const ctype& t, const expression* target, bool up, bool postfix, const source_location& at) {
+        const ctype marker = ctype::make(ctype::int_k);   // the postfix form's int
+        return refuse_private_operator(t, target, up ? "++" : "--", postfix ? 1 : 0, postfix ? &marker : nullptr, at);
+    }
+
+    // The const operand a use is judged on: a path through no var; a use the checker cannot type is not judged
+    const_hit const_operand(const expression* operand) { return operand_verdict(use_path(operand)); }
+    // an operand's path as its check reads it: a write through every typed step, else nothing
+    static const_hit operand_verdict(const_hit h) {
+        if (h.verdict != const_raises) { h.verdict = const_none; }
+        return h;
+    }
+    // A const operand's type: its path's declared one, which a reference's referent settles
+    ctype const_operand_type(const const_hit& h, const ctype& inferred, const expression* operand = nullptr) {
+        if (h.verdict && h.final_known && h.final_ti) { return ctype_from_type_info(h.final_ti); }
+        if (inferred.is_unknown() && operand) { return const_field_type(operand); }
+        return inferred;
+    }
+    // A member the const walk could not type: an enum's value read with a dot (an int), a field of a class an earlier unit defined
+    // (its declared type, from the engine's class)
+    ctype const_field_type(const expression* e, int depth = 0) {
+        if (!e || depth > 32 || e->get_type() != node_type::member_expr || static_cast<const member_expr*>(e)->is_static) { return {}; }
+        const auto* m = static_cast<const member_expr*>(e);
+        if (enum_table(m->object.get())) { return ctype::make(ctype::int_k); }
+        const const_hit owner_hit = const_path(m->object.get(), /*value_too=*/true);
+        ctype owner = owner_hit.verdict && owner_hit.final_known && owner_hit.final_ti ? ctype_from_type_info(owner_hit.final_ti) : const_field_type(m->object.get(), depth + 1);
+        if (owner.kind != ctype::object_k || owner.cls.empty() || find_sclass(owner.cls)) { return {}; }
+        return engine_field_type(owner.cls, m->member);
+    }
+    // The declared type of a field a class an earlier run declared holds, or this unit's class inherits from one
+    ctype engine_field_type(std::string_view cls, std::string_view field, int depth = 0) {
+        if (const sclass* c = depth > 32 ? nullptr : find_sclass(cls)) {
+            for (const auto base : c->decl->base_classes) {
+                if (const ctype held = engine_field_type(base, field, depth + 1); !held.is_unknown()) { return held; }
+            }
+            return {};
+        }
+        const auto def = engine_class(cls);
+        const uint64_t id = eng_.symbolize(field);
+        return def && def->find_field_declaring_class(id) ? ctype_from_type_info(def->get_field_declared_type(id).get()) : ctype{};
+    }
+    // The class a const operand's use runs on (empty: none, or one the checker cannot settle)
+    static std::string_view const_operand_class(const const_hit& h, const ctype& settled) {
+        if (h.final_known) { return h.final_cls; }
+        return settled.kind == ctype::object_k ? std::string_view(settled.cls) : std::string_view{};
+    }
+
+    // A candidate the use certainly runs on its const receiver: refused when every overload it may pick writes it, or the C++ binding
+    // marks it non-const
+    bool refuse_const_receiver(const const_pick& pick, std::string_view cls, std::string_view name, const const_hit& h, const expression* operand,
+                               const source_location& at) {
+        if (pick.runs != const_runs::yes || (pick.host && !pick.host_non_const)) { return false; }
+        std::string display = const_method_display(name);
+        size_t line = 0;
+        if (!pick.host) {
+            detail::receiver_write_analysis analysis(checker_receiver_view(), /*dispatch=*/true);
+            for (const function_decl* fn : pick.script) {
+                const detail::receiver_write w = analysis.analyze(fn, cls, pick.arity);
+                if (!w.writes || !w.certain) { return false; }
+                if (line == 0) {
+                    line = w.line;
+                    if (fn->conversion_spelling != detail::conversion_none) { display = std::string(fn->shown_name()); }
+                }
+            }
+        }
+        report_const_write(h, operand, display, line, at, pick.host);
+        return true;
+    }
+    // c.x runs the class's _get_x on c, judged as the method it is; a host property's getter is no method of a script class
+    void check_const_getter(const member_expr* m, const ctype& recv) {
+        const const_hit h = const_operand(m->object.get());
+        const std::string getter = "_get_" + std::string(m->member);
+        const std::string_view cls = h.verdict ? const_operand_class(h, recv) : std::string_view{};
+        if (const const_pick pick = checker_const_pick(cls, getter, 0, nullptr); !pick.host) { refuse_const_receiver(pick, cls, getter, h, m->object.get(), m->location); }
+    }
+    void report_const_write(const const_hit& h, const expression* receiver, std::string_view method, size_t line, const source_location& at, bool host = false) {
+        const std::string text = host ? detail::const_host_call_text(receiver, h.root, method)
+                               : h.key ? detail::key_call_text(receiver, method, false, line) : detail::const_call_text(receiver, h.root, method, false, line);
+        if (h.key) { diag(diag_level::error, at, detail::const_lowercase(text)); }
+        else { diag(diag_level::error, at, detail::const_lowercase(text) + code_template_cause(h.root), h.line, h.column); }
+    }
+    // A const operand (h), or a temporary (h's verdict none), a candidate takes as its argument at `position`: every overload binds it by a
+    // non-const reference and one writes through it (the function rule)
+    bool refuse_const_argument(const const_pick& pick, std::string_view name, size_t position, const const_hit& h, const expression* argument) {
+        if (pick.runs != const_runs::yes || pick.host || h.key) { return false; }
+        for (const function_decl* fn : pick.script) {
+            if (position >= fn->parameters.size() || !fn->parameters[position].is_reference || fn->parameters[position].is_const || fn->is_coroutine) { return false; }
+        }
+        for (const function_decl* fn : pick.script) {
+            if (!h.verdict && fn->parameters[position].type && fn->parameters[position].type->base_type == script_value_type::jai_string_type) { return false; }   // binds a writable temporary
+            const ref_param_write w = ref_writes(fn, position);
+            if (!w.writes) { continue; }
+            const std::string text = "'" + const_method_display(name) + "' writes through parameter '" + fn->parameters[position].name + "' (line " + std::to_string(w.line) + "); ";
+            if (h.verdict) { diag(diag_level::error, argument->location, text + "'" + h.root + "' is const", h.line, h.column); }
+            else { diag(diag_level::error, argument->location, text + "pass a variable"); }
+            return true;
+        }
+        return false;
+    }
+
+    // A use whose operand is const-rooted through a var: the run time judges the method the operand's class runs for it
+    // (ast_node::const_use, detail::const_use_guard); any other operand carries no stamp
+    // A judged use's operand path (const_path with value_too): a bare local its read just found plain has none, and no walk
+    const_hit use_path(const expression* operand) {
+        if (operand && operand->get_type() == node_type::identifier_expr && static_cast<const identifier_expr*>(operand)->binding.plain_local) {
+            const_hit plain;
+            plain.place = place_local;
+            return plain;
+        }
+        return const_path(operand, /*value_too=*/true);
+    }
+    // A const-rooted operand the run time judges: a var on its path, and no enum's value table at its root (an enum's value is an int). The name
+    // it starts from keeps the auto& to ask
+    bool runtime_const_hit(const expression* operand, const const_hit& path) {
+        if (path.verdict != const_runtime || path.of_call || find_enum(path.root) || eng_.is_enum_name(path.root)) { return false; }
+        const expression* const base = detail::const_path_base(operand, /*through_calls=*/true);
+        const auto* const name = base && base->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(base) : nullptr;
+        if (name) { name->const_alias = path.through_alias() ? path.origin : nullptr; }
+        return name || !path.through_alias();
+    }
+    // path: the operand's const_path with value_too, which its own check reads as well
+    void stamp_const_use(const expression* operand, const const_hit& path, std::string_view method, size_t arity = 0, bool by_arguments = false) {
+        if (reload_dependent_) { return; }   // a reload's dependents check judges the loaded units' code and leaves its stamps as they are
+        if (!operand || (operand->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(operand)->op.type != token_type::left_bracket)) {
+            return;   // a binary operator's value is no const path, and its node holds its own stamp
+        }
+        const uint8_t use = detail::const_use_of(method);
+        if (use != detail::const_use_none) { note_program_write(operand, path, /*a_use=*/true); }   // a later const change judges it
+        const bool through_var = use != detail::const_use_none && (by_arguments || runtime_const_hit(operand, path));
+        if (const_undo_) { undo_use(operand); }
+        operand->const_use = through_var ? use : detail::const_use_none;
+        operand->const_use_arg = through_var && use == detail::const_use_call ? static_cast<uint8_t>(std::min<size_t>(arity, 255)) : 0;
+    }
+
+    // One candidate on one operand: a conversion into a typed slot, a unary operator, a condition's to_bool, a call operator
+    // c(args) of an object that may be a const's: its operator()
+    void check_const_called(call_expr* c, const std::vector<ctype>& args) {
+        const const_hit path = use_path(c->callee.get());
+        if (!reload_dependent_) {   // as stamp_const keeps it
+            const bool decides = path.verdict && arguments_decide_write("()", args.size());
+            if (decides != c->const_check.by_arguments) {
+                if (const_undo_) { undo_site(c->const_check); }
+                c->const_check.by_arguments = decides;
+            }
+        }
+        check_const_single("()", c->callee.get(), c->callee->location, c->arguments.size(), {}, c, &args);
+    }
+    JAI_NOINLINE bool check_const_single(std::string_view name, const expression* operand, const source_location& at, size_t arity = 0, const ctype& inferred = ctype{},
+                                         const call_expr* call = nullptr, const std::vector<ctype>* args = nullptr) {
+        if (!operand || name.empty() || !may_run_class_method(inferred)) { return false; }
+        if (refuse_private_operator(inferred, operand, name, arity, nullptr, at)) { return true; }
+        const const_hit path = use_path(operand);
+        stamp_const_use(operand, path, name, arity, call && call->const_check.by_arguments);
+        const const_hit h = operand_verdict(path);
+        if (!h.verdict) { return false; }
+        const std::string_view cls = const_operand_class(h, h.final_known ? inferred : const_operand_type(h, inferred, operand));
+        if (cls.empty()) { return false; }
+        const_pick pick = checker_const_pick(cls, name, arity, nullptr);
+        if (call && !pick.host) { pick.script = overloads_reached(pick.script, call, *args); }
+        return refuse_const_receiver(pick, cls, name, h, operand, at);
+    }
+    // of_copy: a declaration by value and a return hand the constructor of a class slot a copy (const_convertor_written)
+    bool check_const_conversion(const type_info* slot, const expression* value, const source_location& at, const ctype& inferred, bool of_copy = false) {
+        if (!may_run_class_method(inferred)) { return false; }
+        if (!converts_into_class(slot)) { return check_const_single(const_conversion_name(slot), value, at, 0, inferred); }
+        const const_hit h = of_copy || !value ? const_hit{} : const_operand(value);
+        return h.verdict && const_convertor_written(slot, h, const_operand_class(h, h.final_known ? inferred : const_operand_type(h, inferred, value)), value);
+    }
+    static bool converts_into_class(const type_info* slot) {
+        slot = detail::const_referent(slot);
+        return slot && !slot->is_enum && slot->base_type == script_value_type::jai_object_type;
+    }
+    // A const object of class `from` taken by a slot of a class it converts into: each constructor the conversion may run binds the const itself by
+    // T&, and one writes through it
+    bool const_convertor_written(const type_info* slot, const const_hit& h, std::string_view from, const expression* value) {
+        slot = detail::const_referent(slot);
+        const sclass* to = from.empty() || class_relation(from, slot->type_name) != 0 ? nullptr : find_sclass(slot->type_name);
+        if (!to || !to->provable) { return false; }
+        const_pick makers;
+        makers.runs = const_runs::yes;
+        for (const function_decl* ctor : to->ctors) {
+            const const_runs takes = ctor->parameters.size() == 1 ? const_param_admits(ctor->parameters[0], object_of(std::string(from))) : const_runs::no;
+            if (takes == const_runs::maybe) { return false; }
+            if (takes == const_runs::yes) { makers.script.push_back(ctor); }
+        }
+        return refuse_const_argument(makers, slot->type_name, 0, h, value);
+    }
+
+    // The right operand of an operation on a value of type `on`, whose class may take it by a T&: a const is judged where the operator that runs
+    // binds it (detail::bind_operand), as a call's argument is. True for a temporary some operator of the name writes through
+    bool judge_operand(const expression& operation, const expression* operand, const ctype& on, const ctype& type) {
+        if (!may_run_class_method(on)) { return false; }
+        const bool placed = eng_.operand_placed(operation);
+        const bool plain = operand->get_type() == node_type::identifier_expr && static_cast<const identifier_expr*>(operand)->binding.plain_local;
+        if (const const_hit h = plain ? const_hit{} : const_path(operand); placed || h.verdict) { stamp_const_argument(operand, true, h); }
+        return placed && passes_temporary(operand, type);
+    }
+
+    // A binary operator runs the first step of its dispatch whose operand's class takes it: judged on its receiver when const, and on
+    // the other operand when const and bound to a non-const reference parameter the method writes; an operand the checker cannot type
+    // ahead of that step leaves the use unjudged
+    JAI_NOINLINE void check_const_binary(binary_expr* b, const ctype& l, const ctype& r) {
+        const token_type op = b->op.type;
+        if (op == token_type::left_bracket) {
+            check_const_subscript(b, l, r);
+            return;
+        }
+        const const_hit left_path = use_path(b->left.get()), right_path = use_path(b->right.get());
+        if (!reload_dependent_) {
+            std::array<const_step, 6> stepped{};
+            const bool judged = detail::const_binary_steps(op, stepped) != 0;
+            if (judged && may_run_class_method(l)) { note_program_write(b->left.get(), left_path, /*a_use=*/true); }
+            if (judged && may_run_class_method(r)) { note_program_write(b->right.get(), right_path, /*a_use=*/true); }
+            const uint8_t through_var = !judged ? 0 :
+                static_cast<uint8_t>((may_run_class_method(l) && runtime_const_hit(b->left.get(), left_path) ? 1 : 0) |
+                                     (may_run_class_method(r) && runtime_const_hit(b->right.get(), right_path) ? 2 : 0));
+            if (const_undo_) { undo_use(b); }
+            b->const_use = through_var ? detail::const_use_binary : detail::const_use_none;
+            b->const_use_arg = through_var;
+        }
+        const bool temporary = judge_operand(*b, b->right.get(), l, r);
+        const const_hit lh = operand_verdict(left_path), rh = operand_verdict(right_path);
+        if (!lh.verdict && !rh.verdict && !temporary && !hidden_operators_) { return; }
+        const ctype lt = const_operand_type(lh, l, b->left.get()), rt = const_operand_type(rh, r, b->right.get());
+        // an operand's class: its const path's when it has one, else its type's; unknown: any class may answer
+        auto side_class = [](const const_hit& h, const ctype& t, bool& unknown) -> std::string_view {
+            unknown = false;
+            if (h.verdict && h.final_known) { return h.final_cls; }
+            if (t.kind == ctype::object_k) { return t.cls; }
+            unknown = t.is_unknown();
+            return {};
+        };
+        std::array<const_step, 6> steps{};
+        const size_t count = detail::const_binary_steps(op, steps);
+        for (size_t i = 0; i < count; ++i) {
+            const const_step& step = steps[i];
+            const const_hit& on_hit = step.right ? rh : lh;
+            const const_hit& with_hit = step.right ? lh : rh;
+            const ctype& with_type = step.right ? lt : rt;
+            bool on_unknown = false, with_unknown = false;
+            const std::string_view cls = side_class(on_hit, step.right ? rt : lt, on_unknown);
+            const std::string_view with_cls = side_class(with_hit, with_type, with_unknown);
+            if (on_unknown) { return; }
+            if (cls.empty()) { continue; }
+            if (step.beside_text) {
+                const bool text_kind = with_type.kind == ctype::string_k || with_type.kind == ctype::utf8_k;
+                if (!text_kind && const_type_settled(with_type)) { continue; }
+                if (!text_kind) { return; }
+            }
+            if (step.other_class) {
+                if (with_unknown) { return; }
+                if (with_cls == cls) { continue; }
+            }
+            const size_t arity = step.beside_text ? 0 : 1;
+            const const_pick pick = checker_const_pick(cls, step.name, arity, arity == 1 ? &with_type : nullptr);
+            if (pick.runs == const_runs::no) { continue; }
+            const expression* on_expr = step.right ? b->right.get() : b->left.get();
+            if (refuse_private_operator(step.right ? rt : lt, on_expr, step.name, arity, arity == 1 ? &with_type : nullptr, b->location)) { return; }
+            const expression* with_expr = step.right ? b->left.get() : b->right.get();
+            if (on_hit.verdict && refuse_const_receiver(pick, cls, step.name, on_hit, on_expr, b->location)) { return; }
+            if ((with_hit.verdict || (temporary && !step.right)) && arity == 1) { refuse_const_argument(pick, step.name, 0, with_hit, with_expr); }
+            return;
+        }
+    }
+
+    // A subscript: the container's operator[] on a const container, its index bound to a non-const reference it writes, and a typed
+    // map's key ordering
+    void check_const_subscript(binary_expr* b, const ctype& l, const ctype& r) {
+        const const_hit left_path = use_path(b->left.get());
+        stamp_const_use(b->left.get(), left_path, "[]", 1);
+        const bool temporary = judge_operand(*b, b->right.get(), l, r);
+        const const_hit lh = operand_verdict(left_path), rh = const_operand(b->right.get());
+        const std::string_view cls = lh.verdict && lh.final_known ? std::string_view(lh.final_cls) : (l.kind == ctype::object_k ? std::string_view(l.cls) : std::string_view{});
+        if (!cls.empty() && (lh.verdict || rh.verdict || temporary)) {
+            const ctype index = const_operand_type(rh, r, b->right.get());
+            const const_pick pick = checker_const_pick(cls, "[]", 1, &index);
+            if (!(lh.verdict && refuse_const_receiver(pick, cls, "[]", lh, b->left.get(), b->location)) && (rh.verdict || temporary)) {
+                refuse_const_argument(pick, "[]", 0, rh, b->right.get());
+            }
+        }
+        if (declared_container_receiver(b->left.get(), l).kind == ctype::map_k) { check_const_key(b->right.get(), b->right->location, r); }
+    }
+
+    // A map's key orders through its class's < or <=>, else its hash(): the first one declared runs on it
+    void check_const_key(const expression* key, const source_location& at, const ctype& inferred) {
+        if (!may_run_class_method(inferred)) { return; }
+        const const_hit path = use_path(key);
+        stamp_const_use(key, path, "key");
+        const const_hit h = operand_verdict(path);
+        if (!h.verdict) { return; }
+        const ctype settled = h.final_known ? inferred : const_operand_type(h, inferred, key);
+        const std::string_view cls = const_operand_class(h, settled);
+        if (cls.empty()) { return; }
+        const ctype self = h.final_known && h.final_ti ? ctype_from_type_info(h.final_ti) : settled;
+        for (std::string_view name : { std::string_view("<"), std::string_view("<=>"), std::string_view("hash") }) {
+            const size_t arity = name == "hash" ? 0 : 1;
+            const const_pick pick = checker_const_pick(cls, name, arity, arity == 1 ? &self : nullptr);
+            if (pick.runs == const_runs::no) { continue; }
+            refuse_const_receiver(pick, cls, name, h, key, at);
+            return;
+        }
+    }
+
+    // An assignment's right side: converted into the target's declared type, or handed to the target class's operator=, its op= (or,
+    // without one, the binary operator a compound runs) as its argument
+    JAI_NOINLINE void check_const_assigned(assignment_expr* a, const ctype& on) {
+        if (!a->value) { return; }
+        const bool temporary = a->op.type != token_type::equal && judge_operand(*a, a->value.get(), on, assigned_type_);
+        if (a->const_check.verdict != const_none) { return; }   // the target's own write holds the site
+        const const_hit vh = const_operand(a->value.get());
+        if (!vh.verdict && !temporary && !hidden_operators_) { return; }
+        const type_info* declared = peek_declared_type(a->target.get());
+        const bool converts = a->op.type == token_type::equal && converts_into_class(declared);   // unless the class's operator= takes the value
+        if (a->op.type == token_type::equal && !converts && check_const_conversion(declared, a->value.get(), a->value->location, assigned_type_)) { return; }
+        if (!vh.verdict && !temporary) { return; }
+        const ctype peeked = peek_type(a->target.get());
+        const ctype target = peeked.is_unknown() && declared ? ctype_from_type_info(declared) : peeked;
+        if (target.kind != ctype::object_k || target.cls.empty()) { return; }
+        const ctype value = const_operand_type(vh, temporary ? assigned_type_ : peek_type(a->value.get()), a->value.get());
+        std::string name = a->op.type == token_type::equal ? std::string("=") : std::string(detail::binary_op_name(detail::compound_base(a->op.type))) + "=";
+        const_pick pick = checker_const_pick(target.cls, name, 1, &value);
+        if (pick.runs == const_runs::no && converts) { check_const_conversion(declared, a->value.get(), a->value->location, assigned_type_); }
+        if (pick.runs == const_runs::no && a->op.type != token_type::equal) {
+            name.pop_back();
+            pick = checker_const_pick(target.cls, name, 1, &value);
+        }
+        refuse_const_argument(pick, name, 0, vh, a->value.get());
+    }
+
+    // A call's uses of its const arguments: the text print and format take, a primitive's construction, a script callee's typed
+    // by-value parameter, a map's key method, and a callable object's operator()
+    JAI_NOINLINE void check_const_call_uses(call_expr* c, const std::vector<ctype>& args, const std::vector<const function_decl*>* ov) {
+        if (!c->callee) { return; }
+        auto arg_type = [&](size_t i) { return i < args.size() ? args[i] : ctype{}; };
+        if (c->callee->get_type() == node_type::identifier_expr) {
+            const auto* id = static_cast<const identifier_expr*>(c->callee.get());
+            const bool builtin_name = id->binding.global_qualified || !find_named(id);
+            if (builtin_name && detail::text_taking_builtin(id->name)) {
+                for (size_t i = 0; i < c->arguments.size(); ++i) { check_const_single("to_string", c->arguments[i].get(), c->arguments[i]->location, 0, arg_type(i)); }
+                return;
+            }
+            if (builtin_name && !ov && c->arguments.size() == 1) {
+                const std::string_view use = id->name == "utf8_string" ? std::string_view{} : detail::conversion_dispatch_by_name(id->name).names[0];   // utf8_string(c) takes the default text
+                if (!use.empty()) { check_const_single(use, c->arguments[0].get(), c->arguments[0]->location, 0, arg_type(0)); return; }
+            }
+            const auto names_const_ahead = [&] {   // a const, or a name for one, declared behind the function that calls it
+                const const_hit h = const_path(c->callee.get());
+                return h.verdict != const_none || unresolved_root(c->callee.get(), h);
+            };
+            if (!ov && (!builtin_name || names_const_ahead())) {   // a callable object: its operator()
+                check_const_called(c, args);
+            }
+        } else if (c->callee->get_type() == node_type::binary_expr) {   // one an array or a map holds (check_const_call judges a field)
+            check_const_called(c, args);
+        } else if (c->callee->get_type() == node_type::member_expr) {
+            const auto* m = static_cast<const member_expr*>(c->callee.get());
+            if (!m->is_static && !c->arguments.empty() && (m->member == "has" || m->member == "contains" || m->member == "get" || m->member == "erase") &&
+                peek_type(m->object.get()).kind == ctype::map_k) {
+                check_const_key(c->arguments[0].get(), c->arguments[0]->location, arg_type(0));
+            }
+        }
+        if (!ov) { return; }
+        // a typed by-value (or const T&) parameter every viable overload declares alike converts the argument into it
+        std::vector<const function_decl*> viable;
+        bool viable_known = false;
+        for (size_t i = 0; i < c->arguments.size() && i < args.size(); ++i) {
+            if (!may_run_class_method(args[i]) || (!hidden_operators_ && !const_operand(c->arguments[i].get()).verdict)) { continue; }
+            if (!viable_known) {
+                for (const function_decl* fn : *ov) { if (script_fn_viable(fn, args)) { viable.push_back(fn); } }
+                viable_known = true;
+            }
+            const type_info* slot = nullptr;
+            bool alike = true, first = true;
+            for (const function_decl* fn : viable) {
+                if (i >= fn->parameters.size()) { continue; }
+                const parameter& p = fn->parameters[i];
+                const type_info* t = p.is_reference && !p.is_const ? nullptr : detail::const_referent(p.type.get());
+                const type_info* converting = converts_into_class(t) ? (fn->is_coroutine ? nullptr : t) : const_conversion_name(t).empty() ? nullptr : t;   // a coroutine converts its copy
+                if (std::exchange(first, false)) { slot = converting; }
+                else if (converting != slot && (!converting || !slot || converting->base_type != slot->base_type || (converts_into_class(slot) && converting->type_name != slot->type_name))) { alike = false; }
+            }
+            if (slot && alike) { check_const_conversion(slot, c->arguments[i].get(), c->arguments[i]->location, args[i]); }
+        }
     }
 
     // -------------------------------------------------------------- type proofs
@@ -3993,6 +6047,11 @@ private:
         if (proofs_ == proof_mode::stamp) { field = static_cast<F>(value); }
         else if (proofs_ == proof_mode::clear) { field = static_cast<F>(def); }
     }
+    // a verdict stamps as a flag of its own would: a clear, or a stamp of false, drops only the verdict it would have set
+    void stamp_verdict(const identifier_expr* id, name_binding::kind verdict, bool value) {
+        if (proofs_ == proof_mode::stamp && value) { id->binding.verdict = verdict; }
+        else if (proofs_ != proof_mode::leave && id->binding.verdict == verdict) { id->binding.verdict = name_binding::dynamic; }
+    }
 
     // Proof certainty: the payload guard (detail::same_type_payload) is TOTAL for these kinds -
     // every dynamic value the site can hold is either the identity case or falls to the ladder.
@@ -4000,7 +6059,7 @@ private:
 
     // A class, enum or host type of that name anywhere the program or the host declares one
     bool known_type_name(std::string_view name) {
-        if (known_class(name) || find_sclass(name) || enums_.count(name)) { return true; }
+        if (known_class(name) || find_sclass(name) || find_enum(name)) { return true; }
         const std::string n(name);
         if (program_enums_) {
             eng_.note(n);
@@ -4041,6 +6100,7 @@ private:
     }
     void check_spelled_type(const type_info* ti, const source_location& loc) {
         if (!ti) { return; }
+        stack_.guard(loc);
         const bool object = ti->base_type == script_value_type::jai_object_type;
         if (object && unbound_instantiation(ti, loc)) { return; }
         if (object && ti->type_params.empty() && refuse_bare_generic_class(ti->type_name, loc)) { return; }
@@ -4048,15 +6108,26 @@ private:
             const std::string name(ti->type_name);
             const std::string math = "math::" + name;
             const std::string hint = math_type_from_name(math) != script_value_type::jai_null_type
-                ? "; did you mean '" + math + "' (using " + math + ";)?" : "";
-            diag(has_dynamic_includes_ ? diag_level::warning : diag_level::error, loc, "unknown type '" + name + "'" + hint);
+                ? "; did you mean '" + math + "' (using " + math + ";)?"
+                : behind_computed_include() ? "; for an enum of a file included by a computed path, write auto, or include the file by its literal path" : "";
+            diag(has_dynamic_types_ ? diag_level::warning : diag_level::error, loc, "unknown type '" + name + "'" + hint);
             return;
         }
         if (ti->base_type == script_value_type::jai_shared_ptr_type && !ti->type_params.empty() && ti->type_params[0] &&
             ti->type_params[0]->base_type == script_value_type::jai_object_type) {
             note_handle_held(ti->type_params[0]->type_name, loc);
         }
+        if (ti->base_type == script_value_type::jai_map_type && !ti->type_params.empty()) { refuse_handle_key(ti->type_params[0].get(), loc); }
         for (const auto& param : ti->type_params) { check_spelled_type(param.get(), loc); }
+    }
+
+    // A handle is no map key (core/script_map.hpp): only the key type is judged, so handles as values and handles to maps stay
+    void refuse_handle_key(const type_info* key, const source_location& loc) {
+        if (!key || (key->base_type != script_value_type::jai_shared_ptr_type && key->base_type != script_value_type::jai_weak_ptr_type)) { return; }
+        const type_info* held = key->type_params.empty() ? nullptr : key->type_params[0].get();
+        const std::string name = held && !held->type_name.empty() ? std::string(held->type_name) : held ? held->canonical_name() : std::string("T");
+        const char* kind = key->base_type == script_value_type::jai_weak_ptr_type ? "weak_ptr<" : "shared_ptr<";
+        diag(diag_level::error, loc, "a map key cannot be a handle ('" + std::string(kind) + name + ">'): key by cast<int>(key) or by a value (map<" + name + ", V>)");
     }
 
     // A class method named like a shared_ptr builtin (reset, use_count, ...) wins on that class's handles, so the builtin is
@@ -4105,7 +6176,7 @@ private:
     var_entry* cast_operand_local(const expression* operand) {
         if (!operand || operand->get_type() != node_type::identifier_expr) { return nullptr; }
         auto* id = static_cast<const identifier_expr*>(operand);
-        return id->global_qualified ? nullptr : find_local(id->name);
+        return id->binding.global_qualified ? nullptr : find_local(id->name);
     }
     cast_source cast_operand_source(const expression* operand, const ctype& t) {
         if (t.ti && t.ti->base_type == script_value_type::jai_shared_ptr_type) { return cast_source::handle; }
@@ -4124,7 +6195,7 @@ private:
         }
         if (e && e->get_type() == node_type::identifier_expr) {
             auto* id = static_cast<const identifier_expr*>(e);
-            return (id->global_qualified ? "::" : "") + std::string(id->name) + tail;
+            return (id->binding.global_qualified ? "::" : "") + std::string(id->name) + tail;
         }
         if (e && e->get_type() == node_type::this_expr) { return "this" + tail; }
         return "...";
@@ -4159,7 +6230,7 @@ private:
              "' is a class value, and a handle never aliases one; test it with if (" + test + "), or take a reference with dynamic_cast<" + name + "&>(" + src + ")");
     }
     static bool certain_scalar(const ctype& t) {
-        return (!t.tentative || t.element_proof) && (t.kind == ctype::int_k || t.kind == ctype::float_k || t.kind == ctype::bool_k ||
+        return (!t.tentative || t.element_proof || t.result_proof) && (t.kind == ctype::int_k || t.kind == ctype::float_k || t.kind == ctype::bool_k ||
                                 t.kind == ctype::char_k || t.kind == ctype::string_k);
     }
     bool certain_object(const ctype& t) {
@@ -4180,7 +6251,7 @@ private:
         return t;
     }
     static uint8_t operand_class_of(const ctype& l, const ctype& r) {
-        if ((l.tentative && !l.element_proof) || (r.tentative && !r.element_proof)) { return operand_class_unknown; }
+        if ((l.tentative && !l.element_proof && !l.result_proof) || (r.tentative && !r.element_proof && !r.result_proof)) { return operand_class_unknown; }
         const bool li = l.kind == ctype::int_k, lf = l.kind == ctype::float_k;
         const bool ri = r.kind == ctype::int_k, rf = r.kind == ctype::float_k;
         if (li && ri) { return operand_class_int_int; }
@@ -4193,10 +6264,12 @@ private:
     }
 
     // Bare names reach this-fields here: method/ctor body or [this] lambda, not a static
-    // method, not a ctor initializer list, no includes (which can define anything).
+    // method, not a ctor initializer list, no include below the unit's top level (it declares into a scope's environment, which a bare
+    // name reads ahead of the members; a unit loaded at program scope declares behind them, and the frame's layout, the class's method
+    // epoch and the graft's verdict answer for a class it redefines).
     bool bare_field_context() const {
         return class_ctx_ && !fn_stack_.empty() && fn_stack_.back().sees_fields &&
-               !fn_stack_.back().is_static_method && !fn_stack_.back().in_ctor_initializers && !has_includes_;
+               !fn_stack_.back().is_static_method && !fn_stack_.back().in_ctor_initializers && !has_scoped_include_;
     }
 
     // a scalar (int, float, bool) as its base type, an array of scalars as jai_array_type | the element's base type << 8, else 0
@@ -4225,10 +6298,12 @@ private:
     }
     // a program-scope name whose declared type changes only when its declaring unit runs again: this unit's own typed top-level
     // declaration, or the one spelled declaration another unit of the program makes, of any type a proof may rest on; a name a field
-    // could shadow (inside a class) or a runtime include could declare stays uncertain. The name and its proof join deps; declared
-    // receives the declared type
+    // could shadow (inside a class) or a scope's own include could declare ahead of it (has_scoped_include_) stays uncertain. A unit loaded
+    // at run time declares into the program scope, where declaring a name the scope holds moves the definition epoch the dependencies are
+    // checked under.
+    // The name and its proof join deps; declared receives the declared type
     bool certain_global(const identifier_expr* id, std::vector<proof_global>& deps, const type_info** declared = nullptr) {
-        if (has_dynamic_includes_ || class_ctx_ || id->symbol_id == UINT64_MAX) return false;
+        if (has_scoped_include_ || class_ctx_ || id->symbol_id == UINT64_MAX) return false;
         size_t scope = SIZE_MAX;
         const type_info* t = nullptr;
         if (var_entry* v = find_named(id, &scope)) {
@@ -4254,7 +6329,7 @@ private:
         case node_type::literal_expr: return true;
         case node_type::identifier_expr: {
             auto* id = static_cast<const identifier_expr*>(e);
-            return id->slot_index != SIZE_MAX || certain_global(id, deps);
+            return id->binding.is_local() || certain_global(id, deps);
         }
         case node_type::binary_expr: {
             auto* b = static_cast<const binary_expr*>(e);
@@ -4262,7 +6337,7 @@ private:
                 if (!b->left || b->left->get_type() != node_type::identifier_expr) return false;
                 auto* base = static_cast<const identifier_expr*>(b->left.get());
                 const type_info* declared = nullptr;
-                if (base->slot_index == SIZE_MAX) {
+                if (!base->binding.is_local()) {
                     if (!certain_global(base, deps, &declared)) return false;
                 } else {
                     const var_entry* v = find_named(base);   // a local declared an array by value: a reference's declared type no bind checks
@@ -4283,7 +6358,17 @@ private:
                 // a free script function with a declared return: its result converts to that type whatever the arguments; the name and the
                 // return join deps (proof_global::k_function), since a redefinition may declare another return type
                 auto* id = static_cast<const identifier_expr*>(ce->callee.get());
-                if (has_dynamic_includes_ || class_ctx_ || id->slot_index != SIZE_MAX || id->global_qualified || id->symbol_id == UINT64_MAX) return false;
+                if (has_scoped_include_ || class_ctx_ || id->binding.is_local() || id->binding.global_qualified || id->symbol_id == UINT64_MAX) return false;
+                if (host_result_calls_.count(ce)) {
+                    // a host function every registration of which returns one scalar kind: the name and that kind join deps, since a script
+                    // may bind the name to another function and a host may register it again
+                    script_value_type k;
+                    if (!eng_.host_function_result(std::string(id->name), k) || !certain_scalar(host_result_type(std::string(id->name)))) return false;
+                    proof_global g; g.symbol = id->symbol_id;
+                    g.kind = static_cast<uint16_t>(static_cast<uint16_t>(k) | proof_global::k_function | proof_global::k_host);
+                    deps.push_back(g);
+                    return true;
+                }
                 const auto fn = ce->proven_callee_decl.lock();
                 if (!fn || fn->is_coroutine) return false;
                 if (!certain_type(fn->return_type.get())) return false;
@@ -4301,39 +6386,19 @@ private:
         }
     }
 
-    // C1: one statically resolved same-script callee, exact arity, no defaults in play: the inliner's
-    // identity and per-argument same_type (an untyped/var parameter binds as identity, a reference none).
-    void stamp_call_proofs(call_expr* c, const std::vector<const function_decl*>* ov, const std::vector<ctype>& args, bool free_callee) {
+    // C1: one statically resolved same-script callee that takes the count: the inliner's identity
+    void stamp_call_proofs(call_expr* c, const std::vector<const function_decl*>* ov, const std::vector<ctype>& args, bool free_callee, bool method) {
         if (proofs_ == proof_mode::leave) { return; }
         const size_t n = c->arguments.size();
         const function_decl* fn = nullptr;
-        const bool certain_program = !has_includes_;   // the statistics keep the includes-free gate; the inliner's decl and its argument proofs go by the argument
         if (stamping() && ov && ov->size() == 1) {
             fn = (*ov)[0];
             auto [lo, hi] = arity_range(fn);
-            if (!(fn->body && !fn->is_coroutine && lo == n && hi == n && args.size() == n)) { fn = nullptr; }
+            if (!(fn->body && !fn->is_coroutine && lo <= n && n <= hi && args.size() == n)) { fn = nullptr; }
         }
         c->proven_callee_decl = fn && free_callee ? fn->weak_from_this() : std::weak_ptr<const function_decl>();
-        if (!fn) {
-            c->static_arg_proofs.clear();
-            c->proof_globals.clear();
-            return;
-        }
-        c->static_arg_proofs.assign(n, proof_none);
-        c->proof_globals.clear();
-        std::vector<proof_global> deps;
-        for (size_t i = 0; i < n; ++i) {
-            const parameter& p = fn->parameters[i];
-            if (p.is_reference) { continue; }   // a reference parameter binds, never converts: no proof, no count
-            const bool untyped = !p.type || p.type->base_type == script_value_type::jai_any_type;
-            deps.clear();
-            if (!(certain_program || certain_argument(c->arguments[i].get(), deps))) { continue; }
-            if (untyped || same_type(ctype_from_type_info(p.type.get()), args[i])) {
-                c->static_arg_proofs[i] = proof_same_type;
-                if (certain_program) { ++counts_.args; }
-                for (const auto& d : deps) { if (std::find(c->proof_globals.begin(), c->proof_globals.end(), d) == c->proof_globals.end()) { c->proof_globals.push_back(d); } }
-            }
-        }
+        const function_decl* const settled = stamping() && (free_callee || method) && ov && ov->size() > 1 ? settled_overload(*ov, args, c->arguments) : nullptr;
+        c->settled_overload = settled ? settled->weak_from_this() : std::weak_ptr<const function_decl>();
     }
 
     // -------------------------------------------------------------- assignability
@@ -4429,6 +6494,39 @@ private:
     static std::string vec_narrowing_fix(const ctype& dst) { return ": cast<" + std::string(dst.cls) + ">(v) truncates each component toward zero"; }
     static std::string char_text_reason() { return std::string(detail::char_of_text_refused.substr(detail::char_of_text_refused.find(": ") + 2)); }
 
+    // a proven subscript container's own type (a typed reference's too: alias_proof), a reference type as its referent
+    // (binary_expr::subscript_container; null: tentative or untyped)
+    static const type_info* proven_subscript_container(const ctype& a_container) {
+        const type_info* result = a_container.tentative && !a_container.alias_proof && !a_container.element_container ? nullptr : a_container.ti;
+        if (result && result->is_reference() && !result->type_params.empty()) { result = result->type_params[0].get(); }
+        return result;
+    }
+
+    // the string, utf8_string, array or map a reference's declaration spells, a reference type as its referent (null otherwise: an
+    // auto&, a var&, a class)
+    static const type_info* declared_builtin_referent(const var_entry& a_variable) {
+        if (!a_variable.is_reference || !a_variable.declared) { return nullptr; }
+        const type_info* result = a_variable.declared;
+        if (result->base_type == script_value_type::jai_reference_type) { result = result->type_params.empty() ? nullptr : result->type_params[0].get(); }
+        switch (result ? result->base_type : script_value_type::jai_any_type) {
+            case script_value_type::jai_string_type: case script_value_type::jai_utf8_string_type:
+            case script_value_type::jai_array_type: case script_value_type::jai_map_type: return result;
+            default: return nullptr;
+        }
+    }
+
+    // A reference declared a string, an array or a map (a parameter, a local): its binder holds it to that type, and a narrower slot it
+    // names raises at the read, so its builtins' receiver is that kind (the call checks the kind at run time, as a by-value one's does)
+    static uint8_t typed_reference_receiver(const var_entry& a_variable) {
+        const type_info* t = declared_builtin_referent(a_variable);
+        switch (t ? t->base_type : script_value_type::jai_any_type) {
+            case script_value_type::jai_string_type: return 1;
+            case script_value_type::jai_array_type: return 2;
+            case script_value_type::jai_map_type: return 3;
+            default: return 0;
+        }
+    }
+
     ctype declared_container_receiver(const expression* expr, ctype inferred) {
         if (!inferred.is_unknown() || !expr || expr->get_type() != node_type::identifier_expr) {
             return inferred;
@@ -4460,9 +6558,14 @@ private:
         // Tentative for diagnostics; a scalar element of a declared, non-tentative typed array is a
         // proof source for the operand class (the typed rows guard it at runtime)
         result.tentative = true;
-        // only an array's element proves (a typed map's value could, a missing key raising, but it is not claimed yet)
-        result.element_proof = container.kind == ctype::array_k && (!container.tentative || container.alias_proof) &&
-                               (result.kind == ctype::int_k || result.kind == ctype::float_k);
+        // an array's element proves; a typed map's int or float value (a missing key raises, a store of another kind is refused) is the
+        // operand class's proof alone: its kind stays tentative for everything else
+        // a row of a proven array of arrays (`ROWS[i]`) proves its own elements as the table's name would
+        const bool held = !container.tentative || container.alias_proof || container.element_container;
+        const bool proven = container.kind == ctype::array_k && held;
+        result.element_proof = proven && (result.kind == ctype::int_k || result.kind == ctype::float_k);
+        if (container.kind == ctype::map_k && held && (result.kind == ctype::int_k || result.kind == ctype::float_k)) { result.proof = result.kind; }
+        result.element_container = proven && (result.kind == ctype::array_k || result.kind == ctype::map_k);
         result.declared_slot = container.declared_slot;
         return result;
     }
@@ -4487,12 +6590,39 @@ private:
         if (!issue.empty()) { diag(diag_level::error, a_at, method + "() cannot store into '" + ctype_name(a_array) + "': " + issue); }
     }
 
+    // What push(v), insert(i, v), resize, assign, reserve and fill store into an array: the value fits a typed array's element type
+    void check_array_stores(const ctype& a_array, const member_expr* a_member, const call_expr* a_call, const std::vector<ctype>& a_args) {
+        if (a_array.kind != ctype::array_k) { return; }
+        const bool push = a_member->member == "push" && a_args.size() == 1;
+        if (a_array.ti && (push || (a_member->member == "insert" && a_args.size() == 2))) {
+            const auto issue = container_element_issue(a_args.back(), a_array.ti->element_type().get());
+            if (!issue.empty()) { diag(diag_level::error, a_call->location, std::string(push ? "cannot push into '" : "cannot insert into '") + ctype_name(a_array) + "': " + issue); }
+        }
+        if (!a_member->is_static) { check_array_sizing_arguments(a_member->member, a_array, a_args.data(), a_args.size(), a_call->location); }
+    }
+
     // An enum's name read as a value is its value table, a map<string,int> (the enum's run-time value)
     ctype enum_table(const ctype& t) {
         if (t.kind != ctype::enum_ref_k) { return t; }
         ctype result = ctype::make(ctype::map_k);
         result.ti = eng_.get_type_info_map(eng_.get_type_info_string(), eng_.get_type_info_int());
         result.tentative = t.tentative;
+        return result;
+    }
+
+    // What a range-for over an enum's own name walks (detail::enum_walk): an array of the enum, or for a two-name binding its names
+    // beside its values; an enum's table named any other way is the map it is
+    ctype enum_walk_range(const ctype& ranged, const range_for_stmt& loop) {
+        const size_t scope = ranged.cls.rfind("::");
+        const bool held_flags = !ranged.tentative && flags_value(ranged);   // an enum_flags value walks the flags it holds
+        const std::string_view named = detail::range_name(*loop.container);
+        if (!held_flags && (ranged.kind != ctype::enum_ref_k || (named != ranged.cls && named != ranged.cls.substr(scope == std::string_view::npos ? 0 : scope + 2)))) {
+            return enum_table(ranged);
+        }
+        type_info* const value = eng_.get_type_info_object(std::string(ranged.cls));
+        ctype result = ctype::make(loop.binds_map_entry ? ctype::map_k : ctype::array_k);
+        result.ti = loop.binds_map_entry ? eng_.get_type_info_map(eng_.get_type_info_string(), value) : eng_.get_type_info_array(value);
+        result.tentative = ranged.tentative;
         return result;
     }
 
@@ -4551,15 +6681,33 @@ private:
         }
     }
 
-    // m[k] on a map whose declared key type is a scalar: the key boundary checks the kind before any lookup (detail::map_key_kind_admits),
-    // and a char key takes a string of one character, so a known key the boundary refuses is the run time's text
-    void check_map_subscript_key(const binary_expr* b, const ctype& cont, const ctype& key) {
+    // m[k], and a map method's key (contains, has, get, erase, remove), on a map whose declared key type is a scalar: the key boundary
+    // checks the kind before any lookup (detail::map_key_kind_admits), and a char key takes a string of one character, so a known key the
+    // boundary refuses is the run time's text
+    void check_map_subscript_key(const binary_expr* b, const ctype& cont, const ctype& key) { check_map_key(b->right.get(), cont, key); }
+    // a key whose kind is certain and is the declared scalar or enum key type's own (no conversion), a text key of a string key type
+    // included, on the map the call's builtin is proven to take (a reference's referent declares the key type)
+    bool map_key_proven(const ctype& cont, const expression* key_expr, const ctype& key) {
+        if (cont.kind != ctype::map_k || cont.diagnostic_only) { return false; }
+        const type_info* map = proven_subscript_container(cont);
+        const type_info* declared = map && map->base_type == script_value_type::jai_map_type ? map->key_type().get() : nullptr;
+        if (!declared) { return false; }
+        if (declared->base_type == script_value_type::jai_string_type && text_key(key_expr, key)) { return true; }
+        if (key.tentative || key.diagnostic_only) { return false; }
+        if (const ctype slot_key = ctype_from_type_info(declared); enum_value(slot_key)) { return enum_value(key) && key.cls == slot_key.cls; }   // an enum of the same source is not marked is_enum yet
+        const script_value_type given = scalar_key_kind(key.kind);
+        return given != script_value_type::jai_invalid_type && given == declared->base_type;
+    }
+    static bool map_key_method(std::string_view a_member) {
+        return a_member == "contains" || a_member == "has" || a_member == "get" || a_member == "erase" || a_member == "remove";
+    }
+    void check_map_key(const expression* key_expr, const ctype& cont, const ctype& key) {
         if (cont.kind != ctype::map_k || cont.tentative || cont.diagnostic_only || !cont.ti || key.tentative || key.diagnostic_only) { return; }
         const type_info_ptr& declared = cont.ti->key_type();
         if (!declared) { return; }
         if (const ctype slot_key = ctype_from_type_info(declared.get()); enum_value(slot_key)) {
             if (!key.is_unknown() && (key.kind != ctype::int_k || key.cls != slot_key.cls)) {
-                diag(diag_level::error, b->right->location, "Cannot use '" + ctype_name(key) + "' as a key of type '" + ctype_name(slot_key) + "'");
+                diag(diag_level::error, key_expr->location, "Cannot use '" + ctype_name(key) + "' as a key of type '" + ctype_name(slot_key) + "'");
             }
             return;
         }
@@ -4567,12 +6715,12 @@ private:
         const script_value_type given = scalar_key_kind(key.kind);
         if (given == script_value_type::jai_invalid_type || scalar_key_kind(ctype_from_type_info(declared.get()).kind) != slot) { return; }
         if (!detail::map_key_kind_admits(given, slot)) {
-            diag(diag_level::error, b->right->location, "Cannot use '" + std::string(base_type_spelling(given)) + "' as a key of type '" + detail::type_info_display_name(declared) + "'");
+            diag(diag_level::error, key_expr->location, "Cannot use '" + std::string(base_type_spelling(given)) + "' as a key of type '" + detail::type_info_display_name(declared) + "'");
             return;
         }
-        if (slot == script_value_type::jai_char_type && given == script_value_type::jai_string_type && b->right->get_type() == node_type::literal_expr) {
-            const script_value& text = static_cast<const literal_expr*>(b->right.get())->value;
-            if (text.is_string() && text.unchecked_as_string().size() != 1) { diag(diag_level::error, b->right->location, std::string(detail::char_of_text_refused)); }
+        if (slot == script_value_type::jai_char_type && given == script_value_type::jai_string_type && key_expr->get_type() == node_type::literal_expr) {
+            const script_value& text = static_cast<const literal_expr*>(key_expr)->value;
+            if (text.is_string() && text.unchecked_as_string().size() != 1) { diag(diag_level::error, key_expr->location, std::string(detail::char_of_text_refused)); }
         }
     }
 
@@ -4645,10 +6793,27 @@ private:
 
     std::string assignment_detail(const ctype& src, const ctype& dst) {
         if (src.kind == ctype::enum_ref_k) { return enum_table_detail(src, dst); }
+        if (src.kind == ctype::object_k) {   // an explicit conversion answers cast<T> alone
+            const uint8_t kind = dst.kind == ctype::int_k ? detail::conversion_int : dst.kind == ctype::float_k ? detail::conversion_float
+                               : dst.kind == ctype::bool_k ? detail::conversion_bool : dst.kind == ctype::string_k ? detail::conversion_string : detail::conversion_none;
+            if (kind != detail::conversion_none && conversion_explicit(src.cls, detail::conversion_method_name(kind))) {
+                return ": " + std::string(detail::explicit_conversion_remedy(kind));
+            }
+        }
+        if (dst.kind == ctype::object_k) {
+            if (const function_decl* ctor = explicit_converting_constructor(dst.cls, src)) {
+                return ": " + detail::explicit_constructor_remedy(dst.cls, ctor->parameters[0].type ? ctor->parameters[0].type->canonical_name() : std::string("var"));
+            }
+        }
         if (enum_value(dst)) { return src.kind == ctype::int_k ? ": cast<" + std::string(dst.cls) + ">(n) converts an int that is one of its values" : std::string(); }
         if (dst.kind == ctype::int_k && src.kind == ctype::float_k) { return std::string(": ") + float_to_int_fix; }
         if (vec_narrows(src, dst)) { return vec_narrowing_fix(dst); }
-        if (dst.kind == ctype::bool_k) { return ": write !x.empty() or an explicit comparison"; }
+        if (dst.kind == ctype::bool_k) {
+            const std::string refused = no_truth_value(src, nullptr);
+            const size_t fix = refused.find(": ");
+            return fix == std::string::npos || src.kind == ctype::string_k || src.kind == ctype::utf8_k || src.kind == ctype::array_k || src.kind == ctype::map_k
+                ? ": write !x.empty() or an explicit comparison" : refused.substr(fix);
+        }
         if (src.kind == ctype::null_k && class_value(dst)) { return ": " + never_null_fix(dst); }
         if (literal_char_text_refused(src, dst)) { return ": " + char_text_reason(); }
         if ((dst.kind == ctype::string_k || dst.kind == ctype::utf8_k) && src.kind != ctype::string_k && src.kind != ctype::utf8_k) {
@@ -4818,6 +6983,7 @@ private:
         const ctype result_type = ctype_from_type_info(signature->type_params[0].get());
         ctype result = result_type;
         result.tentative = !result.is_unknown();
+        result.called = declared_scalar_kind(signature->type_params[0].get());
         if (args.size() != taken) {
             diag(diag_level::error, c->location, shown + " expects " + std::to_string(taken) + " argument(s), got " + std::to_string(args.size()) +
                  " (it is a '" + signature->canonical_name() + "')");
@@ -4859,13 +7025,7 @@ private:
         if (e->get_type() == node_type::identifier_expr) {
             const auto* id = static_cast<const identifier_expr*>(e);
             if (find_local(id->name)) { return nullptr; }
-            if (auto top = top_var_decls_.find(id->name); top != top_var_decls_.end()) {
-                return top->second.count == 1 && top->second.decl ? top->second.decl->type.get() : nullptr;
-            }
-            if (!program_globals_) { return nullptr; }
-            const auto held = program_globals_->find(std::string(id->name));
-            if (held == program_globals_->end() || held->second.size() != 1 || held->second.begin()->second.size() != 1) { return nullptr; }
-            const variable_decl* g = held->second.begin()->second.front().get();
+            const variable_decl* const g = program_variable(id->name);
             return g ? g->type.get() : nullptr;
         }
         if (e->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket) {
@@ -4918,8 +7078,70 @@ private:
     // the one declaration that takes a call: each by-value class parameter an argument copies into
     void warn_dynamic_handle_arguments(const function_decl* fn, const std::vector<ctype>& args) {
         for (size_t i = 0; fn && i < args.size() && i < fn->parameters.size(); ++i) {
-            if (!fn->parameters[i].is_reference) { warn_dynamic_handle_copy(args[i], ctype_from_type_info(fn->parameters[i].type.get())); }
+            if (fn->parameters[i].is_reference) { continue; }
+            const ctype parameter_type = ctype_from_type_info(fn->parameters[i].type.get());
+            warn_dynamic_handle_copy(args[i], parameter_type);
+            refuse_uncopyable_copy(args[i], parameter_type);
         }
+    }
+    // No copy of the class succeeds: a host class with no copy constructor, a nocopy class, a class over either
+    bool uncopyable_class_lookup(std::string_view cls, int depth) {
+        if (cls.empty() || depth > 32) { return false; }
+        if (const sclass* c = find_sclass(cls)) {
+            if (c->decl->nocopy) { return true; }
+            for (const auto& base : c->decl->base_classes) {
+                if (uncopyable_class_lookup(base, depth + 1)) { return true; }
+            }
+            return false;
+        }
+        const auto def = engine_class(cls);
+        return def && (def->is_script_class() ? def->nocopy() : !def->has_copy_function());
+    }
+    std::vector<std::pair<std::string, bool>> uncopyable_verdicts_;   // this check's verdict per class name: one lookup each
+    bool uncopyable_class(std::string_view cls) {
+        for (const auto& [name, verdict] : uncopyable_verdicts_) {
+            if (name == cls) { return verdict; }
+        }
+        const bool verdict = uncopyable_class_lookup(cls, 0);
+        uncopyable_verdicts_.emplace_back(std::string(cls), verdict);
+        return verdict;
+    }
+    // The refusal, as the copied class's run-time text names it (a script class is nocopy, by itself or a base)
+    JAI_NOINLINE void report_uncopyable_copy(const expression* e, std::string_view cls_view) {
+        std::string name = "this";
+        if (e->get_type() == node_type::identifier_expr) { name = static_cast<const identifier_expr*>(e)->name; }
+        if (e->get_type() == node_type::member_expr) { name = static_cast<const member_expr*>(e)->member; }
+        const std::string cls(cls_view);
+        const auto def = find_sclass(cls_view) ? nullptr : engine_class(cls_view);
+        const std::string reason = def && !def->is_script_class() ? "'" + cls + "' has no copy constructor" : "it is an instance of nocopy class '" + cls + "'";
+        diag(diag_level::error, e->location, "cannot copy '" + name + "': " + reason + "; bind a reference (" + cls + "&) or share it (shared_ptr<" + cls + ">)");
+    }
+    // A copy the run time can only refuse: a named object (a variable, a member, this) of a class no copy of which succeeds, into
+    // a slot that copies it (a class value or a var given the object, a class value given a handle's object)
+    void refuse_uncopyable_copy(const ctype& src, const ctype& dst) {
+        const expression* e = src.origin;
+        if (!e || src.kind != ctype::object_k || src.tentative || src.cls.empty()) { return; }
+        const node_type shape = e->get_type();
+        if (shape != node_type::identifier_expr && shape != node_type::member_expr && shape != node_type::this_expr) { return; }
+        const bool handle_dst = dst.kind == ctype::object_k && dst.ti && dst.ti->base_type == script_value_type::jai_shared_ptr_type;
+        const bool class_dst = dst.kind == ctype::object_k && !handle_dst;
+        if (!dst.is_unknown() && !class_dst) { return; }
+        if (src.ti && src.ti->base_type == script_value_type::jai_shared_ptr_type && !class_dst) { return; }
+        if (uncopyable_class(src.cls)) { report_uncopyable_copy(e, src.cls); }
+    }
+    // An assignment into a class value that copy-constructs its source: a host class with no bound operator= replaces its object
+    bool assignment_copy_constructs(const ctype& target) {
+        if (target.kind != ctype::object_k || target.cls.empty() || (target.ti && target.ti->base_type == script_value_type::jai_shared_ptr_type)) { return false; }
+        if (find_sclass(target.cls)) { return false; }
+        const auto def = engine_class(target.cls);
+        return def && !def->is_script_class() && !def->has_method(eng_.symbolize("="));
+    }
+    // `return x;` naming the function's own local or parameter: it moves out of the dying frame
+    bool returns_own_local(const expression* e) {
+        if (!e || e->get_type() != node_type::identifier_expr || fn_stack_.empty()) { return false; }
+        size_t scope = 0;
+        const var_entry* local = find_local(static_cast<const identifier_expr*>(e)->name, &scope);
+        return local && !local->is_reference && scope >= fn_stack_.back().first_scope;
     }
     static std::string never_null_fix(const ctype& t) {
         return "a '" + ctype_name(t) + "' is never null; declare 'shared_ptr<" + ctype_name(t) + ">' (or var) for a slot that can be empty";
@@ -4948,8 +7170,10 @@ private:
             case ctype::float_k:
                 return src.kind == ctype::float_k || src.kind == ctype::int_k || src.kind == ctype::bool_k ||
                        may_convert_via_method(src, "to_float");
-            // truthiness, except text and containers: a condition tests those, a bool slot takes an explicit test
-            case ctype::bool_k: return src.kind != ctype::string_k && src.kind != ctype::utf8_k && src.kind != ctype::array_k && src.kind != ctype::map_k;
+            // a bool conversion: what a condition tests
+            case ctype::bool_k:
+                if (src.kind == ctype::object_k && conversion_explicit(src.cls, "to_bool")) { return false; }   // a condition alone runs it
+                return no_truth_value(src, nullptr).empty();
             case ctype::string_k:
             case ctype::utf8_k: return src.kind == ctype::string_k || src.kind == ctype::utf8_k || src.kind == ctype::char_k || may_convert_via_method(src, "to_string");
             case ctype::char_k: return src.kind == ctype::char_k || src.kind == ctype::string_k || may_convert_via_method(src, "to_char");
@@ -4962,6 +7186,7 @@ private:
                 if (src.kind == ctype::null_k) { return true; }
                 return src.kind == ctype::coroutine_k && (!dst.yields || (src.yields && src.yields->id == dst.yields->id));
             case ctype::weak_k: return weak_initializer_compatible(src, dst);
+            case ctype::section_k: return src.kind == ctype::section_k;
             case ctype::null_k: return src.kind == ctype::null_k;   // void returns
             case ctype::math_k: {
                 // the same kind, or the other precision of the same dimensions (the typed-slot table's row)
@@ -4976,11 +7201,7 @@ private:
                     if (rel != 0) { return true; }
                     return may_construct_from(dst.cls, src);
                 }
-                if (src.kind == ctype::int_k || src.kind == ctype::float_k || src.kind == ctype::string_k ||
-                    src.kind == ctype::bool_k || src.kind == ctype::char_k) {
-                    return may_construct_from(dst.cls, src);   // primitive-to-object ctor conversion
-                }
-                return false;   // array/map/function into an object slot: always a runtime error
+                return src.kind != ctype::coroutine_k && may_construct_from(dst.cls, src);
             }
             default:
                 return true;
@@ -5023,8 +7244,8 @@ private:
         }
         for (const auto* ctor : c->ctors) {
             // A defaulted-param ctor is NOT a converting ctor -
-            // only TRUE one-parameter constructors convert (matches the runtime gate)
-            if (ctor->parameters.size() != 1) { continue; }
+            // only TRUE one-parameter constructors convert (matches the runtime gate), and an explicit one never implicitly
+            if (ctor->parameters.size() != 1 || ctor->is_explicit) { continue; }
             const parameter& p = ctor->parameters[0];
             if (ctor_param_takes(src, ctype_from_type_info(p.type.get()))) {
                 return true;
@@ -5034,15 +7255,15 @@ private:
     }
 
     // The runtime's single-step gate: the converting ctor's declared parameter takes the
-    // source DIRECTLY - untyped, its own class or a base of it, the same primitive base or
-    // an int into a float. Never another conversion (no chaining, no to_X() on the way in).
+    // source DIRECTLY - untyped, its own class or a base of it, the same kind (a container's or
+    // a signature's parts as a parameter takes them) or an int into a float. Never another conversion (no chaining, no to_X() on the way in).
     bool ctor_param_takes(const ctype& src, const ctype& param) {
         if (param.is_unknown() || src.is_unknown()) { return true; }
         if (param.kind == ctype::object_k) {
             return src.kind == ctype::object_k && class_relation(src.cls, param.cls) != 0;
         }
         if (src.kind == ctype::object_k) { return false; }
-        if (param.kind == src.kind) { return true; }
+        if (param.kind == src.kind) { return param.kind == ctype::math_k ? param.cls == src.cls : assignable(src, param); }
         return param.kind == ctype::float_k && src.kind == ctype::int_k;
     }
 
@@ -5050,11 +7271,39 @@ private:
     // checkable for in-script sources; engine-registered classes stay lenient.
     bool may_convert_via_method(const ctype& src, std::string_view method) {
         if (src.kind != ctype::object_k) { return false; }
+        if (conversion_explicit(src.cls, method)) { return false; }
         if (!find_sclass(src.cls)) {
             return engine_class(src.cls) != nullptr;
         }
         member_hit hit = lookup_member(src.cls, method, false);
         return !hit.certain || (hit.found && hit.methods != nullptr);
+    }
+
+    // The class's conversion through the method answers only an explicit request (C++'s explicit operator int(): cast<int>, a
+    // condition for operator bool): this program's declaration, or the engine's class as an earlier unit declared it
+    bool conversion_explicit(std::string_view cls, std::string_view method) {
+        if (cls.empty()) { return false; }
+        if (find_sclass(cls)) {
+            member_hit hit = lookup_member(cls, method, false);
+            if (!hit.found || !hit.methods) { return false; }
+            for (const auto* fn : *hit.methods) {
+                if (fn->parameters.empty() && !fn->is_static) { return fn->is_explicit; }
+            }
+            return false;
+        }
+        auto def = engine_class(cls);
+        return def && def->conversion_is_explicit(eng_.symbolize(method));
+    }
+
+    // The one-parameter constructor of the class an implicit use would reach but its explicit refuses (C++: Money m = 5 with
+    // explicit Money(int))
+    const function_decl* explicit_converting_constructor(std::string_view cls, const ctype& src) {
+        const sclass* c = find_sclass(cls);
+        if (!c) { return nullptr; }
+        for (const auto* ctor : c->ctors) {
+            if (ctor->parameters.size() == 1 && ctor->is_explicit && ctor_param_takes(src, ctype_from_type_info(ctor->parameters[0].type.get()))) { return ctor; }
+        }
+        return nullptr;
     }
 
     static std::pair<size_t, size_t> arity_range(const function_decl* fn) {
@@ -5114,7 +7363,7 @@ private:
                 // the geometry library (math_intrinsics.hpp eval_geometry): the vector arguments' kinds decide; the scalar
                 // distance form (four numbers) stays float
                 if (args.empty() || args[0].kind != ctype::math_k) {
-                    if (fn == math_fn::distance || fn == math_fn::distance_squared) { break; }
+                    if (fn == math_fn::distance || (fn == math_fn::distance_squared && args.size() == 4)) { break; }
                     return {};
                 }
                 const script_value_type vk = math_type_from_name(args[0].cls);
@@ -5147,10 +7396,8 @@ private:
         switch (fn) {
             case math_fn::itrunc: case math_fn::ifloor:
             case math_fn::wrap_add_: case math_fn::wrap_sub_: case math_fn::wrap_mul_:
-            case math_fn::i32_:
-            case math_fn::i32_add_: case math_fn::i32_sub_: case math_fn::i32_mul_: case math_fn::i32_div_: case math_fn::i32_neg_:
                 return ctype::make(ctype::int_k);
-            case math_fn::cstore_: case math_fn::vcomp_:
+            case math_fn::cstore_:
                 return {};   // the call site reads the kind from its literal code (math_step_result)
             case math_fn::abs_: case math_fn::min_: case math_fn::max_: case math_fn::clamp_:
                 if (all(ctype::int_k)) { return ctype::make(ctype::int_k); }
@@ -5167,6 +7414,19 @@ private:
             default:
                 return ctype::make(ctype::float_k);
         }
+    }
+
+    // the int or float a scalar intrinsic's result is for certain: every argument's kind is proof-grade (the operand classes' rule) and
+    // the table names one of the two; its storage index, else 0
+    static uint8_t math_result_proof(math_fn fn, const std::vector<ctype>& args) {
+        std::vector<ctype> proven;
+        proven.reserve(args.size());
+        for (const ctype& a : args) {
+            proven.push_back(operand_proof_view(a));
+            if (proven.back().tentative && !proven.back().element_proof && !proven.back().result_proof) { return 0; }
+        }
+        const ctype::kind_t kind = math_intrinsic_result(fn, proven).kind;
+        return kind == ctype::int_k ? static_cast<uint8_t>(script_value::TYPEID_INT) : kind == ctype::float_k ? static_cast<uint8_t>(script_value::TYPEID_FLOAT) : uint8_t{0};
     }
 
     // `a::b::c` chains resolve through namespaces registered under their FULL path ("a::b"),
@@ -5225,40 +7485,96 @@ private:
     }
 
     // A call whose result is used, of a callee declared to return nothing: the builtin methods' text where the method has a copying twin
-    // A call through a name something may rebind: a bare name (a function, a host function, a lambda variable) or a namespace path
-    bool callee_rebindable(const call_expr* c) const {
-        if (!c->callee) { return false; }
-        if (c->callee->get_type() == node_type::identifier_expr) {
-            const auto* id = static_cast<const identifier_expr*>(c->callee.get());
-            if (class_ctx_ && void_hit_.shown != "'" + std::string(id->name) + "'" && void_hit_.shown.find("::") == std::string::npos) { return false; }   // a method by its bare name
-            return rebindable(id->name) || rebindable_paths_.count(void_hit_.shown.size() > 2 ? void_hit_.shown.substr(1, void_hit_.shown.size() - 2) : std::string());
-        }
-        if (c->callee->get_type() == node_type::member_expr && static_cast<const member_expr*>(c->callee.get())->is_static) {
-            const std::string path = qualified_spelling(static_cast<const member_expr*>(c->callee.get()));
-            return !path.empty() && rebindable_paths_.count(path);
-        }
-        return false;
-    }
     static std::string void_result_text(const void_callee& hit) {
         if (hit.member) { return detail::in_place_result_text(hit.member->member, detail::method_value_receiver(hit.member), hit.twin); }
         return "the result of " + hit.shown + " is used, but " + hit.shown + " returns nothing: " + (hit.reason.empty() ? std::string("call it as a statement") : hit.reason);
     }
     JAI_NOINLINE void report_void_result(const call_expr* c, const void_callee& hit) { diag(diag_level::error, c->location, void_result_text(hit)); }
 
+    // "the result of 'born.to_utc' is discarded: it returns a new value and leaves born unchanged, so the statement does nothing;
+    // keep the result (born = born.to_utc();)"; a result of another type is kept in a new variable
+    static std::string result_only_discarded_text(const nodiscard_callee& hit, bool no_arguments) {
+        const bool named = hit.receiver != "obj";
+        const std::string call = hit.receiver + "." + hit.name + (no_arguments ? "()" : "(...)");
+        const std::string keep = hit.keeps_type && named ? hit.receiver + " = " + call : (hit.receiver == "result" ? "auto kept = " : "auto result = ") + call;
+        return "the result of '" + hit.receiver + "." + hit.name + "' is discarded: it returns a new value and leaves " +
+               (named ? hit.receiver : std::string("its receiver")) + " unchanged, so the statement does nothing; keep the result (" + keep + ";)";
+    }
+    // A statement's call of a builtin method that only returns a value (BUILTIN_RESULT_ONLY_METHODS, by the receiver's type): the
+    // library's string, utf8_string, array, map, math, handle and coroutine methods, and those of a class the library binds that
+    // no script class derives from (an override may do anything)
+    void note_result_only(const call_expr* c, const member_expr* m, const ctype& recv, std::string_view owner = {}) {
+        if (!m->call_result_discarded || m->is_static || !kind_certain(recv) || !collect_diagnostics_) { return; }
+        if (owner.empty()) {
+            switch (recv.kind) {
+                case ctype::array_k: owner = "array<T>"; break;
+                case ctype::map_k: owner = "map<K,V>"; break;
+                case ctype::string_k: owner = "string"; break;
+                case ctype::utf8_k: owner = "utf8_string"; break;
+                case ctype::weak_k: owner = "weak_ptr<T>"; break;
+                case ctype::coroutine_k: owner = "coroutine"; break;
+                case ctype::math_k: owner = recv.cls; break;
+                case ctype::object_k:
+                    if (recv.ti && recv.ti->base_type == script_value_type::jai_shared_ptr_type) { return; }
+                    if (recv.cls.empty() || !eng_.library_class(std::string(recv.cls)) || library_class_derived(recv.cls)) { return; }
+                    owner = recv.cls;
+                    break;
+                default: return;
+            }
+        }
+        const BuiltinResultOnly* row = findResultOnlyBuiltin(owner, m->member, c->arguments.size());
+        if (!row) { return; }
+        nodiscard_hit_ = {std::string(m->member), {}, detail::method_value_receiver(m), true, row->keeps_type};
+    }
+    // whether a class of the unit, of the program or of the engine derives from the library's class cls
+    bool library_class_derived(std::string_view cls) {
+        for (const auto& [name, c] : classes_) {
+            if (name != cls && lw_derives(c.decl, cls, 0)) { return true; }
+        }
+        if (program_classes_) {
+            for (const auto& [name, cd] : *program_classes_) {
+                if (cd && cd->name != cls && lw_derives(cd.get(), cls, 0)) { return true; }
+            }
+        }
+        auto def = engine_class(cls);
+        if (!def) { return false; }
+        for (const auto& name : eng_.registered_class_names()) {
+            auto other = engine_class(name);
+            if (other && other.get() != def.get() && other->derives_from(def.get())) { return true; }
+        }
+        return false;
+    }
+
+    // The statement's own call that note_call_result_write marked: a warning, as the lost write is the whole call
+    JAI_NOINLINE void report_lost_copy_write(const call_expr* c) {
+        if (discarded_arm_ || !lost_copy_writes_.count(c)) { return; }
+        auto* m = static_cast<const member_expr*>(c->callee.get());
+        const std::string callee = detail::target_spelling(static_cast<const call_expr*>(lw_strip(m->object.get()))->callee.get());
+        diag(diag_level::warning, c->location, std::string(m->member) + " changes a call result in place and nothing reads it: '" + callee + "' returns by value");
+    }
     // An expression statement drops its value: a call to a [[nodiscard]] callee there (or in either arm of a ternary there) fails the load
     void check_discarded(const expression* e) {
         if (!e || nodiscard_calls_.empty()) { return; }
         if (e->get_type() == node_type::ternary_expr) {
+            const bool outer = std::exchange(discarded_arm_, true);
             check_discarded(static_cast<const ternary_expr*>(e)->then_expression.get());
             check_discarded(static_cast<const ternary_expr*>(e)->else_expression.get());
+            discarded_arm_ = outer;
             return;
         }
-        if (e->get_type() != node_type::call_expr) { return; }
-        auto* c = static_cast<const call_expr*>(e);
+        if (e->get_type() == node_type::call_expr) { check_discarded_call(static_cast<const call_expr*>(e)); }
+    }
+    JAI_NOINLINE void check_discarded_call(const call_expr* c) {
         auto it = nodiscard_calls_.find(c);
         if (it == nodiscard_calls_.end()) { return; }
         const nodiscard_callee& hit = it->second;
+        if (!lost_copy_writes_.empty()) { report_lost_copy_write(c); }
+        if (hit.name.empty()) { return; }
         const source_location& at = c->callee ? c->callee->location : c->location;
+        if (hit.result_only) {
+            diag(diag_level::error, at, result_only_discarded_text(hit, c->arguments.empty()));
+            return;
+        }
         if (hit.twin.empty()) {
             std::string spelled = hit.name;
             if (c->callee && c->callee->get_type() == node_type::member_expr) {
@@ -5271,6 +7587,7 @@ private:
                  "' is [[nodiscard]]: use it, or keep it in the placeholder (auto _ = " + spelled + "(...);)");
             return;
         }
+        if (const std::string_view hands = detail::namespace_element_callback(c); !hands.empty() && element_callback_writes(c, hands, checker_receiver_view().functions) == callback_write::writes) { return; }   // it changes the argument
         std::string receiver = "x";
         if (!c->arguments.empty() && c->arguments[0]->get_type() == node_type::identifier_expr) {
             receiver = std::string(static_cast<const identifier_expr*>(c->arguments[0].get())->name);
@@ -5381,6 +7698,8 @@ private:
             result = fns.only_own() ? check_script_overloads(qualified, fns.typed, args, loc).result
                                     : check_program_overloads(qualified, fns.typed, fns.untyped, args, loc, /*foreign_first=*/fns.own_typed == 0);
             result = read_through_declared_slot(result);
+            // its one declaration's scalar return is a proof source, as a host function's registered result is: the typed rows guard it
+            result.result_proof = seen.declarations.size() == 1 && (result.kind == ctype::int_k || result.kind == ctype::float_k || result.kind == ctype::bool_k);
         }
         if (fns.all_nodiscard()) { nodiscard_hit_ = {qualified, {}}; }
         return true;
@@ -5420,6 +7739,16 @@ private:
         return t;
     }
 
+    // A bare call in a namespace's code that reaches the namespace's own function, when the unit's declarations of it are every one the
+    // call could reach and no class of the namespace's name answers with its statics too (namespace_member_read's rule): check_call
+    // stamps its proofs as a free function's, since the callee runs where the caller stands
+    void note_namespace_sibling(const call_expr* c, const std::string& space, std::string_view member) {
+        const namespace_overloads fns = namespace_function_overloads(space, member);
+        if (!fns.empty() && fns.own && fns.only_own() && fns.typed.size() == fns.own->size() && !find_sclass(space) && !known_class(space)) {
+            namespace_sibling_ov_[c] = fns.own;
+        }
+    }
+
     // What a read of the namespace member `path::member` gives: a function (its declarations, when the unit makes every one a
     // call could reach), else the declared type of a variable
     ctype namespace_member_read(const std::string& path, std::string_view member) {
@@ -5445,13 +7774,15 @@ private:
     }
     ctype check_namespace_call(const std::string& path, std::string_view member, const std::vector<ctype>& args, const source_location& loc, narrow_callee& seen, const call_expr* c) {
         if (c && c->arguments.size() >= 2 && (path == "array" || path == "map") && library_namespace(path)) {
+            lock_callback_parameters(c->arguments[1].get(), args[0], member);
             if (const auto wants = callback_result_wanted(path == "array" ? 0 : 1, member)) { callback_result_read(path + "::" + std::string(member), *wants, c->arguments[1].get()); }
         }
         if (ctype result; check_namespace_function_call(path, member, args, loc, seen, result)) { return result; }
         const std::string qualified = path + "::" + std::string(member);
         if (const std::string_view cls = namespace_class_named(qualified); !cls.empty()) {   // a construction, typed as the bare spelling is
             if (script_callee_takes_type_arguments(cls, "class")) { return {}; }
-            if (const sclass* sc = find_sclass(cls)) { check_ctor_call(cls, *sc, args, loc); }
+            if (const sclass* sc = find_sclass(cls)) { check_ctor_call(cls, *sc, c ? &c->arguments : nullptr, args, loc); }
+            if (c) { refuse_const_construction(cls, c->arguments, args); }
             return read_through_declared_slot(object_of(cls));
         }
         if (namespace_variable_called(path, qualified, member, c && c->callee ? c->callee->location : loc)) { return {}; }
@@ -5462,13 +7793,13 @@ private:
         const uint64_t member_id = eng_.symbolize(member);
         if (space->functions.count(member_id)) { return {}; }
         if (auto vit = space->variables.find(member_id); vit != space->variables.end() && vit->second.is_function()) {
-            const auto* w = vit->second.as_function().target<host_writeback_function>();
             seen.resolved = true;
-            seen.writeback = w ? w->mask : 0;
+            seen.entry = qualified;
         }
         auto sit = space->signatures.find(member_id);
         if (sit == space->signatures.end()) {   // a qualified host registration is held to its bound signatures, as a global host function is
             if (!eng_.has_function(qualified)) { return {}; }
+            note_host_nodiscard(qualified);
             check_host_call(qualified, args, loc, c);
             note_host_void(qualified);
             return host_result_type(qualified);
@@ -5493,7 +7824,8 @@ private:
             check_array_sizing_arguments(member, args[0], args.data() + 1, args.size() - 1, loc);
         }
         ctype t;
-        if (sig.result_follows_first && !args.empty() && (args[0].kind == ctype::string_k || args[0].kind == ctype::utf8_k || args[0].kind == ctype::array_k)) { t = args[0]; }
+        const bool follows_first = sig.result_follows_first && !args.empty() && (args[0].kind == ctype::string_k || args[0].kind == ctype::utf8_k || args[0].kind == ctype::array_k || args[0].kind == ctype::map_k);
+        if (follows_first) { t = args[0]; }
         else if (sig.result == script_value_type::jai_array_type) { t = ctype::make(ctype::array_k); }
         else if (sig.result == script_value_type::jai_string_type) { t = ctype::make(ctype::string_k); }
         else if (sig.result == script_value_type::jai_bool_type) { t = ctype::make(ctype::bool_k); }
@@ -5504,9 +7836,14 @@ private:
             t = ctype::object(ti->type_name);
             t.ti = ti;
         }
+        else if (sig.result == script_value_type::jai_profile_section_type) {
+            t = ctype::make(ctype::section_k);
+            t.ti = eng_.get_type_info_profile_section();
+        }
         else { return {}; }
-        t.tentative = path != "array";
+        t.tentative = path != "array" && !(path == "map" && follows_first);   // a var's map stays a var
         t.declared_result = t.tentative;
+        t.result_proof = t.tentative && certain_scalar(ctype::make(t.kind)) && (!follows_first || certain_scalar(args[0]));   // the registered signature's result, as host_result_type's
         return t;
     }
     static bool namespace_arg_accepts(const ctype& arg, script_value_type p) {
@@ -5566,7 +7903,19 @@ private:
         const script_namespace_data* ns = eng_.find_namespace(space);
         if (!ns) { return false; }
         const uint64_t id = eng_.symbolize(member);
-        return ns->functions.count(id) || ns->variables.count(id) || (ns->scope && ns->scope->get_own_value_ptr(id) != nullptr);
+        return ns->functions.count(id) || ns->variables.count(id) || namespace_cell(space, member);
+    }
+
+    // the cell a run of some unit's declaration made for the namespace's variable, or null
+    const script_value* namespace_cell(const std::string& space, std::string_view member) const {
+        const script_namespace_data* ns = eng_.find_namespace(space);
+        return ns && ns->scope ? ns->scope->get_own_value_ptr(eng_.symbolize(member)) : nullptr;
+    }
+
+    // the namespace whose body the scope at that index is, or ""
+    std::string namespace_of_scope(size_t scope_index) const {
+        const auto at = std::find(namespace_scopes_.begin(), namespace_scopes_.end(), scope_index);
+        return at == namespace_scopes_.end() ? std::string() : std::string(namespace_walk_names_[static_cast<size_t>(at - namespace_scopes_.begin())]);
     }
 
     // a member the host registered in the namespace (script_namespace_data::variables, a qualified add_global or add_function),
@@ -5574,11 +7923,8 @@ private:
     bool namespace_host_entry(const std::string& space, std::string_view member) {
         const std::string qualified = space + "::" + std::string(member);
         if (namespace_members_.count(qualified)) { return false; }
-        if (const script_namespace_data* ns = eng_.find_namespace(space)) {
-            const uint64_t id = eng_.symbolize(member);
-            if (ns->scope && ns->scope->get_own_value_ptr(id) != nullptr) { return false; }
-            if (ns->variables.count(id)) { return true; }
-        }
+        if (namespace_cell(space, member)) { return false; }
+        if (const script_namespace_data* ns = eng_.find_namespace(space); ns && ns->variables.count(eng_.symbolize(member))) { return true; }
         return eng_.has_variable(qualified) || eng_.has_function(qualified);
     }
 
@@ -5601,9 +7947,8 @@ private:
         if (namespace_walk_names_.empty()) { return false; }
         size_t nearer_than = 0;
         if (scope_index != 0) {
-            auto at = std::find(namespace_scopes_.begin(), namespace_scopes_.end(), scope_index);
-            if (at == namespace_scopes_.end()) { return false; }   // a function's, a block's or a lambda's own name
-            nearer_than = namespace_walk_names_[static_cast<size_t>(at - namespace_scopes_.begin())].size();
+            nearer_than = namespace_of_scope(scope_index).size();
+            if (nearer_than == 0) { return false; }   // a function's, a block's or a lambda's own name
         }
         return !enclosing_namespace_member(name, nearer_than).empty();
     }
@@ -5684,6 +8029,22 @@ private:
         }
         diag(diag_level::error, a_member->location, "no member '" + std::string(a_member->member) + "' on '" + ctype_name(a_receiver) + "'" +
             (best.empty() ? std::string() : " (did you mean '" + best + "'?)"));
+    }
+    void section_member_missing(const member_expr* a_member) {
+        diag(diag_level::error, a_member->location, "profile::section has no member '" + std::string(a_member->member) + "'");
+    }
+    // A section's methods, stop() and start(), take nothing and give nothing
+    ctype section_method_call(const ctype& a_receiver, const member_expr* a_member, const call_expr* a_call, const std::vector<ctype>& a_args) {
+        if (a_receiver.tentative && !a_receiver.declared_result) { return {}; }
+        if (a_member->member != "stop" && a_member->member != "start") {
+            section_member_missing(a_member);
+            return {};
+        }
+        if (!a_args.empty()) {
+            diag(diag_level::error, a_call->location, "'profile::section." + std::string(a_member->member) + "' expects 0 argument(s), got " + std::to_string(a_args.size()));
+        }
+        stamp(a_call->builtin_receiver, uint8_t(a_args.empty() && a_member->object && a_member->object->get_type() == node_type::identifier_expr ? 4 : 0), uint8_t(0));
+        return {};
     }
     ctype coroutine_method_call(const ctype& a_receiver, const member_expr* a_member, const call_expr* a_call, const std::vector<ctype>& a_args) {
         if (a_receiver.tentative) { return {}; }
@@ -5814,8 +8175,9 @@ private:
         diag(diag_level::error, a_call->location, "'" + std::string(a_member->member) + "' on '" + ctype_name(a_receiver) + "' expects " + expected);
     }
 
-    // A builtin method's result where the registry's catalog states one type: a diagnostics fact (tentative), never a proof source.
-    // to_int / to_float answer their fallback on a failed parse, so only a fallback of the result's own type settles it
+    // A builtin method's result where the registry's catalog states one type: a diagnostics fact (tentative), and on a proven receiver
+    // a proof source (result_proof). to_int / to_float answer their fallback on a failed parse, so only a fallback of the result's own
+    // type settles it
     ctype builtin_result(const ctype& a_receiver, const member_expr* a_member, const std::vector<ctype>& a_args) {
         uint8_t receiver;
         switch (a_receiver.kind) {
@@ -5825,11 +8187,24 @@ private:
             case ctype::utf8_k: receiver = 3; break;
             default: return {};
         }
+        const bool proven_receiver = !a_receiver.tentative || a_receiver.element_proof || a_receiver.result_proof || a_receiver.alias_proof;
         ctype result;
+        bool proof = false;
+        if (receiver == 1 && a_member->member == "get" && a_args.size() == 2) {
+            // a typed map's get with a default of its value's kind answers that kind: the operand class's proof and no kind, so a deduction
+            // and the diagnostics read what they read before
+            result.tentative = true;
+            if (const ctype value = container_value_type(a_receiver); value.proof != ctype::unknown && value.cls.empty() && value.proof == a_args[1].kind && certain_scalar(a_args[1])) {
+                result.proof = value.proof;
+            }
+            return result;
+        }
         if (receiver >= 2 && a_args.size() == 1 && ((a_member->member == "to_int" && a_args[0].kind == ctype::int_k) ||
                                                     (a_member->member == "to_float" && a_args[0].kind == ctype::float_k))) {
             result = ctype::make(a_args[0].kind);
+            proof = proven_receiver && certain_scalar(a_args[0]);
         } else if (const auto* signature = findBuiltinArity(receiver, a_member->member)) {
+            proof = proven_receiver;
             switch (signature->result) {
                 case BuiltinResult::int_result: result = ctype::make(ctype::int_k); break;
                 case BuiltinResult::float_result: result = ctype::make(ctype::float_k); break;
@@ -5837,12 +8212,30 @@ private:
                 case BuiltinResult::string_result: result = ctype::make(ctype::string_k); break;
                 case BuiltinResult::char_result: result = ctype::make(ctype::char_k); break;
                 case BuiltinResult::self_text: result = ctype::make(a_receiver.kind); break;
-                case BuiltinResult::element: result = container_value_type(a_receiver); result.element_proof = false; break;
-                default: break;
+                case BuiltinResult::element:
+                    result = container_value_type(a_receiver);
+                    proof = proof && result.element_proof;   // an int or float element of a declared typed array
+                    result.element_proof = false;
+                    break;
+                case BuiltinResult::key_array: case BuiltinResult::value_array: case BuiltinResult::string_array: case BuiltinResult::self_array: {
+                    // the run makes the array typed: of the map's key or value type (a var side stays open), of strings, or of the receiver's
+                    // text type. On a proven receiver it is a declared array whose elements prove, else what a deduction and the diagnostics read
+                    const type_info* map = a_receiver.ti && a_receiver.ti->base_type == script_value_type::jai_map_type ? a_receiver.ti : nullptr;
+                    const type_info* column = signature->result == BuiltinResult::string_array ? eng_.get_type_info_string()
+                        : signature->result == BuiltinResult::self_array ? (a_receiver.kind == ctype::utf8_k ? eng_.get_type_info_utf8_string() : eng_.get_type_info_string())
+                        : !map ? nullptr : (signature->result == BuiltinResult::key_array ? map->key_type() : map->value_type()).get();
+                    if (!column || column->base_type == script_value_type::jai_any_type || column->base_type == script_value_type::jai_null_type) { proof = false; break; }
+                    result = ctype_from_type_info(eng_.get_type_info_array(const_cast<type_info*>(column)));
+                    result.tentative = !proven_receiver;
+                    result.declared_result = result.tentative;
+                    return result;
+                }
+                default: proof = false; break;
             }
         }
         result.tentative = true;
         result.declared_result = !result.is_unknown();
+        result.result_proof = proof && certain_scalar(ctype::make(result.kind));
         return result;
     }
 
@@ -5919,7 +8312,8 @@ private:
         } else if (callback->get_type() == node_type::identifier_expr) {
             const auto* id = static_cast<const identifier_expr*>(callback);
             bool nothing = declared_void(callback_declared_return(callback));
-            if (rebindable(id->name)) { return; }
+            size_t scope_index = 0;
+            if (callable_variable(id, &scope_index) && rebindable(id->name)) { return; }   // a lambda variable something may rebind
             if (auto it = functions_.find(id->name); !nothing && it != functions_.end() && !it->second.empty()) {
                 nothing = std::all_of(it->second.begin(), it->second.end(), [&](const function_decl* fn) { return returns_nothing(fn); });
             }
@@ -5982,6 +8376,36 @@ private:
             return;
         }
         diag(diag_level::error, m->location, detail::method_value_text(m->member, owner, detail::method_value_receiver(m), true) + (m->less_compared ? " (" + no_generic_text(m->member) + ")" : std::string()));
+    }
+    // A member of an enum_flags value read without a call: a method's value is the run time's text, any other name no member
+    void flags_member_value(const ctype& recv, const member_expr* m) {
+        if (recv.tentative || recv.diagnostic_only) { return; }
+        if (detail::flags_method_of(m->member) != detail::flags_method::none) {
+            diag(diag_level::error, m->location, detail::method_value_text(m->member, recv.cls, detail::method_value_receiver(m), true));
+        } else {
+            diag(diag_level::error, m->location, std::string(recv.cls) + " has no member '" + std::string(m->member) + "'");
+        }
+    }
+    // d.contains(f) and its kin on an enum_flags value (detail::call_flags_method): the count and each argument's type at load, the run
+    // time's texts; the answer is a bool
+    ctype flags_method_call(const ctype& recv, const member_expr* m, const call_expr* c, const std::vector<ctype>& args) {
+        const detail::flags_method method = detail::flags_method_of(m->member);
+        if (recv.tentative || recv.diagnostic_only) { return method == detail::flags_method::none ? ctype{} : ctype::make(ctype::bool_k); }
+        const std::string type(recv.cls);
+        if (method == detail::flags_method::none) {
+            diag(diag_level::error, m->location, type + " has no member '" + std::string(m->member) + "'");
+            return {};
+        }
+        if (!detail::flags_method_arity(method, args.size())) {
+            diag(diag_level::error, c->location, format_error_message(detail::flags_arity_text(method), type));
+            return ctype::make(ctype::bool_k);
+        }
+        for (const ctype& a : args) {
+            if (a.is_unknown() || a.tentative || a.diagnostic_only || (a.kind == ctype::int_k && a.cls == recv.cls)) { continue; }
+            diag(diag_level::error, c->location, format_error_message(detail::flags_argument_text(method), type, ctype_name(a)));
+            break;
+        }
+        return ctype::make(ctype::bool_k);
     }
     // A member of a known int, float, bool or char: the registry (BUILTIN_ARITIES) gives these kinds no methods, so any name is the
     // run time's text
@@ -6170,7 +8594,7 @@ private:
     // bound signatures cannot describe (unpack's pairs, read's class and layout, pack's layout)
     bool binary_member_call(const call_expr* c, const member_expr* m, const ctype& recv, const std::vector<ctype>& args, ctype& out) {
         if (m->is_static) { return false; }
-        if ((recv.kind == ctype::string_k || recv.kind == ctype::utf8_k) && (!recv.tentative || recv.element_proof)) {
+        if ((recv.kind == ctype::string_k || recv.kind == ctype::utf8_k) && (!recv.tentative || recv.element_proof || recv.result_proof)) {
             if (m->member == "to_bytes") { out = ctype_from_type_info(eng_.get_type_info_array(eng_.get_type_info_uint8())); return true; }
             if (m->member == "reader" && args.empty()) { out = object_of("binary::reader"); return true; }
             return false;
@@ -6209,7 +8633,7 @@ private:
     // the result kind a strict host class's bound method declares (class_definition::strict_signatures)
     ctype host_result(const param_type_info& r) {
         switch (r.base_type) {
-            case script_value_type::jai_int_type: return ctype::make(ctype::int_k);
+            case script_value_type::jai_int_type: return host_enum_param(r) ? ctype_from_type_info(host_enum_param(r)) : ctype::make(ctype::int_k);
             case script_value_type::jai_float_type: return ctype::make(ctype::float_k);
             case script_value_type::jai_bool_type: return ctype::make(ctype::bool_k);
             case script_value_type::jai_char_type: return ctype::make(ctype::char_k);
@@ -6358,9 +8782,11 @@ private:
         int viable_count = 0;
         int nodiscard_viable = 0;
         int void_viable = 0;
+        ctype elsewhere;   // another unit's function, or one of several: a call of no kind but the one its declarations agree on (ctype::called)
         std::string reason;
         for (const auto* fn : all) {
             if (!script_fn_viable(fn, args, rivals)) { continue; }
+            elsewhere.called = called_kind(elsewhere.called, viable_count == 0, fn);
             ++viable_count;
             nodiscard_viable += fn->is_nodiscard;
             void_viable += returns_nothing(fn);
@@ -6374,10 +8800,16 @@ private:
         if (viable_count == 1) { warn_dynamic_handle_arguments(only_viable, args); }
         if (nodiscard_viable == viable_count) { nodiscard_hit_ = {std::string(fname), {}}; }
         if (void_viable == viable_count) { void_hit_ = {"'" + std::string(fname) + "'", {}, nullptr, reason}; }
-        if (viable_count > 1 || std::find(own.begin(), own.end(), only_viable) == own.end()) { return {}; }
+        if (viable_count > 1 || std::find(own.begin(), own.end(), only_viable) == own.end()) { return elsewhere; }
         ctype result = only_viable->is_coroutine ? ctype::make(ctype::coroutine_k) : ctype_from_type_info(only_viable->return_type.get());
         if (only_viable->is_coroutine) { result.yields = only_viable->return_type.get(); }
         return result;
+    }
+
+    // The kind a call of any of several viable overloads leaves, a_fn the next of them: the one every declaration states
+    uint8_t called_kind(uint8_t a_before, bool a_first, const function_decl* a_fn) {
+        const uint8_t gives = a_fn->is_coroutine ? static_kind_none : returned_scalar_kind(a_fn->return_type.get());
+        return a_first || a_before == gives ? gives : static_kind_none;
     }
 
     // A function declared void: its call has no value (a coroutine's call is the coroutine)
@@ -6400,7 +8832,13 @@ private:
                static_path(static_cast<const member_expr*>(c->callee->get_type() == node_type::member_expr ? c->callee.get() : nullptr), "map");
     }
     // A name something may rebind (rebinding_names): assigned, passed where a reference may take it, bound by a reference
-    bool rebindable(std::string_view name) const { return assigned_names_.count(name) || passed_names_.count(name); }
+    bool rebindable(std::string_view name) {
+        return assigned_names_.count(name) || passed_names_.count(name) || std::any_of(callback_names_.begin(), callback_names_.end(), [&](const auto& given) {
+            return given.first == name && method_anywhere(given.second, [](std::string_view, const function_decl* fn) {
+                return std::any_of(fn->parameters.begin(), fn->parameters.end(), [](const parameter& p) { return p.is_reference && !p.is_const; });
+            });
+        });
+    }
     // A local declared from a lambda literal and never rebound (rebindable), whose body returns nothing: its reason
     const std::string* lambda_variable_returns_nothing(const identifier_expr* id) {
         const var_entry* local = find_local(id->name);
@@ -6420,9 +8858,11 @@ private:
         int viable_count = 0;
         int nodiscard_viable = 0;
         int void_viable = 0;
+        uint8_t called = static_kind_none;
         std::string reason;
         for (const auto* fn : overloads) {
             if (script_fn_viable(fn, args, scored && arity_rivals(overloads, args.size()))) {
+                called = called_kind(called, viable_count == 0, fn);
                 ++viable_count;
                 nodiscard_viable += fn->is_nodiscard;
                 void_viable += returns_nothing(fn);
@@ -6447,6 +8887,7 @@ private:
             out.result = only_viable->is_coroutine ? ctype::make(ctype::coroutine_k) : ctype_from_type_info(only_viable->return_type.get());
             if (only_viable->is_coroutine) { out.result.yields = only_viable->return_type.get(); }
         }
+        out.result.called = called;
         if (viable_count > 1 && scored) { report_ambiguous_call(fname, overloads, args, loc); }
         return out;
     }
@@ -6472,12 +8913,12 @@ private:
 
     // The runtime scorer's keys (core/overload_resolution.hpp score_overloads) over static argument types; nullopt when an argument
     // or a parameter is outside what the static view ranks exactly (an unknown kind, an object a parameter may convert, a container,
-    // a handle). viable=false: a typed parameter the argument matches neither exactly nor by conversion, with no var slot
+    // a weak_ptr, `this`, which is the object or the handle its method was called through). viable=false: a typed parameter the argument matches neither exactly nor by conversion, with no var slot
     struct static_rank {
         bool viable = true;
-        size_t mismatches = 0, var_count = 0, defaults = 0, conversions = 0, distance = 0;
+        size_t mismatches = 0, var_count = 0, defaults = 0, conversions = 0, distance = 0, unwraps = 0;
         int score = 0;
-        auto key() const { return std::tie(mismatches, score, var_count, defaults, conversions, distance); }
+        auto key() const { return std::tie(mismatches, score, var_count, defaults, conversions, distance, unwraps); }
     };
     std::optional<static_rank> static_overload_rank(const function_decl* fn, const std::vector<ctype>& args, bool in_set) {
         auto [min_a, max_a] = arity_range(fn);
@@ -6502,8 +8943,14 @@ private:
             const bool primitive_a = a.kind == ctype::int_k || a.kind == ctype::float_k || a.kind == ctype::bool_k || a.kind == ctype::char_k ||
                                      a.kind == ctype::string_k || a.kind == ctype::utf8_k;
             if (pt.kind == ctype::object_k) {
-                if (a.kind != ctype::object_k) { return std::nullopt; }   // a converting constructor may take it
-                if (a.cls == pt.cls) { continue; }
+                const bool held = handle_type(a.ti), into_handle = handle_type(pt.ti);
+                if (a.kind != ctype::object_k || (!held && !class_value(a))) { return std::nullopt; }   // a converting constructor may take it
+                if (!held && into_handle) { cost(0); continue; }   // a value is no handle
+                r.unwraps += held && !into_handle;
+                if (a.cls == pt.cls) {
+                    if (held && !into_handle) { cost(1); }   // the object the handle names
+                    continue;
+                }
                 const size_t d = class_distance(a.cls, pt.cls);
                 if (d == SIZE_MAX) { return std::nullopt; }
                 all_exact = false;
@@ -6533,6 +8980,125 @@ private:
         else if (all_typed) { r.score = static_cast<int>(1 + r.conversions); }
         else { r.score = 1000; }
         return r;
+    }
+
+    // An argument's type, where whatever the run time finds there is of it: a value, a class's object (which may be of a class derived from it) or a
+    // handle, null at times. Unknown for any other: a handle's object may come as the handle it was reached through
+    ctype settled_argument(const ctype& t, const expression* e) {
+        if (t.origin && mixed_ternaries_.count(t.origin)) { return {}; }
+        ctype held = t.is_unknown() ? declared_through_object(e) : t;
+        if (held.narrowed || held.open || (!t.is_unknown() && (held.diagnostic_only || (held.tentative && !held.element_proof && !held.result_proof)))) { return {}; }
+        switch (held.kind) {
+            case ctype::int_k: case ctype::float_k: case ctype::bool_k: case ctype::char_k: case ctype::string_k: case ctype::utf8_k:
+            case ctype::array_k: case ctype::map_k: case ctype::math_k: return held;
+            case ctype::object_k:
+                if (held.cls.empty() || !held.ti || !(handle_type(held.ti) || class_value(held))) { return {}; }
+                held.tentative = held.diagnostic_only = false;   // an element is a value of its container's class
+                return handle_type(held.ti) || t.is_unknown() || names_no_handle(held, e) ? held : ctype{};
+            default: return {};
+        }
+    }
+
+    // The scorer's exact match of a parameter: the same kind (whatever an array or a map holds), an enum's own values, the same class held alike
+    bool parameter_is_exactly(const parameter& p, const ctype& a) {
+        if (!p.type || p.type->type_name.empty() || p.type->type_name == "any" || p.type->base_type == script_value_type::jai_any_type) { return false; }
+        const ctype pt = ctype_from_type_info(p.type.get());
+        if (pt.kind != a.kind || pt.kind == ctype::unknown) { return false; }
+        switch (pt.kind) {
+            case ctype::int_k: case ctype::math_k: return pt.cls == a.cls;
+            case ctype::object_k: return pt.cls == a.cls && (handle_type(a.ti) ? handle_type(pt.ti) : pt.ti && pt.ti->base_type == script_value_type::jai_object_type);
+            default: return true;
+        }
+    }
+
+    // The overload the run time's scorer (core/overload_resolution.hpp) takes whatever the arguments hold: the best of those that take each as it is, by a base
+    // of its class or by a number's or a char's widening, ahead of any that converts more, takes a var or takes one not at all. An object may be of a class derived
+    // from its own, a conversion more and as many steps up for each overload alike: the best has to be one for either. None where an overload names a class
+    // derived from an object argument's, or an empty handle does not fit the best
+    const function_decl* settled_overload(const std::vector<const function_decl*>& overloads, const std::vector<ctype>& args, const std::vector<expression_ptr>& written) {
+        constexpr size_t k_most_objects = 6;
+        if (args.size() != written.size()) { return nullptr; }
+        std::vector<ctype> held(args.size());
+        size_t objects = 0;
+        bool primitive = true;
+        for (size_t i = 0; i < args.size(); ++i) {
+            held[i] = settled_argument(args[i], written[i].get());
+            if (held[i].is_unknown()) { return nullptr; }
+            primitive = primitive && held[i].kind != ctype::object_k && held[i].kind != ctype::array_k && held[i].kind != ctype::map_k && held[i].kind != ctype::math_k;
+            objects += held[i].kind == ctype::object_k;
+        }
+        if (objects > k_most_objects) { return nullptr; }
+        struct taking {
+            const function_decl* fn = nullptr;
+            size_t conversions = 0, defaults = 0, distance = 0, unwraps = 0;
+            uint32_t named = 0;   // bit k: the parameter names the k-th object argument's own class
+            auto key(uint32_t derived) const { return std::tuple(conversions + static_cast<size_t>(std::popcount(named & derived)), defaults, distance, unwraps); }
+        };
+        std::vector<taking> takers;
+        for (const function_decl* fn : overloads) {
+            if (!fn->body || fn->instance_stamp != 0) { return nullptr; }
+            const auto [lo, hi] = arity_range(fn);
+            if (args.size() < lo || args.size() > hi) { continue; }
+            taking taken{fn};
+            taken.defaults = fn->parameters.size() - args.size();
+            bool behind = false;
+            for (size_t i = 0, object = 0; i < args.size(); ++i) {
+                const parameter& p = fn->parameters[i];
+                const ctype& a = held[i];
+                const ctype pt = p.type ? ctype_from_type_info(p.type.get()) : ctype{};
+                const bool binds = p.is_reference && !p.is_const;
+                if (a.kind != ctype::object_k) {
+                    if (parameter_is_exactly(p, a)) { continue; }
+                    const bool widens = !enum_value(pt) && ((pt.kind == ctype::float_k && a.kind == ctype::int_k) || (pt.kind == ctype::int_k && enum_value(a)) ||
+                                        (!binds && (pt.kind == ctype::int_k || pt.kind == ctype::float_k) && a.kind == ctype::bool_k) ||
+                                        (!binds && (pt.kind == ctype::string_k || pt.kind == ctype::utf8_k) && a.kind == ctype::char_k));
+                    taken.conversions += widens;
+                    behind = behind || !widens;
+                    continue;
+                }
+                const uint32_t bit = 1u << object++;
+                if (p.type && p.type->base_type == script_value_type::jai_weak_ptr_type) { return nullptr; }
+                const bool handle = handle_type(a.ti), into_handle = pt.kind == ctype::object_k && handle_type(pt.ti);
+                if (pt.kind != ctype::object_k || (!handle && into_handle)) { behind = true; continue; }
+                taken.unwraps += handle && !into_handle;
+                if (pt.cls == a.cls) {
+                    if (handle && !into_handle) { ++taken.conversions; } else { taken.named |= bit; }
+                    continue;
+                }
+                if (class_relation(pt.cls, a.cls) != 0) { return nullptr; }
+                const size_t steps = class_distance(a.cls, pt.cls);
+                if (steps == SIZE_MAX && class_relation(a.cls, pt.cls) != 0) { return nullptr; }
+                behind = behind || steps == SIZE_MAX;
+                ++taken.conversions;
+                taken.distance += steps;
+            }
+            if (!behind) { takers.push_back(taken); }
+        }
+        const function_decl* result = nullptr;
+        for (uint32_t derived = 0; !takers.empty() && derived < (1u << objects); ++derived) {
+            const auto best = std::min_element(takers.begin(), takers.end(), [derived](const taking& x, const taking& y) { return x.key(derived) < y.key(derived); });
+            if (std::count_if(takers.begin(), takers.end(), [&](const taking& t) { return t.key(derived) == best->key(derived); }) != 1 || (result && result != best->fn)) { return nullptr; }
+            result = best->fn;
+        }
+        for (size_t i = 0; result && i < args.size(); ++i) {
+            if (held[i].kind != ctype::object_k || !handle_type(held[i].ti)) { continue; }
+            const parameter& p = result->parameters[i];
+            if (!handle_type(p.type.get()) || (p.is_reference && !p.is_const && p.type->type_name != held[i].cls)) { return nullptr; }
+        }
+        if (result) { return result->is_coroutine ? nullptr : result; }
+        if (!primitive) { return nullptr; }
+        std::optional<static_rank> best;
+        for (const function_decl* fn : overloads) {
+            for (size_t i = 0; i < args.size() && i < fn->parameters.size(); ++i) {   // a char parameter takes a text by its length
+                if (fn->parameters[i].type && fn->parameters[i].type->base_type == script_value_type::jai_char_type && (held[i].kind == ctype::string_k || held[i].kind == ctype::utf8_k)) { return nullptr; }
+            }
+            const std::optional<static_rank> rank = static_overload_rank(fn, held, /*in_set=*/true);
+            if (!rank) { return nullptr; }
+            if (!rank->viable || (best && best->key() < rank->key())) { continue; }
+            result = best && best->key() == rank->key() ? nullptr : fn;
+            best = rank;
+        }
+        return result && !result->is_coroutine ? result : nullptr;
     }
 
     // Two overloads the runtime scorer could not tell apart on these argument types: the runtime's ambiguous-call text
@@ -6565,7 +9131,10 @@ private:
     bool reference_parameter_binds(const parameter& p, const ctype& narrowed_arg) {
         const ctype arg = narrow_declared_view(narrowed_arg);
         if (!p.type || arg.is_unknown()) { return true; }
-        if (p.is_const && assignable(arg, ctype_from_type_info(p.type.get()))) { return true; }
+        if (p.is_const) {   // a conditional of two types makes its own T too, so what refuses a T parameter refuses it
+            const bool taken = assignable(arg, ctype_from_type_info(p.type.get()));
+            if (taken || (arg.origin && mixed_ternaries_.count(arg.origin))) { return taken; }
+        }
         switch (p.type->base_type) {
             case script_value_type::jai_int_type: case script_value_type::jai_float_type: case script_value_type::jai_bool_type:
             case script_value_type::jai_char_type: case script_value_type::jai_string_type: case script_value_type::jai_utf8_string_type:
@@ -6654,6 +9223,7 @@ private:
         const declared_at declared = (overloads.empty() || foreign) ? declared_at{} : declared_at{overloads[0]->location};
         const std::string hint = hidden_function_hint(fname, args);
         if (!overloads.empty() && overloads[0]->method_instance) { fname = member_display_name(fname); }   // function_decl::shown_name
+        if (overloads.size() == 1 && overloads[0]->conversion_spelling) { fname = overloads[0]->shown_name(); }   // operator int, as declared
         if (overloads.size() == 1) {
             const function_decl* fn = overloads[0];
             auto [min_a, max_a] = arity_range(fn);
@@ -6755,10 +9325,23 @@ private:
         return true;
     }
 
-    // A host function's declared scalar result (every registration agrees): tentative, a diagnostics fact only
-    ctype host_result_type(const std::string& name) {
+    // A host function's declared scalar result (every registration agrees): tentative for diagnostics, and a proof source (result_proof)
+    // the typed rows guard at run time, since a script may bind the name to another function; an argument proven by it keeps a record of the
+    // name (proof_global::k_host)
+    ctype host_result_type(const std::string& name, size_t arity = SIZE_MAX) {
         script_value_type k;
-        if (!eng_.host_function_result(name, k)) { return {}; }
+        const type_info* obj = nullptr;
+        if (!eng_.host_function_result(name, k, &obj, arity)) { return {}; }
+        if (k == script_value_type::jai_object_type) [[unlikely]] {
+            if (obj && !obj->type_name.empty()) {
+                ctype t = ctype::object(obj->type_name);
+                t.ti = obj;
+                t.tentative = true;
+                t.declared_result = true;
+                return t;
+            }
+            return {};
+        }
         ctype t;
         switch (k) {
             case script_value_type::jai_int_type: t = ctype::make(ctype::int_k); break;
@@ -6770,11 +9353,21 @@ private:
         }
         t.tentative = true;
         t.declared_result = true;
+        t.result_proof = true;
         return t;
     }
 
-    static bool host_param_accepts(const ctype& arg, const param_type_info& p) {
+    // a parameter or result of a C++ enum its registrar declared: the type a script declaration of it spells, whose slots take its
+    // values only
+    const type_info* host_enum_param(const param_type_info& p) const {
+        if (p.base_type != script_value_type::jai_int_type || p.cpp_type == std::type_index(typeid(void))) { return nullptr; }
+        const type_info* value = eng_.host_enum_type(p.cpp_type);
+        return value ? eng_.earlier_enum(value->type_name) : nullptr;
+    }
+
+    bool host_param_accepts(const ctype& arg, const param_type_info& p) {
         if (p.base_type == script_value_type::jai_null_type) { return true; }   // script_value wildcard
+        if (const type_info* host_enum = host_enum_param(p)) { return arg.is_unknown() || assignable(arg, ctype_from_type_info(host_enum)); }
         if (arg.is_unknown() || arg.kind == ctype::null_k) { return true; }
         auto k = arg.kind;
         switch (p.base_type) {
@@ -6823,8 +9416,33 @@ private:
         return aggregate_shape::aggregate;
     }
 
+    // The first of an aggregate's fields from `given` on that only an initializer can make (C++: its default constructor is deleted): a class
+    // value whose class has no default constructor; null when there is none, or for a class that is no aggregate
+    const variable_decl* unfilled_field(const sclass& c, size_t given = 0) {
+        if (given == 0) {
+            if (c.unfilled_models == class_models_) { return c.unfilled_first; }
+            c.unfilled_models = class_models_;
+            c.unfilled_first = nullptr;   // what a class that holds itself reads
+        }
+        std::vector<const variable_decl*> fields;
+        if (aggregate_fields(c, fields) != aggregate_shape::aggregate) { return nullptr; }
+        const auto unfilled = [&](const variable_decl* f) {
+            return f->default_initialized && f->type && f->type->base_type == script_value_type::jai_object_type && !base_without_default(f->type->type_name).empty();
+        };
+        const auto first = std::find_if(fields.begin() + std::min(given, fields.size()), fields.end(), unfilled);
+        const variable_decl* const result = first != fields.end() ? *first : nullptr;
+        if (given == 0) { c.unfilled_first = result; }
+        return result;
+    }
+    bool report_unfilled_field(std::string_view cls, const sclass& c, size_t given, const source_location& loc) {
+        const variable_decl* const f = unfilled_field(c, given);
+        if (f) { diag(diag_level::error, loc, "'" + std::string(cls) + "' needs a value for field '" + std::string(f->name) + "': '" + std::string(f->type->type_name) + "' has no default constructor"); }
+        return f != nullptr;
+    }
+
     // The base an empty super() default-constructs (C++ implicit construction): a modeled script class whose constructors
-    // all need arguments, reached through constructor-less script bases; empty when it can or a host class decides
+    // all need arguments, reached through constructor-less script bases, or an aggregate with an unfilled_field; empty when it can or a
+    // host class decides
     std::string_view base_without_default(std::string_view cls, int depth = 0) {
         if (depth > 32) { return {}; }
         const sclass* c = find_sclass(cls);
@@ -6836,8 +9454,10 @@ private:
             }
             return c->decl->name;
         }
-        if (c->decl->base_classes.empty()) { return {}; }
-        return base_without_default(c->decl->base_classes.front(), depth + 1);   // the base super() reaches
+        if (!c->decl->base_classes.empty()) {   // the base super() reaches
+            if (const auto missing = base_without_default(c->decl->base_classes.front(), depth + 1); !missing.empty()) { return missing; }
+        }
+        return unfilled_field(*c) ? std::string_view(c->decl->name) : std::string_view{};
     }
 
     // cls default-constructs its bases (an empty super(), or the implicit default constructor)
@@ -6851,7 +9471,7 @@ private:
 
     // A constructor's initializer list against the class's bases (C++ [class.base.init]): each name a base, named once; an unnamed
     // base default-constructs (the first one's implicit `: super()`)
-    void check_base_initializers(const function_decl* fn) {
+    void check_base_initializers(const function_decl* fn, const std::vector<std::vector<ctype>>& args) {
         const sclass* c = find_sclass(class_ctx_name_);
         if (!c || !c->decl) { return; }
         const auto& bases = c->decl->base_classes;
@@ -6860,8 +9480,10 @@ private:
         using kind_t = constructor_initializer::kind_t;
         std::vector<const constructor_initializer*> fields_named;
         for (const auto& init : fn->initializers) {
+            const std::vector<ctype>& given = args[&init - fn->initializers.data()];
             if (init.kind == kind_t::delegation) {
                 delegates = true;
+                refuse_const_construction(class_ctx_name_, init.arguments, given, fn);
                 if (fn->initializers.size() > 1) {
                     const constructor_initializer& other = &init == &fn->initializers.front() ? fn->initializers[1] : fn->initializers.front();
                     diag(diag_level::error, fn->location, format_error_message(detail::k_delegation_alone, class_ctx_name_, other.target));
@@ -6887,6 +9509,8 @@ private:
                 if (init.target != "super") { diag(diag_level::error, init.location, format_error_message(detail::k_not_a_base, class_ctx_name_, init.target)); }
                 continue;
             }
+            refuse_const_construction(bases[index], init.arguments, given);
+            if (const sclass* base = find_sclass(bases[index]); base && base->ctors.empty() && !given.empty()) { check_declared_ctor_call(bases[index], *base, given, init.location); }
             if (++named[index] == 2) { diag(diag_level::error, fn->location, format_error_message(detail::k_base_named_twice, class_ctx_name_, bases[index])); }
         }
         if (delegates || bases.empty()) { return; }
@@ -6898,13 +9522,26 @@ private:
         }
     }
 
+    // A construction's one argument as the choice of its constructor sees it: what a reference names, where inference settles no value's type
+    ctype constructed_from(const std::vector<expression_ptr>* arguments, const ctype& given) {
+        const expression* e = given.is_unknown() && arguments && arguments->size() == 1 ? arguments->front().get() : nullptr;
+        if (!e) { return given; }
+        const ctype named = referent_receiver(e, /*through_results=*/true);
+        const var_entry* local = named.is_unknown() && e->get_type() == node_type::identifier_expr ? find_named(static_cast<const identifier_expr*>(e)) : nullptr;
+        return local && local->is_reference && local->declared ? ctype_from_type_info(detail::const_referent(local->declared)) : named;
+    }
+
     // The implicit copy constructor may take a one-argument construction (detail::implicit_copy_construction): the argument is an
-    // object of the class or of a class derived from it, a value or a handle, and no declared constructor is from the class itself
-    bool implicit_copy_may_take(std::string_view cls_name, const sclass& c, const std::vector<ctype>& args) {
-        if (c.ctors.empty() || args.size() != 1 || args[0].kind != ctype::object_k || class_relation(args[0].cls, cls_name) == 0) { return false; }
+    // object of the class or of a class derived from it, a value or a handle, and no declared constructor is from the class itself.
+    // One of no known type (a var) may be that object where no declared constructor takes one argument
+    bool implicit_copy_may_take(std::string_view cls_name, const sclass& c, const std::vector<expression_ptr>* arguments, const std::vector<ctype>& args) {
+        if (c.ctors.empty() || args.size() != 1) { return false; }
+        const ctype given = constructed_from(arguments, args[0]);
+        if (!given.is_unknown() && (given.kind != ctype::object_k || class_relation(given.cls, cls_name) == 0)) { return false; }
         for (const auto* ctor : c.ctors) {
             auto [lo, hi] = arity_range(ctor);
             if (ctor->parameters.empty() || lo > 1 || hi < 1) { continue; }
+            if (given.is_unknown()) { return false; }
             const type_info* first = ctor->parameters[0].type.get();
             if (first && first->base_type == script_value_type::jai_reference_type) { first = first->type_params.empty() ? nullptr : first->type_params[0].get(); }
             if (first && first->base_type == script_value_type::jai_object_type && first->type_name == cls_name) { return false; }
@@ -6916,7 +9553,7 @@ private:
     // A constructor's member initializers (C++ [class.base.init]): each value stores into its field as `=` would; the fields
     // initialize in declaration order, so a list written in another order warns (as C++'s -Wreorder) and a value that reads a field
     // initialized after it is the field initializer's error
-    void check_member_initializers(const function_decl* fn) {
+    JAI_NOINLINE void check_member_initializers(const function_decl* fn) {
         const sclass* c = class_ctx_;
         if (!c || !c->decl) { return; }
         std::vector<const variable_decl*> order;
@@ -6940,9 +9577,11 @@ private:
             initializing_field initializing{field->name, {}};
             initializing.unready = fields_from(c->decl, field);
             initializing_field_ = &initializing;
-            const ctype value = infer_expecting(init.value.get(), field->auto_spelled ? nullptr : field->type.get());
+            ctype taken;
+            const ctype value = infer_taken(init.value.get(), field->type.get(), constructor_typed_member(field) ? &taken : nullptr);
             initializing_field_ = nullptr;
-            if (field->type && !field->auto_spelled && field->type->base_type != script_value_type::jai_any_type) {
+            if (constructor_typed_member(field)) { member_votes_[init.value.get()] = taken; }
+            if (field->type && field->type->base_type != script_value_type::jai_any_type) {
                 check_store(value, false, token_type::equal, declared_variable_type(field), declared_variable_type_name(field),
                             "field '" + std::string(field->name) + "'", init.location, field->location);
             }
@@ -6968,16 +9607,91 @@ private:
         return true;
     }
 
-    bool check_ctor_call(std::string_view cls_name, const sclass& c, const std::vector<ctype>& args,
-                         const source_location& loc) {
-        if (implicit_copy_may_take(cls_name, c, args)) { return true; }
-        check_declared_ctor_call(cls_name, c, args, loc);
-        return false;
+    // The pure methods a script class leaves without an override in it or a base between, derived to base and each class's in declaration
+    // order (detail::abstract_text_of walks the same), kept on the class's model: a check holds its models for its one unit, so a reload's
+    // classes are worked out by the check that judges them
+    const sclass& abstract_shape_of(const sclass& c, std::string_view cls) {
+        if (c.abstract_models == class_models_) { return c; }
+        std::unordered_set<std::string_view> implemented, missing;
+        const function_decl* first = nullptr;
+        std::string_view declarer;
+        const auto walk = [&](const auto& self, std::string_view name, int depth) -> void {
+            const sclass* level = depth <= 64 ? find_sclass(name) : nullptr;
+            if (!level || !level->decl) { return; }
+            for (const auto& member : level->decl->members) {
+                if (!member.declaration || member.declaration->get_type() != node_type::function_decl) { continue; }
+                const auto* fn = static_cast<const function_decl*>(member.declaration.get());
+                if (fn->is_static || fn->name == level->decl->name || fn->name.starts_with('~')) { continue; }
+                if (!fn->is_pure) { implemented.insert(fn->name); continue; }
+                if (implemented.count(fn->name) || !missing.insert(fn->name).second || first) { continue; }
+                first = fn;
+                declarer = level->decl->name;
+            }
+            for (const auto& base : level->decl->base_classes) { self(self, base, depth + 1); }
+        };
+        walk(walk, cls, 0);
+        c.abstract_models = class_models_;
+        c.abstract_first = first;
+        c.abstract_declarer = declarer;
+        c.abstract_missing = missing.size();
+        return c;
+    }
+    // a construction's raise, empty when the class leaves no pure method
+    std::string abstract_class_text(const sclass& c, std::string_view cls) {
+        const sclass& shape = abstract_shape_of(c, cls);
+        return shape.abstract_first ? detail::abstract_construction_text(cls, shape.abstract_first->name, shape.abstract_declarer, shape.abstract_missing) : std::string();
     }
 
-    void check_declared_ctor_call(std::string_view cls_name, const sclass& c, const std::vector<ctype>& args,
-                                  const source_location& loc) {
-        if (c.ctors.empty() && args.empty()) {
+    // What a construction's check found: the implicit copy may take the call, else (when it looked) the one declared constructor viable
+    // for the arguments
+    struct ctor_check {
+        bool may_copy = false;
+        bool viability_known = false;
+        const function_decl* lone_viable = nullptr;
+    };
+    const function_decl* lone_viable_ctor(const sclass& c, const std::vector<ctype>& args) {
+        const bool rivals = arity_rivals(c.ctors, args.size());
+        const function_decl* result = nullptr;
+        for (const function_decl* ctor : c.ctors) {
+            if (!script_fn_viable(ctor, args, rivals)) { continue; }
+            if (result) { return nullptr; }
+            result = ctor;
+        }
+        return result;
+    }
+
+    // The one declared constructor a construction calls, when the checker can name it: exactly one of the class's constructors is viable for
+    // arguments of certain kinds, at exact arity (no default in play), and it has a body; none when the implicit copy may take the call
+    const function_decl* proven_constructor(const sclass& c, const ctor_check& checked, const std::vector<ctype>& args) {
+        if (!stamping() || checked.may_copy || !c.provable || c.ctors.empty()) { return nullptr; }
+        for (const ctype& a : args) {
+            if (a.is_unknown()) { return nullptr; }
+        }
+        const function_decl* result = checked.viability_known ? checked.lone_viable : lone_viable_ctor(c, args);
+        if (!result || !result->body || result->is_coroutine) { return nullptr; }
+        const auto [lo, hi] = arity_range(result);
+        return lo == args.size() && hi == args.size() ? result : nullptr;
+    }
+
+    void stamp_constructor(std::weak_ptr<const function_decl>& a_slot, const function_decl* a_ctor) {
+        if (proofs_ == proof_mode::stamp) { a_slot = a_ctor ? a_ctor->weak_from_this() : std::weak_ptr<const function_decl>(); }
+        else if (proofs_ == proof_mode::clear) { a_slot.reset(); }
+    }
+
+    ctor_check check_ctor_call(std::string_view cls_name, const sclass& c, const std::vector<expression_ptr>* arguments, const std::vector<ctype>& args,
+                               const source_location& loc) {
+        if (abstract_shape_of(c, cls_name).abstract_first) {
+            diag(diag_level::error, loc, abstract_class_text(c, cls_name));
+            return {};
+        }
+        if (implicit_copy_may_take(cls_name, c, arguments, args)) { return {true}; }
+        return {false, true, check_declared_ctor_call(cls_name, c, args, loc)};
+    }
+
+    // the one declared constructor viable for the arguments, null when none or several are
+    const function_decl* check_declared_ctor_call(std::string_view cls_name, const sclass& c, const std::vector<ctype>& args,
+                                                  const source_location& loc) {
+        if (c.ctors.empty() && args.empty() && !report_unfilled_field(cls_name, c, 0, loc)) {
             report_base_without_default(cls_name, loc);
             for (size_t i = 1; c.decl && i < c.decl->base_classes.size(); ++i) {
                 if (!base_without_default(c.decl->base_classes[i]).empty()) {
@@ -6989,16 +9703,16 @@ private:
             // implicit default + implicit copy, else aggregate initialization (detail/aggregate_init.hpp)
             bool copy_ok = args.size() == 1 &&
                 (args[0].is_unknown() || (args[0].kind == ctype::object_k && class_relation(args[0].cls, cls_name) != 0));
-            if (args.empty() || copy_ok) { return; }
+            if (args.empty() || copy_ok) { return nullptr; }
             std::vector<const variable_decl*> fields;
             switch (aggregate_fields(c, fields)) {
-                case aggregate_shape::unknown: return;
+                case aggregate_shape::unknown: return nullptr;
                 case aggregate_shape::aggregate:
                     if (args.size() > fields.size()) {   // the runtime's text (detail::too_many_initializers)
                         diag(diag_level::error, loc, "too many initializers for '" + std::string(cls_name) + "': it has " +
                              std::to_string(fields.size()) + (fields.size() == 1 ? " field" : " fields") + ", got " + std::to_string(args.size()),
                              c.foreign ? declared_at{} : declared_at{c.decl->location});
-                        return;
+                        return nullptr;
                     }
                     for (size_t i = 0; i < args.size(); ++i) {
                         const variable_decl* f = fields[i];
@@ -7006,7 +9720,8 @@ private:
                         check_store(args[i], false, token_type::equal, ctype_from_type_info(f->type.get()), declared_variable_type_name(f),
                                     "field '" + std::string(f->name) + "'", loc, {});
                     }
-                    return;
+                    report_unfilled_field(cls_name, c, args.size(), loc);
+                    return nullptr;
                 case aggregate_shape::not_aggregate:
                     break;
             }
@@ -7017,26 +9732,29 @@ private:
                 diag(diag_level::error, loc, "no constructor of '" + std::string(cls_name) + "' takes " + list + ")",
                      c.foreign ? declared_at{} : declared_at{c.decl->location});
             }
-            return;
+            return nullptr;
         }
         size_t viable = 0;
         size_t viable_private = 0;
+        const function_decl* lone = nullptr;
+        const bool rivals = arity_rivals(c.ctors, args.size());
         for (const auto* ctor : c.ctors) {
-            if (script_fn_viable(ctor, args, arity_rivals(c.ctors, args.size()))) {
+            if (script_fn_viable(ctor, args, rivals)) {
                 ++viable;
+                lone = ctor;
                 if (std::find(c.private_ctors.begin(), c.private_ctors.end(), ctor) != c.private_ctors.end()) { ++viable_private; }
             }
         }
         if (viable > 1) { report_ambiguous_call(cls_name, c.ctors, args, loc); }
         if (viable) {
             // whichever overload the runtime picks is private: the raise detail::enforce_constructor_access gives
-            const std::string_view ctx = class_ctx_ ? class_ctx_name_ : std::string_view{};
-            if (viable_private == viable && (ctx.empty() || !class_is_or_derives(ctx, cls_name))) {
+            if (viable_private == viable && !reaches_private_of(cls_name)) {
                 diag(diag_level::error, loc, "Cannot access private constructor of class '" + std::string(cls_name) + "'");
             }
-            return;
+            return viable == 1 ? lone : nullptr;
         }
         report_no_overload(cls_name, c.ctors, args, loc, c.foreign);
+        return nullptr;
     }
 
     // -------------------------------------------------------------- flow narrowing
@@ -7093,7 +9811,9 @@ private:
     // The variable may hold another value from here on. escape: something that can write it may outlive this point (a reference
     // a callee kept, a lambda that runs again), so it does not narrow again
     void narrow_end(const var_entry& e, size_t scope_index, bool escape) {
+        if (e.declared_lambda) { forget_lambda_kind(e.declared_lambda); }
         if (!e.narrow_key) { return; }
+        if (escape) { note_parameter_store(e); }
         const narrow_event ev{e.narrow_key, escape || narrow_crosses(e, scope_index)};
         narrow_ended_.push_back(ev);
         if (!narrow_dry_) { narrow_apply(ev); }
@@ -7105,9 +9825,9 @@ private:
         switch (e->get_type()) {
             case node_type::identifier_expr: {
                 auto* id = static_cast<const identifier_expr*>(e);
-                if (id->global_qualified) { return; }
+                if (id->binding.global_qualified) { return; }
                 size_t scope = 0;
-                if (const var_entry* v = find_local(id->name, &scope); v && v->narrow_key) { f(*v, scope); }
+                if (const var_entry* v = find_local(id->name, &scope); v && (v->narrow_key || v->declared_lambda)) { f(*v, scope); }
                 return;
             }
             case node_type::cast_expr: {
@@ -7162,7 +9882,7 @@ private:
     const var_entry* narrow_target(const expression* operand, size_t& scope) {
         if (!operand || operand->get_type() != node_type::identifier_expr) { return nullptr; }
         auto* id = static_cast<const identifier_expr*>(operand);
-        if (id->global_qualified || extended_names_.count(id->name)) { return nullptr; }
+        if (id->binding.global_qualified || extended_names_.count(id->name)) { return nullptr; }
         const var_entry* e = find_local(id->name, &scope);
         if (!e || !e->narrow_key || narrow_escaped_.count(e->narrow_key) || narrow_aliased(*e, scope)) { return nullptr; }
         return e;
@@ -7381,7 +10101,7 @@ private:
     // variable declared outside it is ended before the body is walked. The body is walked ahead with nothing narrowed, so every
     // call resolves by declared types alone, and nothing reported or stamped.
     template <class F>
-    std::vector<narrow_event> narrow_walk_ahead(const void* own_variable, F&& walk) {
+    JAI_NOINLINE std::vector<narrow_event> narrow_walk_ahead(const void* own_variable, F&& walk) {
         std::vector<narrow_event> ended;
         std::unordered_set<const void*> declared;
         {
@@ -7391,7 +10111,6 @@ private:
             std::vector<narrow_fact> facts = std::exchange(narrow_facts_, {});
             std::vector<narrow_event> log = std::exchange(narrow_ended_, {});
             std::unordered_set<const void*>* const outer_declared = std::exchange(narrow_declared_, &declared);
-            const mixed_ternary_note mixed = last_mixed_ternary_;
             std::optional<fn_ctx> function;
             if (!fn_stack_.empty()) { function = fn_stack_.back(); }
             const bool in_list = std::exchange(narrow_in_list_, false);
@@ -7406,7 +10125,6 @@ private:
             narrow_derived_ = derived;
             narrow_in_list_ = in_list;
             if (function) { fn_stack_.back() = std::move(*function); }
-            last_mixed_ternary_ = mixed;
             narrow_declared_ = outer_declared;
             ended = std::exchange(narrow_ended_, std::move(log));
             narrow_facts_ = std::move(facts);
@@ -7437,7 +10155,7 @@ private:
             return std::any_of(overrides.begin(), overrides.end(), by_reference);
         }
         if (seen.resolved) {
-            return std::any_of(seen.declarations.begin(), seen.declarations.end(), by_reference) || i >= 64 || ((seen.writeback >> i) & 1) != 0;
+            return std::any_of(seen.declarations.begin(), seen.declarations.end(), by_reference) || host_stores_back(seen.entry, i);
         }
         if (seen.host.empty()) { return true; }
         for (const auto& held : eng_.held_function_declarations(seen.host)) {
@@ -7445,8 +10163,9 @@ private:
             const auto& parameters = held->parameters();
             if (i < parameters.size() && parameters[i].is_reference && !parameters[i].is_const) { return true; }
         }
-        return i >= 64 || ((eng_.host_function_writeback(std::string(seen.host)) >> i) & 1) != 0;
+        return host_stores_back(std::string(seen.host), i);
     }
+    bool host_stores_back(const std::string& name, size_t i) { return i >= 64 || (!name.empty() && ((eng_.host_function_writeback(name) >> i) & 1) != 0); }
     // A call may write the variable a reference aliases (a global, a field, a container element): a reference's narrowing ends
     void narrow_end_references() {
         for (narrow_fact& f : narrow_facts_) {
@@ -7466,6 +10185,13 @@ private:
         }
     }
 
+    // An operator that writes through its T& is a call that binds its operand
+    void narrow_operand(const expression& operation, const expression* operand) {
+        if (!eng_.operand_placed(operation)) { return; }
+        narrow_end_references();
+        narrow_end_roots(operand, /*escape=*/true);
+    }
+
     // -------------------------------------------------------------- expressions
 
     // The declared type the next expression inferred initializes (a declaration's, a parameter's, a slot's): a lambda literal
@@ -7475,6 +10201,34 @@ private:
         expected_ = expected;
         return infer(e);
     }
+    // An expression whose value a name of no spelled type takes (an auto, an untyped parameter): taken, its type by the declarations alone, no
+    // narrowing in it, and a read through a T& as the same read of a value gives it. What every other use sees is returned
+    size_t named_reads_ = 0;       // reads of a name that has a var_entry::names
+    bool taking_value_ = false;    // they give that type
+    ctype infer_taken(expression* e, const type_info* expected, ctype* taken = nullptr) {
+        const size_t named = named_reads_, narrowed = narrow_reads_;
+        const bool decides = semantic_walk() && !e->static_decided;
+        const ctype read = infer_expecting(e, expected);
+        const bool untyped = untyped_container(read);   // array::slice of an array only the T& types, a literal of its elements
+        const bool through = named != named_reads_ && !narrow_dry_ && (read.is_unknown() || read.tentative || untyped);   // a dry walk is one already, and has no other in it
+        const bool settles = through && decides && e->static_unknown;
+        ctype declared = read;
+        if (settles || (taken && (through || narrowed != narrow_reads_))) {
+            const flag_guard values{taking_value_, through};
+            declared = narrow_declared_type(e);
+            declared.const_key = declared.const_key || read.const_key;
+            declared.by_reference = false;
+        }
+        if (settles) { e->static_unknown = takes_as_var(e, declared); }
+        if (taken) { *taken = declared; }
+        return read;
+    }
+    static bool untyped_container(const ctype& t) { return (t.kind == ctype::array_k || t.kind == ctype::map_k) && !t.ti; }
+    // The container an auto's elements are read from: infer_taken's taken where its read tells no element type
+    static const ctype& read_over(const ctype& read, const ctype& taken) { return read.is_unknown() || (untyped_container(read) && taken.kind == read.kind && taken.ti) ? taken : read; }
+    // A statement's value is dropped: a conditional there converts no side
+    void infer_statement(expression* e) { infer_expecting(e, e && e->get_type() == node_type::ternary_expr ? eng_.get_type_info_void() : nullptr); }
+    const type_info* storage_expected() const { return eng_.get_type_info_reference(eng_.get_type_info_any()); }   // the conditional names a place
 
     JAI_NOINLINE ctype infer(expression* e) {
         if (e) { stack_.guard(e->location); }
@@ -7482,10 +10236,204 @@ private:
         const type_info* expected = std::exchange(expected_, nullptr);
         ctype result = infer_impl(e, expected);
         result.origin = e;
+        if (e && predict_kinds_) { agree_static_kind(e, result); note_type(e, result); }
+        if (e && semantic_walk() && !std::exchange(e->static_decided, true)) { e->static_unknown = takes_as_var(e, result); }
+        if (e && (e->result_kept || detail::read_chain_link(e))) { stamp(e->result_holds_none, e->result_kept ? holds_no_instance(result) : holds_no_container(result), false); }
         if (observer_ && e) { observe(e, narrow_observed_ && e->get_type() == node_type::identifier_expr ? *narrow_observed_ : result); }
         narrow_observed_ = nullptr;
         if (e && lw_on()) { lw_types_[e] = result; }
         return result;
+    }
+
+    // The kind each expression's value is predicted to have (expression::static_kind), for an engine whose bodies take register form
+    const bool predict_kinds_ = eng_.register_vm();
+    // A field every check of the node must give the same value: the first disagreement, or a check that gave none, settles it mixed. A check
+    // that met a class the engine has yet to define is made again once it is (deferred_): its none settles nothing
+    void agree(uint8_t& field, uint8_t value) {
+        if (proofs_ == proof_mode::leave || (stamping() && deferred_ && value == static_kind_none)) { return; }
+        if (proofs_ == proof_mode::clear || value == static_kind_none) { field = static_kind_mixed; }
+        else if (field == static_kind_none) { field = value; }
+        else if (field != value) { field = static_kind_mixed; }
+    }
+    // The field names a known class declares again below a class that declares them: a read through a base-typed receiver, or a base
+    // method's bare name on a derived receiver, finds the derived class's field, which may be of another type
+    bool redeclared_fields_done_ = false;
+    std::vector<std::string_view> redeclared_fields_;
+    bool field_redeclared(std::string_view name) {
+        if (!redeclared_fields_done_) {
+            redeclared_fields_done_ = true;
+            derived_from({});   // models the bases, which join the table walked here
+            for (const auto* table : {&classes_, &program_sclasses_}) {
+                for (const auto& [cname, sc] : *table) {
+                    const auto& below = derived_from(cname);
+                    if (below.empty()) { continue; }
+                    for (const auto& [fname, decl] : sc.fields) {
+                        const std::string getter = "_get_" + std::string(fname);
+                        if (std::any_of(below.begin(), below.end(), [&, fname = fname](const sclass* osc) { return declares_member(*osc, fname) || osc->methods.count(getter); })) { redeclared_fields_.push_back(fname); }
+                    }
+                }
+            }
+        }
+        return std::find(redeclared_fields_.begin(), redeclared_fields_.end(), name) != redeclared_fields_.end();
+    }
+    // The typed in-script field a member read resolves to, whatever its receiver's certainty (a reference, a handle): where the read succeeds
+    // the value is of the field's declared kind, unless a derived class declares the name again
+    std::unordered_map<const expression*, const variable_decl*> member_fields_;
+    void keep_field(const member_expr* m, const variable_decl* field) {
+        if (predict_kinds_ && field && field->type && !field->is_static && !m->is_static && !m->null_safe) { member_fields_[m] = field; }
+    }
+    uint8_t declared_scalar_kind(const type_info* declared) {
+        return !declared || declared->is_reference() || declared->dynamic_slot ? static_kind_none : declared_scalar_kind(ctype_from_type_info(declared));
+    }
+    uint8_t declared_scalar_kind(const ctype& t) {
+        if (!predict_kinds_) { return static_kind_none; }
+        switch (t.kind) {
+            case ctype::int_k: return t.cls.empty() ? static_kind_int : static_kind_enum;
+            case ctype::float_k: return static_kind_float;
+            case ctype::bool_k: return static_kind_bool;
+            case ctype::char_k: return static_kind_char;
+            default: return holds_no_number(t) ? numberless_kind(t) : static_kind_none;
+        }
+    }
+    // a component of a vector read through a T&, an auto& or a field of a receiver of no certain class
+    uint8_t component_kind(const member_expr* m) {
+        if (m->is_static) { return static_kind_none; }   // N::x: nothing was read before the ::, and named_entry_ is an earlier name's
+        ctype vector;
+        if (m->object->get_type() == node_type::identifier_expr) {
+            const type_info* const declared = static_cast<const identifier_expr*>(m->object.get())->binding.declared_value;
+            if (declared && !declared->is_reference() && !declared->dynamic_slot) { vector = ctype_from_type_info(declared); }
+            else if (!declared && named_entry_) { vector = named_entry_->names; }
+        } else if (const auto field = member_fields_.find(m->object.get()); field != member_fields_.end()) {
+            vector = ctype_from_type_info(field->second->type.get());
+        }
+        const script_value_type kind = vector.kind == ctype::math_k ? math_type_from_name(vector.cls) : script_value_type::jai_null_type;
+        if (!predict_kinds_ || kind == script_value_type::jai_null_type || detail::math::component_of(kind, m->member) < 0) { return static_kind_none; }
+        return detail::math::integral(kind) ? static_kind_int : static_kind_float;
+    }
+    // ast_node::noted, and the declared type of each array so noted
+    std::unordered_map<const expression*, const type_info*> noted_arrays_;
+    void note_type(const expression* e, const ctype& t) {
+        if (proofs_ != proof_mode::leave) { return; }
+        ctype held = t;
+        bool place = false;
+        const auto noted_as = [](const expression* base) {
+            if (base->get_type() == node_type::this_expr) { return script_value_type::jai_object_type; }
+            return base->noted & ast_node::noted_place ? static_cast<script_value_type>(base->noted & ast_node::noted_mixed) : script_value_type::jai_null_type;
+        };
+        if (e->get_type() == node_type::identifier_expr) {
+            place = named_type_ || (named_entry_ && named_entry_->is_reference);
+            if (place) { held = named_type_ ? ctype_from_type_info(named_type_) : named_entry_->names; }
+        } else if (e->get_type() == node_type::member_expr) {
+            const auto* const m = static_cast<const member_expr*>(e);
+            if (m->is_static || field_redeclared(m->member) || reads_through_null_safe(e)) { return; }
+            if (const auto field = member_fields_.find(e); field != member_fields_.end()) {
+                held = ctype_from_type_info(field->second->type.get());
+                place = noted_as(m->object.get()) == script_value_type::jai_object_type;
+            }
+        } else if (e->get_type() == node_type::binary_expr) {
+            const expression* const container = static_cast<const binary_expr*>(e)->left.get();
+            place = static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket && noted_as(container) == script_value_type::jai_array_type;
+            if (const auto array = noted_arrays_.find(container); place && array != noted_arrays_.end()) { held = ctype_from_type_info(array->second->element_type().get()); }
+        } else if (e->get_type() == node_type::call_expr) {
+            place = t.by_reference;
+        } else {
+            return;
+        }
+        note_held(e, held, place);
+        if (held.kind == ctype::array_k && held.ti && held.ti->element_type()) { noted_arrays_[e] = held.ti; }
+    }
+    void note_target(const expression* e, const ctype& held) { if (predict_kinds_ && proofs_ == proof_mode::leave) { note_held(e, held, true); } }
+    static void note_held(const ast_node* n, const ctype& held, bool place) {
+        script_value_type type = script_value_type::jai_null_type;
+        switch (held.kind) {
+            case ctype::int_k: if (held.cls.empty()) { type = script_value_type::jai_int_type; } break;
+            case ctype::float_k: type = script_value_type::jai_float_type; break;
+            case ctype::array_k: type = script_value_type::jai_array_type; break;
+            case ctype::object_k: type = script_value_type::jai_object_type; break;
+            case ctype::math_k: type = math_type_from_name(held.cls); break;
+            default: break;
+        }
+        if (type == script_value_type::jai_null_type) { return; }
+        const uint8_t noted = static_cast<uint8_t>(static_cast<uint8_t>(type) | (place ? ast_node::noted_place : 0));
+        n->noted = n->noted == 0 || n->noted == noted ? noted : ast_node::noted_mixed;
+    }
+    static uint8_t numberless_kind(const ctype& t) { return t.kind == ctype::math_k ? static_kind_math : static_kind_other; }
+    // The same of a function declared to return it, a T& included
+    uint8_t returned_scalar_kind(const type_info* declared) {
+        if (!declared || !declared->is_reference()) { return declared_scalar_kind(declared); }
+        return kind_by_reference(declared_scalar_kind(declared->type_params.empty() ? nullptr : declared->type_params[0].get()));
+    }
+    static uint8_t kind_by_reference(uint8_t kind) { return kind != static_kind_none && kind < static_kind_other ? kind | static_kind_by_reference : kind; }
+    static bool holds_no_number(const ctype& t) {
+        switch (t.kind) {
+            case ctype::unknown: case ctype::null_k: case ctype::int_k: case ctype::float_k: case ctype::char_k: return false;
+            default: return !t.narrowed && !t.nullable_result;
+        }
+    }
+    static std::string_view read_name(const expression* e) {
+        if (e->get_type() == node_type::member_expr) { return static_cast<const member_expr*>(e)->member; }
+        if (e->get_type() == node_type::identifier_expr) { return static_cast<const identifier_expr*>(e)->name; }
+        return {};
+    }
+    // A read some ?. link reaches: null where that link's receiver is null, whatever the member's declared type
+    static bool reads_through_null_safe(const expression* e) {
+        while (e) {
+            if (e->get_type() == node_type::member_expr) {
+                const auto* m = static_cast<const member_expr*>(e);
+                if (m->null_safe) { return true; }
+                e = m->object.get();
+            } else if (e->get_type() == node_type::call_expr) {
+                e = static_cast<const call_expr*>(e)->callee.get();
+            } else if (e->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket) {
+                e = static_cast<const binary_expr*>(e)->left.get();
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+    void agree_static_kind(const expression* e, const ctype& t) {
+        uint8_t kind = static_kind_none;
+        const bool subscript = e->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket;
+        const bool called = subscript || e->get_type() == node_type::call_expr;
+        // declared_slot: a program variable's declared type, which holds until another unit declares the name again; declared_result: a string's
+        // character, a builtin's or a host function's stated result
+        if ((!t.tentative || t.element_proof || t.result_proof || t.declared_slot || t.declared_result) && !t.narrowed && !t.nullable_result && !t.diagnostic_only) {
+            switch (t.kind) {
+                case ctype::int_k: kind = t.cls.empty() ? static_kind_int : static_kind_enum; break;
+                case ctype::float_k: kind = static_kind_float; break;
+                case ctype::bool_k: kind = static_kind_bool; break;
+                case ctype::char_k: kind = static_kind_char; break;
+                default: break;
+            }
+            if (t.by_reference && called) { kind = kind_by_reference(kind); }
+        }
+        if (kind == static_kind_none && !t.narrowed) {   // a typed map's value, an element handed to a builtin's callback, what is computed from either, and text beside an operand of no known type
+            kind = t.proof == ctype::int_k ? static_kind_int : t.proof == ctype::float_k ? static_kind_float : t.proof == ctype::string_k ? static_kind_other : static_kind_none;
+        }
+        if (kind == static_kind_none && t.is_unknown()) {   // a member read through a receiver of no certain class, or an element of the array such a field holds
+            const expression* read = subscript ? static_cast<const binary_expr*>(e)->left.get() : e;
+            if (const auto found = read ? member_fields_.find(read) : member_fields_.end(); found != member_fields_.end()) {
+                const type_info* declared = found->second->type.get();
+                if (subscript) { declared = declared->base_type == script_value_type::jai_array_type && declared->element_type() ? declared->element_type().get() : nullptr; }
+                kind = declared_scalar_kind(declared);
+            }
+        }
+        if (kind == static_kind_none && called) { kind = t.called; }
+        if (kind == static_kind_none && e->get_type() == node_type::identifier_expr && !t.narrowed) {   // a T& names a T, an auto& what its initializer or its loop's elements are declared to be
+            kind = declared_scalar_kind(static_cast<const identifier_expr*>(e)->binding.declared_value);
+            if (kind == static_kind_none && named_entry_) { kind = declared_scalar_kind(named_entry_->names); }
+        }
+        if (kind == static_kind_none && t.is_unknown() && e->get_type() == node_type::member_expr) { kind = component_kind(static_cast<const member_expr*>(e)); }
+        if (const auto getter = kind == static_kind_none && e->get_type() == node_type::member_expr ? static_cast<const member_expr*>(e)->proven_getter.lock() : nullptr) { kind = declared_scalar_kind(getter->return_type.get()); }
+        if (kind == static_kind_none && (holds_no_number(t) || (t.kind == ctype::null_k && e->get_type() == node_type::literal_expr))) { kind = numberless_kind(t); }
+        if (kind != static_kind_none) {   // a field some derived class declares again, or an element of one, is no proof of the value read
+            const expression* named = e;
+            if (subscript) { named = static_cast<const binary_expr*>(e)->left.get(); }
+            if (const std::string_view name = named ? read_name(named) : std::string_view{}; !name.empty() && field_redeclared(name)) { kind = static_kind_none; }
+        }
+        if (kind != static_kind_none && reads_through_null_safe(e)) { kind = static_kind_none; }
+        agree(e->static_kind, kind);
     }
 
     JAI_NOINLINE void observe(const expression* e, const ctype& t) {
@@ -7539,6 +10487,8 @@ private:
             case node_type::include_expr: {
                 auto* inc = static_cast<include_expr*>(e);
                 if (inc->path_expr) { infer(inc->path_expr.get()); }
+                note_include_names(inc->around);
+                scopes_.back()[k_computed_include];
                 return ctype::make(ctype::unknown);   // include's value is the file's result
             }
             case node_type::import_expr:
@@ -7552,6 +10502,10 @@ private:
             case node_type::this_expr:
                 return infer_this(e);
             case node_type::super_expr:
+                if (!class_ctx_) {
+                    diag(diag_level::error, e->location, "'super' can only be used inside methods");
+                    return {};
+                }
                 if (class_ctx_ && !class_ctx_->decl->base_classes.empty()) {
                     return ctype::object(class_ctx_->decl->base_classes[0]);
                 }
@@ -7575,8 +10529,9 @@ private:
 
     JAI_NOINLINE ctype infer_binary(binary_expr* b) {
         if (b->op.type == token_type::greater && value_as_type_argument(b)) { return {}; }
-        const size_t mark = narrow_ended_.size();
+        const size_t mark = narrow_ended_.size(), named = named_reads_;
         ctype l = infer(b->left.get());
+        const bool left_named = named != named_reads_;
         const size_t held = narrow_facts_.size();
         if ((b->op.type == token_type::ampersand_ampersand || b->op.type == token_type::pipe_pipe) && !narrow_dry_) {
             std::vector<narrow_fact> decided;   // the right operand runs only where the left was true (&&) or false (||)
@@ -7586,7 +10541,24 @@ private:
         }
         ctype r = infer(b->right.get());
         narrow_pop(held);
-        return binary_type(b, l, r);
+        if (b->op.type == token_type::ampersand_ampersand || b->op.type == token_type::pipe_pipe) {
+            check_condition_type(b->left.get(), l);
+            check_condition_type(b->right.get(), r);
+        } else if (b->op.type != token_type::question_question && !b->op.joins_text) {   // a template string joins either side's text
+            refuse_typeless_conditional(b->left.get());
+            if (b->op.type != token_type::left_bracket) { refuse_typeless_conditional(b->right.get()); }
+        }
+        if (may_run_class_method(l) || may_run_class_method(r)) { check_const_binary(b, l, r); }
+        if (may_run_class_method(l)) { narrow_operand(*b, b->right.get()); }
+        const ctype result = binary_type(b, l, r);
+        if (result.proof != ctype::string_k || !left_named || l.proof != ctype::unknown || !l.is_unknown() || narrow_dry_) { return result; }
+        // text beside what a T& names: the type the name is declared to hold answers, as a value's does
+        const flag_guard values{taking_value_, true};
+        const ctype named_left = narrow_declared_type(b->left.get());
+        if (named_left.kind == ctype::object_k) {
+            if (auto user = class_binary_operator(named_left.cls, b->op.type, r)) { return *user; }
+        }
+        return operator_result(named_left, b->op.type, r);
     }
 
     // Box<3> x; reads as (Box < 3) > x, where a generic class's bare name is an error anyway: its one error says a type
@@ -7611,11 +10583,17 @@ private:
     }
 
     JAI_NOINLINE ctype binary_type(binary_expr* b, ctype& l, ctype& r) {
+        if (b->op.type == token_type::plus && !b->op.joins_text && (l.kind == ctype::string_k || r.kind == ctype::string_k)) {   // "x" + v joins v's text implicitly
+            const ctype& other = l.kind == ctype::string_k ? r : l;
+            if (other.kind == ctype::object_k && conversion_explicit(other.cls, "to_string")) {
+                diag(diag_level::error, b->location, detail::const_lowercase(format_error_message(detail::explicit_conversion_text(detail::conversion_string), other.cls)));
+            }
+        }
         if (b->op.type == token_type::left_bracket) {
             function_subscripted(b, l);
             // the proven element kind rides the node's class (int_int / float_float) for the compiler's temps
             const ctype cont = declared_container_receiver(b->left.get(), l);
-            const ctype el = container_value_type(cont);
+            ctype el = container_value_type(cont);
             const bool object_elements = el.kind == ctype::object_k && cont.kind == ctype::array_k && (!cont.tentative || cont.alias_proof);
             const bool vec_elements = el.kind == ctype::math_k && cont.kind == ctype::array_k && (!cont.tentative || cont.alias_proof);
             const uint8_t cls = object_elements ? operand_class_object_element
@@ -7625,9 +10603,11 @@ private:
                               : el.kind == ctype::float_k ? operand_class_float_float : operand_class_unknown;
             stamp(b->static_operand_class, cls, operand_class_unknown);
             if (cont.kind == ctype::map_k && !cont.tentative && r.kind == ctype::object_k && !r.tentative && !r.cls.empty()) { warn_identity_map_key(b, r.cls); }
-            check_map_subscript_key(b, cont, r);
+            check_map_subscript_key(b, keyed_map(b->left.get(), cont), r);
             const uint8_t receiver = cont.tentative ? 0 : cont.kind == ctype::string_k ? 1 : cont.kind == ctype::array_k ? 2 : cont.kind == ctype::map_k ? 3 : 0;
             stamp(b->subscript_receiver, receiver, uint8_t(0));
+            stamp(b->subscript_container, proven_subscript_container(cont), static_cast<const type_info*>(nullptr));
+            if (const uint8_t called = stamp_called_operator(b, "[]", l, b->left.get(), {r})) { el.called = called; }
             return el;
         }
         if (b->op.type == token_type::question_question) {
@@ -7640,15 +10620,24 @@ private:
             }
             return {};
         }
-        stamp(b->static_operand_class, operand_class_of(l, r), operand_class_unknown);   // annotation only
+        stamp(b->static_operand_class, flags_operation(b->op.type, l, r) ? operand_class_unknown : operand_class_of(operand_proof_view(l), operand_proof_view(r)),
+              operand_class_unknown);   // annotation only
+        stamp(b->left_value, takes_no_operator(l) || detail::transient_read_marker::builtin_operand(b->left.get()), false);
+        note_enum_kind(b, flags_operator(b->op.type), l, r);
         check_comparison(b, l, r);
         check_builtin_binary(b, l, r);
+        if (flags_mixed(detail::binary_op_name(b->op.type), b->op.type, l, r, b->location, declared_at{})) { return {}; }
+        stamp_class_operator(b, l, r);
         if (l.kind == ctype::object_k) {
-            if (auto user = class_binary_operator(l.cls, b->op.type, r)) { return *user; }
+            if (auto user = class_binary_operator(l.cls, b->op.type, r)) {
+                const auto settled = user->is_unknown() && semantic_walk() && b->operator_settled ? b->proven_operator.lock() : nullptr;   // as a call's settled overload types it
+                const uint16_t k = settled ? certain_kind(settled->return_type.get()) : 0;
+                return k != 0 && (k & 0xFF) != static_cast<uint16_t>(script_value_type::jai_array_type) ? ctype_from_type_info(settled->return_type.get()) : *user;
+            }
         }
         if (r.kind == ctype::object_k) { warn_missing_reflected(b, l, r); }
         if (b->op.type == token_type::plus && !b->op.joins_text) { check_string_plus(b, l, r); }
-        return binary_result(l, b->op.type, r);
+        return operator_result(l, b->op.type, r);
     }
 
     // The builtin unary - + ~ over an operand no row takes and no operator of its class answers: the run time's text, at load
@@ -7675,13 +10664,30 @@ private:
                                            : op == token_type::plus ? "Unary plus requires numeric operand" : "Bitwise NOT requires integer operand");
     }
 
-    // a string's + joins text (detail/string_join.hpp, the run-time text): a number, bool or null beside it is the load error
+    // a class this unit models whole that declares no to_string, held by value or through a handle: it never joins beside a string
+    bool class_declares_no_text(std::string_view cls) {
+        if (cls.empty()) { return false; }
+        const member_hit hit = lookup_member(cls, "to_string", /*want_static=*/false);
+        return !hit.found && hit.certain && !extended_members_.count("to_string") && !chain_open(cls);
+    }
+
+    // a string's + joins text (detail/string_join.hpp, the run-time text): beside it a char joins, and a class value or handle whose
+    // class declares to_string(); anything else the checker types whole is the load error
     void check_string_plus(const binary_expr* b, const ctype& l, const ctype& r) {
         const auto text = [](const ctype& t) { return !t.tentative && (t.kind == ctype::string_k || t.kind == ctype::utf8_k); };
-        const auto scalar = [](const ctype& t) {
-            return !t.tentative && (t.kind == ctype::int_k || t.kind == ctype::float_k || t.kind == ctype::bool_k || t.kind == ctype::null_k);
+        const auto refused = [this](const ctype& t) {
+            if (t.tentative || t.diagnostic_only) { return false; }
+            switch (t.kind) {
+                case ctype::int_k: case ctype::float_k: case ctype::bool_k: case ctype::null_k:
+                case ctype::array_k: case ctype::map_k: case ctype::function_k: case ctype::weak_k: case ctype::math_k:
+                    return true;
+                case ctype::object_k:
+                    return class_declares_no_text(t.cls);
+                default:
+                    return false;
+            }
         };
-        if (!(text(l) && scalar(r)) && !(scalar(l) && text(r))) { return; }
+        if (!(text(l) ? refused(r) : text(r) && refused(l))) { return; }   // a text is never refused: the operand beside it is judged
         if (eng_.has_function("+")) { return; }   // a registered global operator answers every +
         const auto name = [](const ctype& t) { return t.kind == ctype::utf8_k ? std::string("string") : ctype_name(t); };
         diag(diag_level::error, b->location, "cannot apply '+' to '" + name(l) + "' and '" + name(r) + "': stringify it with to_string(x) or `${x}`");
@@ -7707,6 +10713,130 @@ private:
                 return !t.cls.empty() && !(t.ti && t.ti->base_type == script_value_type::jai_shared_ptr_type) && script_chain_closed(t.cls);
             default: return false;
         }
+    }
+
+    // The engine's enum of a name no unit of the program declares otherwise, a host's (jai::enum_registrar) or one an earlier run declared at
+    // program scope: its value table, which holds the values the name reads (a later declaration inside a function retypes the enum, never
+    // the table)
+    std::optional<held_value> engine_enum_table(const std::string& name) {
+        if (program_global(name) || program_function(name) || find_sclass(name) || (program_enums_ && program_enums_->count(name) != 0) ||
+            !eng_.earlier_enum(name) || !eng_.has_variable(name)) { return std::nullopt; }
+        held_value table = eng_.get_variable(name);
+        const script_value& held = table.value().deref();
+        if (held.raw_storage_index() != script_value::TYPEID_MAP || !held.unchecked_as_map().enum_values()) { return std::nullopt; }
+        return table;
+    }
+
+    // An enum_flags type's name: this unit's, another unit's of the program, or one an earlier run declared
+    bool flags_enum(std::string_view cls) {
+        if (cls.empty()) { return false; }
+        if (const enum_decl* e = find_enum(cls)) { return e->is_flags; }
+        const std::string name(cls);
+        if (program_enums_) {
+            const auto pooled = program_enums_->find(name);
+            if (pooled != program_enums_->end() && !pooled->second.empty() && pooled->second.begin()->second) { return pooled->second.begin()->second->is_flags; }
+        }
+        eng_.note(name);
+        const type_info* earlier = eng_.earlier_enum(name);
+        return earlier && earlier->enum_flags;
+    }
+    bool flags_value(const ctype& t) { return t.kind == ctype::int_k && flags_enum(t.cls); }
+    // | & ^ and ~ on an enum's value: an enum_flags type keeps its type there and a plain enum gives the int, so the operation rests on the
+    // enum's kind; the node names the enum and the kind read here, and the body lists it (the proofs off too: a retype refuses alike)
+    template <class Node>
+    void note_enum_kind(Node* node, bool bitwise, const ctype& l, const ctype& r) {
+        if (proofs_ == proof_mode::leave) { return; }
+        auto enum_value = [](const ctype& t) { return t.kind == ctype::int_k && !t.cls.empty() && !t.tentative; };
+        node->enum_kind = nullptr; node->enum_kind_flags = false;
+        if (!bitwise || (!enum_value(l) && !enum_value(r))) { return; }
+        const std::string name(enum_value(l) ? l.cls : r.cls);
+        node->enum_kind = eng_.get_type_info_object(name);
+        node->enum_kind_flags = flags_enum(name);
+        if (!fn_stack_.empty() && fn_stack_.back().body) {
+            if (auto& facts = fn_stack_.back().body->enum_facts) { facts->push_back(node); }
+        }
+    }
+    static bool flags_operator(token_type op) { return op == token_type::ampersand || op == token_type::pipe || op == token_type::caret; }
+    // | & ^ with an enum_flags operand: the general row keeps two values' type (detail/enum_flags.hpp), so no typed int row takes it
+    bool flags_operation(token_type op, const ctype& l, const ctype& r) { return flags_operator(op) && (flags_value(l) || flags_value(r)); }
+    // | & ^ between the values of two enum types, one of them an enum_flags (spelled: the operator as written, a compound's "|=")
+    bool flags_mixed(const std::string& spelled, token_type op, const ctype& l, const ctype& r, const source_location& loc, const declared_at& declared) {
+        if (!flags_operator(op) || l.tentative || r.tentative || l.kind != ctype::int_k || r.kind != ctype::int_k || l.cls.empty() || r.cls.empty() || l.cls == r.cls) { return false; }
+        if (!flags_value(l) && !flags_value(r)) { return false; }
+        diag(diag_level::error, loc, "cannot apply '" + spelled + "' to '" + ctype_name(l) + "' and '" + ctype_name(r) +
+             "': an enum_flags value combines only with its own type; cast<int> both to mix their bits", declared);
+        return true;
+    }
+    // Whether text's + may reach an operator of the host's before it joins the operand on its right: a global one, or a class's reflected one taking text
+    std::optional<bool> host_text_plus_;
+    bool host_answers_text_plus(const ctype& r) {
+        if (!r.is_unknown() && r.kind != ctype::object_k) { return false; }
+        const std::string reflected = engine_access::reflected_operator_name("+");
+        if (!host_text_plus_) {
+            host_text_plus_ = eng_.has_function("+");
+            const uint64_t id = eng_.symbolize(reflected);
+            for (const std::string& name : eng_.registered_class_names()) {
+                if (*host_text_plus_) { break; }
+                const auto def = eng_.get_class_definition(name);
+                host_text_plus_ = def && !def->is_script_class() && bound_unary_may_take(*def, id, ctype::make(ctype::string_k));
+            }
+        }
+        return *host_text_plus_ && (r.is_unknown() || lookup_member(r.cls, reflected, /*want_static=*/false).found);
+    }
+    // l op r on the builtin rows: | & ^ between two values of one enum_flags type give the type, everything else binary_result's. Beside an
+    // operand of no known type text is a guess (ctype::proof): an object's own operator may answer
+    ctype operator_result(const ctype& l, token_type op, const ctype& r) {
+        ctype result = binary_result(l, op, r);
+        if (op == token_type::plus && (result.kind == ctype::string_k || result.kind == ctype::utf8_k) && (l.is_unknown() || host_answers_text_plus(r))) {
+            const ctype::kind_t guess = result.kind;
+            result = {};
+            result.proof = guess;
+        }
+        if (flags_operator(op) && l.kind == ctype::int_k && r.kind == ctype::int_k && l.cls == r.cls && flags_enum(l.cls)) { result.cls = l.cls; }
+        return result;
+    }
+    // A name, a chain of members (x, d.facing, Direction::north) or an int literal as written, else the letter that stands for it in a hint
+    static std::string written_or(const expression* e, const char* letter) {
+        std::string tail;
+        while (e && e->get_type() == node_type::member_expr) {
+            const auto* m = static_cast<const member_expr*>(e);
+            if (m->null_safe || m->is_arrow) { return letter; }
+            tail = std::string(m->is_static ? "::" : ".") + std::string(m->member) + tail;
+            e = m->object.get();
+        }
+        if (e && e->get_type() == node_type::identifier_expr) { return std::string(enum_decl::written_name(static_cast<const identifier_expr*>(e)->name)) + tail; }
+        if (e && tail.empty() && e->get_type() == node_type::literal_expr && static_cast<const literal_expr*>(e)->value.raw_storage_index() == script_value::TYPEID_INT) {
+            return std::to_string(static_cast<const literal_expr*>(e)->value.unchecked_as_int());
+        }
+        return letter;
+    }
+    // `x == a | b` reads `(x == a) | b`, as in C++: the regrouping a refused & | ^ names when one operand is a comparison and the other no bool
+    static std::string precedence_fix(const binary_expr* b, const ctype& l, const ctype& r) {
+        if (!b || !flags_operator(b->op.type)) { return {}; }
+        const auto comparison = [](const expression* e) -> const char* {
+            if (!e || e->get_type() != node_type::binary_expr) { return nullptr; }
+            switch (static_cast<const binary_expr*>(e)->op.type) {
+                case token_type::equal_equal: return "==";
+                case token_type::bang_equal: return "!=";
+                case token_type::less: return "<";
+                case token_type::less_equal: return "<=";
+                case token_type::greater: return ">";
+                case token_type::greater_equal: return ">=";
+                default: return nullptr;
+            }
+        };
+        const std::string op = detail::binary_op_name(b->op.type);
+        if (const char* cmp = comparison(b->left.get()); cmp && r.kind != ctype::bool_k) {
+            const auto* c = static_cast<const binary_expr*>(b->left.get());
+            return "; '" + std::string(cmp) + "' binds tighter than '" + op + "': write " + written_or(c->left.get(), "a") + " " + cmp + " (" +
+                   written_or(c->right.get(), "b") + " " + op + " " + written_or(b->right.get(), "c") + ")";
+        }
+        if (const char* cmp = comparison(b->right.get()); cmp && l.kind != ctype::bool_k) {
+            const auto* c = static_cast<const binary_expr*>(b->right.get());
+            return "; '" + std::string(cmp) + "' binds tighter than '" + op + "': write (" + written_or(b->left.get(), "a") + " " + op + " " +
+                   written_or(c->left.get(), "b") + ") " + cmp + " " + written_or(c->right.get(), "c");
+        }
+        return {};
     }
 
     // The builtin binary rows (detail/binary_handlers.hpp): + - * / % take numbers (a char promotes) and + a string on either side;
@@ -7742,7 +10872,8 @@ private:
     }
 
     // spelled is the operator as written (a compound's "*="); a compound's own run-time text names it, so only binary carries the text
-    std::string builtin_binary_message(const std::string& spelled, const binary_refusal& refusal, const ctype& l, const ctype& r, bool compound) {
+    std::string builtin_binary_message(const std::string& spelled, const binary_refusal& refusal, const ctype& l, const ctype& r, bool compound,
+                                       const binary_expr* b = nullptr) {
         std::string result = "cannot apply '" + spelled + "' to '" + ctype_name(l) + "' and '" + ctype_name(r) + "'";
         if (l.kind == ctype::object_k) { result += ": class '" + std::string(l.cls) + "' declares no operator '" + refusal.op + "'"; }
         if (!compound) { result += std::string(" (it raises '") + refusal.text + "')"; }
@@ -7751,14 +10882,187 @@ private:
         } else if (r.kind == ctype::object_k && lookup_member(r.cls, refusal.op, /*want_static=*/false).found) {
             result += "; a class's operator runs only with an instance of it on the left";
         } else if (!compound) {
-            result += "; convert one operand";
+            const std::string regrouped = precedence_fix(b, l, r);
+            result += regrouped.empty() ? std::string("; convert one operand") : regrouped;
         }
         return result;
     }
 
+    // The overload of a settled script class's operator that takes the operands and the code here may reach, the one of that count or, where `several` may say so, the one the
+    // right operand's type picks, when no free function has the operator's name: what the run time calls for the operation while the left operand is an object of that class, which the operator's
+    // row asks (binary_expr::proven_operator). Only operator() leaves parameters to their defaults
+    const function_decl* proven_class_operator(const ctype& l, std::string_view name, const std::vector<ctype>& operands, const expression_ptr& right = nullptr, bool* several = nullptr) {
+        if (l.kind != ctype::object_k || !settled_operand(l) || eng_.has_function(std::string(name)) || extended_members_.count(std::string(name))) { return nullptr; }
+        const member_hit hit = lookup_member(l.cls, name, /*want_static=*/false);
+        if (!hit.found || !hit.certain || !hit.methods || !may_reach(hit)) { return nullptr; }
+        std::vector<const function_decl*> takers;
+        const size_t given = operands.size();
+        for (const function_decl* overload : *hit.methods) {
+            auto [lo, hi] = arity_range(overload);
+            if (lo > given || hi < given) { continue; }
+            if (lo != hi && name != "()") { return nullptr; }
+            takers.push_back(overload);
+        }
+        if (takers.size() > 1) {
+            const function_decl* const picked = several && right ? settled_overload(takers, operands, {right}) : nullptr;
+            ctype given_type = picked ? settled_argument(operands[0], right.get()) : ctype{};
+            given_type.tentative = false;
+            if (!picked || !parameter_admits(picked->parameters[0], given_type)) { return nullptr; }   // the operation takes no operand a parameter converts more
+            *several = true;
+            return picked;
+        }
+        const function_decl* const fn = takers.empty() ? nullptr : takers[0];
+        return fn && fn->body && !fn->is_coroutine && !fn->is_static && script_fn_viable(fn, operands) ? fn : nullptr;
+    }
+
+    // e's value names no handle's object: of a class it is a name, a field, an element or a result returned by value, while `this`, a cast
+    // and a call returning a reference may carry the handle they came through
+    bool names_no_handle(const ctype& t, const expression* e) {
+        if (!class_value(t)) { return !t.tentative && !t.is_unknown() && t.kind != ctype::object_k && t.kind != ctype::null_k; }
+        switch (e->get_type()) {
+            case node_type::identifier_expr: case node_type::member_expr: return !t.tentative;
+            case node_type::call_expr: return certainly_temporary(e) || by_value_container_result(static_cast<const call_expr*>(e), /*a_class=*/true);
+            case node_type::binary_expr: {
+                const auto* b = static_cast<const binary_expr*>(e);
+                const auto fn = b->proven_operator.lock();
+                return b->op.type == token_type::left_bracket ? b->subscript_container != nullptr : fn && fn->return_type && !fn->return_type->is_reference();
+            }
+            case node_type::unary_expr: {
+                const auto fn = static_cast<const unary_expr*>(e)->proven_operator.lock();
+                return fn && fn->return_type && !fn->return_type->is_reference();
+            }
+            default: return false;
+        }
+    }
+
+    // What a T& name of a class, and a field or an element read through one, is declared to hold: their uses leave it to the run time (var_entry::names_object)
+    ctype declared_through_object(const expression* e) {
+        const expression* const root = path_root(e);
+        if (!root || root->get_type() != node_type::identifier_expr) { return {}; }
+        const auto* const id = static_cast<const identifier_expr*>(root);
+        size_t scope_index = 0;
+        const var_entry* const named = find_named(id, &scope_index);
+        return named && named->names_object && !program_level(id->name, scope_index) ? referent_receiver(e) : ctype{};
+    }
+
+    // A comparison's operand that is certainly no handle; t is its class
+    bool compared_by_value(ctype& t, const expression* e) {
+        const bool stated = !t.is_unknown();
+        if (!stated) { t = declared_through_object(e); }
+        if (stated ? !names_no_handle(t, e) : !class_value(t)) { return false; }
+        t.tentative = t.diagnostic_only = false;   // an element is a value of its container's class
+        return true;
+    }
+
+    // The parameter takes the operand with no conversion but an int's to a float (detail::parameter_admits), and the operand is never null
+    bool parameter_admits(const parameter& p, const ctype& r) {
+        if (!p.type || r.tentative || r.is_unknown()) { return false; }
+        const ctype takes = ctype_from_type_info(p.type.get());
+        if (takes.kind == ctype::object_k) { return class_value(takes) && class_value(r) && class_is_or_derives(r.cls, takes.cls); }
+        return (takes.kind == r.kind && takes.cls == r.cls) || (takes.kind == ctype::float_k && r.kind == ctype::int_k && r.cls.empty());
+    }
+
+    // The class's operator that answers a comparison: its own, which gives a bool (<=> aside), else as in C++20 its == for a != b and its <=>,
+    // which gives an int, for an ordering. It takes the operand, which the run time asks ahead of the call but for an ordering beside no <=>
+    const function_decl* proven_comparison(const ctype& l, token_type op, const ctype& r, const expression_ptr& right, bool& several) {
+        const std::string name = detail::comparison_name(op);
+        const function_decl* const own = proven_class_operator(l, name, {r}, right, &several);
+        if (op == token_type::spaceship) { return own; }
+        const auto may_declare = [&](std::string_view member) { const member_hit hit = lookup_member(l.cls, member, /*want_static=*/false); return hit.found || !hit.certain; };
+        const bool equality = op == token_type::equal_equal || op == token_type::bang_equal;
+        const bool rewritten = !own && op != token_type::equal_equal && l.kind == ctype::object_k && !eng_.has_function(name) && !extended_members_.count(name) && !may_declare(name);
+        const function_decl* const fn = rewritten ? proven_class_operator(l, equality ? "==" : "<=>", {r}, right, &several) : own;
+        if (!fn || ctype_from_type_info(fn->return_type.get()).kind != (rewritten && !equality ? ctype::int_k : ctype::bool_k) || fn->return_type->is_enum) { return nullptr; }
+        return parameter_admits(fn->parameters[0], r) || (own && !equality && !may_declare("<=>")) ? fn : nullptr;
+    }
+
+    // what a class operator's left operand (a compound's target) holds: the row asks the object, so a type only the diagnostics doubt serves
+    ctype operator_receiver(const ctype& declared, const expression* e) {
+        ctype held = declared.is_unknown() ? referent_receiver(e, /*through_results=*/true) : declared;
+        held.tentative = held.diagnostic_only = false;
+        return held;
+    }
+
+    void stamp_class_operator(binary_expr* b, const ctype& l, const ctype& r) {
+        if (proofs_ == proof_mode::clear) { b->proven_operator.reset(); return; }
+        if (!stamping()) { return; }
+        const function_decl* fn = nullptr;
+        bool several = false;
+        if (detail::comparison_name(b->op.type)) {   // two handles of one object compare as equal before an operator is asked
+            ctype left = l, right = r;
+            if (compared_by_value(right, b->right.get()) || compared_by_value(left, b->left.get())) {
+                fn = proven_comparison(operator_receiver(l, b->left.get()), b->op.type, right, b->right, several);
+            }
+        } else if (detail::binary_op_slot(b->op.type) != detail::op_slot::none) {
+            fn = proven_class_operator(operator_receiver(l, b->left.get()), detail::binary_op_name(b->op.type), {r}, b->right, &several);
+        }
+        b->proven_operator = fn ? fn->weak_from_this() : std::weak_ptr<const function_decl>();
+        b->operator_settled = fn && several;
+    }
+
+    // m[i], f(args) and -v on a class value, a call of its class's operator[], operator() or operator-: the scalar kind its declaration states for the result
+    template <class Node>
+    uint8_t stamp_called_operator(Node* e, std::string_view name, const ctype& declared, const expression* object, const std::vector<ctype>& args) {
+        refuse_private_operator(declared, object, name, args.size(), args.size() == 1 ? &args[0] : nullptr, e->location);
+        if (proofs_ == proof_mode::clear) { e->proven_operator.reset(); return static_kind_none; }
+        if (!stamping()) { return static_kind_none; }
+        const function_decl* fn = nullptr;
+        if constexpr (std::is_same_v<Node, binary_expr>) {
+            bool several = false;
+            fn = proven_class_operator(operator_receiver(declared, object), name, args, e->right, &several);
+            e->operator_settled = fn && several;
+        } else {
+            fn = proven_class_operator(operator_receiver(declared, object), name, args);
+        }
+        e->proven_operator = fn ? fn->weak_from_this() : std::weak_ptr<const function_decl>();
+        return fn ? returned_scalar_kind(fn->return_type.get()) : static_kind_none;
+    }
+
+    // member_expr::proven_getter: g.w is a call of _get_w with no argument, whether or not a public field has the name. A handle reads its
+    // object's property, but for a name its own methods have
+    void stamp_getter(member_expr* m, std::string_view cls) {
+        ctype of_handle;
+        if (m->null_safe || m->object->get_type() == node_type::super_expr || handle_builtin_result(m->member, of_handle)) { return; }
+        const function_decl* const fn = proven_class_operator(object_of(cls), "_get_" + std::string(m->member), {});
+        if (fn && may_reach(lookup_member(cls, m->member, /*want_static=*/false))) { m->proven_getter = fn->weak_from_this(); }
+    }
+
+    // assignment_expr::proven_operator
+    void stamp_compound_operator(assignment_expr* a, const ctype& target, const ctype& r) {
+        if (proofs_ == proof_mode::clear) { a->proven_operator.reset(); return; }
+        if (!stamping()) { return; }
+        const token_type base = compound_base(a->op.type);
+        const function_decl* fn = nullptr;
+        bool several = false;
+        if (detail::binary_op_slot(base) != detail::op_slot::none && !a->incdec_desugar) {
+            const ctype held = operator_receiver(target, a->target.get());
+            const std::string name(detail::binary_op_name(base)), in_place = name + "=";
+            fn = proven_class_operator(held, in_place, {r}, a->value, &several);
+            if (!fn && settled_operand(held) && !in_place_operator_may_take(held, in_place, &r, false) && !lookup_member(held.cls, in_place, /*want_static=*/false).found) {
+                fn = proven_class_operator(held, name, {r}, a->value, &several);
+                const ctype made = fn ? ctype_from_type_info(fn->return_type.get()) : ctype{};
+                if (made.kind != ctype::object_k || made.cls != held.cls) { fn = nullptr; }
+            }
+        }
+        const expression* const target_object = a->target->get_type() == node_type::member_expr ? static_cast<const member_expr*>(a->target.get())->object.get() : a->target.get();
+        if (fn && target_object && target_object->get_type() == node_type::binary_expr) {   // the call names an element of a container whose type is known
+            const auto* const element = static_cast<const binary_expr*>(target_object);
+            const ctype container = element->subscript_container ? ctype{} : declared_through_object(element->left.get());
+            if (container.kind == ctype::array_k || container.kind == ctype::map_k) { stamp(element->subscript_container, container.ti, static_cast<const type_info*>(nullptr)); }
+        }
+        a->proven_operator = fn ? fn->weak_from_this() : std::weak_ptr<const function_decl>();
+        a->operator_settled = fn && several;
+    }
+
+    // binary_expr::left_value, by the operand's type
+    static bool takes_no_operator(const ctype& l) {
+        return !l.tentative && !l.diagnostic_only && (is_numeric_or_char(l.kind) || l.kind == ctype::bool_k || l.kind == ctype::string_k ||
+                                                      l.kind == ctype::utf8_k || l.kind == ctype::math_k || l.kind == ctype::function_k);
+    }
+
     void check_builtin_binary(const binary_expr* b, const ctype& l, const ctype& r) {
         if (const binary_refusal refusal = builtin_binary_refusal(l, b->op.type, r); refusal.op) {
-            diag(diag_level::error, b->location, builtin_binary_message(refusal.op, refusal, l, r, /*compound=*/false));
+            diag(diag_level::error, b->location, builtin_binary_message(refusal.op, refusal, l, r, /*compound=*/false, b));
         }
     }
 
@@ -7804,13 +11108,17 @@ private:
 
     JAI_NOINLINE ctype infer_unary(unary_expr* u) {
         ctype operand = infer(u->operand.get());
-        if (operand.kind == ctype::object_k && (u->op.type == token_type::minus || u->op.type == token_type::plus ||
-                                                u->op.type == token_type::tilde)) {
-            if (auto user = class_unary_operator(operand.cls, u->op.type)) { return *user; }
+        if (u->op.type != token_type::bang) { refuse_typeless_conditional(u->operand.get()); }
+        if (u->op.type != token_type::bang && may_run_class_method(operand)) { check_const_single(detail::unary_operand_dispatch(u->op.type).names[0], u->operand.get(), u->location, 0, operand); }
+        if (u->op.type == token_type::minus || u->op.type == token_type::plus || u->op.type == token_type::tilde) {
+            stamp_called_operator(u, detail::unary_operand_dispatch(u->op.type).names[0], operand, u->operand.get(), {});
+            if (operand.kind == ctype::object_k) {
+                if (auto user = class_unary_operator(operand.cls, u->op.type)) { return *user; }
+            }
         }
         check_unary_operand(u, operand);
         switch (u->op.type) {
-            case token_type::bang: return ctype::make(ctype::bool_k);
+            case token_type::bang: check_condition_type(u->operand.get(), operand); return ctype::make(ctype::bool_k);
             case token_type::minus:
             case token_type::plus:
                 return is_numeric(operand.kind) || (operand.kind == ctype::math_k && u->op.type == token_type::plus) ? plain_int(operand) : ctype{};
@@ -7818,34 +11126,53 @@ private:
             case token_type::minus_minus:
                 narrow_end_roots(u->operand.get(), /*escape=*/false);
                 check_incdec_target(u);
+                if (refuse_private_step(operand, u->operand.get(), u->op.type == token_type::plus_plus, u->is_postfix, u->location)) { return {}; }
+                if (u->operand->get_type() == node_type::member_expr) {   // a property's ++ stores through its setter (the read above asked for its getter)
+                    const auto* stepped = static_cast<const member_expr*>(u->operand.get());
+                    const ctype holder = stepped->is_static ? ctype{} : peek_type(stepped->object.get());
+                    if (holder.kind == ctype::object_k && !holder.cls.empty() && accessor_access_denied(holder.cls, stepped->member, /*store=*/true, u->location)) { return {}; }
+                }
                 if (in_place_operator_may_take(operand, u->op.type == token_type::plus_plus ? "++" : "--", nullptr, u->is_postfix)) { return {}; }
                 if (incdec_refused(operand) || (enum_value(operand) && !operand.tentative)) {
                     diag(diag_level::error, u->location, std::string("cannot apply '") + (u->op.type == token_type::plus_plus ? "++" : "--") + "' to '" + ctype_name(operand) + "'");
                 } else if (operand.kind == ctype::char_k && !operand.tentative && !operand.diagnostic_only && u->operand->get_type() == node_type::identifier_expr) {
                     // a char promotes, so the int it steps to reaches a slot declared char (a non-name target checks as its += 1 store)
                     auto* id = static_cast<identifier_expr*>(u->operand.get());
-                    const bool field = class_ctx_ && !id->global_qualified && !find_named(id) && lookup_member(class_ctx_name_, id->name, /*want_static=*/false).field;
+                    const bool field = bare_name_reaches_members(id) && !find_named(id) && lookup_member(class_ctx_name_, id->name, /*want_static=*/false).field;
                     diag(diag_level::error, u->location, "cannot assign 'int' to " + std::string(field ? "field '" : "'") + std::string(id->name) + "' declared 'char'");
+                } else {
+                    check_reference_step(u);
                 }
                 return is_numeric(operand.kind) ? plain_int(operand) : ctype{};
-            case token_type::tilde:
-                return operand.kind == ctype::int_k ? plain_int(operand) : ctype{};
+            case token_type::tilde: {
+                note_enum_kind(u, true, operand, operand);
+                if (operand.kind != ctype::int_k) { return {}; }
+                ctype result = plain_int(operand);
+                if (flags_value(operand)) { result.cls = operand.cls; }   // the complement within the type's flags is one of its values
+                return result;
+            }
             default: return {};
         }
     }
 
     JAI_NOINLINE ctype infer_member_expression(member_expr* m) {
-        ctype t = infer_member(m, /*writing=*/false);
+        const variable_decl* field = nullptr;
+        ctype t = infer_member(m, /*writing=*/false, &field);
+        keep_field(m, field);
+        if (proofs_ != proof_mode::leave) { m->var_field = field && field->type && field->type->base_type == script_value_type::jai_any_type && !m->null_safe; }
         if (!map_key_operand(m).empty()) { t.const_key = true; }
         return t;
     }
 
     JAI_NOINLINE ctype infer_new(new_expr* n) {
+        if (proofs_ != proof_mode::leave) { n->proven_constructor_decl.reset(); }
         std::vector<ctype> args;
-        for (auto& a : n->arguments) { args.push_back(infer(a.get())); }
+        for (auto& a : n->arguments) { args.push_back(infer_taken(a.get(), nullptr)); }
         ctype t = ctype_from_type_info(n->type.get());
         if (t.kind == ctype::object_k && refuse_bare_generic_class(t.cls, n->location)) { return t; }
         report_unbound_instantiation(n->type.get(), n->location);
+        report_class_before_declaration(t.cls, n->location);
+        report_instance_before_declaration(t.cls, n->location, false);
         const sclass* made = t.kind == ctype::object_k ? find_sclass(t.cls) : nullptr;
         narrow_end_references();   // a constructor runs code
         for (size_t i = 0; i < n->arguments.size(); ++i) {   // a constructor's reference parameter, or a host constructor's
@@ -7857,10 +11184,11 @@ private:
         if (t.kind == ctype::object_k) {
             if (n->type && n->type->base_type == script_value_type::jai_shared_ptr_type) { note_handle_held(t.cls, n->location); }
             if (made) {
-                check_ctor_call(t.cls, *made, args, n->location);
+                stamp_constructor(n->proven_constructor_decl, proven_constructor(*made, check_ctor_call(t.cls, *made, &n->arguments, args, n->location), args));
             } else {
                 check_strict_host_constructor(std::string(t.cls), args, n->location);
             }
+            refuse_const_construction(t.cls, n->arguments, args);
         }
         return t;
     }
@@ -7875,42 +11203,308 @@ private:
         return ctype::make(ctype::bool_k);   // true when a module (re)ran
     }
 
+    // Whether a class value or handle beside a number is that number, by the conversion a declaration of it runs: 1 yes, 0 no (a class
+    // the number constructs too converts both ways, which C++ refuses), 2 where the load cannot tell
+    int converts_to_number(const ctype& object, const ctype& number) {
+        if (!object.ti || !find_sclass(object.cls)) { return 2; }
+        const char* method = number.kind == ctype::int_k ? "to_int" : number.kind == ctype::float_k ? "to_float" : "to_bool";
+        const bool handle = object.ti->base_type == script_value_type::jai_shared_ptr_type;
+        if ((handle ? number.kind == ctype::bool_k : may_construct_from(object.cls, number)) || !may_convert_via_method(object, method)) { return 0; }
+        return lookup_member(object.cls, method, false).certain ? 1 : 2;
+    }
+
+    // The nearest class two objects or two handles share, breadth first over the first one's bases
+    bool common_base(const ctype& a, const ctype& b, ctype& common) {
+        if (!a.ti || !b.ti) { return true; }
+        if (a.ti->base_type != b.ti->base_type) { return false; }
+        bool known = true;
+        std::vector<std::string> classes{std::string(a.cls)};
+        for (size_t i = 0; i < classes.size() && i < 256; ++i) {
+            const std::string name = classes[i];
+            const int related = class_relation(b.cls, name);
+            if (related == 1) {
+                type_info* shared = eng_.get_type_info_object(name);
+                common = ctype_from_type_info(a.ti->base_type == script_value_type::jai_shared_ptr_type ? eng_.get_type_info_shared_ptr(shared) : shared);
+                return true;
+            }
+            known = known && related == 0;
+            if (const sclass* c = find_sclass(name)) {
+                classes.insert(classes.end(), c->decl->base_classes.begin(), c->decl->base_classes.end());
+            } else if (const auto def = engine_class(name)) {
+                for (const auto& parent : def->get_parent_classes()) { if (parent) { classes.push_back(parent->get_name()); } }
+                if (const auto host = def->get_cpp_base_class()) { classes.push_back(host->get_name()); }
+            } else {
+                known = false;
+            }
+        }
+        return !known;
+    }
+
+    // The one type of a conditional's two sides, C++'s common type (docs/site/reference/rules.html "Ternary"). False where they have
+    // none; true with an unknown common where the load cannot tell, and the side chosen goes through
+    bool common_type(const ctype& a, const ctype& b, ctype& common) {
+        const auto open = [](const ctype& t) {
+            return t.nullable_result || t.kind == ctype::class_ref_k || t.kind == ctype::enum_ref_k || (t.kind == ctype::object_k && t.cls.empty());
+        };
+        const auto number = [](const ctype& t) { return t.kind == ctype::bool_k || is_numeric_or_char(t.kind); };
+        if (open(a) || open(b)) { return true; }
+        if (a.kind == ctype::object_k && b.kind == ctype::object_k) { return common_base(a, b, common); }
+        if (a.kind == ctype::object_k || b.kind == ctype::object_k) {
+            const ctype& object = a.kind == ctype::object_k ? a : b;
+            const ctype& other = a.kind == ctype::object_k ? b : a;
+            const int converts = number(other) && other.kind != ctype::char_k ? converts_to_number(object, other) : 0;
+            if (converts == 1) { common = ctype::make(other.kind); }
+            return converts != 0;
+        }
+        if (number(a) && number(b) && !(enum_value(a) && enum_value(b))) {
+            common = ctype::make(a.kind == ctype::float_k || b.kind == ctype::float_k ? ctype::float_k : ctype::int_k);
+            return true;
+        }
+        const bool text = (a.kind == ctype::char_k && b.kind == ctype::string_k) || (a.kind == ctype::string_k && b.kind == ctype::char_k);
+        if (text) { common = ctype::make(ctype::string_k); }
+        return text;
+    }
+
+    // A conditional with a converted side names no storage: an argument, a default or a return binds neither side (parser::bound_conditional)
+    static void unbind_side(expression_ptr& side, bool bound_only = false) {
+        if (side->get_type() == node_type::ternary_expr) {
+            unbind_side(static_cast<ternary_expr*>(side.get())->then_expression, bound_only);
+            unbind_side(static_cast<ternary_expr*>(side.get())->else_expression, bound_only);
+        } else if (const auto* cast = side->get_type() == node_type::cast_expr ? static_cast<const cast_expr*>(side.get()) : nullptr;
+                   cast && cast->implicit_ref && (cast->binding_ref || !bound_only)) {
+            side = expression_ptr(static_cast<const cast_expr*>(side.get())->operand);
+            for (expression* e = side.get(); e && e->get_type() == node_type::member_expr; e = static_cast<member_expr*>(e)->object.get()) {
+                static_cast<member_expr*>(e)->place_read = 0;   // the binding's mark (transient_read_marker::stamp_place_read)
+            }
+        }
+    }
+
+    const expression* conditional_side_ = nullptr;   // the side of a conditional the walk enters, or a call whose result a plain store takes
+    const expression* const_reference_of_ = nullptr;   // the conditional a const T& declaration binds, whose sides convert as a T's do
+    // those that call what returns a reference whichever function they reach (true), and a bare name whose function the load does not know (false)
+    std::unordered_map<const expression*, bool> reference_results_;
+    // The parser binds a conditional's variable beside a call (parser::bound_conditional): it is one lvalue where the call returns T&,
+    // else the value it picks (C++). What a function the load does not know returns the run time finds: its name joins `unknown`
+    bool side_names_storage(const expression* side, std::vector<expression_ptr>& unknown) const {
+        if (side->get_type() == node_type::ternary_expr) {
+            const auto* t = static_cast<const ternary_expr*>(side);
+            return side_names_storage(t->then_expression.get(), unknown) && side_names_storage(t->else_expression.get(), unknown);
+        }
+        if (side->get_type() != node_type::call_expr) { return true; }
+        const auto known = reference_results_.find(side);
+        if (known == reference_results_.end()) { return false; }
+        if (!known->second) { unknown.push_back(static_cast<const call_expr*>(side)->callee); }
+        return true;
+    }
+    static void note_called_beside(expression* side, const std::vector<expression_ptr>& unknown) {
+        if (side->get_type() == node_type::ternary_expr) {
+            note_called_beside(static_cast<ternary_expr*>(side)->then_expression.get(), unknown);
+            note_called_beside(static_cast<ternary_expr*>(side)->else_expression.get(), unknown);
+        } else if (side->get_type() == node_type::cast_expr && static_cast<cast_expr*>(side)->binding_ref) {
+            static_cast<cast_expr*>(side)->called_beside = unknown;
+        }
+    }
+    // `this` among a conditional's sides, every one a place: the object itself where a reference is known to bind the conditional (C++ *this),
+    // else a value, and a T& parameter of a callee the load does not know finds the object by the mark
+    void place_this(expression_ptr& side, bool bound, bool place) {
+        if (side->get_type() == node_type::ternary_expr) {
+            place_this(static_cast<ternary_expr*>(side.get())->then_expression, bound, place);
+            place_this(static_cast<ternary_expr*>(side.get())->else_expression, bound, place);
+        } else if (side->get_type() == node_type::this_expr && !class_ctx_name_.empty()) {
+            if (bound) { side = detail::this_by_reference(eng_.get_type_info_object(std::string(class_ctx_name_)), side); }
+            else { static_cast<this_expr*>(side.get())->picked_place = place; }
+        }
+    }
+    // What a path is declared to hold, a class an earlier run declared included: which methods a call beside a conditional reaches (no proof)
+    ctype declared_storage(const expression* e) {
+        if (!e) { return {}; }
+        switch (e->get_type()) {
+            case node_type::identifier_expr: {
+                const auto* id = static_cast<const identifier_expr*>(e);
+                if (const ctype held = peek_type(id); !held.is_unknown()) { return held; }
+                if (find_named(id)) { return referent_receiver(id); }
+                if (bare_name_reaches_members(id) && lookup_member(class_ctx_name_, id->name, false).found) { return declared_field(ctype::object(class_ctx_name_), id->name); }
+                // a variable declared below, a namespace's or the program's
+                const std::string space = id->binding.global_qualified ? std::string() : enclosing_namespace_member(id->name);
+                const variable_decl* const member = space.empty() ? nullptr : namespace_variable(space, id->name).decl;
+                const type_info* const below = !space.empty() ? (member ? member->type.get() : nullptr) : declared_slot_type(id);
+                return below ? ctype_from_type_info(below) : space.empty() ? program_scope_store_type(std::string(id->name)) : ctype{};
+            }
+            case node_type::member_expr: {
+                const auto* m = static_cast<const member_expr*>(e);
+                if (!m->is_static) { return declared_field(declared_storage(m->object.get()), m->member); }
+                const std::string spelled = qualified_spelling(m);
+                const member_hit hit = spelled.size() > m->member.size() + 2 ? lookup_member(spelled.substr(0, spelled.size() - m->member.size() - 2), m->member, true) : member_hit{};
+                return hit.field && hit.field->type ? member_type(hit) : ctype{};
+            }
+            case node_type::binary_expr: {
+                const auto* b = static_cast<const binary_expr*>(e);
+                const ctype held = b->op.type == token_type::left_bracket ? declared_storage(b->left.get()) : ctype{};
+                return held.kind == ctype::object_k ? declared_result(class_methods_named(held.cls, "[]", /*want_static=*/false)) : container_value_type(held);
+            }
+            case node_type::call_expr: {
+                const auto* c = static_cast<const call_expr*>(e);
+                const declared_callee callee = callee_declared(c);
+                if (!callee.methods.empty()) { return declared_result(callee.methods); }
+                if (detail::element_handing_receiver(c)) { return container_value_type(callee.receiver); }
+                const auto functions = declared_callees(c);
+                return functions.empty() ? ctype{} : ctype_from_type_info(functions.front().returns);
+            }
+            default: return peek_type(e);
+        }
+    }
+    ctype declared_result(const std::vector<const function_decl*>& fns) { return fns.empty() ? ctype{} : ctype_from_type_info(fns.front()->return_type.get()); }
+    ctype declared_field(const ctype& owner, std::string_view name) {
+        if (owner.kind != ctype::object_k) { return {}; }
+        const member_hit hit = lookup_member(owner.cls, name, false);
+        if (hit.field || hit.methods) { return hit.field && hit.field->type ? member_type(hit) : ctype{}; }
+        return engine_field_type(owner.cls, name);
+    }
+    // What a call no overload set resolves reaches: the methods of its name in its receiver's class, else the operator() of what the callee holds
+    struct declared_callee { std::vector<const function_decl*> methods; ctype receiver; };
+    declared_callee callee_declared(const call_expr* c, std::string_view cls = {}) {
+        if (!c->callee) { return {}; }
+        const auto* m = c->callee->get_type() == node_type::member_expr ? static_cast<const member_expr*>(c->callee.get()) : nullptr;
+        const auto* id = c->callee->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(c->callee.get()) : nullptr;
+        const std::string_view name = m ? std::string_view(m->member) : id ? std::string_view(id->name) : std::string_view{};
+        declared_callee result;
+        if (!cls.empty()) { result.receiver = ctype::object(cls); }
+        else if (m && !m->is_static) { result.receiver = declared_storage(m->object.get()); }
+        else if (id && bare_name_reaches_members(id) && !find_named(id)) { result.receiver = ctype::object(class_ctx_name_); }
+        if (result.receiver.kind == ctype::object_k) { result.methods = class_methods_named(result.receiver.cls, name, /*want_static=*/false); }
+        if (!result.methods.empty()) { return result; }
+        if (const ctype held = m ? declared_field(result.receiver, name) : declared_storage(c->callee.get()); held.kind == ctype::object_k) {
+            result.methods = class_methods_named(held.cls, "()", /*want_static=*/false);
+        }
+        return result;
+    }
+    JAI_NOINLINE bool returns_reference(const call_expr* c, const std::vector<const function_decl*>* ov, const narrow_callee& seen) {
+        const declared_callee callee = ov || seen.resolved ? declared_callee{} : callee_declared(c, seen.cls);
+        const std::vector<const function_decl*>& reached = ov ? *ov : seen.resolved ? seen.declarations : callee.methods;
+        if (reached.empty()) {   // xs.back(): a container or an object comes back as the element itself
+            const ctype element = detail::element_handing_receiver(c) ? container_value_type(callee.receiver) : ctype{};
+            return element.kind == ctype::array_k || element.kind == ctype::map_k || element.kind == ctype::object_k;
+        }
+        // the receiver's declared class says it, as in C++: an override that hands back a value raises where it is the side picked
+        return std::all_of(reached.begin(), reached.end(), [](const function_decl* fn) { return fn->return_type && fn->return_type->is_reference() && !fn->is_coroutine; });
+    }
+
+    // A conditional's side read as the common type, in the tree, so both backends run what the script could have spelled
+    void convert_side(expression_ptr& side, const type_info* to) {
+        if (side->get_type() == node_type::ternary_expr) {
+            auto* t = static_cast<ternary_expr*>(side.get());
+            convert_side(t->then_expression, to);
+            convert_side(t->else_expression, to);
+        } else if (side->get_type() == node_type::literal_expr && to->base_type == script_value_type::jai_float_type && static_cast<literal_expr*>(side.get())->value.is_int()) {
+            script_value& value = static_cast<literal_expr*>(side.get())->value;
+            value = script_value(script_value::ast_literal_tag{}, static_cast<script_float>(value.as_int()));
+        } else {
+            detail::transient_read_marker::stamp_converted_arm(side.get());
+            auto converted = std::make_shared<cast_expr>(side->location, type_info_ptr(const_cast<type_info*>(to)), false, side);
+            converted->arm_conversion = true;
+            side = std::move(converted);
+        }
+        side->static_kind = static_kind_none;
+        if (predict_kinds_) { agree_static_kind(side.get(), ctype_from_type_info(to)); }
+    }
+
     JAI_NOINLINE ctype infer_ternary(ternary_expr* t, const type_info* expected) {
+        const bool side_of_another = conditional_side_ == t;
         const size_t mark = narrow_ended_.size();
+        const size_t reads = narrow_reads_;
         const expression* outer_chain_test = std::exchange(null_chain_test_, t->null_chain ? t->condition.get() : nullptr);
-        infer(t->condition.get());
+        check_condition_type(t->condition.get(), infer(t->condition.get()));
         null_chain_test_ = outer_chain_test;
         std::vector<narrow_fact> when_true, when_false;
         narrow_conclude(t->condition.get(), mark, when_true, when_false);
-        const size_t held = narrow_facts_.size();
+        const size_t held = narrow_facts_.size(), named = named_reads_;
         narrow_push(when_true);
+        conditional_side_ = t->then_expression.get();
         ctype a = infer_expecting(t->then_expression.get(), expected);
         narrow_pop(held);
         narrow_push(when_false);
+        conditional_side_ = t->else_expression.get();
         ctype b = infer_expecting(t->else_expression.get(), expected);
         narrow_pop(held);
-        if (a.kind == b.kind && a.cls == b.cls) {
+        const auto class_value = [](const ctype& arm) { return arm.kind == ctype::object_k && !arm.tentative && !arm.diagnostic_only && arm.ti && arm.ti->base_type == script_value_type::jai_object_type; };
+        stamp(t->class_values, class_value(a) && class_value(b), false);
+        const bool names_storage = expected && expected->base_type == script_value_type::jai_reference_type;
+        if (semantic_walk()) {
+            std::vector<expression_ptr> unknown;
+            const bool places = side_names_storage(t, unknown), lvalue = places && detail::conditional_may_name_storage(t);
+            t->names_place = lvalue && unknown.empty();
+            if (!side_of_another) {
+                const bool bound = lvalue && (names_storage || const_reference_of_ == t);
+                place_this(t->then_expression, bound, t->names_place);
+                place_this(t->else_expression, bound, t->names_place);
+            }
+            if (places) {
+                note_called_beside(t, unknown);
+            } else {
+                unbind_side(t->then_expression, /*bound_only=*/true);
+                unbind_side(t->else_expression, /*bound_only=*/true);
+            }
+        }
+        const auto alike = [&] {   // array<int> beside array<float> are two types; a literal takes the other side's
+            return a.kind == b.kind && a.cls == b.cls && ((a.kind != ctype::array_k && a.kind != ctype::map_k) || !a.ti || !b.ti || a.ti->id == b.ti->id);
+        };
+        const auto typed = [&] {   // a T-or-null arm pair is a nullable value, never a type mix
+            return !a.is_unknown() && !b.is_unknown() && a.kind != ctype::null_k && b.kind != ctype::null_k;
+        };
+        const bool declared = expected && !names_storage && expected->base_type != script_value_type::jai_any_type && !expected->dynamic_slot;
+        if (taking_value_ && named_reads_ != named && !alike() && typed() && !declared) { return {}; }   // no side was converted when the T& told no type: the value is of either
+        if (!alike() && typed() && !declared && narrow_reads_ != reads) {   // a flow test changes no value: the declared types decide
+            a = narrow_declared_type(t->then_expression.get());
+            b = narrow_declared_type(t->else_expression.get());
+        }
+        if (alike()) {
             if (!mixed_ternaries_.empty()) { mixed_ternaries_.erase(t); }   // a walk ahead judged the arms by their declared types
-            if (a.ti != b.ti) { a.ti = nullptr; }   // two spellings (value vs handle) are not one certain type
+            if (a.ti != b.ti) {   // two spellings (value vs handle) are not one certain type
+                container_ternary_ = {t, a.ti && auto_literal_type(t->else_expression.get()) == a.ti ? a.ti : b.ti && auto_literal_type(t->then_expression.get()) == b.ti ? b.ti : nullptr};
+                a.ti = nullptr;
+            }
             a.tentative = a.tentative || b.tentative;
             a.const_key = a.const_key || b.const_key;
             a.narrowed = a.narrowed && b.narrowed;
             a.open = a.open || b.open;
             return a;
         }
-        if (!a.is_unknown() && !b.is_unknown() && a.kind != ctype::null_k && b.kind != ctype::null_k) {   // a T-or-null arm pair is a nullable value, never a type mix
-            last_mixed_ternary_ = {t, a, b};
-            mixed_ternaries_[t] = last_mixed_ternary_;
-            if ((a.kind == ctype::int_k && b.kind == ctype::float_k) || (a.kind == ctype::float_k && b.kind == ctype::int_k)) {
-                // C++'s common type, for diagnostics alone: the chosen arm keeps its own kind at run time, so it proves nothing
-                ctype common = ctype::make(ctype::float_k);
-                common.tentative = true;
-                return common;
+        ctype common;
+        if (typed()) {
+            const bool one_type = common_type(a, b, common);
+            mixed_ternaries_[t] = {a, b, one_type};
+        } else if (!mixed_ternaries_.empty()) {
+            mixed_ternaries_.erase(t);
+        }
+        if (declared) {   // each side converts as a declaration converts it: the one it refuses is what the declaration's own check names
+            const ctype slot = ctype_from_type_info(expected);
+            for (const ctype* side : {&a, &b}) {
+                if (side->kind != ctype::null_k && !assignable(*side, slot)) { return *side; }
             }
         }
-        ctype mixed{};
-        mixed.const_key = a.const_key || b.const_key;
-        return mixed;
+        if (common.is_unknown() || common.kind == ctype::object_k) {
+            common.const_key = a.const_key || b.const_key;
+            common.tentative = a.tentative || b.tentative;
+            common.diagnostic_only = a.diagnostic_only || b.diagnostic_only;
+            common.open = a.open || b.open;
+            return common;
+        }
+        // decided once, as static_unknown is: a body compiled since holds the sides as they were
+        const bool converts = !declared && !names_storage && !t->static_decided;
+        const type_info* to = deduction_type(common);
+        common.tentative = !converts;
+        for (const bool then_side : {true, false}) {
+            expression_ptr& side = then_side ? t->then_expression : t->else_expression;
+            const ctype& type = then_side ? a : b;
+            if (converts && semantic_walk()) { unbind_side(side); }
+            if (type.kind == common.kind && !enum_value(type)) {
+                if (converts) { common = type; common.ti = nullptr; }
+            } else if (converts) {
+                check_const_conversion(to, side.get(), side->location, type);
+                if (semantic_walk()) { convert_side(side, to); }
+            }
+        }
+        return common;
     }
 
     JAI_NOINLINE ctype infer_array_literal(array_literal_expr* a, const type_info* expected) {
@@ -7942,7 +11536,7 @@ private:
         if (e->get_type() == node_type::identifier_expr) {
             const auto* id = static_cast<const identifier_expr*>(e);
             if (const var_entry* local = find_local(id->name)) { return local->dynamic ? ctype{} : local->type; }
-            if (class_ctx_ && !id->global_qualified) {
+            if (bare_name_reaches_members(id)) {
                 const member_hit hit = lookup_member(class_ctx_name_, id->name, false);
                 if (hit.found) { return hit.field && !hit.methods && hit.field->type ? member_type(hit) : ctype{}; }
             }
@@ -7980,7 +11574,7 @@ private:
     type_info* host_parameter_type(const param_type_info& p) {
         using k = script_value_type;
         switch (p.base_type) {
-            case k::jai_int_type: return eng_.get_type_info_int();
+            case k::jai_int_type: return host_enum_param(p) ? const_cast<type_info*>(host_enum_param(p)) : eng_.get_type_info_int();
             case k::jai_float_type: return eng_.get_type_info_float();
             case k::jai_bool_type: return eng_.get_type_info_bool();
             case k::jai_char_type: return eng_.get_type_info_char();
@@ -8087,7 +11681,9 @@ private:
                 auto [min_a, max_a] = arity_range(fn);
                 if (argc < min_a || argc > max_a) { continue; }
                 for (size_t i = 0; i < argc; ++i) {
-                    const type_info* declared = fn->parameters[i].is_reference ? nullptr : fn->parameters[i].type.get();
+                    const parameter& p = fn->parameters[i];
+                    const bool own_value = !p.is_reference || (p.is_const && c->arguments[i]->get_type() == node_type::ternary_expr);   // a const T& of a conditional binds a T of its own
+                    const type_info* declared = own_value ? p.type.get() : p.is_const ? nullptr : storage_expected();
                     if (!any) { agreed[i] = declared; } else if (agreed[i] != declared) { agreed[i] = nullptr; }
                 }
                 any = true;
@@ -8106,11 +11702,11 @@ private:
                 if (!local->dynamic) { from_signature(local->type.ti); }
                 return;
             }
-            if (class_ctx_ && !id->global_qualified) {
+            if (bare_name_reaches_members(id)) {
                 const member_hit hit = lookup_member(class_ctx_name_, id->name, false);
                 if (hit.found || hit.unresolved) { from_member(hit); return; }
             }
-            if (const std::string space = id->global_qualified ? std::string() : enclosing_namespace_member(id->name); !space.empty()) {
+            if (const std::string space = id->binding.global_qualified ? std::string() : enclosing_namespace_member(id->name); !space.empty()) {
                 if (auto it = namespace_fns_.find(space + "::" + std::string(id->name)); it != namespace_fns_.end() && namespace_member_settled(space, id->name, c->location)) {
                     from_overloads(it->second);
                 }
@@ -8184,7 +11780,7 @@ private:
         return was;
     }
 
-    void close_lambda_context(lambda_expr* l, const lambda_context& was) {
+    JAI_NOINLINE void close_lambda_context(lambda_expr* l, const lambda_context& was) {
         if (!semantic_walk()) {
             for (size_t i = 0; i < l->parameters.size(); ++i) {
                 l->parameters[i].type = was.parameters[i].first;
@@ -8203,19 +11799,23 @@ private:
             detail::body_walker names;
             names.symbolizer = nullptr;
             names.on_identifier = [&p](identifier_expr* id) {
-                if (id->symbol_id == p.symbol_id && id->slot_index == p.slot_index && id->slot_index != SIZE_MAX) { id->names_var_decl = !p.contextual; }
+                if (id->symbol_id == p.symbol_id && id->binding.slot_index == p.slot_index && id->binding.slot_index != SIZE_MAX) { id->binding.var_declaration = !p.contextual; }
             };
             names.stmt(l->body);
         }
         if (moved) {   // the functions made from here on bind by the new declaration
             l->shared_params_cache.reset();
-            l->mint_cache.reset();
+            l->keep_mint(nullptr);
             l->graft_decl.reset();
             l->graft_overloads.clear();
         }
     }
 
     JAI_NOINLINE ctype infer_this(expression* e) {
+        if (!class_ctx_) {   // outside every class no object exists
+            diag(diag_level::error, e->location, "'this' can only be used inside methods");
+            return {};
+        }
         if (!capture_stack_.empty() && !fn_stack_.back().sees_fields &&
             capture_stack_.back().lambda->default_capture == lambda_expr::capture_default::none) {
             diag(diag_level::error, e->location, "lambda capture list does not capture 'this'; use [this], [=] or [&]");
@@ -8227,7 +11827,7 @@ private:
     // cast<shared_ptr<T>>(e): the handle spelling. The operand is the explicit typed boundary - never checked against T.
     // dynamic_cast names a class and takes an operand that can hold an object: an operand whose declared type holds none is the
     // load's error, and two classes neither of which derives from the other meet only in a class derived from both
-    bool dynamic_cast_of_enum(const cast_expr* c) {
+    JAI_NOINLINE bool dynamic_cast_of_enum(const cast_expr* c) {
         const type_info* named = c->by_reference ? c->target.get() : c->target->element_type().get();
         if (!named || (!enum_type_name(*named) && !find_enum(named->type_name))) { return false; }
         const std::string name(named->type_name);
@@ -8262,7 +11862,7 @@ private:
             operand_t.tentative = true;
             return operand_t;
         }
-        ctype operand_t = infer(c->operand.get());
+        ctype operand_t = infer_expecting(c->operand.get(), c->by_reference ? storage_expected() : nullptr);
         if (c->type_value) {   // a type argument: its type names a type, as a declaration's does
             stamp_const(c->const_check, const_none, {});
             if (unknown_type_arguments_ && unknown_bare_type(c->target.get())) {   // its call reports it, once the callee is known
@@ -8272,10 +11872,15 @@ private:
             check_spelled_type(c->target.get(), c->location);
             return ctype::object("reflect::type");
         }
-        if (c->by_reference) { report_mixed_reference_conditional(c->operand.get()); }
+        if (c->by_reference) { report_mixed_reference_conditional(c->operand.get()); report_nonlvalue_reference(c->operand.get()); }
+        if (c->by_reference && yields_stored_value(c->operand.get(), operand_t)) { stored_value_casts_.insert(c); }
         check_const_cast(c);
+        if (!c->by_reference) { check_const_conversion(c->target.get(), c->operand.get(), c->location, operand_t); }
         ctype t = ctype_from_type_info(c->target.get());
         if (t.kind == ctype::object_k && refuse_bare_generic_class(t.cls, c->location)) { return {}; }
+        if (t.kind == ctype::bool_k && !c->by_reference && flags_value(operand_t)) {   // a flags value converts to no bool, explicitly neither
+            diag(diag_level::error, c->location, no_truth_value(operand_t, c->operand.get()));
+        }
         if (report_unbound_instantiation(c->target.get(), c->location)) { return {}; }
         if (c->dynamic && dynamic_cast_of_enum(c)) { return {}; }
         if (t.kind == ctype::object_k && !known_class(t.cls) && !extra_global(std::string(t.cls))) {
@@ -8298,62 +11903,150 @@ private:
     bool bare_this_field_ = false;
     // a bare name of a method body no local and no member of the modeled class chain takes (every ancestor resolved)
     bool bare_program_name(const identifier_expr* id) {
-        if (!bare_field_context() || id->global_qualified || id->slot_index != SIZE_MAX || !namespace_walk_names_.empty()) { return false; }
+        if (!bare_field_context() || id->binding.global_qualified || id->binding.is_local() || !namespace_walk_names_.empty()) { return false; }
         size_t scope_index = 0;
         if (find_named(id, &scope_index) && scope_index != 0) { return false; }   // a local or a namespace's name; the unit's own program scope reads as any program-scope name
         const member_hit hit = lookup_member(class_ctx_name_, id->name, /*want_static=*/false);
         return !hit.found && !hit.unresolved && hit.certain;
     }
+    // a bare name in a free function (no class or namespace around it) that the program scope answers as a const: this unit's own, the one
+    // another unit of the program declares, or the cell a unit that ran marked
+    bool program_const_name(const identifier_expr* id) {
+        if (id->binding.global_qualified || id->binding.is_local() || !namespace_walk_names_.empty() || !class_ctx_name_.empty()) { return false; }
+        size_t scope_index = 0;
+        if (const var_entry* v = find_named(id, &scope_index)) { return scope_index == 0 && v->is_const; }
+        const std::string name(id->name);
+        return program_const_global(name) != nullptr || eng_.is_const_global(name);
+    }
     JAI_NOINLINE ctype infer_identifier(identifier_expr* id) {
         bare_this_field_ = false;
+        named_entry_ = nullptr;
+        named_global_ = nullptr;
+        named_field_ = nullptr;
         ctype t = infer_identifier_impl(id);
-        stamp(id->this_field, bare_this_field_, false);
-        stamp(id->program_name, semantic_walk() && bare_program_name(id), false);
+        if (!named_entry_ && t.kind != ctype::function_k && t.kind != ctype::class_ref_k && !id->binding.global_qualified && behind_computed_include()) { named_global_ = nullptr; t = {}; }
+        id->binding.plain_local = named_entry_ && named_scope_ != 0 && !named_entry_->is_const && !named_entry_->key_root && !named_entry_->maybe_key && !named_entry_->maybe_const;
+        stamp_declared(id, true);
+        stamp_verdict(id, name_binding::field, bare_this_field_);
+        stamp_verdict(id, name_binding::program, semantic_walk() && bare_program_name(id));
+        stamp_verdict(id, name_binding::constant, semantic_walk() && program_const_name(id));
         if (extended_names_.count(id->name)) { return {}; }
+        if (key_root_name(id)) { t.const_key = true; }
         return t;
     }
 
+    // name_binding::declared_value and what it rests on, for the name just resolved; read false: the code here relies on no type of it
+    void stamp_declared(identifier_expr* id, bool read) {
+        uint8_t origin = 0;
+        uint8_t depth = 0;
+        uint64_t symbol = UINT64_MAX;
+        const type_info* declared = named_type_ = read ? certain_declared(id, origin, symbol, depth) : nullptr;
+        stamp(id->binding.declared_value, declared, static_cast<const type_info*>(nullptr));
+        if (proofs_ != proof_mode::leave) {   // the proofs off too: a retype refuses alike
+            id->binding.declared_origin = origin;
+            id->binding.declared_fact = origin ? declared : nullptr;
+            id->binding.declared_symbol = origin ? symbol : UINT64_MAX;
+            id->binding.declared_depth = origin ? depth : 0;
+            if (origin && !fn_stack_.empty() && fn_stack_.back().body) {
+                if (auto& facts = fn_stack_.back().body->declared_facts) { facts->push_back(id); }
+            }
+        }
+    }
+
+    // the declared type every read of the name holds: a typed local, parameter or loop variable (a T& binds only a T); a program
+    // variable, this unit's or (in a function) another's, and a bare field with no user accessor, which a redeclaration or a class
+    // reload may retype (origin: the VM checks those against the binding when it compiles, and a retype recompiles what relied on
+    // them). Top-level code relies only on this unit's own variables, and on none where an include may write them in place. An auto local
+    // holds what its initializer certainly held (var_entry::deduced): its fact rests on that program variable or field, `depth` element
+    // reads below `symbol`
+    const type_info* certain_declared(const identifier_expr* id, uint8_t& origin, uint64_t& symbol, uint8_t& depth) const {
+        if (extended_names_.count(id->name)) { return nullptr; }
+        const bool top_level = fn_stack_.empty();
+        const type_info* t = nullptr;
+        if (bare_this_field_) {
+            t = named_field_;
+            origin = name_binding::origin_field;
+        } else if (const var_entry* local = named_entry_) {
+            if (local->shared_name || (local->dynamic && !local->is_reference)) { return nullptr; }
+            if (std::find(namespace_scopes_.begin(), namespace_scopes_.end(), named_scope_) != namespace_scopes_.end()) { return nullptr; }
+            if (named_scope_ == 0) {
+                if (top_level && (has_textual_include_ || has_dynamic_includes_ || !namespace_scopes_.empty())) { return nullptr; }
+                if (local->declared && local->declared->is_reference()) { return nullptr; }   // a program reference: its referent's type is no declaration's
+                origin = name_binding::origin_program;
+            } else if (local->deduced) {
+                origin = local->deduced_origin;
+                symbol = local->deduced_symbol;
+                depth = local->deduced_depth;
+                return local->deduced;
+            }
+            t = local->declared;
+        } else if (named_global_ && !named_global_->auto_spelled && !top_level) {
+            t = named_global_->type.get();
+            origin = name_binding::origin_program;
+        }
+        if (t && t->is_reference()) { t = t->element_type().get(); }
+        if (!t || t->base_type == script_value_type::jai_any_type) { origin = 0; return nullptr; }
+        return t;
+    }
+
+    // a lambda names an enclosing local its capture list does not admit; a function's own enum read with a dot (its value table) is
+    // named as written, with the spelling that reads it as a type when the member is one of its values
+    std::string uncaptured_local_text(const identifier_expr* id, const var_entry& local) const {
+        if (!local.enum_def) { return "lambda capture list does not capture enclosing local '" + std::string(id->name) + "'; name it or use [=] or [&]"; }
+        const std::string written(local.enum_def->written());
+        std::string result = "lambda capture list does not capture enclosing local '" + written + "'; ";
+        const bool value = std::any_of(local.enum_def->values.begin(), local.enum_def->values.end(), [this](const auto& v) { return v.first == dot_member_read_; });
+        if (value) { result += written + "::" + std::string(dot_member_read_) + " reads the enum as a type without a capture, or "; }
+        return result + "name it or use [=] or [&]";
+    }
     ctype infer_identifier_impl(identifier_expr* id) {
         size_t scope_index = 0;
         if (var_entry* local = find_named(id, &scope_index)) {
+            named_entry_ = local;
+            named_scope_ = scope_index;
             if (scope_index == 0) { note_global_use(id->name); }   // top-level var read
+            const bool enum_type = scope_name_read_ && local->type.kind == ctype::enum_ref_k;   // E::v reads a function's own enum as a type: no capture
             for (const auto& cap : capture_stack_) {
-                const bool program_scope = scope_index == 0 ||
-                    std::find(namespace_scopes_.begin(), namespace_scopes_.end(), scope_index) != namespace_scopes_.end();
-                if (program_scope || scope_index >= cap.base || cap.lambda->default_capture != lambda_expr::capture_default::none) { continue; }
+                if (enum_type || program_level(id->name, scope_index) || scope_index >= cap.base || cap.lambda->default_capture != lambda_expr::capture_default::none) { continue; }
                 bool listed = std::any_of(cap.lambda->captures.begin(), cap.lambda->captures.end(),
                     [&](const auto& c) { return c.name == id->name; });
-                if (!listed) {
-                    diag(diag_level::error, id->location, "lambda capture list does not capture enclosing local '" +
-                        std::string(id->name) + "'; name it or use [=] or [&]", local->line, local->column);
-                }
+                if (!listed) { diag(diag_level::error, id->location, uncaptured_local_text(id, *local), local->line, local->column); }
             }
             if (const ctype* narrowed = narrow_read(*local, scope_index, /*referent=*/false)) { return *narrowed; }
+            if (!local->names.is_unknown()) {
+                ++named_reads_;
+                if (taking_value_) { return local->names; }
+            }
+            if (local->dynamic && local->callback_element != ctype::unknown && local->alias.kind == ctype::unknown) {
+                ctype held{};
+                held.proof = local->callback_element;
+                return held;
+            }
             return local->dynamic ? (local->alias.kind != ctype::unknown ? local->alias : ctype{}) : local->type;
         }
-        if (class_ctx_ && !id->global_qualified) {
+        if (bare_name_reaches_members(id)) {
             member_hit hit = lookup_member(class_ctx_name_, id->name, /*want_static=*/false);
             if (hit.found) {
-                if (!capture_stack_.empty() && !fn_stack_.back().sees_fields &&
+                if (!capture_stack_.empty() && !fn_stack_.back().sees_fields && !(hit.field && hit.field->is_static) &&   // a static field has no instance to capture
                     capture_stack_.back().lambda->default_capture == lambda_expr::capture_default::none) {
                     diag(diag_level::error, id->location, "lambda capture list does not capture 'this' for member '" + std::string(id->name) + "'; use [this], [=] or [&]");
                     return {};
                 }
                 if (access_denied(hit, id->name, id->location)) { return {}; }
                 if (hit.methods) {
-                    if (!hit.methods->empty() && !hit.methods->front()->is_static && bare_field_context()) {   // a method is called or bound, never read bare
+                    if (!hit.methods->empty() && !hit.methods->front()->is_static && bare_field_context() && !has_includes_) {   // a method is called or bound, never read bare
                         diag(diag_level::error, id->location, detail::bare_method_value_text(id->name, class_ctx_name_));
                     }
                     return ctype::make(ctype::function_k);
                 }
-                if (hit.field && !hit.field->is_static && !hit.methods && bare_field_context() && !chain_has_user_accessor(class_ctx_name_, id->name)) { bare_this_field_ = true; }
+                if (hit.field && !hit.field->is_static && !hit.methods && bare_field_context() && !chain_has_user_accessor(class_ctx_name_, id->name)) { bare_this_field_ = true; named_field_ = hit.field->type.get(); }
                 report_unready_field_read(hit.field, id->location);
                 if (hit.field && (hit.field->type || hit.field->function_spelling)) { return member_type(hit); }
                 return {};
             }
             if (hit.unresolved) { return {}; }   // an ancestor nowhere to be found can define anything
         }
-        if (!id->global_qualified) {
+        if (!id->binding.global_qualified) {
             const std::string space = enclosing_namespace_member(id->name);
             if (!space.empty()) {
                 if (namespace_member_unready(space, id->name, id->location, false) || !namespace_member_settled(space, id->name, id->location)) { return {}; }
@@ -8374,15 +12067,18 @@ private:
             report_instance_before_declaration(id->name, id->location, false);
             return ctype{ctype::class_ref_k, id->name};
         }
-        if (enums_.count(id->name)) { return ctype{ctype::enum_ref_k, id->name}; }
         std::string name(id->name);
+        if (enums_.count(id->name) || engine_enum_table(name)) {
+            report_class_before_declaration(id->name, id->location);
+            return ctype{ctype::enum_ref_k, id->name};
+        }
         if (namespaces_.count(id->name)) {
             if (!program_global(name) && !extra_global(name)) { namespace_as_value(id->location, id->name); }
             return {};
         }
         report_use_before_declaration(id->name, id->location, false, [&] { return eng_.has_variable(name); });
         if (!bare_name_reaches_members(id) && program_function(id->name)) { note_global_use(id->name); return ctype::make(ctype::function_k); }
-        if (const variable_decl* g = program_global(name)) { note_global_use(id->name); return program_global_type(g); }   // the proof pass alone types a global another unit declares
+        if (const variable_decl* g = program_global(name)) { note_global_use(id->name); named_global_ = g; return program_global_type(g); }   // the proof pass alone types a global another unit declares
         if (extra_global(name)) { note_global_use(id->name); return program_scope_read_type(name); }
         if (eng_.is_type_name(name) || eng_.find_script_class(name)) {
             if (refuse_bare_generic_class(id->name, id->location)) { return {}; }
@@ -8396,7 +12092,7 @@ private:
         }
         if (engine_knows_name(name)) { return {}; }
         if (program_or_derived_name(id->name)) { return {}; }
-        if (stale_field_context()) { return {}; }   // bare old-shape field in a redefined class's method
+        const flag_guard waived{old_shape_read_, stale_bare_name(id->name)};
         if (refuse_bare_generic_class(id->name, id->location)) { return {}; }   // a generic class's name and nothing else's
         undeclared(id->location, id->name, id->less_compared);
         return {};
@@ -8405,12 +12101,12 @@ private:
     // an enum's value by the enum's own name (this unit's enum, or the one enum of that name another unit of the program declares):
     // no local, field or variable of the program takes the name and no runtime include could
     bool enum_value_read(const member_expr* m, const ctype& recv, const ctype& t) {
-        if (m->is_static || m->null_safe || !m->object || m->object->get_type() != node_type::identifier_expr || has_dynamic_includes_) return false;
+        if (m->null_safe || !m->object || m->object->get_type() != node_type::identifier_expr || has_dynamic_includes_ || behind_computed_include()) return false;
         auto* id = static_cast<const identifier_expr*>(m->object.get());
         const std::string name(id->name);
         if (program_global(name)) return false;
         if (recv.kind == ctype::enum_ref_k) return t.kind == ctype::int_k;
-        if (!recv.is_unknown() || class_ctx_ || id->slot_index != SIZE_MAX || id->global_qualified || !program_enums_) return false;
+        if (m->is_static || !recv.is_unknown() || class_ctx_ || id->binding.is_local() || id->binding.global_qualified || !program_enums_) return false;
         if (find_named(id) || functions_.count(id->name) || enums_.count(id->name)) return false;
         eng_.note(name);
         const auto it = program_enums_->find(name);
@@ -8437,8 +12133,9 @@ private:
     }
 
     // What a reference names, for member diagnostics: a reference local, parameter or loop variable of a known class or typed
-    // container, then the fields and elements reached through it. The proof pass never reads it.
-    ctype referent_receiver(const expression* e) {
+    // container, then the fields and elements reached through it. The proof pass never reads it. through_results: also what an operator or a
+    // method called on one gives, for a class operator's left operand
+    ctype referent_receiver(const expression* e, bool through_results = false) {
         if (!e) { return {}; }
         switch (e->get_type()) {
             case node_type::identifier_expr: {
@@ -8450,42 +12147,141 @@ private:
                 if (const ctype* narrowed = narrow_read(*local, scope_index, /*referent=*/true)) { return *narrowed; }
                 return local->referent;
             }
-            case node_type::member_expr: {
-                const auto* m = static_cast<const member_expr*>(e);
-                if (m->is_static || m->null_safe || extended_members_.count(m->member)) { return {}; }
-                const ctype held = referent_receiver(m->object.get());
-                if (held.kind != ctype::object_k) { return {}; }
-                const member_hit hit = lookup_member(held.cls, m->member, false);
-                if (!hit.found || hit.methods || !hit.field || hit.field->is_static || !hit.field->type || chain_has_user_accessor(held.cls, m->member)) { return {}; }
-                return referent_type(member_type(hit));
-            }
+            case node_type::member_expr:
+                return referent_type(referent_field(static_cast<const member_expr*>(e), through_results));
             case node_type::binary_expr: {
                 const auto* b = static_cast<const binary_expr*>(e);
+                if (const auto made = through_results ? b->proven_operator.lock() : nullptr) { return referent_type(ctype_from_type_info(made->return_type.get())); }
                 if (b->op.type != token_type::left_bracket) { return {}; }
-                const ctype held = referent_receiver(b->left.get());
+                const ctype held = referent_receiver(b->left.get(), through_results);
                 if (held.kind != ctype::array_k && held.kind != ctype::map_k) { return {}; }
                 return referent_type(container_value_type(held));
+            }
+            case node_type::unary_expr: {
+                const auto made = through_results ? static_cast<const unary_expr*>(e)->proven_operator.lock() : nullptr;
+                return made ? referent_type(ctype_from_type_info(made->return_type.get())) : ctype{};
+            }
+            case node_type::call_expr: {
+                const auto* called = static_cast<const call_expr*>(e)->callee.get();
+                if (const auto made = through_results ? static_cast<const call_expr*>(e)->proven_operator.lock() : nullptr) { return referent_type(ctype_from_type_info(made->return_type.get())); }
+                if (!through_results || !called || called->get_type() != node_type::member_expr) { return {}; }
+                const auto* m = static_cast<const member_expr*>(called);
+                if (m->is_static || m->null_safe || extended_members_.count(m->member)) { return {}; }
+                const ctype held = referent_receiver(m->object.get(), through_results);
+                if (held.kind != ctype::object_k) { return referent_type(builtin_result(held, m, {})); }
+                const member_hit hit = lookup_member(held.cls, m->member, false);
+                return hit.found && hit.methods && !hit.methods->empty() ? referent_type(ctype_from_type_info(hit.methods->front()->return_type.get())) : ctype{};
             }
             default:
                 return {};
         }
     }
 
+    // A field read through what a reference names (ru.arr, rows[i].names): its declared type, as the same read on a value gives it
+    ctype referent_field(const member_expr* a_field, bool through_results = false) {
+        if (a_field->is_static || a_field->null_safe || extended_members_.count(a_field->member)) { return {}; }
+        const ctype owner = referent_receiver(a_field->object.get(), through_results);
+        if (owner.kind != ctype::object_k) { return {}; }
+        const member_hit hit = lookup_member(owner.cls, a_field->member, false);
+        if (!hit.found || hit.methods || !hit.field || hit.field->is_static || !hit.field->type || chain_has_user_accessor(owner.cls, a_field->member)) { return {}; }
+        return member_type(hit);
+    }
+
+    static bool builtin_receiver_kind(const ctype& a_type) {
+        return a_type.kind == ctype::string_k || a_type.kind == ctype::utf8_k || a_type.kind == ctype::array_k || a_type.kind == ctype::map_k;
+    }
+
+    // What a builtin call or a subscript through a reference is checked against, as its value's is: the string, array or map a
+    // reference declares or an auto& is certainly bound to (a_variable: what a_object names, found at a_scope), or such a field read
+    // through what a reference names. An element read stays the run time's, as a value's element does
+    ctype reference_builtin_receiver(const expression* a_object, const var_entry* a_variable, size_t a_scope) {
+        ctype result;
+        if (a_object->get_type() == node_type::identifier_expr) {
+            const auto* named = static_cast<const identifier_expr*>(a_object);
+            if (!a_variable || !a_variable->is_reference || named->binding.global_qualified) { return {}; }
+            const type_info* referent = declared_builtin_referent(*a_variable);
+            result = referent ? ctype_from_type_info(referent) : a_variable->bound_builtin;
+            if (result.is_unknown() || !names_variable(a_variable, named->name, a_scope)) { return {}; }
+        } else if (a_object->get_type() == node_type::member_expr) {
+            result = referent_field(static_cast<const member_expr*>(a_object));
+        }
+        return builtin_receiver_kind(result) ? result : ctype{};
+    }
+
+    // The map a subscript's key is checked against: the container's own type, else the map a reference names
+    ctype keyed_map(const expression* a_container, const ctype& a_type) {
+        if (a_type.kind == ctype::map_k ? !a_type.tentative : !a_type.is_unknown()) { return a_type; }   // a value's own, or no map
+        size_t scope = 0;
+        const var_entry* variable = a_container->get_type() == node_type::identifier_expr ? find_local(static_cast<const identifier_expr*>(a_container)->name, &scope) : nullptr;
+        const ctype held = reference_builtin_receiver(a_container, variable, scope);
+        return held.kind == ctype::map_k ? held : a_type;
+    }
+
+    // A builtin's callback literal takes the container's elements (reduce: after its accumulator) and their index, a map's its keys and
+    // values: an auto parameter given a known type is no var
+    void lock_callback_parameters(const expression* callback, const ctype& container, std::string_view method) {
+        if (!callback || callback->get_type() != node_type::lambda_expr || (container.kind != ctype::array_k && container.kind != ctype::map_k)) { return; }
+        const bool element = !container_value_type(container).is_unknown();
+        const bool key = container.kind == ctype::map_k && container.ti && !ctype_from_type_info(container.ti->key_type().get()).is_unknown();
+        const std::array<bool, 3> known = container.kind == ctype::map_k ? std::array{key, element, false}
+            : method == "reduce" ? std::array{false, element, true} : std::array{element, method != "sort" || element, false};
+        const auto& parameters = static_cast<const lambda_expr*>(callback)->parameters;
+        for (size_t i = 0; i < parameters.size() && i < known.size(); ++i) { if (known[i]) { const_cast<parameter&>(parameters[i]).follows_argument = false; } }
+    }
+
+    // A builtin method call on a receiver of a known kind, a value's or what a reference names: the name, the argument count and
+    // shapes, a map method's key, a result the call uses or a callback's result the method reads
+    void check_builtin_call(const ctype& a_receiver, const ctype& a_container, const member_expr* m, const call_expr* c, const std::vector<ctype>& args) {
+        scalar_member_missing(a_receiver, m);
+        check_builtin_member(a_receiver, m);
+        checkBuiltinArity(a_receiver, m, c);
+        checkBuiltinMethodShapes(a_receiver, m, c, args);
+        if (a_receiver.kind == ctype::map_k && !args.empty() && map_key_method(m->member)) { check_map_key(c->arguments[0].get(), a_container, args[0]); }
+        in_place_result_used(a_receiver, m, c);
+        call_result_mutation(m, c);
+        if (!c->arguments.empty()) { lock_callback_parameters(c->arguments[0].get(), a_container, m->member); }
+        if (a_receiver.kind == ctype::array_k || a_receiver.kind == ctype::map_k) {
+            if (const auto wants = callback_result_wanted(a_receiver.kind == ctype::array_k ? 0 : 1, m->member); wants && !c->arguments.empty()) {
+                callback_result_read(m->member, *wants, c->arguments[0].get());
+            }
+        }
+    }
+
     ctype infer_member(member_expr* m, bool writing, const variable_decl** typed_field_out = nullptr,
                        ctype* recv_out = nullptr, member_hit* hit_out = nullptr) {
         ctype recv;
+        if (proofs_ != proof_mode::leave) { m->proven_getter.reset(); }   // stamped below where the member is a property of a script class now
         ctype t = infer_member_impl(m, writing, typed_field_out, &recv, hit_out);
         if (recv_out) { *recv_out = recv; }
-        stamp(m->enum_constant, !writing && enum_value_read(m, recv, t), false);
+        const bool constant = !writing && enum_value_read(m, recv, t);
+        stamp(m->enum_constant, constant, false);
+        if (!constant && !writing) { pooled_enum_value_missing(m, recv); }
         return t;
+    }
+
+    // E.v or E::v naming no value of the enum exactly one other unit of the program declares: the load error this unit's own enum
+    // gets, naming the unit that declares it (the table's own methods, E.keys() and the rest, read on)
+    void pooled_enum_value_missing(const member_expr* m, const ctype& recv) {
+        if (m->null_safe || !m->object || m->object->get_type() != node_type::identifier_expr || has_dynamic_includes_ || class_ctx_ || !recv.is_unknown()) { return; }
+        const auto* id = static_cast<const identifier_expr*>(m->object.get());
+        if (id->binding.is_local() || id->binding.global_qualified || find_named(id) || functions_.count(id->name) || enums_.count(id->name)) { return; }
+        const std::string name(id->name);
+        if (program_global(name) || namespaces_.count(id->name) || find_sclass(id->name)) { return; }
+        const std::string* declarer = nullptr;
+        const enum_decl* named = program_enum(name, declarer);
+        if (!named || std::any_of(named->values.begin(), named->values.end(), [&](const auto& value) { return value.first == m->member; })) { return; }
+        if (!m->is_static && library_method(nullptr, m->member)) { return; }
+        diag(diag_level::error, m->location, "no value '" + std::string(m->member) + "' in enum '" + name + "' (declared at " + declaration_place(named->location, m->location) + ")");
     }
 
     ctype infer_member_impl(member_expr* m, bool writing, const variable_decl** typed_field_out,
                             ctype* recv_out, member_hit* hit_out) {
         if (m->is_static && binary_width_token(m)) { return object_of("binary::width"); }
         if (m->is_static && namespace_path_receiver(m) && !namespace_class_receiver(m)) {
-            if (const enum_decl* named = namespace_enum(m)) { return ctype{ctype::enum_ref_k, named->name}; }
+            const enum_decl* const named = namespace_enum(m);
             const bool enum_value = m->object->get_type() == node_type::member_expr && namespace_enum(static_cast<const member_expr*>(m->object.get()));
+            if (!enum_value) { report_class_before_declaration(qualified_spelling(m), m->location); }
+            if (named) { return ctype{ctype::enum_ref_k, named->name}; }
             if (!enum_value) {
                 check_namespace_member(m);
                 if (const var_entry* x = qualified_extern(m); x && !x->dynamic) { return x->type; }
@@ -8493,8 +12289,17 @@ private:
                 return path.empty() ? ctype{} : namespace_member_read(path, m->member);
             }
         }
+        const bool scope_name = std::exchange(scope_name_read_, m->is_static && m->object->get_type() == node_type::identifier_expr);
+        const std::string_view dot_member = std::exchange(dot_member_read_, !m->is_static && m->object->get_type() == node_type::identifier_expr ? m->member : std::string_view());
         ctype recv = infer(m->object.get());
+        if (recv.is_unknown()) { refuse_typeless_conditional(m->object.get()); }
+        scope_name_read_ = scope_name;
+        dot_member_read_ = dot_member;
         if (recv_out) { *recv_out = recv; }
+        if (const ctype half = m->entry_half ? binding_half(m) : ctype{}; !half.is_unknown()) {
+            if (taking_value_ || m->entry_half == detail::entry_half_key || m->entry_half == detail::entry_half_value) { return half; }
+            ++named_reads_;
+        }
         if (function_member(m, recv)) { return {}; }
         if (recv.kind == ctype::math_k) {
             // a component (x / width, y / height, z / depth): an int or a float for diagnostics, never a proof source (the
@@ -8514,10 +12319,16 @@ private:
             if (!recv.tentative && m->member != "next" && m->member != "done" && m->member != "advance" && m->member != "result") { coroutine_member_missing(recv, m); }
             return {};
         }
+        if (recv.kind == ctype::section_k) {
+            if (m->member != "stop" && m->member != "start" && (!recv.tentative || recv.declared_result)) { section_member_missing(m); }
+            return {};
+        }
         if (recv.is_unknown() && !m->is_static) {
             if (const ctype held = referent_receiver(m->object.get()); held.kind == ctype::object_k) {
                 infer_class_member(m, held, writing, typed_field_out, hit_out);
                 if (recv_out) { *recv_out = held; }
+            } else if (!writing && stamping()) {
+                if (const ctype given = referent_receiver(m->object.get(), /*through_results=*/true); given.kind == ctype::object_k) { stamp_getter(m, given.cls); }
             }
         }
         if (recv.is_unknown() && !writing) {
@@ -8528,8 +12339,12 @@ private:
             recv.kind == ctype::int_k || recv.kind == ctype::float_k || recv.kind == ctype::char_k ||
             recv.kind == ctype::bool_k) {
             if (!writing && kind_certain(recv) && !m->is_static) {
-                builtin_method_value(recv, m);
-                scalar_member_missing(recv, m);
+                if (flags_value(recv)) {
+                    flags_member_value(recv, m);
+                } else {
+                    builtin_method_value(recv, m);
+                    scalar_member_missing(recv, m);
+                }
             }
             if (writing && recv.kind == ctype::map_k && kind_certain(recv) && !m->is_static) {
                 diag(diag_level::error, m->location, "cannot assign to member '" + std::string(m->member) + "' of a map; store the key as [\"" + std::string(m->member) + "\"]");
@@ -8549,12 +12364,14 @@ private:
             is_static = !hit.methods->empty();
             for (const auto* fn : *hit.methods) { is_static = is_static && fn->is_static; }
         }
-        if (!is_static || chain_has_user_accessor(recv.cls, m->member) || stale_shape_receiver(recv, m->object.get())) { return false; }
+        if (!is_static || chain_has_user_accessor(recv.cls, m->member)) { return false; }
         const member_hit instance = lookup_member(recv.cls, m->member, /*want_static=*/false, 0, /*instance_only=*/true);
         if (instance.found || !instance.certain) { return false; }
+        const bool stale = stale_shape_receiver(recv, m->object.get(), m->member);
+        const flag_guard waived{old_shape_read_, stale};
         diag(diag_level::error, m->location, "'" + std::string(m->member) + "' is a static member of class '" + std::string(recv.cls) +
              "': name it " + std::string(recv.cls) + "::" + std::string(m->member) + (call ? "(...)" : ""));
-        return true;
+        return !stale;
     }
 
     // A member of a class, an enum or a class used as a value; a reference's referent (diagnostic_only) is checked alike
@@ -8570,6 +12387,10 @@ private:
                 diag(diag_level::error, m->location, "no value '" + std::string(m->member) +
                      "' in enum '" + std::string(recv.cls) + "'",
                      e->location);
+            } else if (const auto table = engine_enum_table(std::string(recv.cls))) {
+                if (detail::enum_table_declares(table->value().deref(), m->member)) { return ctype{ctype::int_k, recv.cls}; }
+                diag(diag_level::error, m->location, "no value '" + std::string(m->member) + "' in enum '" + std::string(recv.cls) + "' (declared " +
+                     (eng_.is_host_enum_name(std::string(recv.cls)) ? "by the host" : "by an earlier run") + ")");
             }
             return {};
         }
@@ -8578,7 +12399,12 @@ private:
         member_hit hit = lookup_member(cls, m->member, want_static);
         if (access_denied(hit, m->member, m->location)) { return {}; }
         if (hit_out) { *hit_out = hit; }
-        if (!want_static && chain_has_user_accessor(cls, m->member)) { return accessor_read_type(cls, m->member); }   // a user _get_/_set_ answers: known member, typed only by a single declared getter, never a proof
+        if (!want_static && chain_has_user_accessor(cls, m->member)) {   // a user _get_/_set_ answers: known member, typed only by a single declared getter, never a proof
+            if (!writing && accessor_access_denied(cls, m->member, /*store=*/false, m->location)) { return {}; }
+            if (!writing && stamping()) { stamp_getter(m, cls); }
+            if (!writing) { check_const_getter(m, recv); }
+            return accessor_read_type(cls, m->member);
+        }
         if (!want_static && static_through_instance(m, recv, hit, false)) { return {}; }
         if (hit.found) {
             if (!writing && !want_static && m->object->get_type() == node_type::this_expr) { report_unready_field_read(hit.field, m->location); }
@@ -8603,7 +12429,7 @@ private:
             return {};
         }
         if (!hit.certain || recv.open) { return {}; }
-        if (stale_shape_receiver(recv, m->object.get())) { return {}; }
+        const flag_guard waived{old_shape_read_, stale_shape_receiver(recv, m->object.get(), m->member)};
         if (!want_static) {
             if (ctype t; handle_builtin_result(m->member, t)) { return {}; }   // builtin as a value: lenient
         }
@@ -8638,7 +12464,130 @@ private:
         return std::string(static_cast<const identifier_expr*>(m->object.get())->name) + (m->is_static ? "::" : m->is_arrow ? "->" : ".") + std::string(m->member);
     }
 
+    // The lambda literal a library container builtin is about to receive as its callback, and the proof kind of each of its parameters
+    const lambda_expr* callback_lambda_ = nullptr;
+    const lambda_expr* code_template_ = nullptr;   // the code template whose parameters are being defined (infer_code_template_call)
+    size_t code_template_scope_ = SIZE_MAX;         // the scope of its parameters, the names passed to it, while its body is checked
+    std::array<ctype::kind_t, 3> callback_elements_{};
+
+    // What the library's array builtins hand a callback literal per parameter when the receiver is a declared typed array of int or float
+    // elements (builtin_methods.cpp): sort two elements; filter, map, for_each, find, find_index, some and every the element then its
+    // index; reduce its accumulator (no proof), the element and its index; remove_if the element. The method form's receiver is read off
+    // its declaration (the arguments are walked ahead of it), array::'s from its first argument
+    bool callback_argument_kinds(const call_expr* c, size_t k, const std::vector<ctype>& args, std::array<ctype::kind_t, 3>& out) {
+        if (!c->callee || c->callee->get_type() != node_type::member_expr) { return false; }
+        const auto* m = static_cast<const member_expr*>(c->callee.get());
+        ctype receiver;
+        if (m->is_static) {
+            if (k != 1 || args.empty() || member_path(m) != "array" || !library_namespace("array")) { return false; }
+            receiver = args[0];
+        } else {
+            if (k != 0 || m->null_safe || !m->object || m->object->get_type() != node_type::identifier_expr) { return false; }
+            const auto* id = static_cast<const identifier_expr*>(m->object.get());
+            const var_entry* local = find_named(id);
+            if (!local) { return false; }
+            receiver = local->is_reference ? declared_container_receiver(id, ctype{}) : local->dynamic ? ctype{} : local->type;
+        }
+        if (receiver.kind != ctype::array_k) { return false; }
+        const ctype element = container_value_type(receiver);
+        if (!element.element_proof || (element.kind != ctype::int_k && element.kind != ctype::float_k)) { return false; }
+        const ctype::kind_t e = element.cls.empty() ? element.kind : ctype::unknown;   // an enum's value is no plain int
+        const std::string_view name = m->member;
+        if (name == "sort") { out = {e, e, ctype::unknown}; }
+        else if (name == "reduce") { out = {ctype::unknown, e, ctype::int_k}; }
+        else if (name == "remove_if") { out = {e, ctype::unknown, ctype::unknown}; }
+        else if (name == "filter" || name == "map" || name == "for_each" || name == "find" || name == "find_index" || name == "some" || name == "every") {
+            out = {e, ctype::int_k, ctype::unknown};
+        } else { return false; }
+        return true;
+    }
+
+    // An expression whose evaluation may change state: a call, an assignment, ++ / --, new (anything not read-only below)
+    static bool may_have_effect(const expression* e) {
+        if (!e) { return false; }
+        switch (e->get_type()) {
+            case node_type::literal_expr: case node_type::identifier_expr: case node_type::this_expr: case node_type::super_expr: case node_type::lambda_expr:
+                return false;
+            case node_type::member_expr: return may_have_effect(static_cast<const member_expr*>(e)->object.get());
+            case node_type::binary_expr: {
+                const auto* b = static_cast<const binary_expr*>(e);
+                return may_have_effect(b->left.get()) || may_have_effect(b->right.get());
+            }
+            case node_type::unary_expr: {
+                const auto* u = static_cast<const unary_expr*>(e);
+                return u->op.type == token_type::plus_plus || u->op.type == token_type::minus_minus || may_have_effect(u->operand.get());
+            }
+            case node_type::ternary_expr: {
+                const auto* t = static_cast<const ternary_expr*>(e);
+                return may_have_effect(t->condition.get()) || may_have_effect(t->then_expression.get()) || may_have_effect(t->else_expression.get());
+            }
+            case node_type::cast_expr: return may_have_effect(static_cast<const cast_expr*>(e)->operand.get());
+            case node_type::array_literal_expr:
+                return std::any_of(static_cast<const array_literal_expr*>(e)->elements.begin(), static_cast<const array_literal_expr*>(e)->elements.end(),
+                                   [](const expression_ptr& element) { return may_have_effect(element.get()); });
+            case node_type::map_literal_expr:
+                return std::any_of(static_cast<const map_literal_expr*>(e)->entries.begin(), static_cast<const map_literal_expr*>(e)->entries.end(),
+                                   [](const auto& entry) { return may_have_effect(entry.first.get()) || may_have_effect(entry.second.get()); });
+            default: return true;
+        }
+    }
+    // An argument as a diagnostic names it: a call, an increment, an assignment, a new
+    static std::string argument_spelling(const expression* e) {
+        switch (e->get_type()) {
+            case node_type::call_expr: {
+                const auto* call = static_cast<const call_expr*>(e);
+                return detail::target_spelling(call->callee.get()) + (call->arguments.empty() ? "()" : "(...)");
+            }
+            case node_type::unary_expr: {
+                const auto* u = static_cast<const unary_expr*>(e);
+                const std::string op(u->op.lexeme);
+                return u->is_postfix ? detail::target_spelling(u->operand.get()) + op : op + detail::target_spelling(u->operand.get());
+            }
+            case node_type::assignment_expr: return detail::target_spelling(static_cast<const assignment_expr*>(e)->target.get()) + " = ...";
+            case node_type::new_expr: {
+                const auto& type = static_cast<const new_expr*>(e)->type;
+                return "new " + (type ? type->type_name : std::string("...")) + "(...)";
+            }
+            default: return detail::target_spelling(e);
+        }
+    }
+
+    // super::m(args) whose method the base chain declares = 0 has no body to run, decided at load since super:: resolves statically: a
+    // statement whose arguments have no effect is a silent no-op; a used result or an argument with an effect is pure_super_level's
+    // diagnostic. What the call runs is the registry's stamp, off the live classes (class_registry.cpp restamp_super_calls)
+    static constexpr diag_level pure_super_level = diag_level::error;
+    void check_pure_super_call(const call_expr* c) {
+        if (!collect_diagnostics_ || !class_ctx_ || !class_ctx_->decl || !c->callee || c->callee->get_type() != node_type::member_expr) { return; }
+        const auto* m = static_cast<const member_expr*>(c->callee.get());
+        if (!m->object || m->object->get_type() != node_type::super_expr || class_ctx_->decl->base_classes.empty()) { return; }
+        std::string_view cls = class_ctx_->decl->base_classes[0];
+        for (int depth = 0; depth < 64 && !cls.empty(); ++depth) {
+            const sclass* level = find_sclass(cls);
+            if (!level || !level->decl) { return; }
+            if (const auto it = level->methods.find(m->member); it != level->methods.end() && !it->second.empty()) {
+                if (!pure_overload(it->second, c->arguments.size())) { return; }
+                const std::string owner = std::string(level->decl->name) + "::" + std::string(m->member);
+                if (!c->result_discarded) {
+                    diag(pure_super_level, c->location, "super::" + std::string(m->member) + "() has no value: '" + owner +
+                         "' is pure virtual with no body; drop the call or give " + owner + " a body");
+                    return;
+                }
+                for (const auto& arg : c->arguments) {
+                    if (!may_have_effect(arg.get())) { continue; }
+                    diag(pure_super_level, arg->location, "super::" + std::string(m->member) + " runs no body, so its argument '" + argument_spelling(arg.get()) +
+                         "' would run for nothing: '" + owner + "' is pure virtual");
+                    return;
+                }
+                return;
+            }
+            cls = level->decl->base_classes.empty() ? std::string_view{} : level->decl->base_classes[0];
+        }
+    }
+
     JAI_NOINLINE ctype infer_call(call_expr* c) {
+        const bool conditional_side = conditional_side_ == c && semantic_walk();
+        check_pure_super_call(c);
+        if (proofs_ != proof_mode::leave) { c->proven_operator.reset(); }   // stamped below where the callee is a class value now
         std::vector<ctype> args;
         std::vector<std::pair<type_info_ptr, source_location>> unknown_types;   // type arguments that name no type: one error, once the callee is known
         args.reserve(c->arguments.size());
@@ -8678,7 +12627,14 @@ private:
             parallel_body_depth_ += body;
             auto* const outer_unknown = unknown_type_arguments_;
             unknown_type_arguments_ = k < c->type_argument_count ? &unknown_types : nullptr;
-            args.push_back(infer_expecting(a.get(), k < expected.size() ? expected[k] : nullptr));
+            struct callback_scope {
+                static_checker& checker; const lambda_expr* lambda; std::array<ctype::kind_t, 3> kinds;
+                ~callback_scope() { checker.callback_lambda_ = lambda; checker.callback_elements_ = kinds; }
+            } restore_callback{*this, callback_lambda_, callback_elements_};
+            if (a->get_type() == node_type::lambda_expr && callback_argument_kinds(c, k, args, callback_elements_)) {
+                callback_lambda_ = static_cast<const lambda_expr*>(a.get());
+            }
+            args.push_back(infer_taken(a.get(), k < expected.size() ? expected[k] : nullptr));
             unknown_type_arguments_ = outer_unknown;
             parallel_body_depth_ -= body;
         }
@@ -8714,6 +12670,7 @@ private:
         }
         const std::vector<const function_decl*>* ov = nullptr;   // the statically resolved same-script overload set
         ov_class_ = {};
+        if (proofs_ != proof_mode::leave) { c->proven_constructor_decl.reset(); }   // the construction branch stamps it again
         nodiscard_hit_ = {};
         void_hit_ = {};
         // a call in the callee's receiver resolves its own type arguments: the enclosing call's state comes back after it
@@ -8724,7 +12681,7 @@ private:
         type_argument_script_callee_.clear();
         type_argument_host_callee_.clear();
         narrow_callee seen;
-        ctype t = infer_call_impl(c, args, ov, seen);
+        ctype t = infer_call_impl(c, args, infer_callee(c), ov, seen);
         if (!unknown_types.empty() && !type_argument_host_callee_.empty()) {   // a host's type arguments: the declaration's error
             for (const auto& [type, at] : unknown_types) { check_spelled_type(type.get(), at); }
             unknown_types.clear();
@@ -8755,10 +12712,9 @@ private:
         type_argument_script_kind_ = outer_script_kind;
         type_argument_host_callee_ = std::move(outer_host_callee);
         narrow_call_arguments(c, ov, seen);
-        t = check_call(c, args, ov, std::move(t));
+        t = check_call(c, args, ov, seen, std::move(t));
         if (!nodiscard_hit_.name.empty() && collect_diagnostics_) { nodiscard_calls_[c] = std::move(nodiscard_hit_); }
         nodiscard_hit_ = {};
-        if (!void_hit_.shown.empty() && !void_hit_.typed_slot && callee_rebindable(c)) { void_hit_ = {}; }
         if (!void_hit_.shown.empty() && !c->result_discarded) {
             report_void_result(c, void_hit_);
             t = {};   // the one error: no null to initialize, pass or compare
@@ -8767,18 +12723,24 @@ private:
         }
         void_hit_ = {};
         call_results_[c] = t;
+        if (conditional_side) {
+            if (returns_reference(c, ov, seen)) { reference_results_[c] = true; }
+            else if ((!ov || ov->empty()) && c->callee && c->callee->get_type() == node_type::identifier_expr) { reference_results_[c] = false; }
+        }
         return t;
     }
 
-    JAI_NOINLINE ctype check_call(call_expr* c, const std::vector<ctype>& args, const std::vector<const function_decl*>* ov, ctype t) {
+    JAI_NOINLINE ctype check_call(call_expr* c, const std::vector<ctype>& args, const std::vector<const function_decl*>* ov, const narrow_callee& seen, ctype t) {
         const std::string_view ov_class = ov ? ov_class_ : std::string_view{};
         bool free_callee = false;   // resolved through the program's free functions (a method by its bare name, a constructor: never inlined)
         if (ov && c->callee && c->callee->get_type() == node_type::identifier_expr) {
             auto it = functions_.find(static_cast<identifier_expr*>(c->callee.get())->name);
             free_callee = it != functions_.end() && ov == &it->second;
         }
-        check_const_call(c);
+        check_const_call(c, args);
         check_const_arguments(c, ov, ov_class, free_callee, args);
+        judge_const_arguments(c, ov, ov_class, seen);
+        check_const_call_uses(c, args, ov);
         // a free function another unit of the program declares (one unit, once): the inliner's decl and the argument proofs; the
         // unit's own diagnostics keep their view (ov stays the unit's)
         std::vector<const function_decl*> program_ov;
@@ -8787,7 +12749,7 @@ private:
             if (functions_.find(name) == functions_.end()) {
                 eng_.note(name);
                 auto pit = program_functions_->find(std::string(name));
-                if (pit != program_functions_->end() && pit->second.size() == 1 && pit->second.begin()->second.size() == 1) { program_ov.push_back(pit->second.begin()->second[0].get()); }
+                if (pit != program_functions_->end() && pit->second.size() == 1) { for (const auto& declared : pit->second.begin()->second) { program_ov.push_back(declared.get()); } }
                 if (program_ov.size() == 1 && program_ov[0]->is_nodiscard) { nodiscard_hit_ = {std::string(name), {}}; }
                 if (program_ov.size() == 1 && returns_nothing(program_ov[0])) { void_hit_ = {"'" + std::string(name) + "'", {}, nullptr, nothing_reason(program_ov[0])}; }
             }
@@ -8802,7 +12764,7 @@ private:
         const std::vector<const function_decl*>* lambda_ov = nullptr;
         if (!ov && program_ov.empty() && c->callee && c->callee->get_type() == node_type::identifier_expr) {
             auto* id = static_cast<identifier_expr*>(c->callee.get());
-            const var_entry* local = id->slot_index != SIZE_MAX && !id->global_qualified ? find_local(id->name) : nullptr;
+            const var_entry* local = id->binding.is_local() ? find_local(id->name) : nullptr;
             if (local && local->lambda && !lambda_copies_at_creation(local->lambda)) {
                 auto* lam = const_cast<lambda_expr*>(local->lambda);
                 if (!lam->graft_decl && lam->body && lam->body->get_type() == node_type::block_stmt) {
@@ -8814,7 +12776,9 @@ private:
                 }
                 if (lam->graft_decl) {
                     // an untyped lambda whose returns are one certain kind declares that kind with the engine's canonical stamp
-                    const uint8_t k = lam->return_type ? 0 : lam->inferred_return_kind;
+                    // (a pass that stamps asks its own walk of the lambda for the kind: a call inside the lambda's own body has none yet)
+                    const bool walked = proofs_ == proof_mode::leave || lambda_results_.count(lam) != 0;
+                    const uint8_t k = lam->return_type || !walked ? 0 : lam->inferred_return_kind;
                     lam->graft_decl->graft_return_kind = k;
                     lam->graft_decl->return_type = k == 1 ? type_info_ptr{eng_.get_type_info_int()} : k == 2 ? type_info_ptr{eng_.get_type_info_float()}
                                                  : k == 3 ? type_info_ptr{eng_.get_type_info_bool()} : lam->return_type;
@@ -8822,32 +12786,66 @@ private:
                 }
             }
         }
-        stamp_call_proofs(c, lambda_ov ? lambda_ov : program_ov.empty() ? ov : &program_ov, args, free_callee || !program_ov.empty() || lambda_ov != nullptr);
+        const auto sibling = ov ? namespace_sibling_ov_.end() : namespace_sibling_ov_.find(c);
+        const std::vector<const function_decl*>* sibling_ov = sibling != namespace_sibling_ov_.end() ? sibling->second : nullptr;
+        // a qualified call of a namespace's function: the declarations the bare spelling's call would carry, for the inliner and its proofs
+        const std::vector<const function_decl*>* namespace_ov = nullptr;
+        if (!ov && !lambda_ov && program_ov.empty()) {
+            if (const auto qualified = namespace_call_ov_.find(c); qualified != namespace_call_ov_.end()) { namespace_ov = &qualified->second; }
+        }
+        // `C::f(...)` of a class's one static method: the declaration as a free function's call carries it
+        const bool static_callee = ov && ov->size() == 1 && (*ov)[0]->is_static && c->callee && c->callee->get_type() == node_type::member_expr &&
+                                   static_cast<const member_expr*>(c->callee.get())->is_static;
+        stamp_call_proofs(c, lambda_ov ? lambda_ov : !program_ov.empty() ? &program_ov : namespace_ov ? namespace_ov : ov ? ov : sibling_ov, args,
+                          free_callee || static_callee || !program_ov.empty() || lambda_ov != nullptr || namespace_ov != nullptr || sibling_ov != nullptr, !ov_class.empty());
+        if (const auto settled = t.is_unknown() && semantic_walk() ? c->settled_overload.lock() : nullptr) {   // the proof pass alone types the call by it, as by another unit's one function
+            const uint16_t k = certain_kind(settled->return_type.get());
+            if (k != 0 && (k & 0xFF) != static_cast<uint16_t>(script_value_type::jai_array_type)) { t = ctype_from_type_info(settled->return_type.get()); }
+        }
         {
             const function_decl* md = nullptr;
+            // a frame receiver's method a derived class overrides: the graft's guard would send most receivers to the real call
+            const bool overridden = stamping() && ov && !ov->empty() && !overrides_of(ov_class, (*ov)[0]->name).empty();
+            const bool by_value = stamping() && ov && !ov->empty() && c->callee && !ov_class.empty() && !overridden &&
+                                  std::none_of(ov->begin(), ov->end(), [](const function_decl* fn) { return fn->return_type && fn->return_type->is_reference(); });
             if (stamping() && ov && ov->size() == 1 && c->callee) {
                 const function_decl* fn = (*ov)[0];
                 auto [lo, hi] = arity_range(fn);
-                const bool graftable = fn->body && !fn->is_coroutine && !fn->is_static && lo == c->arguments.size() && hi == c->arguments.size();
-                // a frame receiver's method a derived class overrides: the graft's guard would send most receivers to the real call
-                const bool overridden = !overrides_of(ov_class, fn->name).empty();
+                const bool graftable = fn->body && !fn->is_coroutine && !fn->is_static && lo <= c->arguments.size() && c->arguments.size() <= hi;
                 // a receiver of the method's own frame (`this`, a bare field, a sibling's bare call) only from a method body outside construction
                 const bool own_frame = bare_field_context() && cdtor_ctx_ == cdtor_ctx::none;
                 if (c->callee->get_type() == node_type::member_expr) {
                     auto* m = static_cast<member_expr*>(c->callee.get());
                     const expression* object = m->object.get();
                     auto* recv = object && object->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(object) : nullptr;
-                    const bool slot_receiver = recv && recv->slot_index != SIZE_MAX && !recv->global_qualified;
+                    const bool local_receiver = recv && recv->binding.is_local();
                     const bool frame_receiver = own_frame && object &&
-                        (object->get_type() == node_type::this_expr || (recv && recv->slot_index == SIZE_MAX && recv->this_field && !recv->global_qualified));
-                    if (!m->is_static && !m->null_safe && graftable && (slot_receiver || (frame_receiver && !overridden))) { md = fn; }
+                        (object->get_type() == node_type::this_expr || (recv && recv->binding.is(name_binding::field)));
+                    if (!m->is_static && !m->null_safe && graftable && (local_receiver || (frame_receiver && !overridden))) { md = fn; }
                 } else if (c->callee->get_type() == node_type::identifier_expr && own_frame && !free_callee && ov_class == class_ctx_name_) {
                     auto* id = static_cast<const identifier_expr*>(c->callee.get());
-                    if (id->slot_index == SIZE_MAX && !id->global_qualified && graftable && !overridden) { md = fn; }
+                    if (!id->binding.is_local() && !id->binding.global_qualified && graftable && !overridden) { md = fn; }
                 }
             }
+            stamp(c->gives_value, by_value, false);
             if (proofs_ == proof_mode::stamp) { c->proven_method_decl = md ? md->weak_from_this() : std::weak_ptr<const function_decl>(); }
             else if (proofs_ == proof_mode::clear) { c->proven_method_decl.reset(); }
+            // through a reference the referent's declared class names the method for the raw member lane alone, whose entry checks the
+            // receiver's class; no graft rests on it
+            const function_decl* rm = nullptr;
+            if (stamping() && !ov && c->builtin_receiver == 0 && c->callee && c->callee->get_type() == node_type::member_expr) {   // a proven library receiver names no class
+                const auto* m = static_cast<const member_expr*>(c->callee.get());
+                const auto* recv = m->object && m->object->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(m->object.get()) : nullptr;
+                const ctype held = !m->is_static && !m->null_safe && recv && recv->binding.is_local() ? referent_receiver(recv) : ctype{};
+                const member_hit hit = held.kind == ctype::object_k ? lookup_member(held.cls, m->member, false) : member_hit{};
+                if (hit.found && hit.methods && hit.provable && hit.methods->size() == 1) {
+                    const function_decl* fn = (*hit.methods)[0];
+                    auto [lo, hi] = arity_range(fn);
+                    if (fn->body && !fn->is_coroutine && !fn->is_static && lo == c->arguments.size() && hi == c->arguments.size()) { rm = fn; }
+                }
+            }
+            if (proofs_ == proof_mode::stamp) { c->referent_method_decl = rm ? rm->weak_from_this() : std::weak_ptr<const function_decl>(); }
+            else if (proofs_ == proof_mode::clear) { c->referent_method_decl.reset(); }
         }
         if (ov) {
             // a map key passed where every viable overload binds the parameter by reference
@@ -8859,27 +12857,43 @@ private:
                     if (!script_fn_viable(fn, args, !free_callee && arity_rivals(*ov, args.size()))) { continue; }
                     viable = true;
                     aliasing = i < fn->parameters.size() &&
-                               (fn->parameters[i].is_reference || handle_type(fn->parameters[i].type.get()));
+                               ((fn->parameters[i].is_reference && !fn->parameters[i].is_const) || handle_type(fn->parameters[i].type.get()));
                     if (!aliasing) { break; }
                 }
                 if (viable && aliasing) { map_key_alias(c->arguments[i]->location, c->arguments[i].get()); }
             }
-            // a conditional of two arm types where every viable overload binds the parameter by non-const reference
+            // a conditional of two arm types where every viable overload binds the parameter by non-const reference, or deduces it
             for (size_t i = 0; i < c->arguments.size() && i < args.size(); ++i) {
-                if (!detail::conditional_names_storage(c->arguments[i].get())) { continue; }
+                if (c->arguments[i]->get_type() != node_type::ternary_expr) { continue; }
+                bool all_ref = true, all_auto = true, viable = false;
+                for (const auto* fn : *ov) {
+                    if (!script_fn_viable(fn, args, !free_callee && arity_rivals(*ov, args.size()))) { continue; }
+                    viable = true;
+                    const parameter* p = i < fn->parameters.size() ? &fn->parameters[i] : nullptr;
+                    all_ref = all_ref && p && !fn->is_coroutine && p->is_reference && !p->is_const;
+                    all_auto = all_auto && p && !p->type;
+                }
+                if (viable && all_ref) { report_mixed_reference_conditional(c->arguments[i].get()); }
+                else if (viable && all_auto) { refuse_typeless_conditional(c->arguments[i].get()); }
+            }
+            // a function's or a class's name where every viable overload binds the parameter by non-const reference: no lvalue to bind
+            for (size_t i = 0; i < c->arguments.size() && i < args.size(); ++i) {
+                const node_type shape = c->arguments[i]->get_type();
+                if (shape != node_type::identifier_expr && (shape != node_type::member_expr || !static_cast<const member_expr*>(c->arguments[i].get())->is_static)) { continue; }
                 bool all_ref = false;
                 for (const auto* fn : *ov) {
                     if (!script_fn_viable(fn, args, !free_callee && arity_rivals(*ov, args.size()))) { continue; }
                     all_ref = !fn->is_coroutine && i < fn->parameters.size() && fn->parameters[i].is_reference && !fn->parameters[i].is_const;
                     if (!all_ref) { break; }
                 }
-                if (all_ref) { report_mixed_reference_conditional(c->arguments[i].get()); }
+                if (all_ref) { report_nonlvalue_reference(c->arguments[i].get()); }
             }
             // a literal where every viable overload binds the parameter by reference: a string literal binds a writable
             // temporary for a string& overload; otherwise it binds a temporary when the callee (every override of a method)
             // never writes through the parameter, else the load reports the write
             for (size_t i = 0; i < c->arguments.size() && i < args.size(); ++i) {
-                if (!certainly_temporary(c->arguments[i].get()) && !rooted_in_temporary(c->arguments[i].get())) { continue; }
+                if (std::none_of(ov->begin(), ov->end(), [i](const function_decl* fn) { return i < fn->parameters.size() && fn->parameters[i].is_reference; })) { continue; }
+                if (!passes_temporary(c->arguments[i].get(), args[i])) { continue; }
                 std::vector<const function_decl*> by_ref;
                 bool all_ref = false;
                 for (const auto* fn : *ov) {
@@ -8889,7 +12903,7 @@ private:
                     by_ref.push_back(fn);
                 }
                 if (!all_ref || by_ref.empty()) { continue; }
-                if (args[i].kind == ctype::string_k && std::any_of(by_ref.begin(), by_ref.end(), [i](const function_decl* fn) {
+                if (args[i].kind == ctype::string_k && !yields_stored_value(c->arguments[i].get(), args[i]) && std::any_of(by_ref.begin(), by_ref.end(), [i](const function_decl* fn) {
                         return fn->parameters[i].type && fn->parameters[i].type->base_type == script_value_type::jai_string_type;
                     })) {
                     continue;
@@ -8922,7 +12936,7 @@ private:
             const expression* a = c->arguments[k].get();
             if (detail::regex_library::constant_text(a, texts[k])) { continue; }
             literal = false;
-            const var_entry* v = a->get_type() == node_type::identifier_expr && !static_cast<const identifier_expr*>(a)->global_qualified
+            const var_entry* v = a->get_type() == node_type::identifier_expr && !static_cast<const identifier_expr*>(a)->binding.global_qualified
                 ? find_local(static_cast<const identifier_expr*>(a)->name) : nullptr;
             known = v && v->has_const_text;
             if (known) { texts[k] = v->const_text; }
@@ -8943,18 +12957,21 @@ private:
 
     // Top-level code runs in order: a use there of a name this file declares at program scope only further down finds nothing yet (a
     // name the engine already holds, from an earlier run of the unit or another unit, is there)
-    bool top_level_code() const { return fn_stack_.empty() && !class_ctx_; }
+    bool top_level_code() const { return fn_stack_.empty() && (!class_ctx_ || class_ctx_ == &class_around_); }
     static bool declared_after(const source_location& decl, const source_location& at) {
         return decl.filename == at.filename && (decl.line > at.line || (decl.line == at.line && decl.column > at.column));
+    }
+    void order_error(std::string_view name, const source_location& declared, const source_location& at, bool call) {
+        const char* use = call ? "call" : "use";
+        diag(diag_level::error, at, "'" + std::string(name) + "' is " + (call ? "called" : "used") + " before its declaration (line " + std::to_string(declared.line) +
+                                    "): top-level code runs in order, so declare it above the " + use + " or make the " + use + " after it");
     }
     // held: the engine already holds the name
     template <typename Held>
     void report_use_before_declaration(std::string_view name, const source_location& at, bool call, Held&& held) {
         const auto first = program_decls_.find(name);
         if (!top_level_code() || first == program_decls_.end() || !declared_after(first->second, at) || held()) { return; }
-        const char* use = call ? "call" : "use";
-        diag(diag_level::error, at, "'" + std::string(name) + "' is " + (call ? "called" : "used") + " before its declaration (line " + std::to_string(first->second.line) +
-                                    "): top-level code runs in order, so declare it above the " + use + " or make the " + use + " after it");
+        order_error(name, first->second, at, call);
     }
     // A generic's instance is declared the moment everything it is built on is (class_registry's linker), so a use of one in
     // top-level code stands below what this file declares of that: the generic, and the classes the instance waits for (the
@@ -8967,17 +12984,31 @@ private:
         const std::string generic(request->generic);
         if (const auto declared = generics_.find(generic); declared != generics_.end() && !declared->second.empty() &&
             declared->second.front()->kind != generic_kind::method && declared_after(declared->second.front()->location, at) && !eng_.generic_declared(generic)) {
-            const char* use = call ? "call" : "use";
-            diag(diag_level::error, at, "'" + generic + "' is " + (call ? "called" : "used") + " before its declaration (line " + std::to_string(declared->second.front()->location.line) +
-                                        "): top-level code runs in order, so declare it above the " + use + " or make the " + use + " after it");
+            order_error(generic, declared->second.front()->location, at, call);
         }
         for (const std::string_view need : request->needs) { report_class_before_declaration(need, at); }
     }
     void report_function_before_declaration(std::string_view name, const source_location& at, bool call) {
         report_use_before_declaration(name, at, call, [&] { return eng_.has_function(std::string(name)); });
     }
-    void report_class_before_declaration(std::string_view name, const source_location& at) {
-        report_use_before_declaration(name, at, false, [&] { return eng_.find_script_class(std::string(name)) != nullptr; });
+    // A class, an enum or a namespace's member by its qualified name: each part (a::b::E) is a use of what declares it
+    void report_class_before_declaration(std::string_view name, const source_location& at, bool call = false) {
+        if (!top_level_code()) { return; }
+        report_use_before_declaration(name.substr(0, name.find("::")), at, false, [&] {
+            const std::string root(name.substr(0, name.find("::")));
+            return eng_.find_script_class(root) != nullptr || eng_.has_variable(root);   // an enum is the variable of its table
+        });
+        for (size_t space = name.find("::"); space != std::string_view::npos;) {
+            const size_t end = name.find("::", space + 2);
+            const std::string part(name.substr(0, end));
+            const auto first = namespace_decls_.find(part);
+            if (first != namespace_decls_.end() && declared_after(first->second, at) && !eng_.find_script_class(part) &&
+                !namespace_member_held(part.substr(0, space), std::string_view(part).substr(space + 2))) {
+                order_error(part, first->second, at, call && end == std::string_view::npos);
+                return;
+            }
+            space = end;
+        }
     }
     // A namespace's top-level code admits its members in order, as program scope does: a bare name the namespace (space) declares
     // only further down is not its member yet, so it reaches what an enclosing namespace or the globals hold under the name, and
@@ -8988,9 +13019,7 @@ private:
         if (first == namespace_decls_.end() || !declared_after(first->second, at)) { return false; }
         if (namespace_member_held(space, name)) { return false; }
         if (!named_outside_namespace(space, name)) {
-            const char* use = call ? "call" : "use";
-            diag(diag_level::error, at, "'" + std::string(name) + "' is " + (call ? "called" : "used") + " before its declaration (line " + std::to_string(first->second.line) +
-                                        "): top-level code runs in order, so declare it above the " + use + " or make the " + use + " after it");
+            order_error(name, first->second, at, call);
         }
         return true;
     }
@@ -9114,7 +13143,16 @@ private:
     }
     // a bare name inside a method reaches the members of the object the method runs on before the program's names, and a
     // class derived from this one may declare any of them
-    bool bare_name_reaches_members(const identifier_expr* id) const { return class_ctx_ && !id->global_qualified; }
+    bool bare_name_reaches_members(const identifier_expr* id) { return class_ctx_ && !id->binding.global_qualified && !program_name_in_nested_function(id->name); }
+    // a named function declared in a static method's body reads the program's name ahead of a member of the same name (it holds no
+    // object: a member is what its call finds only where the program declares nothing of the name)
+    bool program_name_in_nested_function(std::string_view name) {
+        if (nested_function_depth_ == 0 || (!fn_stack_.empty() && fn_stack_.back().sees_fields)) { return false; }
+        if (!scopes_.empty() && scopes_.front().find(name) != scopes_.front().end()) { return true; }
+        const std::string owned(name);
+        return functions_.find(name) != functions_.end() || program_function(name) || program_global(owned) || extra_global(owned) ||
+               !enclosing_namespace_member(name).empty() || eng_.has_function(owned) || eng_.has_variable(owned);
+    }
     // a call of a variable declared with a type no call takes, or of an enum a function declares
     void uncallable_variable(const var_entry& v, size_t scope_index, const identifier_expr* id) {
         // a reference names whatever it was bound to, and a var it borrows may hold a function by the time the call runs
@@ -9127,7 +13165,7 @@ private:
         }
         if (scope_index != 0 && instance_ctx_) { return; }   // a generic's local: its type may be a type argument, and an instance may never reach the line
         std::string what;
-        if (v.enum_def) { what = "enum"; }
+        if (v.type.kind == ctype::enum_ref_k) { what = "enum"; }
         else if (never_called(v.type)) { what = !v.display.empty() && v.display.rfind("auto", 0) != 0 ? v.display : ctype_name(v.type); }
         else { return; }
         if (scope_index == 0) {   // the unit's program scope: a local hides every other answer, and here each of them counts
@@ -9192,11 +13230,39 @@ private:
         const auto* id = static_cast<const identifier_expr*>(e);
         size_t scope_index = 0;
         if (callable_variable(id, &scope_index) || bare_name_reaches_members(id)) { return nullptr; }
-        if (!id->global_qualified && !enclosing_namespace_member(id->name).empty()) { return nullptr; }
+        if (!id->binding.global_qualified && !enclosing_namespace_member(id->name).empty()) { return nullptr; }
         if (const auto own = functions_.find(id->name); own != functions_.end()) {
             return !own->second.empty() && foreign_overloads(id->name, own->second).empty() ? own->second.front() : nullptr;
         }
         return program_function(id->name);
+    }
+    // A bare name C++ gives no lvalue, nothing nearer answering it: a declared function (this unit's or another's), a class or a function
+    // the host registers. The text's head names it; empty for any other name
+    std::string nonlvalue_name(const identifier_expr* id, const source_location& at) {
+        size_t scope_index = 0;
+        if (callable_variable(id, &scope_index) || bare_name_reaches_members(id)) { return {}; }
+        const std::string shown = "'" + std::string(id->name) + "'";
+        if (const std::string space = id->binding.global_qualified ? std::string() : enclosing_namespace_member(id->name); !space.empty()) {
+            const auto fns = namespace_functions_named(space, id->name);
+            return fns.empty() ? std::string() : shown + " is a function (declared at " + declaration_place(fns.front()->location, at) + ")";
+        }
+        if (const auto own = functions_.find(id->name); own != functions_.end() && !own->second.empty()) {
+            return shown + " is a function (declared at " + declaration_place(own->second.front()->location, at) + ")";
+        }
+        if (const sclass* c = find_sclass(id->name)) { return shown + " is a class (declared at " + declaration_place(c->decl->location, at) + ")"; }
+        if (program_functions_ && !has_dynamic_includes_) {
+            if (const auto it = program_functions_->find(std::string(id->name)); it != program_functions_->end()) {
+                for (const auto& [path, decls] : it->second) {
+                    if (!decls.empty()) { return shown + " is a function (declared at " + declaration_place(decls.front()->location, at) + ")"; }
+                }
+            }
+        }
+        if (engine_class(id->name)) { return shown + " is a class"; }
+        if (eng_.host_function_registered(std::string(id->name))) { return shown + " is a function the host registers"; }
+        return {};
+    }
+    static std::string nonlvalue_remedy(const identifier_expr* id, const std::string& head) {
+        return head.find(" is a class") != std::string::npos ? std::string() : "; pass a function variable (function g = " + std::string(id->name) + ";)";
     }
     // name.member where the name is a declared function; true when it was reported
     bool function_member(const member_expr* m, const ctype& recv) {
@@ -9217,25 +13283,47 @@ private:
     }
     bool bare_member_reach_ = false;   // the namespace member a call names was written bare inside a method (bare_name_reaches_members)
 
-    ctype infer_call_impl(call_expr* c, const std::vector<ctype>& args, const std::vector<const function_decl*>*& ov, narrow_callee& seen) {
+    // What a method's call is made on, or what an expression called gives. Inferred outside infer_call_impl, whose frame is too large for a chain
+    // a.b().c() to hold one a link
+    ctype infer_callee(call_expr* c) {
+        expression* callee = c->callee.get();
+        if (callee->get_type() == node_type::member_expr) {
+            auto* m = static_cast<member_expr*>(callee);
+            return m->is_static ? ctype{} : infer(m->object.get());
+        }
+        const bool typed_later = callee->get_type() == node_type::identifier_expr ||
+                                 (callee->get_type() == node_type::lambda_expr && code_template_lambda(*static_cast<const lambda_expr*>(callee)));
+        return typed_later ? ctype{} : infer(callee);
+    }
+
+    JAI_NOINLINE ctype infer_call_impl(call_expr* c, const std::vector<ctype>& args, const ctype& inferred, const std::vector<const function_decl*>*& ov, narrow_callee& seen) {
         expression* callee = c->callee.get();
         if (callee->get_type() == node_type::identifier_expr) {
             auto* id = static_cast<identifier_expr*>(callee);
             if (id->name == "weak_from_this" || id->name == "shared_from_this") { return {}; }   // call-shape builtins, resolved before any lookup
-            stamp(id->program_name, semantic_walk() && bare_program_name(id), false);
+            stamp_verdict(id, name_binding::program, semantic_walk() && bare_program_name(id));
             size_t scope_index = 0;
             if (const var_entry* local = callable_variable(id, &scope_index)) {
                 if (scope_index == 0) { note_global_use(id->name); }
                 if (local->lambda && script_callee_takes_type_arguments(id->name, "lambda")) { return {}; }
+                if (signature_slot(local->names)) {
+                    ++named_reads_;
+                    if (taking_value_) { return check_signature_call("'" + std::string(id->name) + "'", local->names.ti, c, args); }
+                }
                 if (!local->dynamic && signature_slot(local->type)) { return check_signature_call("'" + std::string(id->name) + "'", local->type.ti, c, args); }
                 if (const std::string* reason = lambda_variable_returns_nothing(id)) { void_hit_ = {"'" + std::string(id->name) + "'", {}, nullptr, *reason}; }
                 uncallable_variable(*local, scope_index, id);
-                return {};   // a callable local without a signature
+                ctype result;   // a callable local without a signature
+                if ((result.called = stamp_called_operator(c, "()", local->dynamic || extended_names_.count(id->name) ? ctype{} : local->type, id, args))) { return result; }
+                if (local->is_reference) { result.called = signature_kind(local->type); }
+                else if ((result.called = lambda_kind(local->declared_lambda))) { lambda_calls_[local->declared_lambda].push_back(c); }
+                return result;
             }
-            if (class_ctx_ && !id->global_qualified) {
+            if (bare_name_reaches_members(id)) {
                 member_hit hit = lookup_member(class_ctx_name_, id->name, /*want_static=*/false);
                 if (hit.found) {
                     if (access_denied(hit, id->name, id->location)) { return {}; }
+                    seen.cls = class_ctx_name_;
                     if (hit.methods) {
                         if (hit.provable) { ov = hit.methods; ov_class_ = class_ctx_name_; }
                         hidden_function_probe_ = true;
@@ -9251,17 +13339,22 @@ private:
                         return r;
                     }
                     if (hit.field && hit.field->type) {
-                        if (const ctype held = member_type(hit); signature_slot(held)) { return check_signature_call("'" + std::string(id->name) + "'", held.ti, c, args); }
+                        const ctype held = member_type(hit);
+                        if (signature_slot(held)) { return check_signature_call("'" + std::string(id->name) + "'", held.ti, c, args); }
+                        ctype result;
+                        if (!hit.field->is_static && !chain_has_user_accessor(class_ctx_name_, id->name)) { result.called = stamp_called_operator(c, "()", held, id, args); }
+                        return result;
                     }
                     return {};
                 }
                 if (hit.unresolved) { return {}; }
             }
-            if (!id->global_qualified) {
+            if (!id->binding.global_qualified) {
                 if (const std::string space = enclosing_namespace_member(id->name); !space.empty()) {
                     if (namespace_member_unready(space, id->name, c->location, true) || !namespace_member_settled(space, id->name, c->location)) { return {}; }
                     struct reach { bool& flag; bool outer; ~reach() { flag = outer; } } bare{bare_member_reach_, bare_member_reach_};
                     bare_member_reach_ = bare_name_reaches_members(id);
+                    note_namespace_sibling(c, space, id->name);
                     return check_namespace_call(space, id->name, args, c->location, seen, c);
                 }
             }
@@ -9279,8 +13372,9 @@ private:
                 if (script_callee_takes_type_arguments(id->name, "class")) { return {}; }
                 report_class_before_declaration(id->name, c->location);
                 report_instance_before_declaration(id->name, c->location, false);
-                const bool may_copy = check_ctor_call(id->name, *sc, args, c->location);
-                if (sc->provable && !may_copy) { ov = &sc->ctors; }
+                const ctor_check checked = check_ctor_call(id->name, *sc, &c->arguments, args, c->location);
+                stamp_constructor(c->proven_constructor_decl, proven_constructor(*sc, checked, args));
+                if (sc->provable && !checked.may_copy) { ov = &sc->ctors; }
                 return object_of(id->name);
             }
             std::string name(id->name);
@@ -9311,6 +13405,7 @@ private:
             if (name == "regex") { check_regex_constant(c); }
             if (eng_.is_type_name(name) || eng_.find_script_class(name)) {
                 note_host_nodiscard(name);
+                seen.entry = name;
                 check_strict_host_constructor(name, args, c->location);
                 return object_of(id->name);   // registered class ctor: args lenient unless the host class is strict
             }
@@ -9339,15 +13434,15 @@ private:
                     check_format_arguments(c, name, args);
                     if (lw_on() && formatter_bound(name)) { lw_formatter_calls_.insert(c); }
                 }
-                // a stdlib math alias yields the builtin's float wherever its name binds the builtin: a proof every consumer guards at run time
-                if (args.size() == 1 && eng_.math_alias_fn(id->symbol_id) < engine_access::k_math_alias_rows) { return ctype::make(ctype::float_k); }
-                return host_result_type(name);
+                ctype result = host_result_type(name, c->arguments.size());
+                if (!result.is_unknown()) { host_result_calls_.insert(c); }
+                return result;
             }
             if (eng_.has_variable(name)) { note_global_use(id->name); return {}; }
             if (engine_knows_name(name)) { return {}; }
-            if (!id->global_qualified && report_cdtor_call(id->name, id->location)) { return {}; }
+            if (!id->binding.global_qualified && report_cdtor_call(id->name, id->location)) { return {}; }
             if (program_or_derived_name(id->name)) { return {}; }
-            if (stale_field_context()) { return {}; }
+            const flag_guard waived{old_shape_read_, stale_bare_name(id->name)};
             undeclared(id->location, id->name, id->less_compared);
             return {};
         }
@@ -9356,29 +13451,36 @@ private:
             if (m->is_static) {
                 // math:: intrinsics take the kernel lane (same shape gate as both backends)
                 const math_fn fn = math_intrinsic_for_call(m);
-                if ((fn == math_fn::cstore_ || fn == math_fn::vcomp_) && !c->arguments.empty()) {
-                    // the lowering's steps: the component type follows from the literal kind (cstore$) or code (vcomp$)
-                    const expression* lit = c->arguments[fn == math_fn::cstore_ ? c->arguments.size() - 1 : 0].get();
-                    if (lit->get_type() == node_type::literal_expr && static_cast<const literal_expr*>(lit)->value.raw_storage_index() == script_value::TYPEID_INT) {
-                        const script_int code = static_cast<const literal_expr*>(lit)->value.unchecked_as_int();
-                        const bool integral = fn == math_fn::cstore_ ? detail::math::integral(static_cast<script_value_type>(code)) : (code & detail::k_vcomp_exact) != 0;
-                        return ctype::make(integral ? ctype::int_k : ctype::float_k);
-                    }
+                if (fn == math_fn::words_) { return ctype::make(ctype::bool_k); }
+                if (fn == math_fn::cstore_) {   // the component's type follows from the vector's kind, a literal
+                    return ctype::make(detail::math::integral(static_cast<script_value_type>(static_cast<const literal_expr*>(c->arguments.back().get())->value.unchecked_as_int())) ? ctype::int_k : ctype::float_k);
                 }
                 if (fn != math_fn::none && !detail::math_arity_accepts(fn, args.size())) { return {}; }   // the kernel raises the table's text
                 if (fn != math_fn::none && args.size() <= 8) {
                     seen.copies = true;
                     checkMathShapes(m, c, args);
+                    stamp(c->math_result, math_result_proof(fn, args), uint8_t{0});
                     return math_intrinsic_result(fn, args);
                 }
                 if (ctype t; library_namespace_call(c, m, args, t)) { return t; }
                 if (namespace_path_receiver(m) && !namespace_class_receiver(m)) {
+                    const std::string callee = qualified_spelling(m);
+                    report_class_before_declaration(callee, c->location, !find_sclass(callee));
                     check_namespace_member(m);
-                    return check_namespace_entry(m, args, c->location, seen, c);
+                    const ctype result = check_namespace_entry(m, args, c->location, seen, c);
+                    if (seen.resolved && !seen.declarations.empty()) { namespace_call_ov_[c] = seen.declarations; }   // `space::f(...)`: the functions it names
+                    return result;
                 }
             }
-            ctype recv = declared_container_receiver(m->object.get(), infer(m->object.get()));
+            if (proofs_ != proof_mode::leave) {   // a receiver a reload gave another type may return ahead of the library methods' stamps below
+                c->builtin_receiver = c->builtin_receiver_open = 0;
+                c->builtin_container = nullptr;
+                c->first_argument_text = c->first_argument_admitted = false;
+            }
+            ctype recv = declared_container_receiver(m->object.get(), m->is_static ? infer(m->object.get()) : inferred);
+            if (recv.is_unknown()) { refuse_typeless_conditional(m->object.get()); }
             if (function_member(m, recv)) { return {}; }
+            note_result_only(c, m, recv);
             if (!m->is_static && recv.kind == ctype::object_k && !recv.cls.empty() && eng_.has_constant_arguments()) {
                 check_constant_arguments(std::string(recv.cls) + "." + std::string(m->member), std::string(m->member), c);
             }
@@ -9401,32 +13503,32 @@ private:
                 full.insert(full.end(), args.begin(), args.end());
                 return math_intrinsic_result(fn, full);
             }
+            if (flags_value(recv) && !m->is_static) { return flags_method_call(recv, m, c, args); }
             if (recv.kind == ctype::coroutine_k && !m->is_static) { return coroutine_method_call(recv, m, c, args); }
+            if (recv.kind == ctype::section_k && !m->is_static) { return section_method_call(recv, m, c, args); }
             if (ctype t; binary_member_call(c, m, recv, args, t)) { return t; }
             if ((m->member == "push" && c->arguments.size() == 1) || (m->member == "insert" && c->arguments.size() == 2)) {
                 note_this_into_declared_slot(c->arguments.back().get(), m->object.get(), true);
             }
-            if (recv.kind == ctype::array_k && recv.ti && m->member == "insert" && args.size() == 2) {
-                note_this_into_handle(args[1], recv.ti->element_type().get());
-                const auto issue = container_element_issue(args[1], recv.ti->element_type().get());
-                if (!issue.empty()) { diag(diag_level::error, c->location, "cannot insert into '" + ctype_name(recv) + "': " + issue); }
+            if (recv.kind == ctype::array_k && recv.ti && ((m->member == "insert" && args.size() == 2) || (m->member == "push" && args.size() == 1))) {
+                note_this_into_handle(args.back(), recv.ti->element_type().get());
             }
-            if (recv.kind == ctype::array_k && recv.ti && m->member == "push" && args.size() == 1) {
-                note_this_into_handle(args[0], recv.ti->element_type().get());
-                const auto issue = container_element_issue(args[0], recv.ti->element_type().get());
-                if (!issue.empty()) {
-                    diag(diag_level::error, c->location, "cannot push into '" + ctype_name(recv) + "': " + issue);
-                }
-            }
-            if (recv.kind == ctype::array_k && !m->is_static) { check_array_sizing_arguments(m->member, recv, args.data(), args.size(), c->location); }
-            if (recv.const_key && string_mutator_name(m->member)) { map_key_mutation(m->location, m->object.get()); }
+            check_array_stores(recv, m, c, args);
             if (class_dot_receiver(m, recv)) { return {}; }
             if (recv.kind == ctype::object_k || recv.kind == ctype::class_ref_k) {
-                if (recv.declared_slot) { return read_through_declared_slot(class_member_call(c, m, recv, args, nullptr)); }
-                return class_member_call(c, m, recv, args, &ov);
+                stamp(c->builtin_container, proven_subscript_container(recv), static_cast<const type_info*>(nullptr));
+                if (recv.declared_slot) { return read_through_declared_slot(class_member_call(c, m, recv, args, seen, nullptr)); }
+                return class_member_call(c, m, recv, args, seen, &ov);
             }
+            bool names_object = false;   // through a reference to one: a string, an array or a map never stands there
+            uint8_t called = static_kind_none;
             if (recv.is_unknown() && !m->is_static) {
-                if (const ctype held = referent_receiver(m->object.get()); held.kind == ctype::object_k) { class_member_call(c, m, held, args, nullptr); }
+                if (const ctype held = referent_receiver(m->object.get()); held.kind == ctype::object_k) {
+                    names_object = true;
+                    const ctype made = class_member_call(c, m, held, args, seen, nullptr);
+                    called = made.called;
+                    if (predict_kinds_ && proofs_ == proof_mode::leave) { note_held(c, made, made.by_reference); }
+                }
             }
             if (recv.kind == ctype::enum_ref_k) {
                 enum_value_called(m, recv);
@@ -9434,35 +13536,37 @@ private:
             }
             if (recv.is_unknown() && enum_value_called(m, recv)) { return {}; }
             uint8_t proven = 0;
-            if (!recv.tentative || recv.element_proof) {
+            if (!recv.tentative || recv.element_proof || recv.result_proof) {
                 proven = recv.kind == ctype::string_k ? 1 : recv.kind == ctype::array_k ? 2 : recv.kind == ctype::map_k ? 3 : 0;
             }
-            if (proven == 0 && recv.is_unknown() && m->object->get_type() == node_type::identifier_expr) {
-                if (const var_entry* v = find_local(static_cast<const identifier_expr*>(m->object.get())->name)) {
-                    proven = v->builtin_alias == ctype::string_k ? 1 : v->builtin_alias == ctype::array_k ? 2 : v->builtin_alias == ctype::map_k ? 3 : 0;
+            const bool through_reference = (recv.is_unknown() || !kind_certain(recv)) && !m->is_static;   // the value's own check reads a certain kind
+            const auto* named = m->object->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(m->object.get()) : nullptr;
+            size_t scope = 0;
+            const var_entry* v = named && (proven == 0 || through_reference) ? find_local(named->name, &scope) : nullptr;
+            if (v && proven == 0) {
+                if (recv.is_unknown()) { proven = v->builtin_alias == ctype::string_k ? 1 : v->builtin_alias == ctype::array_k ? 2 : v->builtin_alias == ctype::map_k ? 3 : 0; }
+                if (proven == 0) { proven = typed_reference_receiver(*v); }
+            }
+            if (through_reference) {
+                if (const ctype held = reference_builtin_receiver(m->object.get(), v, scope); !held.is_unknown()) {
+                    note_result_only(c, m, held);
+                    if (recv.kind != ctype::array_k || !recv.ti) { check_array_stores(held, m, c, args); }   // a typed alias's ran above
+                    check_builtin_call(held, held, m, c, args);
                 }
             }
             seen.copies = proven != 0;   // the library's string, array and map methods
-            if (kind_certain(recv) && !m->is_static) {
-                scalar_member_missing(recv, m);
-                check_builtin_member(recv, m);
-                checkBuiltinArity(recv, m, c);
-                checkBuiltinMethodShapes(recv, m, c, args);
-                in_place_result_used(recv, m, c);
-                call_result_mutation(m, c);
-                if (recv.kind == ctype::array_k || recv.kind == ctype::map_k) {
-                    if (const auto wants = callback_result_wanted(recv.kind == ctype::array_k ? 0 : 1, m->member); wants && !c->arguments.empty()) {
-                        callback_result_read(m->member, *wants, c->arguments[0].get());
-                    }
-                }
-            }
+            if (seen.copies) { for (const expression_ptr& given : c->arguments) { detail::transient_read_marker::stamp_part_taken(given.get()); } }
+            if (kind_certain(recv) && !m->is_static) { check_builtin_call(recv, declared_container_receiver(m->object.get(), recv), m, c, args); }
             stamp(c->builtin_receiver, proven, uint8_t(0));
-            stamp(c->builtin_receiver_open, uint8_t(!proven && (recv.kind == ctype::unknown || recv.kind == ctype::string_k || recv.kind == ctype::array_k || recv.kind == ctype::map_k)), uint8_t(0));
+            stamp(c->builtin_receiver_open, uint8_t(!proven && !names_object && (recv.kind == ctype::unknown || recv.kind == ctype::string_k || recv.kind == ctype::array_k || recv.kind == ctype::map_k)), uint8_t(0));
+            stamp(c->builtin_container, proven_subscript_container(declared_container_receiver(m->object.get(), recv)), static_cast<const type_info*>(nullptr));
+            stamp(c->first_argument_text, !args.empty() && text_key(c->arguments[0].get(), args[0]), false);
+            stamp(c->first_argument_admitted, !args.empty() && map_key_proven(declared_container_receiver(m->object.get(), recv), c->arguments[0].get(), args[0]), false);
             {
                 std::vector<proof_global> deps;
                 auto* rid = m->object && m->object->get_type() == node_type::identifier_expr ? static_cast<identifier_expr*>(m->object.get()) : nullptr;
-                const bool certain = stamping() && proven && rid && rid->slot_index == SIZE_MAX && certain_global(rid, deps);
-                c->receiver_global = certain ? deps.back() : proof_global{};
+                const bool certain = stamping() && proven && rid && !rid->binding.is_local() && certain_global(rid, deps);
+                if (proofs_ != proof_mode::leave) { c->receiver_global = certain ? deps.back() : proof_global{}; }
             }
             if (proven && c->arguments.empty() && (m->member == "size" || m->member == "length")) { return ctype::make(ctype::int_k); }   // every kind's size is its count
             if (recv.kind == ctype::array_k && !recv.tentative) {
@@ -9476,10 +13580,60 @@ private:
                 }
             }
             if (recv.declared_slot && !m->is_static) { return read_through_declared_slot(builtin_result(recv, m, args)); }
-            return kind_stated(recv) && !m->is_static ? builtin_result(recv, m, args) : ctype{};   // builtin container/string methods etc.
+            if (kind_stated(recv) && !m->is_static) {   // builtin container/string methods etc.
+                ctype result = builtin_result(recv, m, args);
+                if (names_object) { result.called = called; }
+                return result;
+            }
+            // a typed reference's container (T& of a declared array or map): its builtin's int or float result is the operand class's
+            // proof alone, the call's type staying unknown to everything else
+            ctype held;
+            if (recv.alias_proof && !m->is_static) {
+                const ctype result = builtin_result(recv, m, args);
+                held.proof = result.proof != ctype::unknown ? result.proof
+                           : result.result_proof && result.cls.empty() && (result.kind == ctype::int_k || result.kind == ctype::float_k) ? result.kind : ctype::unknown;   // an enum's value is no plain int
+            }
+            return held;
         }
-        if (const ctype held = infer(callee); signature_slot(held)) { return check_signature_call("the callee", held.ti, c, args); }
-        return {};
+        if (callee->get_type() == node_type::lambda_expr && code_template_lambda(*static_cast<const lambda_expr*>(callee))) [[unlikely]] {
+            return infer_code_template_call(c, static_cast<lambda_expr*>(callee), args);
+        }
+        if (signature_slot(inferred)) { return check_signature_call("the callee", inferred.ti, c, args); }
+        refuse_typeless_conditional(callee);
+        ctype result;
+        if ((result.called = stamp_called_operator(c, "()", inferred, callee, args))) { return result; }
+        if (callee->get_type() == node_type::lambda_expr) { result.called = lambda_kind(static_cast<const lambda_expr*>(callee)); }
+        else if (predict_kinds_ && callee->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(callee)->op.type == token_type::left_bracket) {   // of a container a reference names
+            result.called = signature_kind(container_value_type(referent_receiver(static_cast<const binary_expr*>(callee)->left.get())));
+        }
+        return result;
+    }
+
+    // The lambda parser::template_code_body makes of a template with code lines: its body declares the text buffer first, a name
+    // no program spells
+    static bool code_template_lambda(const lambda_expr& l) {
+        if (!l.body || l.body->get_type() != node_type::block_stmt) { return false; }
+        const auto& declarations = static_cast<const block_stmt&>(*l.body).declarations;
+        return !declarations.empty() && declarations[0] && declarations[0]->get_type() == node_type::variable_decl &&
+               static_cast<const variable_decl&>(*declarations[0]).name == "template_text#";
+    }
+
+    // A code template's const auto& parameters are its caller's names under their own spelling: each is typed as its argument is (a
+    // var argument leaves it var), as a passed name of a template without code lines is
+    JAI_NOINLINE ctype infer_code_template_call(call_expr* c, lambda_expr* l, const std::vector<ctype>& args) {
+        for (size_t i = 0; i < l->parameters.size() && i < args.size(); ++i) {
+            parameter& p = l->parameters[i];
+            const type_info* t = p.is_reference ? deduction_type(args[i]) : nullptr;
+            if (!t || dynamic_type(t)) { continue; }
+            p.type = type_info_ptr{eng_.get_type_info_reference(const_cast<type_info*>(t))};
+        }
+        const lambda_expr* outer = std::exchange(code_template_, l);
+        const size_t outer_scope = code_template_scope_;
+        const ctype held = infer(l);
+        code_template_ = outer;
+        code_template_scope_ = outer_scope;
+        if (signature_slot(held)) { return check_signature_call("the callee", held.ti, c, args); }
+        return l->return_type ? ctype_from_type_info(l->return_type.get()) : ctype{};
     }
 
     static bool signature_slot(const ctype& t) { return t.kind == ctype::function_k && t.ti && t.ti->is_signature(); }
@@ -9527,17 +13681,20 @@ private:
     }
     // recv.m(args) on a class or a class used as a value; ov (null for a reference's referent: diagnostics only) takes the overloads
     // a proof may rest on
-    ctype class_member_call(call_expr* c, member_expr* m, const ctype& recv, const std::vector<ctype>& args,
+    ctype class_member_call(call_expr* c, member_expr* m, const ctype& recv, const std::vector<ctype>& args, narrow_callee& seen,
                             const std::vector<const function_decl*>** ov) {
         bool want_static = (recv.kind == ctype::class_ref_k);
         member_hit hit = lookup_member(recv.cls, m->member, want_static);
         if (!hit.found && !want_static && chain_has_user_accessor(recv.cls, m->member)) { return {}; }   // calling what a user _get_ returns
         if (!want_static && static_through_instance(m, recv, hit, true)) { return {}; }
         if (hit.found) {
+            if (access_denied(hit, m->member, m->location)) { return {}; }
+            seen.cls = recv.cls;
             if (hit.methods) {
                 if (hit.provable && ov) { *ov = hit.methods; ov_class_ = recv.cls; }
                 ctype result = check_script_overloads(m->member, *hit.methods, args, c->location, hit.foreign, true, "method").result;
                 if (!nodiscard_hit_.name.empty()) { nodiscard_hit_.name = std::string(recv.cls) + "." + nodiscard_hit_.name; }
+                if (m->call_result_discarded && lw_on()) { note_call_result_write(c, m); }
                 // a method dispatches on the object, so only a static's result is known (an override may give a value)
                 if (!void_hit_.shown.empty()) {
                     if (want_static) { void_hit_.shown = "'" + std::string(recv.cls) + "." + std::string(method_spelling(m->member)) + "'"; }
@@ -9546,25 +13703,35 @@ private:
                 if (!hit.provable) { result.tentative = true; }
                 return result;
             }
+            uint8_t called = static_kind_none;
             if (hit.field && hit.field->type) {
-                if (const ctype held = member_type(hit); signature_slot(held)) { return check_signature_call("'" + std::string(m->member) + "'", held.ti, c, args); }
+                const ctype held = member_type(hit);
+                if (signature_slot(held)) { return check_signature_call("'" + std::string(m->member) + "'", held.ti, c, args); }
                 if (want_static) { static_field_called(m, recv, hit); }
+                else if (!hit.field->is_static && !field_redeclared(m->member) && !extended_members_.count(m->member) && !chain_has_user_accessor(recv.cls, m->member)) {
+                    called = stamp_called_operator(c, "()", held, nullptr, args);
+                }
             }
             note_host_nodiscard(std::string(recv.cls) + "." + std::string(m->member));
             if (type_argument_call_ && (find_sclass(recv.cls) || eng_.find_script_class(std::string(recv.cls)))) { type_argument_host_callee_.clear(); }   // a script class's field: no host method
-            if (!want_static) { return check_strict_host_method(recv.cls, m->member, args, c->location, c, m); }
+            if (!want_static) {
+                ctype result = check_strict_host_method(recv.cls, m->member, args, c->location, c, m);
+                if (called) { result.called = called; }
+                return result;
+            }
             check_host_static_arity(recv.cls, m->member, args.size(), c->location);
             return {};
         }
         if (!want_static) {
             if (ctype t; handle_builtin_result(m->member, t)) {
+                if (recv.ti && recv.ti->base_type == script_value_type::jai_shared_ptr_type) { note_result_only(c, m, recv, "shared_ptr<T>"); }
                 if (m->member == "reset") { narrow_end_roots(m->object.get(), /*escape=*/false); }   // the handle names another object, or none
                 if (m->member == "reset" && !c->arguments.empty()) { check_handle_reset(c, m, recv, args); }
                 if (recv.ti && recv.ti->base_type == script_value_type::jai_shared_ptr_type && !recv.tentative) { in_place_result_used(recv, m, c); }
                 return t;
             }
         }
-        if (stale_shape_receiver(recv, m->object.get())) { return {}; }
+        const flag_guard waived{old_shape_read_, stale_shape_receiver(recv, m->object.get(), m->member)};
         if (hit.certain && !want_static && m->object->get_type() == node_type::this_expr && recv.cls == class_ctx_name_ &&
             report_cdtor_call(m->member, m->location)) {
             return {};
@@ -9581,25 +13748,131 @@ private:
 
     // -------------------------------------------------------------- assignment
 
-    ctype infer_assignment(assignment_expr* a) {
+    JAI_NOINLINE ctype infer_assignment(assignment_expr* a) {
         uint8_t store_proof = proof_none;
         check_const_store(a->const_check, a->target.get(), a->location);
-        ctype t = infer_assignment_impl(a, store_proof);
+        ctype taken;
+        ctype rhs = infer_assigned_value(a, taken);
+        ctype t = infer_assignment_impl(a, rhs, taken, store_proof);
+        if (a->op.type != token_type::equal) {
+            stamp_compound_operator(a, compound_target_, rhs);
+            stamp(a->left_value, takes_no_operator(compound_target_), false);
+            if (a->target->get_type() == node_type::identifier_expr) {   // the operator's call reads a local as a method's receiver; a program variable's type would be one more a retype refuses for
+                stamp_declared(static_cast<identifier_expr*>(a->target.get()), named_entry_ && named_scope_ != 0 && !a->proven_operator.expired());
+            }
+        }
+        if (hidden_operators_) { refuse_private_assignment(a, rhs); }
+        const ctype on = std::exchange(compound_target_, {});
+        const bool operates = a->op.type != token_type::equal && !a->incdec_desugar && may_run_class_method(on);
+        if (operates || may_run_class_method(assigned_type_)) { check_const_assigned(a, on); }
+        if (operates) { narrow_operand(*a, a->value.get()); }
+        if (operates && on.kind == ctype::object_k && !a->yields_reference) {   // the value of c += x is what the class's operator+= hands back
+            const auto given = class_operator_result(on.cls, std::string(detail::binary_op_name(compound_base(a->op.type))) + "=", rhs);
+            if (given && !(given->by_reference && given->cls == on.cls)) { t = *given; }
+        }
+        if (stored_construction(a->value.get())) { store_proof = proof_none; }   // a class loaded again may take the argument itself
         stamp(a->static_store_proof, store_proof, proof_none);
         if (store_proof != proof_none && stamping()) { ++counts_.stores; }
+        if (predict_kinds_ && a->target->get_type() != node_type::identifier_expr) { note_type(a->target.get(), {}); }
         return t;
     }
 
-    ctype infer_assignment_impl(assignment_expr* a, uint8_t& store_proof) {
-        if (a->op.type == token_type::equal) { note_this_into_declared_slot(a->value.get(), a->target.get(), false); }
+    bool names_unset_auto(const expression* target) {
+        const var_entry* const local = target->get_type() == node_type::identifier_expr ? find_named(static_cast<const identifier_expr*>(target)) : nullptr;
+        return local && local->unset_auto;
+    }
+
+    // What a compound store leaves in a target of no known type: an object's own operator may answer, so a kind is a guess (ctype::proof)
+    ctype compound_guess(token_type base_op, const ctype& rhs) {
+        ctype result = operator_result({}, base_op, rhs);
+        const ctype number = operand_proof_view(rhs);
+        if (result.proof == ctype::unknown && number.cls.empty() && (number.kind == ctype::int_k || number.kind == ctype::float_k) && certain_scalar(number)) { result.proof = number.kind; }
+        return result;
+    }
+
+    // The class K whose `k = e` stores K(e), empty for none: e names a place, and a constructor of K that converts what it holds takes it by a T&, which
+    // binds that place as a call's argument does. K's own operator= that may take e runs instead
+    JAI_NOINLINE std::string_view constructs_stored(const expression* target, expression* e, ctype value) {
+        const auto returned = reference_results_.find(e);
+        if (!(detail::names_storage(e) || (returned != reference_results_.end() && returned->second)) || passes_temporary(e, value)) { return {}; }
+        if (const auto* at = target->get_type() == node_type::binary_expr ? static_cast<const binary_expr*>(target) : nullptr;
+            at && declared_storage(at->left.get()).kind != ctype::object_k) { return {}; }   // an array's or a map's element converts nothing
+        const ctype slot = declared_storage(target);
+        if (!class_value(slot)) { return {}; }
+        std::vector<const function_decl*> makers;   // of a class an import has yet to define too: the store asks it as it stands then
+        std::shared_ptr<script_class_definition> earlier;   // an earlier run's, which keeps them
+        if (const sclass* const to = find_sclass(slot.cls)) { makers = to->ctors; }
+        else if ((earlier = eng_.find_script_class(std::string(slot.cls)))) {
+            for (const auto& maker : earlier->get_constructor_asts()) { if (maker) { makers.push_back(maker.get()); } }
+        }
+        if (makers.empty()) { return {}; }
+        if (value.is_unknown() || value.tentative) {   // through a T&: what the T& is declared to name
+            const flag_guard values{taking_value_, true};
+            value = narrow_declared_type(e);
+        }
+        if (value.is_unknown()) { value = declared_storage(e); }
+        value.tentative = false;   // another value converts the same by K(e)
+        if (value.is_unknown() || (value.kind == ctype::object_k && class_relation(value.cls, slot.cls) != 0) || checker_const_pick(slot.cls, "=", 1, &value).runs != const_runs::no) { return {}; }
+        bool places = false;
+        for (const function_decl* maker : makers) {
+            if (maker->parameters.size() != 1) { continue; }
+            const parameter& taken = maker->parameters[0];
+            const ctype want = ctype_from_type_info(taken.type.get());
+            const const_runs takes = !enum_value(value) && !enum_value(want) ? const_param_admits(taken, value) : value.cls == want.cls ? const_runs::yes : const_runs::no;
+            if (takes == const_runs::maybe || (takes == const_runs::yes && maker->is_explicit)) { return {}; }
+            places |= takes == const_runs::yes && taken.is_reference && !taken.is_const;
+        }
+        return places ? slot.cls : std::string_view{};
+    }
+    expression_ptr constructed(std::string_view cls, const expression_ptr& value) {
+        std::string_view name;
+        const uint64_t id = eng_.intern(cls, name);
+        auto maker = std::make_shared<identifier_expr>(value->location, name, id);
+        maker->binding.global_qualified = true;
+        auto result = std::make_shared<call_expr>(value->location, std::move(maker), std::vector<expression_ptr>{detail::argument_read(value)});
+        result->stores_argument = true;
+        return result;
+    }
+    static const call_expr* stored_construction(const expression* value) {
+        const auto* const call = value->get_type() == node_type::call_expr ? static_cast<const call_expr*>(value) : nullptr;
+        return call && call->stores_argument ? call : nullptr;
+    }
+
+    // k = e over a class the store makes of e: K(e), which the statement keeps unless its verdict waits for a reload
+    JAI_NOINLINE ctype infer_stored_construction(assignment_expr* a, std::string_view cls) {
+        const call_expr* const made = stored_construction(a->value.get());
+        const expression_ptr stored = made && static_cast<const identifier_expr&>(*made->callee).name == cls ? a->value : constructed(cls, made ? made->arguments[0] : a->value);
+        const ctype result = infer(stored.get());
+        if (!reload_dependent_) { a->value = stored; }
+        return result;
+    }
+
+    // Outside infer_assignment_impl, whose frame is too large for a = b = c to hold one a store
+    ctype infer_assigned_value(assignment_expr* a, ctype& taken) {
+        const bool plain = a->op.type == token_type::equal;
+        if (plain) { note_this_into_declared_slot(a->value.get(), a->target.get(), false); }
         if (a->bare_condition) {
             diag(diag_level::error, a->location, "assignment used as a condition: write '==' to compare, or '((a = b))' with parentheses of its own to assign");
         }
-        const type_info* slot = a->op.type == token_type::equal && contextual_literal(a->value.get()) ? peek_declared_type(a->target.get()) : nullptr;
-        ctype rhs = infer_expecting(a->value.get(), slot);
+        const type_info* slot = plain && contextual_literal(a->value.get()) ? peek_declared_type(a->target.get()) : nullptr;
+        if (plain && a->value->get_type() == node_type::call_expr) { conditional_side_ = a->value.get(); }
+        const call_expr* const made = stored_construction(a->value.get());   // by an earlier walk: the classes as they stand decide the store again
+        expression* const value = made ? made->arguments[0].get() : a->value.get();
+        ctype result = plain && (cdtor_ctx_ == cdtor_ctx::construction || names_unset_auto(a->target.get()))
+            ? infer_taken(value, slot, &taken) : infer_expecting(value, slot);
+        if (const std::string_view cls = !plain || narrow_dry_ ? std::string_view{} : constructs_stored(a->target.get(), value, result); !cls.empty()) {
+            result = infer_stored_construction(a, cls);
+        }
+        return result;
+    }
+
+    JAI_NOINLINE ctype infer_assignment_impl(assignment_expr* a, const ctype& rhs, const ctype& taken, uint8_t& store_proof) {
+        if (a->op.type != token_type::equal) { refuse_typeless_conditional(a->value.get()); }
+        assigned_type_ = rhs;
+        compound_target_ = {};
         // a plain store of a string-valued right side: the compiler's text-builder store (`s = s + ...`) takes it, behind its run-time guards
         if (a->op.type == token_type::equal) {
-            stamp(a->static_operand_class, rhs.kind == ctype::string_k ? operand_class_string_string : operand_class_unknown, operand_class_unknown);
+            stamp(a->static_operand_class, rhs.kind == ctype::string_k || rhs.proof == ctype::string_k ? operand_class_string_string : operand_class_unknown, operand_class_unknown);
         }
         struct incdec_scope { const char*& slot; const char* prev; ~incdec_scope() { slot = prev; } } incdec_guard{incdec_op_, incdec_op_};
         incdec_op_ = !a->incdec_desugar ? nullptr : a->op.type == token_type::plus_equal ? "++" : "--";
@@ -9607,17 +13880,32 @@ private:
         struct postfix_scope { bool& slot; bool prev; ~postfix_scope() { slot = prev; } } postfix_guard{incdec_postfix_, enclosing_postfix};
         bool compound = (a->op.type != token_type::equal);
         token_type base_op = compound_base(a->op.type);
+        const ctype stands = compound ? compound_guess(base_op, rhs) : rhs;   // what a target of no known type then holds
 
         expression* target = a->target.get();
         if (target->get_type() == node_type::identifier_expr) {
             auto* id = static_cast<identifier_expr*>(target);
             bool this_field = false;
-            auto done = [&](ctype t) { stamp(id->this_field, this_field, false); return t; };
-            stamp(id->program_name, semantic_walk() && bare_program_name(id), false);
+            auto done = [&](ctype t) { stamp_verdict(id, name_binding::field, this_field); return t; };
+            stamp_verdict(id, name_binding::program, semantic_walk() && bare_program_name(id));
             size_t scope_index = 0;
-            if (var_entry* local = find_named(id, &scope_index)) {
+            var_entry* const local = find_named(id, &scope_index);
+            named_entry_ = local;
+            named_scope_ = scope_index;
+            bare_this_field_ = false;
+            if (local) {
                 if (scope_index == 0) { note_global_use(id->name); }   // top-level var write
+                if (local->is_reference) {
+                    note_target(id, local->names);
+                } else {
+                    uint8_t origin = 0, depth = 0;
+                    uint64_t symbol = UINT64_MAX;
+                    if (const type_info* const declared = certain_declared(id, origin, symbol, depth)) { note_target(id, ctype_from_type_info(declared)); }
+                }
                 narrow_end(*local, scope_index, /*escape=*/false);
+                note_parameter_store(*local);
+                if (local->unset_auto && !compound) { refuse_typeless_conditional(a->value.get()); }
+                if (local->unset_auto && !compound && semantic_walk() && a->value->static_unknown) { a->first_is_var = true; }
                 if (rhs.const_key && local->is_handle && !compound) { map_key_alias(a->location, a->value.get()); return done(rhs); }
                 if (const type_info* referent = !local->is_reference || !local->declared ? nullptr
                                                 : local->declared->is_reference() ? local->declared->element_type().get() : local->declared) {
@@ -9628,20 +13916,20 @@ private:
                                     "'" + std::string(id->name) + "'", a->location, declared_at{local->line, local->column});
                     }
                 }
-                if (local->reference_parameter && stamping()) {
+                if (local->is_reference && local->parameter_decl && stamping()) {
                     const ctype stored = compound ? binary_result(ctype::make(ctype::int_k), base_op, rhs) : rhs;
-                    if (stored.kind == ctype::float_k) { local->reference_parameter->ref_store_unproven = true; }
+                    if (stored.kind == ctype::float_k) { local->parameter_decl->ref_store_unproven = true; }
                 }
-                if (local->dynamic) { return done(rhs); }
+                if (local->dynamic) { return done(stands); }
                 const auto space = std::find(namespace_scopes_.begin(), namespace_scopes_.end(), scope_index);
                 const std::string spelled = space == namespace_scopes_.end() ? std::string(id->name)
                     : std::string(namespace_walk_names_[static_cast<size_t>(space - namespace_scopes_.begin())]) + "::" + std::string(id->name);
                 check_store(rhs, compound, base_op, local->type, local->display, "'" + spelled + "'", a->location, declared_at{local->line, local->column});
                 if (!compound && same_type(local->type, rhs)) { store_proof = proof_same_type; }
-                if (compound) { stamp(a->static_operand_class, operand_class_of(local->type, rhs), operand_class_unknown); }   // the fused compound's typed row
+                if (compound) { stamp(a->static_operand_class, flags_operation(base_op, local->type, rhs) ? operand_class_unknown : operand_class_of(local->type, rhs), operand_class_unknown); note_enum_kind(a, flags_operator(base_op), local->type, rhs); }   // the fused compound's typed row
                 return done(local->type);
             }
-            if (class_ctx_ && !id->global_qualified) {
+            if (bare_name_reaches_members(id)) {
                 member_hit hit = lookup_member(class_ctx_name_, id->name, /*want_static=*/false);
                 if (hit.found) {
                     if (access_denied(hit, id->name, id->location)) { return done({}); }
@@ -9649,36 +13937,45 @@ private:
                     if (hit.field && !hit.field->is_static && !hit.methods && bare_field_context() && !chain_has_user_accessor(class_ctx_name_, id->name)) { this_field = true; }
                     if (hit.field && (hit.field->type || hit.field->function_spelling)) {
                         ctype ft = member_type(hit);
+                        if (this_field) { note_target(id, ft); }
                         if (!ft.is_unknown()) {
                             check_store(rhs, compound, base_op, ft, declared_variable_type_name(hit.field),
                                         "field '" + std::string(id->name) + "'", a->location,
                                         hit.foreign ? declared_at{} : declared_at{hit.field->location});
+                            if (compound && this_field) { stamp(a->static_operand_class, flags_operation(base_op, ft, rhs) ? operand_class_unknown : operand_class_of(ft, rhs), operand_class_unknown); note_enum_kind(a, flags_operator(base_op), ft, rhs); }   // the field row's class (the lane's marking)
                         }
                         return done(ft);
                     }
+                    if (hit.field && !compound && constructor_typed_member(hit.field)) { member_votes_[a->value.get()] = taken; }
                     return done({});
                 }
-                if (hit.unresolved) { return done(rhs); }
+                if (hit.unresolved) { return done(stands); }
             }
-            if (!id->global_qualified) {
-                if (const std::string space = enclosing_namespace_member(id->name); !space.empty()) {
+            if (!id->binding.global_qualified) {
+                if (const std::string space = enclosing_namespace_member(id->name); !space.empty() && namespace_functions_named(space, id->name).empty()) {
                     // a namespace's top-level code stores to what the name reaches until the member's declaration has run
                     const auto first = top_level_code() ? namespace_decls_.find(space + "::" + std::string(id->name)) : namespace_decls_.end();
-                    if ((first != namespace_decls_.end() && declared_after(first->second, a->location)) || !namespace_member_settled(space, id->name, a->location)) { return done(rhs); }
+                    if ((first != namespace_decls_.end() && declared_after(first->second, a->location)) || !namespace_member_settled(space, id->name, a->location)) { return done(stands); }
                     const ctype declared = check_namespace_variable_store(space, id->name, rhs, compound, base_op, a->location);
-                    return done(declared.is_unknown() ? rhs : declared);
+                    note_target(id, declared);
+                    return done(declared.is_unknown() ? stands : declared);
                 }
             }
             std::string name(id->name);
+            if (const std::string held = nonlvalue_name(id, a->location); !held.empty()) {
+                const std::string remedy = held.find(" is a class") != std::string::npos ? std::string() : "; assign a function variable (function g = " + name + ";)";
+                diag(diag_level::error, a->location, held + ": it cannot be assigned" + remedy, declared_at{}, true);
+                return done({});
+            }
             if (extra_global(name)) {
                 note_global_use(id->name);
                 ctype gt = program_scope_store_type(name);
-                if (gt.is_unknown()) { return done(rhs); }
+                if (gt.is_unknown()) { return done(stands); }
+                note_target(id, gt);
                 check_store(rhs, compound, base_op, gt, ctype_name(gt), "'" + name + "'", a->location, {});
                 return done(gt);
             }
-            if (functions_.count(id->name) || find_sclass(id->name) || enums_.count(id->name) ||
-                namespaces_.count(id->name)) {
+            if (enums_.count(id->name) || namespaces_.count(id->name)) {
                 return done(rhs);
             }
             if (eng_.has_variable(name)) {
@@ -9690,9 +13987,10 @@ private:
                 }
                 return done(gt);   // engine globals: never proven (S3)
             }
-            if (eng_.has_function(name) || engine_knows_name(name) || program_or_derived_name(id->name) || stale_field_context()) {
-                return done(rhs);
+            if (eng_.has_function(name) || engine_knows_name(name) || program_or_derived_name(id->name)) {
+                return done(stands);
             }
+            const flag_guard waived{old_shape_read_, stale_bare_name(id->name)};
             undeclared(id->location, id->name, id->less_compared);
             return done(rhs);
         }
@@ -9700,16 +13998,19 @@ private:
             const variable_decl* typed_field = nullptr;
             member_hit hit;
             auto* m = static_cast<member_expr*>(target);
-            if (std::string_view pair_name = map_key_operand(m); !pair_name.empty()) {
-                map_key_mutation(a->location, pair_name);
-                return rhs;
-            }
+            if (!map_key_operand(m).empty()) { return rhs; }   // check_const_store reported it
             ctype recv;
             const ctype read_type = infer_member(m, /*writing=*/true, &typed_field, &recv, &hit);
+            keep_field(m, typed_field);
             // a shared_ptr<T> namespace variable admits a handle by its static pointee at load; other namespace stores
             // stay run-time checks under strict (spec: a_typed_namespace_store_is_checked_at_run_time_under_strict)
             if (!typed_field && m->is_static) {
                 if (const std::string path = member_path(m); !path.empty()) {
+                    if (const auto fns = namespace_functions_named(path, m->member); !fns.empty()) {   // a namespace's function is no lvalue
+                        diag(diag_level::error, a->location, "'" + qualified_spelling(m) + "' is a function (declared at " + declaration_place(fns.front()->location, a->location) +
+                             "): it cannot be assigned; assign a function variable (function g = " + qualified_spelling(m) + ";)", declared_at{}, true);
+                        return {};
+                    }
                     if (const ctype nt = check_namespace_variable_store(path, m->member, rhs, compound, base_op, a->location); !nt.is_unknown()) { return nt; }
                 }
                 if (const var_entry* x = qualified_extern(m); x && !x->dynamic) {
@@ -9721,8 +14022,15 @@ private:
             // the member's type when the checker knows it; for a member it cannot
             // read (no field, no getter) the runtime hands back the rhs or the compound's result.
             // Keep assignment results' existing non-key provenance.
-            ctype result_type = !read_type.is_unknown() ? read_type : compound ? binary_result(read_type, base_op, rhs) : rhs;
+            ctype result_type = !read_type.is_unknown() ? read_type : stands;
             result_type.const_key = false;
+            if (recv.kind == ctype::math_k && !recv.tentative && !m->is_static) {   // an ivec component is an int slot
+                const script_value_type kind = math_type_from_name(recv.cls);
+                if (detail::math::integral(kind) && detail::math::component_of(kind, m->member) >= 0) {
+                    check_store(rhs, compound, base_op, ctype::make(ctype::int_k), "int", "component '" + std::string(m->member) + "' of '" + std::string(recv.cls) + "'",
+                                a->location, {});
+                }
+            }
             if (hit.found && hit.read_only && recv.kind == ctype::object_k && !m->is_static) {
                 read_only_store(a->location, m->member);
                 return rhs;
@@ -9736,6 +14044,7 @@ private:
                 }
                 return recv.diagnostic_only ? result_type : ft;
             }
+            if (typed_field && !compound && constructor_typed_member(typed_field)) { member_votes_[a->value.get()] = taken; }
             if (recv.kind == ctype::object_k && !m->is_static) { check_accessor_store(recv.cls, m->member, rhs, compound, base_op, a->location); }
             return result_type;
         }
@@ -9743,18 +14052,22 @@ private:
             auto* subscript = static_cast<binary_expr*>(target);
             if (subscript->op.type == token_type::left_bracket) {
                 const ctype stored_in = infer(subscript->left.get());
+                refuse_typeless_conditional(subscript->left.get());
                 function_subscripted(subscript, stored_in);
                 const ctype recv = declared_container_receiver(subscript->left.get(), stored_in);
                 const ctype key = infer(subscript->right.get());
                 if (recv.kind == ctype::map_k && !recv.tentative && key.kind == ctype::object_k && !key.tentative && !key.cls.empty()) { warn_identity_map_key(subscript, key.cls); }
-                check_map_subscript_key(subscript, recv, key);
+                check_map_subscript_key(subscript, keyed_map(subscript->left.get(), recv), key);
+                if (recv.kind == ctype::map_k && may_run_class_method(key)) { check_const_key(subscript->right.get(), subscript->right->location, key); }   // a map's store orders its key
                 stamp(subscript->static_operand_class, operand_class_unknown, operand_class_unknown);
+                stamp(subscript->subscript_container, proven_subscript_container(recv), static_cast<const type_info*>(nullptr));
+                stamp(subscript->subscript_text_key, text_key(subscript->right.get(), key), false);
                 if (const expression* base = lw_strip(subscript->left.get()); base->get_type() == node_type::call_expr &&
-                    by_value_container_result(static_cast<const call_expr*>(base))) {
-                    non_lvalue_target(a->location, base);   // an element of a container no storage holds: the store raises when it runs
+                    by_value_container_result(static_cast<const call_expr*>(base)) && !(compound && handle_type(container_value_type(recv).ti))) {
+                    non_lvalue_target(a->location, base);   // an element of a container no storage holds: the store raises when it runs, but a compound's in the object a handle names
                     return rhs;
                 }
-                if (recv.kind == ctype::object_k && !recv.tentative && subscript_returns_by_value(recv.cls)) {
+                if (recv.kind == ctype::object_k && !recv.tentative && method_returns_by_value(recv.cls, "[]")) {
                     std::string text(detail::by_value_subscript_store_text);
                     text[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
                     diag(diag_level::error, a->location, text);
@@ -9771,8 +14084,17 @@ private:
                     return stored;
                 }
                 const ctype element = container_value_type(recv);
-                if (compound && check_compound_operands(element, base_op, rhs, a->location, {})) { return element; }
-                const ctype stored = compound ? binary_result(element, base_op, rhs) : rhs;
+                // a declared container's bool or text element is its type: a compound or a step on it checks its operands as a slot's does
+                ctype operand = element;
+                if (compound && !recv.tentative && (element.kind == ctype::bool_k || element.kind == ctype::string_k || element.kind == ctype::utf8_k)) {
+                    operand.tentative = false;
+                    if (text_compound_refused(operand, base_op, rhs, a->location, {})) { return element; }
+                }
+                if (compound) { compound_target_ = operand; }
+                if (compound && runs_in_place(operand, base_op, rhs)) { return element; }
+                if (compound && check_compound_operands(operand, base_op, rhs, a->location, {})) { return element; }
+                if (compound && flags_mixed(std::string(detail::binary_op_name(base_op)) + "=", base_op, element, rhs, a->location, {})) { return element; }
+                const ctype stored = compound ? compound_stored(element, base_op, rhs) : rhs;
                 const bool assigns = !compound && element.kind == ctype::object_k && !element.cls.empty() && assign_operator_accepts(element.cls, stored);
                 const auto issue = assigns ? std::string() : container_element_issue(stored, element.ti);
                 if (!issue.empty()) {
@@ -9790,8 +14112,11 @@ private:
                 infer(target);
                 return rhs;
             }
-            ctype t = infer(target);
-            if (t.is_unknown()) { return rhs; }
+            ctype t = infer_expecting(target, storage_expected());
+            report_mixed_reference_conditional(target);
+            if (stored_value_casts_.count(target)) { diag(diag_level::error, target->location, std::string(detail::non_lvalue_reference_text_lower)); }
+            if (const cast_expr* bound = detail::chain_cast(target); bound && certainly_temporary(bound->operand.get())) { non_lvalue_target(a->location, target); }
+            if (t.is_unknown()) { return stands; }
             t.tentative = false;
             const std::string name = ctype_name(t);
             const bool spelled_cast = target->get_type() == node_type::cast_expr && !static_cast<cast_expr*>(target)->implicit_ref;
@@ -9817,19 +14142,19 @@ private:
     }
 
     // The class's operator[] (its chain's, and every override a derived receiver could reach) returns by value only
-    bool subscript_returns_by_value(std::string_view cls) {
-        member_hit hit = lookup_member(cls, "[]", /*want_static=*/false);
+    bool method_returns_by_value(std::string_view cls, std::string_view name) {
+        member_hit hit = lookup_member(cls, name, /*want_static=*/false);
         if (!hit.found || !hit.methods || hit.methods->empty()) { return false; }
         const auto by_value = [](const function_decl* fn) { return !fn->return_type || !fn->return_type->is_reference(); };
         for (const auto* fn : *hit.methods) { if (!by_value(fn)) { return false; } }
-        for (const auto* fn : overrides_of(cls, "[]")) { if (!by_value(fn)) { return false; } }
+        for (const auto* fn : overrides_of(cls, name)) { if (!by_value(fn)) { return false; } }
         return true;
     }
 
-    // The array, map or text type every function a call may reach declares it returns by value (a free function's overloads; a
-    // method's and its overrides' on a receiver whose class the walk knows): the result is a copy no storage holds. Null for a
-    // reference, a class, a var or an undeclared result, a host function, a callee the walk does not resolve.
-    const type_info* by_value_container_result(const call_expr* c) {
+    // The array, map or text type (a_class: the class) every function a call may reach declares it returns by value (a free
+    // function's overloads; a method's and its overrides' on a receiver whose class the walk knows): the result is a copy no storage
+    // holds. Null for a reference, a handle, a var or an undeclared result, a host function, a callee the walk does not resolve.
+    const type_info* by_value_container_result(const call_expr* c, bool a_class = false) {
         if (!c->callee) { return nullptr; }
         const type_info* result = nullptr;
         const auto admit = [&](const function_decl* fn) {
@@ -9838,6 +14163,10 @@ private:
             switch (t->base_type) {
                 case script_value_type::jai_array_type: case script_value_type::jai_map_type: case script_value_type::jai_string_type:
                 case script_value_type::jai_utf8_string_type:
+                    if (a_class) { return false; }
+                    break;
+                case script_value_type::jai_object_type:
+                    if (!a_class || t->type_name.empty()) { return false; }
                     break;
                 default:
                     return false;
@@ -9848,22 +14177,27 @@ private:
         };
         if (c->callee->get_type() == node_type::identifier_expr) {
             auto* id = static_cast<const identifier_expr*>(c->callee.get());
-            if (id->global_qualified || find_local(id->name) || class_ctx_ || !enclosing_namespace_member(id->name).empty()) { return nullptr; }
+            if (id->binding.global_qualified || find_local(id->name) || class_ctx_ || !enclosing_namespace_member(id->name).empty()) { return nullptr; }
             const auto it = functions_.find(id->name);
             if (it == functions_.end() || it->second.empty()) { return nullptr; }
             for (const auto* fn : it->second) { if (!admit(fn)) { return nullptr; } }
             return result;
         }
-        if (c->callee->get_type() != node_type::member_expr) { return nullptr; }
+        return every_method_called(c, admit) ? result : nullptr;
+    }
+    // Whether each method a call on an object of a class the walk knows may run, an override's too, is one `admit` takes
+    template<typename F>
+    bool every_method_called(const call_expr* c, const F& admit) {
+        if (!c->callee || c->callee->get_type() != node_type::member_expr) { return false; }
         auto* m = static_cast<const member_expr*>(c->callee.get());
-        if (m->is_static || m->null_safe) { return nullptr; }
+        if (m->is_static || m->null_safe) { return false; }
         const auto found = lw_types_.find(m->object.get());
-        if (found == lw_types_.end() || found->second.kind != ctype::object_k || found->second.tentative || found->second.cls.empty()) { return nullptr; }
-        member_hit hit = lookup_member(found->second.cls, m->member, /*want_static=*/false);
-        if (!hit.found || !hit.provable || !hit.methods || hit.methods->empty()) { return nullptr; }
-        for (const auto* fn : *hit.methods) { if (!admit(fn)) { return nullptr; } }
-        for (const auto* fn : overrides_of(found->second.cls, m->member)) { if (!admit(fn)) { return nullptr; } }
-        return result;
+        if (found == lw_types_.end() || found->second.kind != ctype::object_k || found->second.tentative || found->second.cls.empty()) { return false; }
+        const member_hit hit = lookup_member(found->second.cls, m->member, /*want_static=*/false);
+        if (!hit.found || !hit.provable || !hit.methods || hit.methods->empty()) { return false; }
+        for (const auto* fn : *hit.methods) { if (!admit(fn)) { return false; } }
+        for (const auto* fn : overrides_of(found->second.cls, m->member)) { if (!admit(fn)) { return false; } }
+        return true;
     }
     // A builtin that changes its receiver in place and cannot raise, run on a container or text a call returned by value: the
     // change dies with the copy
@@ -9877,12 +14211,22 @@ private:
         const std::string callee = detail::target_spelling(static_cast<const call_expr*>(base)->callee.get());
         diag(diag_level::error, c->location, std::string(m->member) + " changes a call result in place and nothing reads it: '" + callee + "' returns by value");
     }
+    // A discarded call of a script method that only stores into its receiver, on a class value a call returned by value: the change
+    // dies with the copy. Marked for the statement that drops the call (check_discarded)
+    JAI_NOINLINE void note_call_result_write(const call_expr* c, const member_expr* m) {
+        const expression* base = !m->is_static && !m->is_arrow && !m->null_safe ? lw_strip(m->object.get()) : nullptr;
+        if (!base || base->get_type() != node_type::call_expr) { return; }
+        const type_info* returned = by_value_container_result(static_cast<const call_expr*>(base), /*a_class=*/true);
+        if (!returned || lw_type_kind(returned) != 2 || !(lw_method_effect(returned->type_name, m->member) & lw_only_stores)) { return; }
+        lost_copy_writes_.insert(c);
+        nodiscard_calls_[c];
+    }
 
     // A call whose callee resolves to the program's free functions or a class's constructors, none returning a reference
     bool call_returns_by_value(const call_expr* c) {
         if (!c->callee || c->callee->get_type() != node_type::identifier_expr) { return false; }
         auto* id = static_cast<const identifier_expr*>(c->callee.get());
-        if (id->global_qualified || find_local(id->name) || class_ctx_ || !enclosing_namespace_member(id->name).empty()) { return false; }
+        if (id->binding.global_qualified || find_local(id->name) || class_ctx_ || !enclosing_namespace_member(id->name).empty()) { return false; }
         if (auto it = functions_.find(id->name); it != functions_.end()) {
             if (it->second.empty()) { return false; }
             for (const auto* fn : it->second) {
@@ -9907,44 +14251,72 @@ private:
     // of the operation's result. var targets keep the dynamic behavior (unchecked).
     const char* incdec_op_ = nullptr;   // the ++/-- spelling while checking its += 1 / -= 1 desugar
     bool incdec_postfix_ = false;       // that desugar's form
+    // a compound or a step on a string target: a step refuses, += takes text only (a char is text; string += int raises, unlike binary +)
+    bool text_compound_refused(const ctype& target, token_type base_op, const ctype& rhs, const source_location& loc, const declared_at& declared) {
+        if (target.kind != ctype::string_k) { return false; }
+        if (incdec_op_) {
+            diag(diag_level::error, loc, std::string("cannot apply '") + incdec_op_ + "' to 'string'", declared);
+            return true;
+        }
+        if (base_op != token_type::plus || rhs.is_unknown() || rhs.kind == ctype::string_k || rhs.kind == ctype::char_k || rhs.kind == ctype::utf8_k || eng_.has_function("+")) { return false; }
+        if (rhs.kind == ctype::object_k && !class_declares_no_text(rhs.cls)) { return false; }   // what + joins, += appends
+        diag(diag_level::error, loc, "cannot apply '+=' to 'string' and '" + ctype_name(rhs) + "'", declared);
+        return true;
+    }
+    // The class's in-place operator runs on the object: a compound store stores nothing
+    bool runs_in_place(const ctype& target, token_type base_op, const ctype& rhs) {
+        return target.kind == ctype::object_k && (incdec_op_ ? in_place_operator_may_take(target, incdec_op_, nullptr, incdec_postfix_)
+                                                             : in_place_operator_may_take(target, std::string(detail::binary_op_name(base_op)) + "=", &rhs, false));
+    }
+    // What target op= rhs stores: where the builtin rows join text, a class's own operator answers first (through a handle, into its object)
+    ctype compound_stored(const ctype& target, token_type base_op, const ctype& rhs) {
+        const ctype built = operator_result(target, base_op, rhs);
+        if (target.kind != ctype::object_k || built.is_unknown()) { return built; }
+        const auto user = class_binary_operator(target.cls, base_op, rhs);
+        return !user ? built : handle_type(target.ti) ? ctype{} : *user;
+    }
     void check_store(const ctype& rhs, bool compound, token_type base_op, const ctype& target,
                      const std::string& target_display, const std::string& what,
                      const source_location& loc, const declared_at& declared) {
         if (target.is_unknown()) { return; }
-        if (compound && incdec_op_ && target.kind == ctype::string_k) {
-            diag(diag_level::error, loc, std::string("cannot apply '") + incdec_op_ + "' to 'string'", declared);
-            return;
-        }
-        if (compound && base_op == token_type::plus && target.kind == ctype::string_k && !rhs.is_unknown() &&
-            rhs.kind != ctype::string_k && rhs.kind != ctype::char_k && rhs.kind != ctype::utf8_k && !eng_.has_function("+")) {
-            // a string target appends text only (a char is text; string += int raises, unlike binary +)
-            diag(diag_level::error, loc, "cannot apply '+=' to 'string' and '" + ctype_name(rhs) + "'", declared);
-            return;
-        }
+        if (compound) { compound_target_ = target; }
+        if (compound && text_compound_refused(target, base_op, rhs, loc, declared)) { return; }
         if (compound && !rhs.is_unknown() && target.kind != ctype::object_k) {   // a class target's operator decides
             const char* bitwise = base_op == token_type::ampersand ? "&=" : base_op == token_type::pipe ? "|=" : base_op == token_type::caret ? "^="
                                 : base_op == token_type::left_shift ? "<<=" : base_op == token_type::right_shift ? ">>=" : nullptr;
             const auto integral = [](const ctype& t) { return t.kind == ctype::int_k || t.kind == ctype::char_k; };
-            if (bitwise && (!integral(target) || !integral(rhs))) {
+            if (bitwise && (!integral(target) || !integral(rhs)) && !eng_.has_function(detail::binary_op_name(base_op))) {
                 diag(diag_level::error, loc, std::string("cannot apply '") + bitwise + "' to '" + ctype_name(target) + "' and '" + ctype_name(rhs) + "'",
                      declared);
                 return;
             }
         }
-        if (compound && target.kind == ctype::object_k &&
-            (incdec_op_ ? in_place_operator_may_take(target, incdec_op_, nullptr, incdec_postfix_)
-                        : in_place_operator_may_take(target, std::string(detail::binary_op_name(base_op)) + "=", &rhs, false))) {
-            return;   // the class's in-place operator runs on the object: nothing is stored
-        }
+        if (compound && runs_in_place(target, base_op, rhs)) { return; }
         if (compound && check_compound_operands(target, base_op, rhs, loc, declared)) { return; }
-        ctype stored = compound ? binary_result(target, base_op, rhs) : rhs;
+        if (compound && flags_mixed(std::string(detail::binary_op_name(base_op)) + "=", base_op, target, rhs, loc, declared)) { return; }
+        ctype stored = compound ? compound_stored(target, base_op, rhs) : rhs;
         if (assignable(stored, target)) {
             if (!compound) { warn_dynamic_handle_copy(rhs, target); }
+            if (!compound && assignment_copy_constructs(target)) { refuse_uncopyable_copy(rhs, target); }
             return;
         }
         if (!compound && target.kind == ctype::object_k && assign_operator_accepts(target.cls, stored)) { return; }
         diag(diag_level::error, loc, "cannot assign '" + ctype_name(stored) + "' to " + what +
              " declared '" + target_display + "'" + assignment_detail(stored, target), declared);
+    }
+
+    // a registered class's method of one argument, by its recorded signatures; one without them may take anything
+    bool bound_unary_may_take(const class_definition& def, uint64_t id, const ctype& src) {
+        if (def.get_method(id, false).is_invalid()) { return false; }
+        if (!def.is_cpp_class() || def.extended_ever()) { return true; }
+        const auto& table = def.cpp_method_overload_table();
+        const auto bound = table.find(id);
+        if (bound == table.end()) { return true; }
+        const auto unary = bound->second.find(1);
+        if (unary == bound->second.end()) { return true; }
+        return std::any_of(unary->second.begin(), unary->second.end(), [&](const auto& entry) {
+            return entry.param_types.size() != 1 || host_constructor_param_takes(src, entry.param_types[0]);
+        });
     }
 
     // `target = rhs` on a class-typed target runs a user operator=(rhs) ahead of the
@@ -9956,18 +14328,7 @@ private:
         if (!c) {
             auto def = engine_class(cls);
             if (!def) { return true; }
-            const uint64_t assign_id = eng_.symbolize("=");
-            if (def->get_method(assign_id, false).is_invalid()) { return false; }
-            if (!def->is_cpp_class() || def->extended_ever()) { return true; }
-            const auto& table = def->cpp_method_overload_table();
-            const auto bound = table.find(assign_id);
-            if (bound == table.end()) { return true; }
-            const auto unary = bound->second.find(1);
-            if (unary == bound->second.end()) { return true; }
-            for (const auto& entry : unary->second) {
-                if (entry.param_types.size() != 1 || host_constructor_param_takes(src, entry.param_types[0])) { return true; }
-            }
-            return false;
+            return bound_unary_may_take(*def, eng_.symbolize("="), src);
         }
         if (auto m = c->methods.find("="); m != c->methods.end()) {
             const std::vector<ctype> one{src};
@@ -9983,7 +14344,7 @@ private:
 
     // A class operand's unary - + ~ runs the chain's overload taking no argument (both backends): its declared result, or
     // unknown; nullopt when the chain declares none (the builtin rule and its text apply)
-    std::optional<ctype> class_unary_operator(std::string_view cls, token_type op) {
+    JAI_NOINLINE std::optional<ctype> class_unary_operator(std::string_view cls, token_type op) {
         const std::string_view name = op == token_type::minus ? "-" : op == token_type::plus ? "+" : "~";
         member_hit hit = lookup_member(cls, name, /*want_static=*/false);
         if (!hit.found) { return std::nullopt; }
@@ -10037,19 +14398,6 @@ private:
              "' compare by identity: declare operator<=> (or operator<) or hash() to key its values by value");
     }
 
-    static const char* comparison_spelling(token_type op) {
-        switch (op) {
-            case token_type::equal_equal: return "==";
-            case token_type::bang_equal: return "!=";
-            case token_type::less: return "<";
-            case token_type::less_equal: return "<=";
-            case token_type::greater: return ">";
-            case token_type::greater_equal: return ">=";
-            case token_type::spaceship: return "<=>";
-            default: return nullptr;
-        }
-    }
-
     // A class whose chain declares (or a host binds) any comparison operator, either way round, or one the checker cannot see whole
     bool class_may_compare(std::string_view cls) {
         for (std::string_view name : {"==", "!=", "<", "<=", ">", ">=", "<=>"}) {
@@ -10064,7 +14412,7 @@ private:
 
     // Two declared types with no comparison between them: == and != are constant, the orderings raise at run time
     void check_comparison(const binary_expr* b, const ctype& l, const ctype& r) {
-        const char* op = comparison_spelling(b->op.type);
+        const char* op = detail::comparison_name(b->op.type);
         if (!op || l.tentative || r.tentative || eng_.has_function(op)) { return; }
         if ((l.kind == ctype::null_k) != (r.kind == ctype::null_k)) {
             check_null_comparison(b, l.kind == ctype::null_k ? r : l, l.kind == ctype::null_k ? b->right.get() : b->left.get(), op);
@@ -10085,7 +14433,7 @@ private:
         if (l.kind == ctype::object_k && r.kind == ctype::object_k) { return; }
         const ctype* object = l.kind == ctype::object_k ? &l : r.kind == ctype::object_k ? &r : nullptr;
         if (object && class_may_compare(object->cls)) { return; }
-        if (!object && (family(l.kind) == family(r.kind) || char_beside_text(l, r))) { return; }
+        if (!object && (family(l.kind) == family(r.kind) || char_beside_text(l, r) || bool_compares_with_int(l, r))) { return; }
         const bool equality = b->op.type == token_type::equal_equal || b->op.type == token_type::bang_equal;
         std::string text = "cannot compare '" + ctype_name(l) + "' with '" + ctype_name(r) + "' using '" + op + "': ";
         text += object ? "class '" + std::string(object->cls) + "' declares no comparison operator" : std::string("the types have no comparison");
@@ -10136,8 +14484,11 @@ private:
             case token_type::spaceship: name = "<=>"; break;
             default: return std::nullopt;
         }
-        member_hit hit = lookup_member(cls, name, /*want_static=*/false);
-        if (!hit.found) { return std::nullopt; }
+        return class_operator_result(cls, name, r);
+    }
+    std::optional<ctype> class_operator_result(std::string_view cls, std::string_view name, const ctype& r) {
+        const member_hit hit = lookup_member(cls, name, /*want_static=*/false);
+        if (!hit.found) { return hit.certain && !extended_members_.count(name) ? std::nullopt : std::optional<ctype>(ctype{}); }
         if (!hit.methods) { return ctype{}; }
         const std::vector<ctype> one{r};
         const function_decl* taken = nullptr;
@@ -10157,7 +14508,7 @@ private:
     // function, lambda and the unit's top level is one region, analysed backward once the walk has typed its expressions. A copy
     // whose value tree holds script class instances is "sensitive": any code that may run before it dies (a call, an operator on a
     // class, a destructor of something else) may observe it (reflect::instances), so it counts as a read there.
-    enum class lw_origin : uint8_t { local, parameter, range_for };
+    enum class lw_origin : uint8_t { local, parameter, range_for, caught };
     struct lw_candidate {
         std::string_view name;
         lw_origin origin = lw_origin::local;
@@ -10167,7 +14518,7 @@ private:
     };
     using lw_set = std::vector<uint64_t>;
     struct lw_jump { lw_set brk, cont; };
-    struct lw_report { int cand; const expression* target; source_location at; uint8_t mode; };
+    struct lw_report { int cand; const expression* target; source_location at; uint8_t mode; bool method; };
     struct lw_region_state {
         std::vector<int> cands;            // global candidate indices, by region index
         std::unordered_map<std::string_view, std::vector<int>> by_name;
@@ -10180,6 +14531,7 @@ private:
         std::vector<lw_jump> jumps;
         lw_set catch_live;
         lw_set in_scope;   // the candidates whose scope encloses the point being analysed: nothing reads one past its death
+        std::unordered_map<const statement*, lw_set> heads;   // a loop's body -> what was live at its head when it was last analysed
         std::vector<lw_report> reports;
     };
     std::vector<lw_candidate> lw_cands_;
@@ -10191,6 +14543,7 @@ private:
     std::unordered_set<const void*> lw_opaque_locals_;   // locals whose death may run code (a destructor, a dying handle)
     std::unordered_set<const call_expr*> lw_formatter_calls_;   // calls the walk resolved to the engine's own print or format
     std::unordered_map<std::string_view, uint8_t> lw_quiet_memo_;   // 1 quiet, 2 not, 3 in progress
+    std::map<std::pair<std::string_view, std::string_view>, uint8_t> lw_method_effect_memo_;
     lw_region_state* lw_ = nullptr;
 
     bool lw_on() const { return collect_diagnostics_ && !lw_regions_.empty(); }
@@ -10238,6 +14591,7 @@ private:
     bool lw_quiet_level(std::string_view cls, int depth) {
         const sclass* c = depth < 32 ? find_sclass(cls) : nullptr;
         if (!c) { return false; }   // a host class, or a class the walk cannot see
+        stack_.guard(c->decl->location);   // a class in a field of a class in a field
         for (const auto& [name, overloads] : c->methods) {
             if (name.starts_with("~") || name.starts_with("_get_") || name.starts_with("_set_") || name == "operator=") { return false; }
         }
@@ -10376,11 +14730,11 @@ private:
             switch (e->get_type()) {
                 case node_type::identifier_expr: {
                     auto* id = static_cast<const identifier_expr*>(e);
-                    return id->global_qualified ? nullptr : id;
+                    return id->binding.global_qualified ? nullptr : id;
                 }
                 case node_type::member_expr: {
                     auto* m = static_cast<const member_expr*>(e);
-                    if (m->is_static || m->is_arrow || m->null_safe) { return nullptr; }
+                    if (m->is_static || m->null_safe) { return nullptr; }
                     e = m->object.get();
                     break;
                 }
@@ -10500,9 +14854,120 @@ private:
         int local = -1;
         bool whole = false;   // the variable itself is replaced (x = v)
         bool reads = false;   // the store reads the old value first (x += v, ++x, a mutating method)
+        bool method = false;  // a script method that writes its receiver: it may do more, so the lost write is a warning
         const expression* target = nullptr;
         const identifier_expr* root = nullptr;
     };
+    static constexpr uint8_t lw_writes_receiver = 1, lw_only_stores = 2;
+    // What a call of a script method does to its receiver: lw_writes_receiver, every overload and every override a subclass declares
+    // certainly writes it; lw_only_stores besides, no override, and every overload only stores into its locals and into its receiver's
+    // fields and runs nothing else, so on a copy that dies unread the call changes nothing
+    uint8_t lw_method_effect(std::string_view cls, std::string_view name) {
+        const auto key = std::make_pair(cls, name);
+        if (auto it = lw_method_effect_memo_.find(key); it != lw_method_effect_memo_.end()) { return it->second; }
+        uint8_t result = 0;
+        if (find_sclass(cls)) {
+            detail::receiver_write_analysis analysis(checker_receiver_view());
+            const detail::receiver_write own = analysis.analyze_methods(cls, name);
+            bool writes = own.writes && own.certain;
+            const auto overrides = overrides_of(cls, name);
+            for (const auto* f : overrides) {
+                const detail::receiver_write w = analysis.analyze(f, cls);
+                writes = writes && w.writes && w.certain;
+            }
+            std::vector<const function_decl*> fns;
+            bool stores = writes && overrides.empty() && !program_declares_operator() && checker_receiver_view().methods(cls, name, fns);
+            for (const auto* fn : fns) { stores = stores && fn->body && !fn->is_static && !fn->is_coroutine && lw_stores_only(fn->body.get(), cls); }
+            result = uint8_t((writes ? lw_writes_receiver : 0) | (stores ? lw_only_stores : 0));
+        }
+        lw_method_effect_memo_[key] = result;
+        return result;
+    }
+    // A method body's node runs nothing but stores into the method's value locals and into the receiver's storage: no call,
+    // construction, lambda, cast, throw or other node that runs code (an operator or a conversion: the caller asks that none is declared),
+    // no subscript or division that raises for its operands, no [[warn_mode]] region whose stores may raise
+    bool lw_stores_only(const ast_node* n, std::string_view cls) {
+        if (!n) { return true; }
+        stack_.guard(n->location);
+        const node_type t = n->get_type();
+        if (t >= node_type::expression_stmt && static_cast<const statement*>(n)->check_mode_attr == check_mode_attr_warn) { return false; }
+        switch (t) {
+            case node_type::assignment_expr: {
+                auto* a = static_cast<const assignment_expr*>(n);
+                if (a->op.type == token_type::slash_equal || a->op.type == token_type::percent_equal || !lw_receiver_or_local(a->target.get(), cls)) { return false; }
+                break;
+            }
+            case node_type::binary_expr: {
+                const token_type op = static_cast<const binary_expr*>(n)->op.type;
+                if (op == token_type::left_bracket || op == token_type::slash || op == token_type::percent) { return false; }
+                break;
+            }
+            case node_type::unary_expr: {
+                auto* u = static_cast<const unary_expr*>(n);
+                if ((u->op.type == token_type::plus_plus || u->op.type == token_type::minus_minus) && !lw_receiver_or_local(u->operand.get(), cls)) { return false; }
+                break;
+            }
+            case node_type::variable_decl: {
+                auto* d = static_cast<const variable_decl*>(n);
+                if (d->is_static || (d->type && d->type->is_reference())) { return false; }
+                break;
+            }
+            case node_type::literal_expr: case node_type::identifier_expr: case node_type::this_expr: case node_type::member_expr:
+            case node_type::ternary_expr: case node_type::expression_stmt: case node_type::block_stmt:
+            case node_type::if_stmt: case node_type::while_stmt: case node_type::for_stmt: case node_type::return_stmt: case node_type::break_stmt:
+            case node_type::continue_stmt: case node_type::statement_decl: case node_type::expression_decl:
+                break;
+            default:
+                return false;
+        }
+        bool result = true;
+        const auto each = [&](const ast_node* k) { result = result && lw_stores_only(k, cls); };
+        if (t < node_type::expression_stmt) { for_each_child_expression(static_cast<const expression*>(n), each); } else { lw_each_child(n, each); }
+        return result;
+    }
+    // A store target inside a method of cls: a value local of the method, or a path of fields through values from `this` or one of its fields
+    bool lw_receiver_or_local(const expression* target, std::string_view cls) {
+        const expression* root = target;
+        while (root->get_type() == node_type::member_expr) { root = static_cast<const member_expr*>(root)->object.get(); }
+        const type_info* root_type = nullptr;
+        if (root->get_type() == node_type::this_expr) {
+            root_type = eng_.get_type_info_object(std::string(cls));
+        } else if (root->get_type() == node_type::identifier_expr) {
+            auto* id = static_cast<const identifier_expr*>(root);
+            if (id->binding.global_qualified) { return false; }
+            if (id->binding.is_local()) {
+                if (id->binding.reference_declaration) { return false; }
+                if (root == target) { return true; }
+                root_type = id->binding.declared_value;
+            } else if (const member_hit h = lookup_member(cls, id->name, /*want_static=*/false, 0, /*instance_only=*/true); h.field && !h.methods) {
+                root_type = h.field->type.get();
+            }
+        }
+        bool inside = root_type != nullptr;
+        if (inside) { value_path_type(target, root_type, inside); }
+        return inside;
+    }
+    // The declared type a path of members and subscripts reaches from its root, whose type is root_type, stepping only inside values: a
+    // declared field of a class value, an element of an array or a map value. inside turns false where a step leaves the root's storage
+    // (a handle, a var, a property, a type the walk does not know)
+    const type_info* value_path_type(const expression* e, const type_info* root_type, bool& inside, int depth = 0) {
+        if (!inside || depth > 64) { inside = false; return nullptr; }
+        if (e->get_type() == node_type::member_expr) {
+            auto* m = static_cast<const member_expr*>(e);
+            const type_info* held = m->is_static || m->null_safe ? nullptr : value_path_type(m->object.get(), root_type, inside, depth + 1);
+            const member_hit h = held && held->base_type == script_value_type::jai_object_type ? lookup_member(held->type_name, m->member, false) : member_hit{};
+            if (!h.field || h.methods) { inside = false; return nullptr; }
+            return h.field->type.get();
+        }
+        if (e->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket) {
+            const type_info* held = value_path_type(static_cast<const binary_expr*>(e)->left.get(), root_type, inside, depth + 1);
+            if (held && held->base_type == script_value_type::jai_array_type) { return held->element_type().get(); }
+            if (held && held->base_type == script_value_type::jai_map_type && held->type_params.size() == 2) { return held->type_params[1].get(); }
+            inside = false;
+            return nullptr;
+        }
+        return root_type;
+    }
     lw_store lw_store_of(const expression* e) {
         lw_store st;
         if (!e) { return st; }
@@ -10531,10 +14996,16 @@ private:
             auto* c = static_cast<const call_expr*>(e);
             if (!c->callee || c->callee->get_type() != node_type::member_expr) { return st; }
             auto* m = static_cast<const member_expr*>(c->callee.get());
-            if (m->is_static || m->is_arrow || m->null_safe) { return st; }
+            if (m->is_static || m->null_safe) { return st; }
             const auto r = lw_type(m->object.get());
-            if (!r || (r->kind != ctype::array_k && r->kind != ctype::map_k && r->kind != ctype::string_k && r->kind != ctype::utf8_k) ||
-                !lw_value_kind(*r) || !lw_mutator(*r, m->member, c)) { return st; }
+            if (r && r->kind == ctype::object_k) {   // a script method: only a class value's receiver looks its candidate up
+                if (const int cand = lw_candidate_of(lw_root(m->object.get())); cand >= 0 && lw_value_kind(*r) == 2) {
+                    const uint8_t effect = lw_method_effect(r->cls, m->member);
+                    st.method = (effect & lw_only_stores) || ((effect & lw_writes_receiver) && lw_cands_[size_t(lw_->cands[size_t(cand)])].origin == lw_origin::range_for);
+                }
+                if (!st.method) { return st; }
+            } else if (!r || (r->kind != ctype::array_k && r->kind != ctype::map_k && r->kind != ctype::string_k && r->kind != ctype::utf8_k) ||
+                       !lw_value_kind(*r) || !lw_mutator(*r, m->member, c)) { return st; }
             st.root = lw_root(m->object.get());
             if (!st.root || !lw_value_path(m->object.get())) { return st; }
             st.target = e;
@@ -10676,25 +15147,26 @@ private:
         for_each_child_expression(e, [&](const expression* k) { lw_mark_mentions(k, flags); });
     }
     // A lambda body names candidates of the enclosing region: a capture copies them at creation (a read there), a reference capture
-    // keeps them, so every later call may read them
+    // keeps them, so any later call, wherever the lambda is by then, may read them: they are never judged
     void lw_lambda(const lambda_expr* l, std::vector<uint8_t>* flags, lw_set* uses) {
+        const auto taken = [&](std::string_view name, int i) {
+            (l->copies(name) ? lw_->sensitive : lw_->escaped)[size_t(i)] = 1;
+            if (uses) { lw_set_bit(*uses, i); }
+        };
         for (const auto& cap : l->captures) {
             if (cap.initializer) { if (flags) { lw_mark_mentions(cap.initializer.get(), *flags); } continue; }
             if (auto it = lw_->by_name.find(cap.name); it != lw_->by_name.end()) {
-                for (int i : it->second) {
-                    lw_->sensitive[size_t(i)] = 1;
-                    if (uses) { lw_set_bit(*uses, i); }
-                }
+                for (int i : it->second) { taken(cap.name, i); }
             }
         }
         std::vector<const expression*> found;
+        for (const auto& p : l->parameters) { lw_collect_identifiers(p.default_value.get(), found); }
         lw_collect_identifiers(l->body.get(), found);
         for (auto* e : found) {
             auto* id = static_cast<const identifier_expr*>(e);
             const int i = lw_candidate_of(id);
             if (i >= 0) {
-                lw_->sensitive[size_t(i)] = 1;
-                if (uses) { lw_set_bit(*uses, i); }
+                taken(id->name, i);
             } else if (!lw_ident_.count(id)) {
                 lw_unresolved(id->name);
             }
@@ -10711,6 +15183,7 @@ private:
             if (t == node_type::lambda_expr) {
                 auto* l = static_cast<const lambda_expr*>(e);
                 for (const auto& cap : l->captures) { if (cap.initializer) { lw_collect_identifiers(cap.initializer.get(), out); } else { lw_unresolved_capture(cap.name); } }
+                for (const auto& p : l->parameters) { lw_collect_identifiers(p.default_value.get(), out); }
                 lw_collect_identifiers(l->body.get(), out);
                 return;
             }
@@ -10832,6 +15305,12 @@ private:
                     if (const int i = lw_candidate_of(lw_root(a.get())); i >= 0) { lw_->sensitive[size_t(i)] = 1; }
                 }
                 break;
+            case node_type::binary_expr: case node_type::assignment_expr: {
+                if (!eng_.operand_placed(*e) && !eng_.operand_is_argument(*e)) { break; }
+                const expression* operand = e->get_type() == node_type::binary_expr ? static_cast<const binary_expr*>(e)->right.get() : static_cast<const assignment_expr*>(e)->value.get();
+                if (const int i = lw_candidate_of(lw_root(operand)); i >= 0) { lw_->sensitive[size_t(i)] = 1; }
+                break;
+            }
             default:
                 break;
         }
@@ -10873,6 +15352,14 @@ private:
         return in;
     }
 
+    // A method's own code runs after its write and is not what observes it: its receiver and arguments run before
+    bool lw_method_call_observed(const call_expr* c) {
+        bool observed = false;
+        lw_set before = lw_empty();
+        lw_scan(static_cast<const member_expr*>(c->callee.get())->object.get(), before, observed);
+        for (const auto& a : c->arguments) { lw_scan(a.get(), before, observed); }
+        return observed;
+    }
     // An expression whose value nothing uses: a store into a candidate is judged against what is live after it
     lw_set lw_effect(const expression* e, lw_set out, const void* mode_key) {
         const lw_store st = lw_store_of(e);
@@ -10880,9 +15367,9 @@ private:
         bool opaque = false;
         lw_scan(e, uses, opaque, st.local >= 0 && !st.reads ? st.root : nullptr);
         if (st.local >= 0 && lw_->reporting && !lw_test(out, st.local) && !lw_->escaped[size_t(st.local)] &&
-            !(opaque && lw_->sensitive[size_t(st.local)])) {
+            !(lw_->sensitive[size_t(st.local)] && (st.method ? lw_method_call_observed(static_cast<const call_expr*>(e)) : opaque))) {
             auto mit = lw_modes_.find(mode_key);
-            lw_->reports.push_back({lw_->cands[size_t(st.local)], st.target, st.root->location, mit == lw_modes_.end() ? uint8_t(check_mode_attr_none) : mit->second});
+            lw_->reports.push_back({lw_->cands[size_t(st.local)], st.target, st.root->location, mit == lw_modes_.end() ? uint8_t(check_mode_attr_none) : mit->second, st.method});
         }
         lw_set in = std::move(out);
         if (st.local >= 0 && st.whole) { lw_reset_bit(in, st.local); }
@@ -10953,6 +15440,9 @@ private:
         const bool reporting = lw_->reporting;
         lw_->reporting = false;
         lw_set head = lw_reads(cond, out);
+        // an enclosing loop's rounds only add to what is live after this one, so its last head is a start on the way to the new
+        // one: from nothing each time, loops nested n deep would walk the innermost body 2^n times
+        if (const auto held = lw_->heads.find(body); body && held != lw_->heads.end()) { lw_union(head, held->second); }
         for (int round = 0;; ++round) {
             lw_set cont = update ? lw_effect(update, head, update_key) : head;
             lw_->jumps.push_back({out, cont});
@@ -10963,6 +15453,7 @@ private:
             lw_set next = lw_reads(cond, std::move(body_in));
             if (next == head || round > 64) {
                 lw_->reporting = reporting;
+                lw_->heads[body] = head;
                 if (reporting) {
                     lw_set final_cont = update ? lw_effect(update, head, update_key) : head;
                     lw_->jumps.push_back({out, final_cont});
@@ -11064,13 +15555,11 @@ private:
                 lw_->jumps.push_back({out, lw_->jumps.empty() ? lw_empty() : lw_->jumps.back().cont});
                 lw_set all = out;
                 lw_set next = out;
-                std::vector<const std::vector<statement_ptr>*> bodies;
-                for (const auto& c : sw->cases) { if (c) { bodies.push_back(&c->body); } }
-                if (sw->default_case) { bodies.push_back(&sw->default_case->body); }
-                for (size_t k = bodies.size(); k-- > 0;) {
+                for (size_t k = sw->body_count(); k-- > 0;) {
+                    const std::vector<statement_ptr>& body = sw->body_at(k);
                     lw_set case_out = out;
                     lw_union(case_out, next);
-                    for (size_t j = bodies[k]->size(); j-- > 0;) { case_out = lw_stmt((*bodies[k])[j].get(), std::move(case_out)); }
+                    for (size_t j = body.size(); j-- > 0;) { case_out = lw_stmt(body[j].get(), std::move(case_out)); }
                     lw_union(all, case_out);
                     next = std::move(case_out);
                 }
@@ -11186,9 +15675,13 @@ private:
                 text = "'" + target + "' writes to '" + name + "', a copy that is never read afterwards, so the write is lost; declare '" +
                        c.type_text + "& " + name + "' to change the original";
                 break;
+            case lw_origin::caught:
+                text = "'" + target + "' writes to '" + name + "', the caught value itself, and nothing in the handler reads it afterwards; "
+                       "read it, re-throw it with 'throw;' or drop the write";
+                break;
         }
         mode_guard region(mode_stack_, r.mode, /*scoped=*/false, /*always=*/true);
-        diag(diag_level::error, r.at, std::move(text));
+        diag(r.method ? diag_level::warning : diag_level::error, r.at, std::move(text));
     }
 
     // -------------------------------------------------------------- statements
@@ -11200,11 +15693,43 @@ private:
         narrow_in_list_ = false;
     }
 
-    // A string's truth is no question C++ lets a condition ask: the test is spelled
+    // What C++ gives no bool conversion (detail::truthy_of refuses it at run time): text, a container, a weak_ptr, a math value, a
+    // class value whose class declares no to_bool. The text, spelled with the operand's name; empty when the value has one
+    std::string no_truth_value(const ctype& type, const expression* operand) {
+        if (type.kind == ctype::section_k && (!type.tentative || type.declared_result)) { return "a profile::section is not a condition"; }
+        if (type.tentative) { return {}; }
+        const std::string named = operand && operand->get_type() == node_type::identifier_expr ? std::string(static_cast<const identifier_expr*>(operand)->name) : std::string();
+        auto name = [&](const char* fallback) { return named.empty() ? std::string(fallback) : named; };
+        switch (type.kind) {
+            case ctype::string_k: case ctype::utf8_k: return "a string is not a condition: write !" + name("s") + ".empty()";
+            case ctype::array_k: return "an array is not a condition: write !" + name("a") + ".empty()";
+            case ctype::map_k: return "a map is not a condition: write !" + name("m") + ".empty()";
+            case ctype::weak_k: return "a weak_ptr is not a condition: write !" + name("w") + ".expired(), or test " + name("w") + ".lock()";
+            case ctype::math_k: return "a " + std::string(type.cls) + " is not a condition: compare it";
+            case ctype::int_k: {
+                if (!flags_value(type)) { return {}; }
+                const std::string lead = "a '" + std::string(type.cls) + "' is not a condition: write ";
+                if (operand && operand->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(operand)->op.type == token_type::ampersand) {
+                    const auto* masked = static_cast<const binary_expr*>(operand);
+                    return lead + written_or(masked->left.get(), "x") + ".contains(" + written_or(masked->right.get(), "f") + ")";
+                }
+                return lead + "!" + name("x") + ".empty()";
+            }
+            case ctype::object_k:
+                if (!type.ti || type.ti->base_type != script_value_type::jai_object_type || type.diagnostic_only || may_convert_via_method(type, "to_bool") || conversion_explicit(type.cls, "to_bool")) { return {}; }   // a condition runs an explicit one too
+                return "'" + std::string(type.cls) + "' is not a condition: declare bool to_bool() in class '" + std::string(type.cls) + "'";
+            default: return {};
+        }
+    }
+    // A condition, an operand of !, && or ||, a conditional's test: the value's bool conversion
     void check_condition_type(const expression* condition, const ctype& type) {
-        if (type.tentative || (type.kind != ctype::string_k && type.kind != ctype::utf8_k)) { return; }
-        const std::string name = condition->get_type() == node_type::identifier_expr ? std::string(static_cast<const identifier_expr*>(condition)->name) : std::string("s");
-        diag(diag_level::error, condition->location, "a string is not a condition: write !" + name + ".empty()");
+        if (auto found = mixed_ternaries_.find(condition); found != mixed_ternaries_.end() && !found->second.one_type) {   // each side has its own truth
+            check_condition_type(static_cast<const ternary_expr*>(condition)->then_expression.get(), found->second.then_type);
+            check_condition_type(static_cast<const ternary_expr*>(condition)->else_expression.get(), found->second.else_type);
+            return;
+        }
+        if (const std::string refused = no_truth_value(type, condition); !refused.empty()) { diag(diag_level::error, condition->location, refused); }
+        if (may_run_class_method(type)) { check_const_single("to_bool", condition, condition->location, 0, type); }
     }
 
     JAI_NOINLINE void walk_while(while_stmt* w, bool in_list) {
@@ -11259,7 +15784,7 @@ private:
         switch (s->get_type()) {
             case node_type::expression_stmt:
                 if (lw_on()) { lw_modes_[s] = region_mode(); }
-                infer(static_cast<expression_stmt*>(s)->expression.get());
+                infer_statement(static_cast<expression_stmt*>(s)->expression.get());
                 check_discarded(static_cast<expression_stmt*>(s)->expression.get());
                 break;
             case node_type::block_stmt: {
@@ -11267,7 +15792,9 @@ private:
                 mode_guard block(mode_stack_, leading_mode(b->declarations), /*scoped=*/true);
                 const size_t held = narrow_facts_.size();
                 scopes_.emplace_back();
+                block_declarations_.push_back(&b->declarations);
                 for (auto& d : b->declarations) { walk_listed(d.get()); }
+                block_declarations_.pop_back();
                 scopes_.pop_back();
                 narrow_pop(held);
                 break;
@@ -11318,7 +15845,7 @@ private:
         std::vector<narrow_event> ended;   // what the loop ends anywhere: the update runs after the body
         const auto turns = [&](bool listed) {
             const size_t mark = narrow_ended_.size();
-            if (f->condition) { infer(f->condition.get()); }
+            if (f->condition) { check_condition_type(f->condition.get(), infer(f->condition.get())); }
             const size_t tested = narrow_ended_.size();
             std::vector<narrow_fact> when_true, when_false;
             narrow_conclude(f->condition.get(), mark, when_true, when_false);
@@ -11328,7 +15855,7 @@ private:
                     const bool kept = std::none_of(ended.begin(), ended.end(), [&](const narrow_event& ev) { return ev.key == fact.key; });
                     if (kept) { narrow_push({fact}); }
                 }
-                infer(f->update.get());
+                infer_statement(f->update.get());
                 narrow_pop(held);
             }
             narrow_push(when_true);
@@ -11341,31 +15868,143 @@ private:
         scopes_.pop_back();
     }
 
+    // a map's pair in a variable declared t is that pair; another class's object is made from it
+    static bool takes_pair(const type_info* t) { return !value_class_type(t) || t->type_name == "pair"; }
     // a class held by value (a write through a const holder of it is a write to the const); a handle, a var and a scalar are not
     static const type_info* value_class_type(const type_info* t) {
         return t && t->base_type == script_value_type::jai_object_type && !t->type_name.empty() ? t : nullptr;
     }
+    // an element's type where the container declares one: what a const name over it is judged by, at load
+    static const type_info* settled_type(const type_info* t) { return t && t->base_type != script_value_type::jai_any_type ? t : nullptr; }
+    // for (auto [k, v] : c): a map's key and value types, a class element's first and second fields are the names' static types. An array
+    // element's halves lock to what they hold at run time and stay open here, since one past a short element binds null
+    void binding_halves(range_for_stmt* f, const ctype& container, const ctype& elem, var_entry& entry) {
+        if (const ctype map = declared_container_receiver(f->container.get(), container); map.kind == ctype::map_k && map.ti && (!map.tentative || map.alias_proof)) {
+            entry.halves[0] = ctype_from_type_info(map.ti->key_type().get());
+            entry.halves[1] = ctype_from_type_info(map.ti->value_type().get());
+        } else if (container.kind == ctype::array_k && !container.tentative && elem.kind == ctype::object_k && !elem.cls.empty()) {
+            for (size_t i = 0; i < 2; ++i) {
+                const member_hit hit = lookup_member(elem.cls, i ? "second" : "first", false);
+                if (hit.found && hit.field && hit.field->type) { entry.halves[i] = member_type(hit); }
+            }
+        } else if (const ctype half = container_value_type(elem); elem.kind == ctype::array_k && !half.is_unknown() && semantic_walk()) {
+            for (size_t i = 0; i < 2; ++i) {
+                auto& binding = static_cast<variable_decl&>(*static_cast<block_stmt&>(*f->body).declarations[i]);
+                if (binding.type) { continue; }
+                binding.auto_typed = true;   // auto: the run locks it to its half
+                binding.auto_class_value_free = auto_initializer_holds_no_class_value(half);
+            }
+        }
+    }
+    // a name of for (auto [k, v] : c): the static type its loop variable recorded (binding_halves)
+    ctype binding_half(const member_expr* m) {
+        if (!m->object || m->object->get_type() != node_type::identifier_expr) { return {}; }
+        const var_entry* loop = find_local(static_cast<const identifier_expr*>(m->object.get())->name);
+        return loop ? loop->halves[m->entry_half == detail::entry_half_key || m->entry_half == detail::entry_half_key_reference ? 0 : 1] : ctype{};
+    }
+
+    ctype array_element(const ctype& over) { return ctype_from_type_info(over.kind == ctype::array_k && over.ti ? over.ti->element_type().get() : nullptr); }
+
+    // A loop over the elements of a const: auto& binds const references (C++ deduction), T& / var& are errors. True where its variable is const
+    bool check_const_loop(range_for_stmt* f, var_entry& entry) {
+        const const_hit h = f->is_reference && !f->is_const ? const_path(f->container.get(), /*value_too=*/true) : const_hit{};
+        if (f->is_reference && !f->is_const) { note_program_write(f->container.get(), h); }
+        const bool typed_ref = f->is_reference && !f->auto_spelled && f->element_type && f->variable_name != "entry#";
+        const uint8_t verdict = typed_ref ? h.verdict : uint8_t(const_none);
+        const std::string declared = f->element_type ? f->element_type->spelling() + "&" : std::string("var&");
+        if (h.key) {
+            stamp_key(f->const_check, h, verdict, [&] { return detail::key_alias_text(f->container.get()); });
+            if (verdict == const_raises) { diag(diag_level::error, f->location, detail::const_lowercase(detail::key_alias_text(f->container.get()))); }
+        } else if (!typed_ref) {
+            note_const_alias(entry, h, f, f->container.get(), f->const_check);
+        } else {
+            stamp_const(f->const_check, verdict, [&] { return detail::const_bind_text(f->variable_name, declared, f->container.get(), h.root, true); }, h.origin);
+            if (verdict == const_raises) {
+                diag(diag_level::error, f->location, detail::const_lowercase(detail::const_bind_text(f->variable_name, declared, f->container.get(), h.root, true)), h.line, h.column);
+            }
+        }
+        return f->is_const || (!typed_ref && h.verdict == const_raises);
+    }
+
+    // The same of a parallel_for's variable at place j, by the range-for that stands beside it (parallel_for_stmt::const_loops)
+    bool check_parallel_loop(parallel_for_stmt* f, size_t j, var_entry& entry) {
+        const parameter& p = j == 0 ? f->loop_param : f->extra_params[j - 1];
+        if (!p.is_reference || p.is_const || f->counted()) { return p.is_const; }
+        f->const_loops.resize(f->arity());
+        auto& loop = f->const_loops[j];
+        if (!loop) { loop = f->const_loop_over(j); }
+        const bool is_const = check_const_loop(loop.get(), entry);
+        if (entry.maybe_const) {   // the workers ask the reference their variable holds: this frame notes ahead of the loop what they are told
+            stamp_const_bound(loop.get());
+            entry.origin = nullptr;
+            entry.origin_frame = SIZE_MAX;
+        }
+        return is_const;
+    }
+
+    // What a loop's variable (a range-for's, a parallel_for's) is known to name of the elements of `over`: held, their type; taken, the type a copy of one takes
+    void name_loop_element(var_entry& entry, const expression* over, const ctype& container, ctype held, const ctype& taken, bool auto_spelled) {
+        entry.names_object = entry.is_reference && !auto_spelled && class_value(entry.type);
+        if (entry.dynamic) {   // T& over elements, or auto (by value or reference) over class elements
+            entry.literal_hint = loop_literal_hint(entry.declared, container);
+            if (held.is_unknown() && container.is_unknown() && auto_spelled) {
+                const ctype through = referent_receiver(over);
+                if (through.kind == ctype::array_k && through.ti && through.ti->element_type()) { held = ctype_from_type_info(through.ti->element_type().get()); }
+            }
+            entry.referent = referent_type(auto_spelled ? held : entry.type);
+            entry.names = auto_spelled ? taken : entry.type;
+        }
+        if (entry.is_reference && container.kind != ctype::map_k) {
+            // an alias of a typed buffer's element holds the element's kind (the buffer converts every store): the builtin receiver
+            // proof reads it (the call checks the receiver's kind at run time)
+            const ctype typed = container.is_unknown() ? declared_container_receiver(over, container) : container;
+            if (typed.kind == ctype::array_k && (!typed.tentative || typed.alias_proof) && typed.ti && typed.ti->element_type()) {
+                entry.builtin_alias = ctype_from_type_info(typed.ti->element_type().get()).kind;
+            }
+        }
+    }
+
     JAI_NOINLINE void walk_range_for(range_for_stmt* f) {
         const size_t reads = narrow_reads_;
-        const ctype container = enum_table(infer(f->container.get()));
+        const bool deduces = f->auto_spelled || !f->element_type;
+        ctype taken;
+        const ctype read = infer_taken(f->container.get(), nullptr, deduces ? &taken : nullptr);
+        const ctype container = enum_walk_range(deduces && !f->is_reference ? read_over(read, taken) : read, *f);
         const bool narrowed_container = narrow_reads_ != reads;
-        if (f->binds_map_entry && !container.tentative && !container.is_unknown() && container.kind != ctype::map_k && container.kind != ctype::coroutine_k) {   // for (auto [k, v] : x)
-            diag(diag_level::error, f->container->location, "a structured binding takes a map's entries, its key and value: cannot bind '" +
-                 ctype_name(container) + "' to " + detail::map_entry_binding_spelling(*f));
+        if (f->is_reference && !f->is_const && yields_stored_value(f->container.get(), container)) {
+            diag(diag_level::error, f->container->location, std::string(detail::non_lvalue_reference_text_lower));
+        }
+        const bool by_position = detail::range_for_destructures_element(*f);
+        if ((f->binds_map_entry || by_position) && !container.tentative && !container.is_unknown() && container.kind != ctype::coroutine_k) {
+            // for (auto [k, v] : x) takes a map, or an array whose elements may be arrays or values with first and second;
+            // for (auto [a, b, c] : x) an array whose elements may be arrays
+            const type_info* element = container.kind == ctype::array_k && container.ti ? container.ti->element_type().get() : nullptr;
+            const script_value_type held = element ? element->base_type : script_value_type::jai_any_type;
+            const bool decomposes = held == script_value_type::jai_any_type || held == script_value_type::jai_array_type ||
+                                    (!by_position && (held == script_value_type::jai_object_type || held == script_value_type::jai_shared_ptr_type));
+            if (by_position && container.kind == ctype::map_k) {
+                diag(diag_level::error, f->container->location, "a map entry binds two names, the key and the value: cannot bind '" +
+                     ctype_name(container) + "' to " + detail::map_entry_binding_spelling(*f));
+            } else if (container.kind != ctype::map_k && (container.kind != ctype::array_k || !decomposes)) {
+                diag(diag_level::error, f->container->location,
+                     std::string(by_position ? "a structured binding of other than two names takes an array's elements that are arrays"
+                                             : "a structured binding takes a map's entries, or an array's elements that are arrays or have first and second") +
+                     ": cannot bind '" + ctype_name(container) + "' to " + detail::map_entry_binding_spelling(*f));
+            }
         }
         // the elements' static type: an array's element type, a string's char; a var container, an array<var> or anything
         // else has none
-        ctype elem{};
-        if (container.kind == ctype::array_k && container.ti && container.ti->element_type() &&
-            container.ti->element_type()->base_type != script_value_type::jai_any_type) {
-            elem = ctype_from_type_info(container.ti->element_type());
-        } else if (container.kind == ctype::string_k) {
-            elem = ctype::make(ctype::char_k);
-        } else if (container.kind == ctype::coroutine_k && container.yields) {
+        const auto element_of = [this](const ctype& over) {
+            return over.kind == ctype::string_k ? ctype::make(ctype::char_k) : array_element(over);
+        };
+        ctype elem = element_of(container);
+        if (proofs_ == proof_mode::leave && container.kind == ctype::array_k) { note_held(f, elem, false); }
+        if (container.kind == ctype::coroutine_k && container.yields) {
             elem = ctype_from_type_info(container.yields);   // each yield converted to it; a bare yield hands out null
             elem.tentative = true;
         }
         if (!f->element_type) { f->auto_spelled = true; }
+        if (f->auto_spelled) { refuse_typeless_conditional(f->container.get()); }
         check_spelled_type(f->element_type.get(), f->location);
         if (f->auto_spelled && !f->auto_typed && semantic_walk() && container.kind != ctype::map_k) {
             f->auto_typed = true;   // an auto over elements without a static type is a var, decided once
@@ -11373,54 +16012,45 @@ private:
         }
         const bool declared = f->element_type && f->element_type->base_type != script_value_type::jai_any_type && !f->auto_spelled;
         stamp(f->element_conversion_free, !declared || (!narrowed_container && !elem.is_unknown() && same_type(ctype_from_type_info(f->element_type.get()), elem)), false);
-        if (declared && !f->is_reference && !elem.is_unknown() && !assignable(elem, ctype_from_type_info(f->element_type.get()))) {
+        const type_info* proven = container.kind == ctype::array_k && !elem.is_unknown() ? proven_subscript_container(container) : nullptr;
+        stamp(f->element_proof, static_cast<const type_info*>(proven && proven->element_type() ? proven->element_type().get() : nullptr), static_cast<const type_info*>(nullptr));
+        stamp(f->auto_class_value_free, !container.tentative && !narrowed_container && (container.kind == ctype::map_k || auto_initializer_holds_no_class_value(elem)), false);
+        const ctype given = container.kind == ctype::map_k ? object_of("pair") : elem;
+        if (declared && !f->is_reference && !given.is_unknown() && !assignable(given, ctype_from_type_info(f->element_type.get()))) {
             const ctype slot = ctype_from_type_info(f->element_type.get());   // each element initializes the variable as a declaration would
             diag(diag_level::error, f->location, "cannot initialize '" + std::string(f->variable_name) + "' declared '" + f->element_type->canonical_name() +
-                 "' with '" + ctype_name(elem) + "'" + assignment_detail(elem, slot));
+                 "' with '" + ctype_name(given) + "'" + assignment_detail(given, slot));
         }
-        if (declared && f->is_reference && !elem.is_unknown() && !reference_type_compatible(elem, ctype_from_type_info(f->element_type.get()))) {
-            diag(diag_level::error, f->location, "cannot bind '" + ctype_name(elem) + "' to '" + std::string(f->variable_name) +
+        if (declared && f->is_reference && !given.is_unknown() && !reference_type_compatible(given, ctype_from_type_info(f->element_type.get())) &&
+            !(f->is_const && assignable(given, ctype_from_type_info(f->element_type.get())))) {   // a const reference takes what converts, as a declaration's does
+            diag(diag_level::error, f->location, "cannot bind '" + ctype_name(given) + "' to '" + std::string(f->variable_name) +
                  "' declared '" + f->element_type->canonical_name() + "&'");
         }
-        // over the elements of a const: auto& binds const references (C++ deduction), T& / var& are errors
-        bool loop_const = f->is_const;
-        {
-            const const_hit h = f->is_reference && !f->is_const ? const_path(f->container.get(), /*value_too=*/true) : const_hit{};
-            const bool typed_ref = f->is_reference && !f->auto_spelled && f->element_type && f->variable_name != "entry#";
-            if (h.verdict && !typed_ref) { loop_const = loop_const || h.verdict == const_raises; }
-            const uint8_t verdict = typed_ref ? h.verdict : uint8_t(const_none);
-            const std::string declared = f->element_type ? f->element_type->canonical_name() + "&" : std::string("var&");
-            stamp_const(f->const_check, verdict, [&] { return detail::const_bind_text(f->variable_name, declared, f->container.get(), h.root, true); });
-            if (verdict == const_raises) {
-                diag(diag_level::error, f->location, detail::const_lowercase(detail::const_bind_text(f->variable_name, declared, f->container.get(), h.root, true)), h.line, h.column);
-            }
+        if (declared && f->is_reference && f->is_const && class_value(elem) && converts_into_class(f->element_type.get())) {
+            if (const const_hit over = const_operand(f->container.get()); over.verdict) { const_convertor_written(f->element_type.get(), over, elem.cls, f->container.get()); }
         }
-        scopes_.emplace_back();
         var_entry entry;
+        const bool loop_const = check_const_loop(f, entry);
+        scopes_.emplace_back();
         entry.is_const = loop_const;
         entry.type = ctype_from_type_info(f->element_type.get());
         entry.dynamic = !f->element_type || f->element_type->base_type == script_value_type::jai_any_type ||
                         f->is_reference;
         entry.is_reference = f->is_reference;
-        if (entry.dynamic) {   // T& over elements, or auto (by value or reference) over class elements
-            ctype held = elem;
-            if (held.is_unknown() && container.is_unknown() && f->auto_spelled) {
-                const ctype through = referent_receiver(f->container.get());
-                if (through.kind == ctype::array_k && through.ti && through.ti->element_type()) { held = ctype_from_type_info(through.ti->element_type().get()); }
-            }
-            entry.referent = referent_type(f->auto_spelled ? held : entry.type);
-        }
-        entry.map_pair = container.kind == ctype::map_k;
-        if (f->is_reference && container.kind != ctype::map_k) {
-            // an alias of a typed buffer's element holds the element's kind (the buffer converts every store): the builtin receiver
-            // proof reads it (the call checks the receiver's kind at run time)
-            const ctype held = container.is_unknown() ? declared_container_receiver(f->container.get(), container) : container;
-            if (held.kind == ctype::array_k && (!held.tentative || held.alias_proof) && held.ti && held.ti->element_type()) {
-                entry.builtin_alias = ctype_from_type_info(held.ti->element_type().get()).kind;
-            }
+        entry.declared = f->element_type.get();
+        name_loop_element(entry, f->container.get(), container, elem, element_of(taken), f->auto_spelled);
+        const ctype keyed = container.is_unknown() ? referent_receiver(f->container.get()) : container;   // a map& names a map of its own key type, or raises at the step
+        const var_entry* const walked = container.is_unknown() && f->container->get_type() == node_type::identifier_expr ? find_named(static_cast<const identifier_expr*>(f->container.get())) : nullptr;
+        const type_info* spelled_map = walked ? declared_builtin_referent(*walked) : nullptr;
+        if (!spelled_map && walked && walked->const_element && walked->const_element->is_map()) { spelled_map = walked->const_element; }
+        entry.map_pair = (container.kind == ctype::map_k || (spelled_map && spelled_map->base_type == script_value_type::jai_map_type)) && takes_pair(f->element_type.get());
+        entry.maybe_pair = container.is_unknown() && !entry.map_pair;
+        entry.over_map = keyed.kind == ctype::map_k || (walked && walked->const_element && walked->const_element->is_map());
+        if (keyed.kind == ctype::map_k && keyed.ti && (!keyed.tentative || spelled_map) && keyed.ti->key_type()) { entry.pair_key = keyed.ti->key_type().get(); }
+        if (f->is_reference && !f->is_const) {
+            if (const const_hit h = const_path(f->container.get(), /*value_too=*/true); h.key && h.verdict) { note_key_alias(entry, h, f->container.get()); }
         }
         entry.is_handle = f->element_type && f->element_type->base_type == script_value_type::jai_shared_ptr_type;
-        entry.declared = f->element_type.get();
         entry.display = f->element_type ? f->element_type->canonical_name() : "auto";
         entry.line = f->location.line;
         entry.column = f->location.column;
@@ -11428,23 +16058,34 @@ private:
             // a class-typed variable copies only a value element (a handle element shares its object, whatever the spelling)
             const bool spelled = f->element_type && !f->auto_spelled && f->element_type->base_type != script_value_type::jai_any_type;
             const bool var_spelled = f->element_type && !f->auto_spelled && !spelled;   // a var takes any later value: never judged
-            ctype copied = elem;   // an auto array of one scalar literal kind holds that kind, though no type spells it
-            if (copied.is_unknown() && container.kind == ctype::array_k && !container.tentative && f->container->get_type() == node_type::identifier_expr) {
-                const var_entry* held = find_named(static_cast<const identifier_expr*>(f->container.get()));
-                if (held && !held->dynamic && !held->is_reference && held->literal_elem != ctype::unknown) { copied = ctype::make(held->literal_elem); }
-            }
-            const ctype judged = var_spelled ? ctype{} : spelled && entry.type.kind != ctype::object_k ? entry.type : copied;
+            const ctype judged = var_spelled ? ctype{} : spelled && entry.type.kind != ctype::object_k ? entry.type : elem;
             entry.lw_handle = judged.kind == ctype::object_k && elem.kind != ctype::object_k;
             lw_register(entry, judged, f, f->variable_name, lw_origin::range_for, spelled ? f->element_type->canonical_name() : "auto",
                         !loop_const && !entry.lw_handle);
         }
-        if (loop_const && !entry.map_pair && !container.tentative) { entry.const_element = value_class_type(elem.ti); }
-        if (entry.map_pair && container.ti && !container.tentative) { entry.pair_value = container.ti->value_type().get(); }
+        if (const ctype held = declared_container_receiver(f->container.get(), container); held.ti && (!held.tentative || held.alias_proof)) {
+            if (entry.map_pair) { entry.pair_value = held.ti->value_type().get(); }
+            else if (loop_const && !declared) { entry.const_element = settled_type(held.kind == ctype::array_k ? held.ti->element_type().get() : elem.ti); }
+        }
+        if (loop_const && !declared && !entry.const_element && !entry.pair_value) {   // over a path the walk types where the container's own type is not known
+            const type_info* const path_type = const_part_type(f->container.get(), f->is_const);
+            if (path_type && entry.map_pair && path_type->is_map()) { entry.pair_value = settled_type(path_type->value_type().get()); }
+            else if (path_type && path_type->is_array()) { entry.const_element = settled_type(path_type->element_type().get()); }
+        }
+        if (f->binds_map_entry) { binding_halves(f, read_over(container, taken), elem, entry); }
         warn_shadow("range-for variable", f->variable_name, f->location);
         if (!entry.map_pair) { narrow_declare(entry, f); }
         scopes_.back().emplace(f->variable_name, std::move(entry));
-        if (narrow_wants_ahead(f->body.get())) { narrow_walk_ahead(f, [&] { walk_stmt(f->body.get()); }); }
-        walk_stmt(f->body.get());
+        const auto walk_body = [&] {
+            if (by_position) {
+                position_decl_ = static_cast<const destructuring_decl*>(static_cast<const block_stmt&>(*f->body).declarations[0].get());
+                position_element_ = elem;
+            }
+            walk_stmt(f->body.get());
+            position_decl_ = nullptr;
+        };
+        if (narrow_wants_ahead(f->body.get())) { narrow_walk_ahead(f, walk_body); }
+        walk_body();
         scopes_.pop_back();
     }
 
@@ -11459,33 +16100,31 @@ private:
                 }
             }
         }
-        infer(f->container.get());
-        scopes_.emplace_back();
-        var_entry entry;
-        entry.is_const = f->loop_param.is_const;
-        entry.type = ctype_from_type_info(f->loop_param.type.get());
-        entry.dynamic = true;   // by-ref element: dynamic like ref range-for
-        entry.is_reference = f->loop_param.is_reference;
-        entry.declared = f->loop_param.type.get();
-        entry.display = f->loop_param.type ? f->loop_param.type->canonical_name() : "auto";
-        entry.line = f->location.line;
-        entry.column = f->location.column;
-        warn_shadow("parallel_for variable", f->loop_param.name, f->location);
-        scopes_.back().emplace(std::string_view(f->loop_param.name), std::move(entry));
-        for (const auto& extra : f->extra_params) {
-            var_entry more;
-            more.is_const = extra.is_const;
-            more.type = ctype_from_type_info(extra.type.get());
-            more.dynamic = !extra.type || extra.type->base_type == script_value_type::jai_any_type || extra.is_reference;
-            more.is_reference = extra.is_reference;
-            more.declared = extra.type.get();
-            more.display = extra.type ? extra.type->canonical_name() : "auto";
-            more.line = f->location.line;
-            more.column = f->location.column;
-            warn_shadow("parallel_for variable", extra.name, f->location);
-            scopes_.back().emplace(std::string_view(extra.name), std::move(more));
+        std::vector<var_entry> entries(f->arity());
+        for (size_t j = 0; j < entries.size(); ++j) {
+            parameter& p = j == 0 ? f->loop_param : f->extra_params[j - 1];
+            expression* const over = (j == 0 ? f->container : f->extra_containers[j - 1]).get();
+            var_entry& entry = entries[j];
+            ctype taken;
+            const ctype container = infer_taken(over, nullptr, &taken);
+            const ctype elem = array_element(read_over(container, taken));
+            if (semantic_walk() && !p.type && !p.is_reference && !f->counted()) { p.follows_argument = elem.is_unknown(); }   // an auto over elements without a static type is a var, as a range-for's
+            entry.is_const = check_parallel_loop(f, j, entry);
+            entry.type = ctype_from_type_info(p.type.get());
+            entry.dynamic = j == 0 || !p.type || p.type->base_type == script_value_type::jai_any_type || p.is_reference;   // the first one by value too: no write to a copy of it is judged lost
+            entry.is_reference = p.is_reference;
+            entry.declared = p.type.get();
+            name_loop_element(entry, over, container, elem, array_element(taken), !p.type);
+            entry.display = p.type ? p.type->canonical_name() : "auto";
+            entry.line = f->location.line;
+            entry.column = f->location.column;
         }
-        for (const auto& c : f->extra_containers) { infer(c.get()); }
+        scopes_.emplace_back();
+        for (size_t j = 0; j < entries.size(); ++j) {
+            const parameter& p = j == 0 ? f->loop_param : f->extra_params[j - 1];
+            warn_shadow("parallel_for variable", p.name, f->location);
+            scopes_.back().emplace(std::string_view(p.name), std::move(entries[j]));
+        }
         ++parallel_body_depth_;
         narrow_frames_.push_back({scopes_.size() - 1, narrow_bound::alias});   // every worker shares the enclosing frame's variables
         walk_stmt(f->body.get());
@@ -11540,6 +16179,9 @@ private:
         uint8_t proof = proof_none;
         check_return_impl(r, proof);
         check_const_return(r);
+        if (r->value && !r->binds_reference && !fn_stack_.empty() && !fn_stack_.back().is_coroutine) {
+            check_const_conversion(fn_stack_.back().ret, r->value.get(), r->value->location, returned_type_, /*of_copy=*/true);
+        }
         stamp(r->static_return_proof, proof, proof_none);
         if (proof != proof_none && stamping()) { ++counts_.returns; }
     }
@@ -11548,6 +16190,7 @@ private:
         const size_t reads = narrow_reads_;
         const type_info* declared = fn_stack_.empty() || fn_stack_.back().is_coroutine ? nullptr : fn_stack_.back().ret;
         const ctype value = r->value ? infer_expecting(r->value.get(), declared) : ctype::make(ctype::null_k);
+        returned_type_ = value;
         // the return proof has a reader with no run-time guard (parallel_transform's rewrite): a narrowed read stays out of it
         narrow_derived_ = narrow_reads_ != reads;
         std::vector<const call_expr*> calls;
@@ -11582,19 +16225,29 @@ private:
 
     JAI_NOINLINE void check_return_value(return_stmt* r, ctype value, uint8_t& proof, bool nothing = false) {
         const bool valued = r->value && !nothing;   // an arrow returning a call that returns nothing returns no value
-        if (r->binds_reference) { report_mixed_reference_conditional(r->value.get()); }
+        if (r->binds_reference) {
+            report_mixed_reference_conditional(r->value.get());
+            report_nonlvalue_reference(r->value.get());
+            warn_local_reference_return(r->value.get());
+        }
         if (fn_stack_.empty()) { return; }
         const fn_ctx& fn = fn_stack_.back();
         if (valued && value.const_key && (r->binds_reference || handle_type(fn.ret))) {
             map_key_alias(r->location, r->value.get());
         }
         if (!fn.is_coroutine && !fn.ret) {
+            if (valued && !r->binds_reference) { refuse_typeless_conditional(r->value.get()); }
             fn_ctx& open = fn_stack_.back();
-            const uint8_t k = !valued || r->binds_reference || value.tentative || narrow_derived_ ? 0
-                            : value.kind == ctype::int_k ? (enum_value(value) ? 0 : 1) : value.kind == ctype::float_k ? 2 : value.kind == ctype::bool_k ? 3 : 0;
+            uint8_t k = !valued || r->binds_reference || value.tentative || narrow_derived_ ? 0
+                      : value.kind == ctype::int_k ? (enum_value(value) ? 0 : 1) : value.kind == ctype::float_k ? 2 : value.kind == ctype::bool_k ? 3 : 0;
+            // the kind is what a graft declares its result (lambda_expr::inferred_return_kind) with no conversion behind it: it rests only on
+            // what the body owns or a record holds, never on a member or a callee another unit may redefine unseen
+            if (k != 0 && !certain_argument(r->value.get(), open.return_records)) { k = 0; }
             if (k == 0 || (open.inferred_return != 0 && open.inferred_return != k)) { open.inferred_mixed = true; }
             else { open.inferred_return = k; }
             open.returns_seen = true;
+            const uint8_t given = valued && !r->binds_reference && r->value->static_kind != static_kind_none ? static_cast<uint8_t>(r->value->static_kind & ~static_kind_by_reference) : static_kind_mixed;
+            open.returned_kind = open.returned_kind == static_kind_none || open.returned_kind == given ? given : static_kind_mixed;
             if (!valued || r->binds_reference || !names_a_value(value)) { open.returns_values = false; }
             if (generics_live_) {
                 const bool typed = valued && !r->binds_reference && !narrow_derived_;
@@ -11644,12 +16297,14 @@ private:
                  fn.line, fn.column);
         } else {
             warn_dynamic_handle_copy(value, ret);
+            if (!returns_own_local(r->value.get())) { refuse_uncopyable_copy(value, ret); }
         }
     }
 
     // -------------------------------------------------------------- declarations
 
     JAI_NOINLINE void walk_function_declaration(function_decl* fn) {
+        refuse_host_enum_name("function", fn->name, fn->location);
         if (scopes_.size() > 1) {
             warn_spliced_function(fn);
             // nested function: visible from here on (top-level ones were pre-collected)
@@ -11657,13 +16312,51 @@ private:
             entry.type = ctype::make(ctype::function_k);
             entry.dynamic = true;
             entry.namespace_function = !namespace_scopes_.empty() && namespace_scopes_.back() == scopes_.size() - 1;
+            entry.local_function = !entry.namespace_function;
             scopes_.back().emplace(fn->name, std::move(entry));
         }
+        const bool in_function_body = !fn_stack_.empty();
+        // its body runs once called, when the functions its block declares further down are declared too: they are names of it
+        std::vector<std::string_view> hoisted;
+        if (scopes_.size() > 1 && !block_declarations_.empty()) {
+            for (const auto& d : *block_declarations_.back()) {
+                if (!d || d->get_type() != node_type::function_decl) { continue; }
+                const auto* sibling = static_cast<const function_decl*>(d.get());
+                if (scopes_.back().count(sibling->name)) { continue; }
+                var_entry entry;
+                entry.type = ctype::make(ctype::function_k);
+                entry.dynamic = entry.local_function = true;
+                scopes_.back().emplace(sibling->name, std::move(entry));
+                hoisted.push_back(sibling->name);
+            }
+        }
+        if (in_function_body) { ++nested_function_depth_; }
         walk_function(fn);
+        if (in_function_body) { --nested_function_depth_; }
+        for (std::string_view name : hoisted) { scopes_.back().erase(name); }
+    }
+
+    // for (auto [a, b, c] : rows): the loop's destructuring and the rows' element type, which its hidden loop variable does not carry
+    const destructuring_decl* position_decl_ = nullptr;
+    ctype position_element_{};
+
+    // the array an auto destructuring reads its elements' static type from: the loop's element, a literal typed as an auto over it. A name
+    // locks to its value's own class, which a base's depth is not
+    ctype destructured_array(const destructuring_decl* dd, const ctype& init) {
+        if (dd == position_decl_) { return position_element_; }
+        if (const type_info* literal = auto_literal_type(dd->initializer.get())) {
+            const ctype typed = ctype_from_type_info(literal);
+            if (container_value_type(typed).kind != ctype::object_k) { return typed; }
+        }
+        return declared_container_receiver(dd->initializer.get(), init);
     }
 
     JAI_NOINLINE void walk_destructuring(destructuring_decl* dd) {
-        const ctype init = infer(dd->initializer.get());
+        ctype taken;
+        const ctype read = infer_taken(dd->initializer.get(), nullptr, &taken);
+        const ctype& init = read_over(read, taken);
+        // an auto over elements without a static type declares vars, as `auto x = e[0];` does (type_auto_slot)
+        if (!dd->is_var && semantic_walk() && container_value_type(destructured_array(dd, init)).is_unknown()) { dd->auto_var = true; }
         const type_info* element = dd->is_const && init.kind == ctype::array_k && !init.tentative && init.ti ? value_class_type(init.ti->element_type().get()) : nullptr;
         for (const auto& [name, _] : dd->names) {
             var_entry entry;
@@ -11676,11 +16369,18 @@ private:
         }
     }
 
+    // what an extern names is const when its declaration, or the cell the unit reads, is, whatever the extern says
+    bool names_const(const extern_decl& x) {
+        const std::string name(x.name);
+        if (const size_t cut = name.rfind("::"); cut != std::string::npos) { return namespace_const(name.substr(0, cut), std::string_view(name).substr(cut + 2)).is_const; }
+        return top_consts_.count(x.name) || program_const_global(name) || eng_.is_const_global(name);
+    }
+
     JAI_NOINLINE void walk_extern(extern_decl* x) {
         var_entry entry;
         entry.line = x->location.line;
         entry.column = x->location.column;
-        entry.is_const = x->is_const;
+        entry.is_const = x->is_const || (!x->is_function && names_const(*x));
         if (x->is_function) {
             entry.type = ctype::make(ctype::function_k);
             entry.dynamic = true;
@@ -11721,7 +16421,8 @@ private:
         mode_guard region(mode_stack_, d->check_mode_attr, /*scoped=*/false);
         switch (d->get_type()) {
             case node_type::variable_decl:
-                walk_variable_decl(static_cast<variable_decl*>(d));
+                if (static_cast<variable_decl*>(d)->names_outside()) { narrow_end_roots(static_cast<variable_decl*>(d)->initializer.get(), /*escape=*/true); }
+                else { walk_variable_decl(static_cast<variable_decl*>(d)); }
                 break;
             case node_type::function_decl: {
                 auto* fn = static_cast<function_decl*>(d);
@@ -11751,7 +16452,6 @@ private:
                     walk_class(cd);
                     break;
                 }
-                if (!classes_.count(cd->name)) { collect_class(cd); }
                 walk_class(cd);
                 break;
             }
@@ -11766,7 +16466,10 @@ private:
                 scopes_.emplace_back();
                 namespace_scopes_.push_back(scopes_.size() - 1);
                 namespace_walk_names_.push_back(n->name);
-                for (auto& inner : n->declarations) { walk_decl(inner.get()); }
+                for (auto& inner : n->declarations) {
+                    walk_decl(inner.get());
+                    if (sandbox_scope_ti_ && inner && inner->get_type() == node_type::variable_decl) [[unlikely]] { check_program_variable(static_cast<const variable_decl*>(inner.get())); }
+                }
                 for (const auto& [name, entry] : scopes_.back()) {
                     if (!entry.dynamic && !entry.declared && !entry.is_reference && !entry.type.is_unknown() && entry.type.kind != ctype::function_k) {
                         namespace_inferred_types_[std::string(n->name) + "::" + std::string(name)] = entry.type;
@@ -11780,8 +16483,9 @@ private:
             case node_type::expression_decl: {
                 auto* ed = static_cast<expression_decl*>(d);
                 if (lw_on()) { lw_modes_[d] = region_mode(); }
-                infer(ed->expression.get());
-                if (!ed->implicit_return) { check_discarded(ed->expression.get()); }   // the program's last expression is its result
+                if (ed->implicit_return) { infer(ed->expression.get()); break; }   // the program's last expression is its result
+                infer_statement(ed->expression.get());
+                check_discarded(ed->expression.get());
                 break;
             }
             case node_type::statement_decl:
@@ -11799,6 +16503,8 @@ private:
                 if (d->get_type() == node_type::include_decl) {
                     auto* inc = static_cast<include_decl*>(d);
                     if (inc->path_expr) { infer(inc->path_expr.get()); }
+                    note_include_names(inc->around);
+                    scopes_.back()[k_computed_include];
                 } else {
                     auto* imp = static_cast<import_decl*>(d);
                     if (imp->path_expr) { infer(imp->path_expr.get()); }
@@ -11813,7 +16519,61 @@ private:
         }
     }
 
+    // A declaration of an enum an earlier run declared (a reload, a later unit) that changes its kind, moves the number of a member it
+    // keeps or drops one warns once, naming them: the declaration goes through and every value made before keeps its number
+    void warn_redeclared_enum(const enum_decl* e) {
+        const std::string name(e->name);
+        const type_info* before = eng_.earlier_enum(name);
+        if (!before || !before->is_enum) { return; }
+        std::vector<std::string> moved, dropped;
+        size_t kept = 0;
+        for (size_t j = 0; j < e->values.size() && j < e->numbers.size(); ++j) {
+            for (size_t i = 0; i < before->enum_names.size() && i < before->enum_numbers.size(); ++i) {
+                if (before->enum_names[i] != e->values[j].first) { continue; }
+                ++kept;
+                if (before->enum_numbers[i] != e->numbers[j]) {
+                    moved.push_back(before->enum_names[i] + " (" + std::to_string(before->enum_numbers[i]) + " -> " + std::to_string(e->numbers[j]) + ")");
+                }
+                break;
+            }
+        }
+        for (size_t i = 0; i < before->enum_names.size() && i < before->enum_numbers.size(); ++i) {
+            if (std::none_of(e->values.begin(), e->values.end(), [&](const auto& v) { return v.first == before->enum_names[i]; })) {
+                dropped.push_back(before->enum_names[i] + " (" + std::to_string(before->enum_numbers[i]) + ")");
+            }
+        }
+        const bool kind = before->enum_flags != e->is_flags;
+        if (!kind && moved.empty() && dropped.empty()) { return; }
+        auto listed = [](const std::vector<std::string>& names, size_t every) {
+            if (names.size() > 4 && names.size() == every) { return std::string("every member"); }
+            std::string result;
+            const size_t shown = std::min<size_t>(names.size(), 4);
+            for (size_t k = 0; k < shown; ++k) { result += (k ? ", " : "") + names[k]; }
+            if (names.size() > shown) { result += " and " + std::to_string(names.size() - shown) + " more"; }
+            return result;
+        };
+        std::string text = "reload of '" + name + "'" + (kind ? std::string(" as ") + (e->is_flags ? "enum_flags" : "enum") : std::string());
+        if (!moved.empty()) { text += " renumbers " + listed(moved, kept); }
+        if (!dropped.empty()) { text += std::string(moved.empty() ? "" : " and") + " drops " + listed(dropped, SIZE_MAX); }
+        if (moved.empty() && dropped.empty()) { text += " keeps every member's number"; }
+        diag(diag_level::warning, e->location, text + ": live values keep their numbers; a hot_reload_migrate hook can remap them");
+    }
+
+    // A program-scope declaration that takes a host enum's name: its values are compiled into the host, and the name reads its table
+    bool refuse_host_enum_name(std::string_view kind, std::string_view name, const source_location& location) {
+        if (scopes_.size() != 1 || class_ctx_ || !eng_.is_host_enum_name(std::string(name))) { return false; }
+        diag(diag_level::error, location, "cannot declare " + std::string(kind) + " '" + std::string(name) + "': the host declares a C++ enum of that name; give the " +
+             std::string(kind) + " another name", 0, 0, /*always_error=*/true);
+        return true;
+    }
+
     JAI_NOINLINE void walk_enum(enum_decl* e) {
+        if (!refuse_host_enum_name("enum", e->name, e->location)) {
+            if (scopes_.size() == 1 && namespace_scopes_.empty() && eng_.find_script_class(std::string(e->name))) {   // an earlier run's class: its instances have no enum value to become
+                diag(diag_level::error, e->location, "'" + std::string(e->name) + "' was declared a class; a reload cannot make it an enum", 0, 0, /*always_error=*/true);
+            }
+            warn_redeclared_enum(e);
+        }
         // E::value reads the class of that name first, so no value of the enum could be named
         if (scopes_.size() == 1 || (!namespace_scopes_.empty() && namespace_scopes_.back() == scopes_.size() - 1)) {
             if (auto held = eng_.get_class_definition(std::string(e->name)); held && !held->is_script_class()) {
@@ -11828,27 +16588,112 @@ private:
             entry.enum_def = e;
             entry.line = e->location.line;
             entry.column = e->location.column;
+            var_entry written = entry;
+            written.enum_def = nullptr;
+            declare_local(e->written(), std::move(written), e->location);   // its scope declares no other variable or enum of the name; the parser reads it as the type
             scopes_.back().insert_or_assign(e->name, std::move(entry));
+        }
+    }
+
+    // A certain static type no class value is of: an auto declared with it locks its slot to values that are none
+    static bool auto_initializer_holds_no_class_value(const ctype& init) {
+        switch (init.kind) {
+            case ctype::int_k: case ctype::float_k: case ctype::string_k: case ctype::char_k: case ctype::bool_k: case ctype::utf8_k:
+            case ctype::array_k: case ctype::map_k: case ctype::function_k: case ctype::weak_k: case ctype::math_k: case ctype::section_k:
+                return true;
+            case ctype::object_k: return init.ti && init.ti->base_type == script_value_type::jai_shared_ptr_type;
+            default: return false;
         }
     }
 
     // An auto declaration takes its initializer's static type: var or unknown makes the slot a
     // var; any other type keeps auto, which the runtime locks to the value. Semantic: the unit's first proof pass
     // decides it in every mode (stamp or clear see the same program), and it never changes under a running unit.
+    // An expression whose static type no later run can change: a literal, a local declared with a type or an auto over such an expression,
+    // an operator over values that are no class's, a class's construction, `new` and make_shared's included, a literal of them. A function, a global, a field, a
+    // call or a class's operator may be bound again with another type (a later unit, an import, a reload): an auto over one holds whatever its
+    // first value is
+    bool rebind_free(const expression* e, bool operand = false) {
+        if (!e) { return false; }
+        switch (e->get_type()) {
+            case node_type::literal_expr: return true;
+            case node_type::new_expr: return !operand;
+            case node_type::identifier_expr: {
+                const auto* id = static_cast<const identifier_expr*>(e);
+                if (!id->binding.is_local()) { return false; }
+                const var_entry* v = find_local(id->name);
+                return v && !v->rests_on_names && !v->dynamic && !(operand && v->type.kind == ctype::object_k);
+            }
+            case node_type::array_literal_expr: {
+                const auto& elements = static_cast<const array_literal_expr*>(e)->elements;
+                return !operand && std::all_of(elements.begin(), elements.end(), [this](const expression_ptr& el) { return names_spelled_reference(el.get()) || rebind_free(el.get()); });
+            }
+            case node_type::map_literal_expr: {
+                const auto& entries = static_cast<const map_literal_expr*>(e)->entries;
+                return !operand && std::all_of(entries.begin(), entries.end(), [this](const auto& entry) { return rebind_free(entry.first.get()) && (names_spelled_reference(entry.second.get()) || rebind_free(entry.second.get())); });
+            }
+            case node_type::unary_expr: return rebind_free(static_cast<const unary_expr*>(e)->operand.get(), true);
+            case node_type::binary_expr: {
+                const auto* b = static_cast<const binary_expr*>(e);
+                return b->op.type != token_type::left_bracket && rebind_free(b->left.get(), true) && rebind_free(b->right.get(), true);
+            }
+            case node_type::ternary_expr: {
+                const auto* x = static_cast<const ternary_expr*>(e);
+                return rebind_free(x->then_expression.get(), operand) && rebind_free(x->else_expression.get(), operand);
+            }
+            case node_type::call_expr: {
+                const auto* c = static_cast<const call_expr*>(e);
+                const auto* named = !operand && c->callee && c->callee->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(c->callee.get()) : nullptr;
+                return named && find_sclass(named->name) && reaches_program_scope(named) && !functions_.count(named->name);
+            }
+            default: return false;
+        }
+    }
+
+    // a T& (a parameter's too) in a literal: the literal takes a T, whichever class derived from it the object is of
+    bool names_spelled_reference(const expression* e) {
+        const var_entry* v = e->get_type() == node_type::identifier_expr ? find_local(static_cast<const identifier_expr*>(e)->name) : nullptr;
+        if (!v || !v->is_reference || !v->declared) { return false; }
+        const type_info* t = v->declared->is_reference() ? v->declared->element_type().get() : v->declared;
+        return t && t->base_type != script_value_type::jai_any_type;
+    }
+
+    // an auto declared from a value of this type, or an auto parameter given one, is a var: its static type is not known
+    static bool auto_is_var(const ctype& t) { return t.nullable_result || t.is_unknown(); }
+    bool takes_as_var(const expression* e, const ctype& t) const { return auto_is_var(t) || (t.kind == ctype::object_k && picks_a_class(e)); }
+
+    // a value of any type may be stored to e, by name or through a reference: an auto parameter's type is its argument's to say
+    void note_parameter_store(const var_entry& e) {
+        parameter* const p = semantic_walk() ? e.parameter_decl : nullptr;
+        if (p && !p->type && !p->is_reference && !p->is_const) { p->follows_argument = true; }
+    }
+
     void type_auto_slot(variable_decl* decl, const ctype& init) {
         if (!decl->auto_spelled || decl->auto_typed || !semantic_walk()) { return; }
         decl->auto_typed = true;
-        if (init.is_unknown() || init.nullable_result) {
+        decl->auto_literal_type = type_info_ptr(auto_literal_type(decl->initializer.get()));
+        decl->auto_literal_exact = decl->auto_literal_type && literal_copies_container(decl->initializer.get());
+        if ((init.kind == ctype::array_k || init.kind == ctype::map_k) && !container_literal(decl->initializer.get())) {
+            const bool known = init.ti && !init.ti->type_params.empty() && std::all_of(init.ti->type_params.begin(), init.ti->type_params.end(), [](const type_info_ptr& p) { return p.get() != nullptr; });
+            decl->auto_literal_type = type_info_ptr(known ? const_cast<type_info*>(init.ti) : container_literal(decl->initializer.get(), true) ? eng_.get_type_info_any() : nullptr);
+            decl->auto_literal_exact = true;
+        }
+        if (auto_is_var(init)) {
             decl->type = eng_.get_type_info_any();
             decl->decl_fast_flags = variable_decl::classify_decl_fast(decl->type);
         } else if (init.kind == ctype::coroutine_k) {
             decl->type = eng_.get_type_info_coroutine(const_cast<type_info*>(init.yields));   // a handle carries no stamp for the run to lock to
             decl->decl_fast_flags = variable_decl::classify_decl_fast(decl->type);
-        } else if (init.kind == ctype::float_k && decl->initializer && decl->initializer->get_type() == node_type::ternary_expr &&
-                   last_mixed_ternary_.node == decl->initializer.get()) {
-            decl->type = eng_.get_type_info_float();   // an int/float ternary is float (C++ common type): the chosen arm converts
+        } else if (init.kind == ctype::object_k && init.ti && !init.tentative && !init.diagnostic_only && picks_a_class(decl->initializer.get())) {
+            decl->type = type_info_ptr(const_cast<type_info*>(init.ti));   // the sides' shared base, not the class of the side chosen
             decl->decl_fast_flags = variable_decl::classify_decl_fast(decl->type);
+        } else if (decl->auto_literal_type && container_literal(decl->initializer.get()) && rebind_free(decl->initializer.get())) {
+            decl->type = decl->auto_literal_type;   // the spelled declaration's type: the literal's typed buffer, its element proofs
+            decl->decl_fast_flags = variable_decl::classify_decl_fast(decl->type);
+            decl->auto_class_value_free = true;
+            decl->auto_static_type = decl->type;
         } else if (!init.tentative && !init.diagnostic_only) {
+            decl->auto_class_value_free = auto_initializer_holds_no_class_value(init);
             switch (init.kind) {
                 case ctype::int_k: if (init.cls.empty()) { decl->inferred_type = eng_.get_type_info_int(); } break;
                 case ctype::float_k: decl->inferred_type = eng_.get_type_info_float(); break;
@@ -11857,15 +16702,18 @@ private:
                 case ctype::string_k: decl->inferred_type = eng_.get_type_info_string(); break;
                 default: break;
             }
+            if (rebind_free(decl->initializer.get())) {   // else its first value's type is the run's, which no declared-type read may assume
+                if (decl->inferred_type) { decl->auto_static_type = decl->inferred_type; }
+                else if (names_class(init)) {
+                    decl->auto_static_type = type_info_ptr(const_cast<type_info*>(init.ti));
+                }
+            }
         }
     }
 
-    // An auto initializer's static type: a ternary whose arms are int and float has C++'s common type, float;
-    // every other mixed ternary has none
-    ctype numeric_ternary_type(const expression* init_expr, const ctype& init) {
-        if (last_mixed_ternary_.node != init_expr) { return init; }
-        const auto a = last_mixed_ternary_.then_type.kind, b = last_mixed_ternary_.else_type.kind;
-        if ((a == ctype::int_k && b == ctype::float_k) || (a == ctype::float_k && b == ctype::int_k)) { return ctype::make(ctype::float_k); }
+    // An auto initializer's static type: a conditional with a literal of the other side's type on one side has that type
+    ctype container_ternary_type(const expression* init_expr, ctype init) {
+        if (container_ternary_.node == init_expr && container_ternary_.type) { init.ti = container_ternary_.type; }
         return init;
     }
 
@@ -11891,19 +16739,101 @@ private:
         return false;
     }
 
+    bool ctype_is_local_only(const ctype& t) const noexcept {
+        return (t.ti && t.ti->local_only) ||
+               (!t.ti && (t.kind == ctype::object_k || t.kind == ctype::weak_k) &&
+                sandbox_scope_ti_ && t.cls == sandbox_scope_ti_->type_name);
+    }
+
+    // Rule B: a local-only type (snapshot_scope, alone or in a container or handle) is no program-scope, namespace or static
+    // variable's type; a var and a non-static field may hold one (a snapshot tracks it weakly)
+    bool stores_local_only(const variable_decl* decl, const ctype& init) const {
+        if (decl->auto_spelled) { return ctype_is_local_only(init) || (contextual_literal(decl->initializer.get()) && literal_holds_local_only(decl->initializer.get())); }
+        return decl->type && (decl->type->local_only ||
+            (decl->type->base_type == script_value_type::jai_shared_ptr_type && !decl->type->element_type() && ctype_is_local_only(init)));
+    }
+
+    // an array or map literal's type names no element (infer_array_literal): its elements' types, as the walk recorded them, do
+    JAI_NOINLINE bool literal_holds_local_only(const expression* root) const {
+        std::vector<const expression*> work{root};
+        const auto element_local_only = [&](const expression* part) {
+            if (!part) { return false; }
+            if (auto it = literal_element_types_.find(part); it != literal_element_types_.end() && ctype_is_local_only(it->second)) { return true; }
+            work.push_back(part);
+            return false;
+        };
+        while (!work.empty()) {
+            const expression* e = work.back();
+            work.pop_back();
+            if (e->get_type() == node_type::array_literal_expr) {
+                for (const auto& el : static_cast<const array_literal_expr*>(e)->elements) { if (element_local_only(el.get())) { return true; } }
+            } else if (e->get_type() == node_type::map_literal_expr) {
+                for (const auto& [k, v] : static_cast<const map_literal_expr*>(e)->entries) { if (element_local_only(k.get()) || element_local_only(v.get())) { return true; } }
+            } else if (e->get_type() == node_type::ternary_expr) {
+                const auto* t = static_cast<const ternary_expr*>(e);
+                if (t->then_expression) { work.push_back(t->then_expression.get()); }
+                if (t->else_expression) { work.push_back(t->else_expression.get()); }
+            } else if (e->get_type() == node_type::call_expr && call_returns_local_only(static_cast<const call_expr*>(e))) {
+                return true;   // a T-or-null arm: the ternary's own type is unknown
+            }
+        }
+        return false;
+    }
+
+    bool call_returns_local_only(const call_expr* call) const {
+        if (!call->callee || call->callee->get_type() != node_type::identifier_expr) { return false; }
+        const std::string_view name = static_cast<const identifier_expr*>(call->callee.get())->name;
+        if (name == sandbox_scope_ti_->type_name) { return true; }
+        script_value_type kind;
+        const type_info* object = nullptr;
+        if (eng_.host_function_result(std::string(name), kind, &object, call->arguments.size()) && object && object->local_only) { return true; }
+        const auto declared = functions_.find(name);
+        return declared != functions_.end() && std::any_of(declared->second.begin(), declared->second.end(),
+            [](const function_decl* fn) { return fn && fn->return_type && fn->return_type->local_only; });
+    }
+
+    // a program-scope or namespace variable, after its walk declared it: a declared type answers alone, a deduced one is its entry's
+    void check_program_variable(const variable_decl* decl) {
+        if (!decl->auto_spelled) {
+            const type_info* declared = decl->type.get();
+            if (!declared || declared->base_type != script_value_type::jai_shared_ptr_type || declared->element_type()) {
+                if (declared && declared->local_only) [[unlikely]] { refuse_program_snapshot_scope(decl); }
+                return;
+            }
+        }
+        check_deduced_program_variable(decl);
+    }
+
+    JAI_NOINLINE void check_deduced_program_variable(const variable_decl* decl) {
+        const auto it = scopes_.back().find(decl->name);
+        if (stores_local_only(decl, it != scopes_.back().end() ? it->second.type : ctype{})) { refuse_program_snapshot_scope(decl); }
+    }
+
+    JAI_NOINLINE void refuse_program_snapshot_scope(const variable_decl* decl) {
+        diag(diag_level::error, decl->location,
+             "snapshot_scope cannot be stored in a global, namespace, or static variable; keep snapshot scopes in function locals instead",
+             0, 0, /*always_error=*/true);
+    }
+
     JAI_NOINLINE void walk_variable_decl(variable_decl* decl) {
+        refuse_host_enum_name("variable", decl->name, decl->location);
         if (!decl->type && !decl->function_spelling) { decl->auto_spelled = true; }
         check_spelled_type(decl->type.get(), decl->location);
         check_inline_redefinition(decl);
         const size_t reads = narrow_reads_;
-        ctype init = decl->initializer ? infer_expecting(decl->initializer.get(), decl->auto_spelled ? nullptr : decl->type.get()) : ctype{};
-        const ctype read = init;
-        narrow_derived_ = narrow_reads_ != reads;
+        const type_info* slot = decl->auto_spelled ? nullptr : decl->type.get();
         // a narrowing changes no declaration: an auto takes the type its initializer has by declaration
-        const bool inferred = !decl->function_spelling && (decl->auto_spelled || !decl->type ||
+        const bool by_value = !decl->function_spelling && (decl->auto_spelled || !decl->type ||
             (decl->type->base_type == script_value_type::jai_shared_ptr_type && !decl->type->element_type()));
-        if (narrow_derived_ && inferred) { init = narrow_declared_type(decl->initializer.get()); }
-        declare_variable(decl, init);
+        const bool deduces = by_value || (decl->type && decl->type->is_reference() && !decl->type->element_type());
+        if (decl->is_const && decl->type && decl->type->is_reference() && decl->initializer && decl->initializer->get_type() == node_type::ternary_expr) {
+            const_reference_of_ = decl->initializer.get();
+            if (slot) { slot = slot->element_type().get(); }   // a const T& of a conditional of two types binds a T of its own
+        }
+        ctype taken;
+        const ctype read = decl->initializer ? infer_taken(decl->initializer.get(), slot, deduces ? &taken : nullptr) : ctype{};
+        narrow_derived_ = narrow_reads_ != reads;
+        declare_variable(decl, by_value ? taken : read, taken);
         narrow_derived_ = false;
         narrow_copy(decl, read);
     }
@@ -11927,16 +16857,20 @@ private:
         narrow_push({fact});
     }
 
-    JAI_NOINLINE void declare_variable(variable_decl* decl, ctype init) {
+    JAI_NOINLINE void declare_variable(variable_decl* decl, ctype init, const ctype& taken) {
         bool has_init = decl->initializer != nullptr;
         bool is_reference_decl = decl->type && decl->type->base_type == script_value_type::jai_reference_type;
         bool is_handle_decl = handle_type(decl->type.get());
         if (has_init) {
-            if (is_reference_decl && !decl->is_const) { report_mixed_reference_conditional(decl->initializer.get()); }
-            if (is_reference_decl && !decl->is_const && (certainly_temporary(decl->initializer.get()) || rooted_in_temporary(decl->initializer.get()))) {
+            if (is_reference_decl && !decl->is_const) { report_mixed_reference_conditional(decl->initializer.get()); report_nonlvalue_reference(decl->initializer.get()); }
+            if (is_reference_decl && !decl->is_const && (certainly_temporary(decl->initializer.get()) || rooted_in_temporary(decl->initializer.get()) || yields_stored_value(decl->initializer.get(), init))) {
                 diag(diag_level::error, decl->initializer->location, std::string(detail::non_lvalue_reference_text_lower));
             }
-            if (init.const_key && (is_reference_decl || is_handle_decl)) {
+            // for (auto& [k, v] : m): the binding's k is a reference to its own copy of the key (detail::map_entry_half)
+            const bool binding_key = decl->initializer->get_type() == node_type::member_expr &&
+                                     static_cast<const member_expr*>(decl->initializer.get())->entry_half == detail::entry_half_key_reference;
+            const bool const_view = is_reference_decl && (decl->is_const || !detail::const_referent(decl->type.get()));
+            if (init.const_key && ((is_reference_decl && !const_view) || is_handle_decl) && !binding_key) {
                 map_key_alias(decl->location, decl->initializer.get());
             }
         }
@@ -11947,7 +16881,25 @@ private:
         // `var p = kv;` / `auto& p = kv;`: the copy or alias of a map pair still holds the key
         if (has_init && decl->initializer->get_type() == node_type::identifier_expr) {
             const var_entry* src = find_local(static_cast<const identifier_expr*>(decl->initializer.get())->name);
-            entry.map_pair = src && src->map_pair;
+            entry.map_pair = src && src->map_pair && takes_pair(decl->type.get());
+            entry.maybe_pair = src && src->maybe_pair;
+            if (entry.map_pair || entry.maybe_pair) { entry.pair_key = src->pair_key; }
+        }
+        // for (auto& [k, v] : m) / for (auto [k, v] : m): k names the entry's key, const (C++'s pair<const K, V>)
+        if (has_init && !decl->is_const && binding_key_half(decl->initializer.get())) {
+            const auto* half = static_cast<const member_expr*>(decl->initializer.get());
+            const var_entry* loop = half->object && half->object->get_type() == node_type::identifier_expr
+                ? find_local(static_cast<const identifier_expr*>(half->object.get())->name) : nullptr;
+            if (loop && loop->map_pair) {
+                entry.is_const = true;
+                entry.key_root = true;
+                entry.const_element = loop->pair_key;
+            } else if (loop && loop->maybe_pair && !loop->maybe_const) {
+                entry.maybe_key = true;
+                entry.const_element = loop->pair_key;
+                entry.origin = half->object.get();
+                entry.origin_frame = fn_stack_.size();
+            }
         }
         // shared_ptr<auto>: pointee INFERRED from the initializer's class then enforced
         // like the explicit spelling; null/missing initializer has nothing to infer
@@ -11974,7 +16926,11 @@ private:
             warn_shadow("local", decl->name, decl->location);
             if (lw_on()) { lw_opaque_locals_.insert(decl); }
             entry.shared_name = decl->is_inline;
-            if (!decl->is_static) { narrow_declare(entry, decl); }
+            if (!decl->is_static) {
+                narrow_declare(entry, decl);
+            } else if (sandbox_scope_ti_ && stores_local_only(decl, init)) [[unlikely]] {
+                refuse_program_snapshot_scope(decl);
+            }
             declare_local(decl->name, std::move(entry), decl->location, !decl->is_static);
             return;
         }
@@ -11990,66 +16946,104 @@ private:
             entry.declared = decl->type.get();
             entry.display = decl->type->canonical_name();
             entry.type = ctype_from_type_info(decl->type.get());
+            if (has_init && init.kind != ctype::object_k && entry.type.kind == ctype::object_k &&
+                decl->type->base_type == script_value_type::jai_object_type) {
+                report_class_before_declaration(entry.type.cls, decl->location);   // a construction of it reports itself
+            }
             entry.dynamic = decl->type->base_type == script_value_type::jai_any_type || is_reference_decl;
-            if (is_reference_decl && has_init && decl->initializer->get_type() == node_type::identifier_expr &&
+            if (is_reference_decl && has_init && (decl->initializer->get_type() == node_type::identifier_expr || decl->initializer->get_type() == node_type::member_expr) &&
                 !init.tentative && init.ti && (init.kind == ctype::array_k || init.kind == ctype::map_k)) {
-                // `var& pix = PIX;` with PIX a declared typed container: the alias's element reads may prove
+                // `var& pix = PIX;` or `auto& zb = this.zbuf;` over a declared typed container: the alias's element reads may prove
                 entry.alias = init;
                 entry.alias.tentative = true;
                 entry.alias.alias_proof = true;
+            } else if (is_reference_decl && has_init && init.element_container && init.ti &&
+                       (decl->type->type_params.empty() || !decl->type->type_params[0] || decl->type->type_params[0]->base_type == script_value_type::jai_any_type)) {
+                // `auto& row = ROWS[i];`: the element is a typed container, so the alias's element reads may prove as a spelled reference's do
+                entry.alias = init;
+                entry.alias.element_container = false;
+                entry.alias.alias_proof = true;
+            }
+            if (is_reference_decl && has_init && decl->initializer->get_type() == node_type::binary_expr &&
+                static_cast<const binary_expr*>(decl->initializer.get())->op.type == token_type::left_bracket) {
+                // `auto& s = words[i];`: an alias of a typed buffer's element holds the element's kind (the buffer converts every store), as a
+                // range-for reference over the buffer does: the builtin receiver proof reads it (the call checks the receiver's kind at run time)
+                const expression* container = static_cast<const binary_expr*>(decl->initializer.get())->left.get();
+                const ctype held = declared_container_receiver(container, peek_type(container));
+                if (held.kind == ctype::array_k && (!held.tentative || held.alias_proof) && held.ti && held.ti->element_type()) {
+                    entry.builtin_alias = ctype_from_type_info(held.ti->element_type().get()).kind;
+                }
             }
             entry.is_reference = is_reference_decl;
+            entry.names_object = is_reference_decl && class_value(entry.type);
             if (is_reference_decl) {
                 // auto& takes its initializer's class; var& stays dynamic
                 const bool auto_referent = decl->type->type_params.empty() || !decl->type->type_params[0];
+                if (auto_referent && decl->is_const) { refuse_typeless_conditional(decl->initializer.get()); }
                 const ctype source = !has_init ? ctype{} : !init.is_unknown() ? init : referent_receiver(decl->initializer.get());
                 entry.referent = referent_type(auto_referent ? source : entry.type);
+                entry.names = auto_referent ? taken : entry.type;
+                if (auto_referent && has_init) { certain_deduction(decl->initializer.get(), init, entry); }
+                if (auto_referent && has_init && kind_certain(init) && builtin_receiver_kind(init)) { entry.bound_builtin = init; }
             }
             entry.is_handle = decl->type->base_type == script_value_type::jai_shared_ptr_type;
             ctype binding_source = init;
+            bool source_rests_on_names = false;   // an auto over a rebindable name holds what the run gave it: the binding admits it
+            bool from_reference = false;   // a T& bound to a name declared T&, whose own binding was admitted: settled without a proof, so what it names is read in neither mode
             if (is_reference_decl && decl->initializer &&
                 decl->initializer->get_type() == node_type::identifier_expr) {
                 const auto* id = static_cast<const identifier_expr*>(decl->initializer.get());
-                if (const auto* source = find_local(id->name); source && source->is_reference && source->declared) {
+                const auto* source = find_local(id->name);
+                if (source && source->is_reference && source->declared) {
                     binding_source = ctype_from_type_info(source->declared);
+                    from_reference = true;
                 }
+                source_rests_on_names = source && source->rests_on_names;
             }
             binding_source = narrow_declared_view(binding_source);
+            if (decl->is_const && mixed_ternaries_.count(binding_source.origin)) { binding_source.origin = nullptr; }   // a const T& binds a T made of either arm
             const bool reference_ok = is_reference_decl && reference_type_compatible(binding_source, entry.type);
             // a const T& binds a temporary T made from what a T declaration takes (C++ lifetime extension)
             const bool init_ok = is_reference_decl ? reference_ok || (decl->is_const && assignable(init, entry.type)) : assignable(init, entry.type);
-            stamp(decl->reference_admission_proven, is_reference_decl && has_init && reference_ok && !narrow_derived_ && !binding_source.is_unknown() &&
-                  !binding_source.tentative && binding_source.kind != ctype::null_k &&
-                  binding_source.kind != ctype::object_k, false);   // a class binding checks at run time (a reload may change the chain)
+            const bool admitted = is_reference_decl && has_init && reference_ok && !narrow_derived_ && !binding_source.is_unknown() &&
+                  !binding_source.tentative && !source_rests_on_names && binding_source.kind != ctype::null_k &&
+                  binding_source.kind != ctype::object_k;   // a class binding checks at run time (a reload may change the chain)
+            stamp(decl->reference_admission_proven, admitted, admitted && from_reference);
+            if (semantic_walk()) { decl->reference_converts = is_reference_decl && has_init && decl->is_const && !reference_ok; }
             if (has_init && (!entry.dynamic || is_reference_decl) && !init_ok) {
                 diag(diag_level::error, decl->location, "cannot initialize '" + std::string(decl->name) +
                      "' declared '" + entry.display + "' with '" + ctype_name(binding_source) + "'" + assignment_detail(binding_source, entry.type));
                 // Recovery keeps the declared type; reference use remains conservative.
             } else if (has_init && !is_reference_decl) {
                 warn_dynamic_handle_copy(init, entry.type);
+                refuse_uncopyable_copy(init, entry.type);
             }
         } else if (has_init) {
             // auto with initializer: the initializer's static type, then enforced as that type; a var or unknown
             // static type makes the slot a var. null carries no type: the runtime locks at the first non-null
             // store, so a null init stays dynamic.
-            init = numeric_ternary_type(decl->initializer.get(), init);
+            init = container_ternary_type(decl->initializer.get(), init);
+            refuse_typeless_conditional(decl->initializer.get());
+            if (!is_reference_decl) {
+                refuse_uncopyable_copy(init, ctype{});
+                refuse_mixed_auto_literal(decl->name, decl->initializer.get(), decl->location);
+            }
+            if (const type_info* literal = is_reference_decl ? nullptr : auto_literal_type(decl->initializer.get())) {
+                // `auto w = [P(), P()]` is array<P> (invariant 14; the run types the literal so): the slot is the spelled declaration's
+                init = ctype_from_type_info(literal);
+                if (rebind_free(decl->initializer.get())) { entry.declared = literal; }
+            }
             entry.type = init;
             entry.dynamic = init.is_unknown() || init.kind == ctype::null_k || init.nullable_result;
             entry.display = ctype_name(init);
+            entry.rests_on_names = !entry.declared && !rebind_free(decl->initializer.get());
+            if (!entry.declared && !entry.dynamic) { certain_deduction(decl->initializer.get(), init, entry); }
             type_auto_slot(decl, init);
-            // A mixed-branch ternary has no single static type, so the auto is a var: say so where it reads like a typed slot
-            if (init.is_unknown() && last_mixed_ternary_.node == decl->initializer.get()) {
-                diag(diag_level::warning, decl->location, "auto '" + std::string(decl->name) +
-                     "' is initialized from a ternary with branch types '" +
-                     ctype_name(last_mixed_ternary_.then_type) + "' and '" +
-                     ctype_name(last_mixed_ternary_.else_type) +
-                     "' - it has no single static type, so '" + std::string(decl->name) +
-                     "' is a var; declare the type explicitly, or make both branches the same type");
-            }
         } else {
             // auto without initializer: locked by the first runtime assignment — the
             // checker can't see branch order, so it stays dynamic (documented leniency)
             entry.dynamic = true;
+            entry.unset_auto = !is_reference_decl;
         }
         if (has_init && decl->slot_index != SIZE_MAX && decl->initializer->get_type() == node_type::lambda_expr && !is_reference_decl) {
             entry.lambda = static_cast<const lambda_expr*>(decl->initializer.get());
@@ -12057,48 +17051,428 @@ private:
         if (has_init && decl->initializer->get_type() == node_type::lambda_expr && !is_reference_decl) {
             entry.declared_lambda = static_cast<const lambda_expr*>(decl->initializer.get());
         }
-        if (decl->is_const && has_init && decl->initializer->get_type() == node_type::member_expr) {   // a const structured binding's value half
+        if (has_init && decl->initializer->get_type() == node_type::member_expr) {
             auto* half = static_cast<const member_expr*>(decl->initializer.get());
-            const var_entry* pair = half->member == "second" && half->object && half->object->get_type() == node_type::identifier_expr
+            const bool const_value = decl->is_const && half->member == "second";   // a const structured binding's value half
+            const var_entry* pair = (const_value || half->entry_half) && half->object && half->object->get_type() == node_type::identifier_expr
                 ? find_local(static_cast<const identifier_expr*>(half->object.get())->name) : nullptr;
-            if (pair && pair->map_pair) { entry.const_element = value_class_type(pair->pair_value); }
+            if (const_value && pair && pair->map_pair) { entry.const_element = settled_type(pair->pair_value); }
+            if (half->entry_half) { stamp(half->names_map_entry, pair && pair->over_map, false); }
         }
         check_const_bind(decl, entry);
+        if (has_init && (!is_reference_decl || decl->is_const) && decl->type && !decl->auto_spelled) {   // const T& r = c: a T c's conversion makes
+            check_const_conversion(decl->type.get(), decl->initializer.get(), decl->initializer->location, init, /*of_copy=*/!is_reference_decl);
+        }
         warn_shadow("local", decl->name, decl->location);
         if (!is_reference_decl && !decl->is_static && lw_on()) {
             const bool spelled = decl->type && !decl->auto_spelled;
             entry.lw_handle = !spelled && entry.type.kind == ctype::object_k && !lw_value_initializer(decl->initializer.get());
             const ctype judged = entry.dynamic ? ctype{} : !spelled && has_init && entry.type.tentative ? lw_declared_copy_type(decl->initializer.get(), entry.type) : entry.type;
-            lw_register(entry, judged, decl, decl->name, lw_origin::local, spelled ? entry.display : "auto",
-                        !decl->is_const && !decl->function_spelling && !entry.lw_handle);
+            const auto* made = has_init && decl->initializer->get_type() == node_type::call_expr ? static_cast<const call_expr*>(decl->initializer.get())->callee.get() : nullptr;
+            const bool caught = made && made->get_type() == node_type::identifier_expr && static_cast<const identifier_expr*>(made)->name == "catch_value#";
+            lw_register(entry, judged, decl, decl->name, caught ? lw_origin::caught : lw_origin::local, spelled ? entry.display : "auto",
+                        !entry.is_const && !decl->function_spelling && !entry.lw_handle);   // a map key's binding is const
         }
         entry.shared_name = decl->is_inline;
-        if (has_init && decl->auto_spelled && !entry.dynamic && !is_reference_decl) { entry.literal_elem = uniform_literal_element(decl->initializer.get()); }
-        if (!decl->is_static) { narrow_declare(entry, decl); }   // a static local is every call's
+        if (!decl->is_static) {
+            narrow_declare(entry, decl);   // a static local is every call's
+        } else if (sandbox_scope_ti_ && stores_local_only(decl, init)) [[unlikely]] {
+            refuse_program_snapshot_scope(decl);
+        }
         if (is_reference_decl && has_init && !decl->is_const) { narrow_end_roots(decl->initializer.get(), /*escape=*/true); }
         declare_local(decl->name, std::move(entry), decl->location, !decl->is_static);
     }
 
-    // The element kind of a literal the run types as array<int>, <float>, <string>, <bool> or <char> when an auto declares it
-    // (detail::infer_uniform_array_type): every element a literal of that one kind (a negated number included)
-    ctype::kind_t uniform_literal_element(const expression* init) const {
-        if (!init || init->get_type() != node_type::array_literal_expr) { return ctype::unknown; }
-        const auto* literal = static_cast<const array_literal_expr*>(init);
-        ctype::kind_t kind = ctype::unknown;
-        for (const auto& el : literal->elements) {
-            const expression* written = el.get();
-            if (written->get_type() == node_type::unary_expr && static_cast<const unary_expr*>(written)->op.type == token_type::minus) {
-                written = static_cast<const unary_expr*>(written)->operand.get();
+    // the static type is a class the engine or the program declares, or a handle to one
+    bool names_class(const ctype& t) {
+        return t.kind == ctype::object_k && t.ti && !t.narrowed && !t.tentative && !t.diagnostic_only && known_class(t.cls) &&
+               (t.ti->base_type == script_value_type::jai_object_type || t.ti->base_type == script_value_type::jai_shared_ptr_type);
+    }
+
+    // An auto local's type as its initializer certainly holds it (var_entry::deduced): a scalar literal's, a constructed object's, or a typed
+    // name's or an element read's over one (transient_read_marker::declared_type, read from the facts where a retype may change them, so the
+    // proofs off answer alike); a program variable or field under it carries its fact on to the local's reads. An auto from a var stays dynamic
+    void certain_deduction(const expression* init, const ctype& held, var_entry& entry) {
+        if (init->get_type() == node_type::literal_expr) {
+            switch (held.kind) {
+                case ctype::int_k: entry.deduced = eng_.get_type_info_int(); break;
+                case ctype::float_k: entry.deduced = eng_.get_type_info_float(); break;
+                case ctype::bool_k: entry.deduced = eng_.get_type_info_bool(); break;
+                case ctype::char_k: entry.deduced = eng_.get_type_info_char(); break;
+                case ctype::string_k: entry.deduced = eng_.get_type_info_string(); break;
+                default: break;
             }
-            if (written->get_type() != node_type::literal_expr) { return ctype::unknown; }
-            const auto found = literal_element_types_.find(el.get());
-            if (found == literal_element_types_.end() || found->second.tentative) { return ctype::unknown; }
-            const ctype::kind_t k = found->second.kind;
-            if (k != ctype::int_k && k != ctype::float_k && k != ctype::string_k && k != ctype::bool_k && k != ctype::char_k) { return ctype::unknown; }
-            if (kind != ctype::unknown && k != kind) { return ctype::unknown; }
-            kind = k;
+            return;
         }
-        return kind;
+        if (init->get_type() == node_type::new_expr || init->get_type() == node_type::call_expr) {
+            if (names_class(held) && rebind_free(init)) { entry.deduced = held.ti; }
+            return;
+        }
+        uint8_t depth = 0;
+        const expression* root = init;
+        while (root->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(root)->op.type == token_type::left_bracket) {
+            root = static_cast<const binary_expr*>(root)->left.get();
+            if (++depth == 64) { return; }
+        }
+        if (root->get_type() != node_type::identifier_expr) { return; }
+        const auto* name = static_cast<const identifier_expr*>(root);
+        const name_binding& b = name->binding;
+        const type_info* t = detail::transient_read_marker::declared_below(b.declared_origin ? b.declared_fact : b.declared_value, depth);
+        if (!t || t->base_type == script_value_type::jai_any_type || t->is_reference() || (b.declared_origin && b.declared_depth + depth > 64)) { return; }
+        entry.deduced = t;
+        if (b.declared_origin) {
+            entry.deduced_origin = b.declared_origin;
+            entry.deduced_symbol = b.fact_symbol(name->symbol_id);
+            entry.deduced_depth = static_cast<uint8_t>(b.declared_depth + depth);
+        }
+    }
+
+    // A loop variable's type for a literal leaf: its spelling, or an auto's typed array element
+    static const type_info* loop_literal_hint(const type_info* spelled, const ctype& container) {
+        if (spelled) { return spelled->base_type == script_value_type::jai_any_type ? nullptr : spelled; }
+        const bool typed = container.kind == ctype::array_k && !container.tentative && container.ti && container.ti->element_type();
+        return typed ? container.ti->element_type().get() : nullptr;
+    }
+
+    // One depth of an auto container literal as the run deduces it (detail::auto_level), the classes by name. The two rules give one type:
+    // the declaration takes this one
+    struct literal_level {
+        enum kind_t : uint8_t { empty, null, exact, ints, value, handle, array, map } kind = empty;
+        const type_info* type = nullptr;   // exact: the type; ints: the enum (null: int)
+        std::string_view cls;              // value, handle: the class, the nearest common base so far
+        bool weak = false;                 // handle: a weak_ptr
+        std::unique_ptr<literal_level> element, key;
+        bool yields_to(const literal_level& other) const { return kind == empty || (kind == null && other.kind == handle); }
+    };
+
+    static bool container_literal(const expression* e, bool or_call = false) {
+        if (e && e->get_type() == node_type::ternary_expr) {
+            const auto* t = static_cast<const ternary_expr*>(e);
+            return container_literal(t->then_expression.get(), or_call) && container_literal(t->else_expression.get(), or_call);
+        }
+        return e && (e->get_type() == node_type::array_literal_expr || e->get_type() == node_type::map_literal_expr || (or_call && e->get_type() == node_type::call_expr));
+    }
+    // Whether a value in a literal, at any depth, is a container declared with a type, which it keeps
+    bool literal_copies_container(const expression* e) const {
+        if (e->get_type() == node_type::array_literal_expr) {
+            const auto& elements = static_cast<const array_literal_expr*>(e)->elements;
+            return std::any_of(elements.begin(), elements.end(), [this](const expression_ptr& el) { return literal_copies_container(el.get()); });
+        }
+        if (e->get_type() == node_type::map_literal_expr) {
+            const auto& entries = static_cast<const map_literal_expr*>(e)->entries;
+            return std::any_of(entries.begin(), entries.end(), [this](const auto& entry) { return literal_copies_container(entry.first.get()) || literal_copies_container(entry.second.get()); });
+        }
+        const auto found = literal_element_types_.find(e);
+        return found != literal_element_types_.end() && found->second.ti && (found->second.kind == ctype::array_k || found->second.kind == ctype::map_k);
+    }
+    // The type an auto container literal deduces where every leaf's static type is certain; null otherwise (the run deduces it)
+    type_info* auto_literal_type(const expression* init) {
+        literal_level level;
+        if (!init || (init->get_type() != node_type::array_literal_expr && init->get_type() != node_type::map_literal_expr) ||
+            !literal_level_of(init, level) || level.element->kind == literal_level::empty) {
+            return nullptr;
+        }
+        return literal_level_type_of(level);
+    }
+    bool literal_level_of(const expression* e, literal_level& out) {
+        const node_type k = e->get_type();
+        if (k == node_type::array_literal_expr || k == node_type::map_literal_expr) {
+            out.kind = k == node_type::map_literal_expr ? literal_level::map : literal_level::array;
+            out.element = std::make_unique<literal_level>();
+            if (k == node_type::array_literal_expr) {
+                for (const auto& el : static_cast<const array_literal_expr*>(e)->elements) {
+                    literal_level level;
+                    if (!literal_level_of(el.get(), level) || !literal_levels_unify(*out.element, level)) { return false; }
+                }
+                return true;
+            }
+            out.key = std::make_unique<literal_level>();
+            for (const auto& [ke, ve] : static_cast<const map_literal_expr*>(e)->entries) {
+                literal_level key, value;
+                if (!literal_level_of(ke.get(), key) || !literal_levels_unify(*out.key, key) || !literal_level_of(ve.get(), value) ||
+                    !literal_levels_unify(*out.element, value)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        const auto found = literal_element_types_.find(e);
+        if (k == node_type::identifier_expr && (found == literal_element_types_.end() || found->second.is_unknown())) {
+            const var_entry* v = find_local(static_cast<const identifier_expr*>(e)->name);
+            return v && v->literal_hint && literal_level_of_type(v->literal_hint, out);
+        }
+        if (found == literal_element_types_.end()) { return false; }
+        const ctype& c = found->second;
+        if (c.narrowed || c.nullable_result || c.diagnostic_only || (c.tentative && !c.ti && !c.declared_result)) { return false; }
+        if (c.kind == ctype::int_k) {
+            out.kind = literal_level::ints;
+            out.type = c.cls.empty() ? nullptr : eng_.get_type_info_object(std::string(c.cls));
+            return true;
+        }
+        if (k == node_type::new_expr && c.kind == ctype::object_k && !c.cls.empty()) {
+            out.kind = literal_level::handle;
+            out.cls = c.cls;
+            return true;
+        }
+        if (c.ti) { return literal_level_of_type(c.ti, out); }
+        out.kind = literal_level::exact;
+        switch (c.kind) {
+            case ctype::float_k: out.type = eng_.get_type_info_float(); return true;
+            case ctype::bool_k: out.type = eng_.get_type_info_bool(); return true;
+            case ctype::char_k: out.type = eng_.get_type_info_char(); return true;
+            case ctype::string_k: out.type = eng_.get_type_info_string(); return true;
+            case ctype::utf8_k: out.type = eng_.get_type_info_utf8_string(); return true;
+            case ctype::math_k: out.type = eng_.get_type_info_math(math_type_from_name(c.cls)); return true;
+            case ctype::null_k: out.kind = literal_level::null; return k == node_type::literal_expr;
+            default: return false;
+        }
+    }
+    bool literal_level_of_type(const type_info* t, literal_level& out) {
+        switch (t->base_type) {
+            case script_value_type::jai_int_type:
+                out.kind = t->is_byte_element() ? literal_level::exact : literal_level::ints;
+                out.type = t->is_byte_element() ? t : nullptr;
+                return true;
+            case script_value_type::jai_object_type:
+                if (t->is_enum) { out.kind = literal_level::ints; out.type = t; return true; }
+                if (t->type_name.empty()) { return false; }
+                out.kind = literal_level::value;
+                out.cls = t->type_name;
+                return true;
+            case script_value_type::jai_shared_ptr_type:
+            case script_value_type::jai_weak_ptr_type:
+                if (!t->element_type() || t->element_type()->type_name.empty()) { return false; }
+                out.kind = literal_level::handle;
+                out.weak = t->base_type == script_value_type::jai_weak_ptr_type;
+                out.cls = t->element_type()->type_name;
+                return true;
+            case script_value_type::jai_array_type:
+            case script_value_type::jai_map_type: {
+                const bool map = t->base_type == script_value_type::jai_map_type;
+                out.kind = map ? literal_level::map : literal_level::array;
+                auto part = [this](const type_info* p, std::unique_ptr<literal_level>& into) {
+                    into = std::make_unique<literal_level>();
+                    if (!p || p->base_type != script_value_type::jai_any_type) { return p && literal_level_of_type(p, *into); }
+                    into->kind = literal_level::exact;   // a declared container's var elements
+                    into->type = p;
+                    return true;
+                };
+                return part(map ? t->value_type().get() : t->element_type().get(), out.element) && (!map || part(t->key_type().get(), out.key));
+            }
+            case script_value_type::jai_any_type:
+            case script_value_type::jai_null_type:
+            case script_value_type::jai_reference_type:
+                return false;
+            default:
+                out.kind = literal_level::exact;
+                out.type = t;
+                return true;
+        }
+    }
+    bool literal_levels_unify(literal_level& into, literal_level& level) {
+        if (level.yields_to(into)) { return true; }
+        if (into.yields_to(level)) { into = std::move(level); return true; }
+        auto open = [](const literal_level& l) { return l.kind == literal_level::exact && l.type->base_type == script_value_type::jai_any_type; };
+        if (open(into)) { return true; }
+        if (open(level)) { into = std::move(level); return true; }
+        if (into.kind != level.kind || into.weak != level.weak) { return false; }
+        switch (into.kind) {
+            case literal_level::exact: return into.type == level.type;
+            case literal_level::ints: if (into.type != level.type) { into.type = nullptr; } return true;
+            case literal_level::value:
+            case literal_level::handle:
+                if (into.cls != level.cls) { into.cls = literal_common_base(into.cls, level.cls); }
+                return !into.cls.empty();
+            case literal_level::map: if (!literal_levels_unify(*into.key, *level.key)) { return false; } [[fallthrough]];
+            case literal_level::array: return literal_levels_unify(*into.element, *level.element);
+            default: return true;
+        }
+    }
+    // null where a depth holds nulls alone: the run gives the literal no type there
+    type_info* literal_level_type_of(const literal_level& level) {
+        type_info* const element = level.element ? literal_level_type_of(*level.element) : nullptr;
+        type_info* const key = level.key ? literal_level_type_of(*level.key) : nullptr;
+        switch (level.kind) {
+            case literal_level::empty: return eng_.get_type_info_any();
+            case literal_level::exact: return const_cast<type_info*>(level.type);
+            case literal_level::ints: return level.type ? const_cast<type_info*>(level.type) : eng_.get_type_info_int();
+            case literal_level::value: return eng_.get_type_info_object(std::string(level.cls));
+            case literal_level::handle: {
+                type_info* const object = eng_.get_type_info_object(std::string(level.cls));
+                return level.weak ? eng_.get_type_info_weak_ptr(object) : eng_.get_type_info_shared_ptr(object);
+            }
+            case literal_level::array: return element ? eng_.get_type_info_array(element) : nullptr;
+            case literal_level::map: return key && element ? eng_.get_type_info_map(key, element) : nullptr;
+            default: return nullptr;
+        }
+    }
+    // The nearest common base of two classes by name (detail::auto_common_base): empty where none is, or several are
+    std::string_view literal_common_base(std::string_view a, std::string_view b) {
+        std::vector<std::string_view> left, right, common;
+        literal_class_ancestors(a, left, 0);
+        literal_class_ancestors(b, right, 0);
+        for (std::string_view c : left) {
+            if (std::find(right.begin(), right.end(), c) != right.end()) { common.push_back(c); }
+        }
+        std::string_view result;
+        for (std::string_view c : common) {
+            if (std::any_of(common.begin(), common.end(), [&](std::string_view d) { return d != c && class_is_or_derives(d, c); })) { continue; }
+            if (!result.empty()) { return {}; }
+            result = c;
+        }
+        return result;
+    }
+    void literal_class_ancestors(std::string_view cls, std::vector<std::string_view>& out, int depth) {
+        if (depth > 32 || std::find(out.begin(), out.end(), cls) != out.end()) { return; }
+        out.push_back(cls);
+        if (const sclass* c = find_sclass(cls)) {
+            for (std::string_view b : c->decl->base_classes) { literal_class_ancestors(b, out, depth + 1); }
+            return;
+        }
+        if (const auto def = engine_class(cls)) {
+            for (const auto& parent : def->get_parent_classes()) {
+                if (parent) { literal_class_ancestors(parent->get_name(), out, depth + 1); }
+            }
+            if (const auto base = def->get_cpp_base_class()) { literal_class_ancestors(base->get_name(), out, depth + 1); }
+        }
+    }
+
+    // What one value of an auto literal certainly is where the run deduces the literal's type (detail::auto_level_of): an int or an
+    // enum's value, a float, string, bool or char, a class value, a class handle, an array or a map of such; unknown where the static
+    // type does not settle what the run meets (a var, a typed container that may be empty, a byte element, null)
+    struct auto_shape {
+        enum kind_t : uint8_t { unknown, empty, ints, scalar, value, handle, array, map } kind = unknown;
+        std::string name;   // scalar: the type; value, handle: the class, the nearest common base so far
+        bool exact = false;   // value, handle: every value so far was constructed in place (C(), new C()), so the run meets these classes
+        std::unique_ptr<auto_shape> element, key;
+    };
+    // A value the run's deduction cannot unify with the values before it at its depth: where it stands and what each side is
+    struct auto_clash {
+        std::string within;   // the values above its depth, outermost first ("element 0, ")
+        std::string where;    // "element 1", "entry 1's value", "entry 1's key"
+        std::string name, before;
+        const char* plural = "elements";
+    };
+
+    static std::string auto_shape_name(const auto_shape& s) {
+        switch (s.kind) {
+            case auto_shape::ints: return "int";
+            case auto_shape::scalar: case auto_shape::value: return s.name;
+            case auto_shape::handle: return "shared_ptr<" + s.name + ">";
+            case auto_shape::array: return "array<" + (s.element ? auto_shape_name(*s.element) : std::string("var")) + ">";
+            case auto_shape::map: return "map<" + (s.key ? auto_shape_name(*s.key) : std::string("var")) + ", " + (s.element ? auto_shape_name(*s.element) : std::string("var")) + ">";
+            default: return "var";
+        }
+    }
+
+    // The level certain values share, as the run unifies them (detail::auto_unify): a level keeps the kind its first value set, so two
+    // values of different kinds, or two scalars of different types, are a mismatch the run raises whatever the values its static types
+    // leave open hold. Class values and class handles unify by their nearest common base: two classes constructed in place that share
+    // none are a mismatch, any other pair is the run's to decide (a variable of a class may hold a subclass)
+    bool auto_shapes_unify(auto_shape& into, auto_shape& level) {
+        if (level.kind == auto_shape::unknown || level.kind == auto_shape::empty) { return true; }
+        if (into.kind == auto_shape::unknown || into.kind == auto_shape::empty) { into = std::move(level); return true; }
+        if (into.kind != level.kind) { return false; }
+        switch (into.kind) {
+            case auto_shape::scalar: return into.name == level.name;
+            case auto_shape::value: case auto_shape::handle: {
+                const std::string_view base = into.name == level.name ? std::string_view(into.name) : literal_common_base(into.name, level.name);
+                into.exact = into.exact && level.exact;
+                if (base.empty()) { return !into.exact; }
+                into.name = std::string(base);
+                return true;
+            }
+            case auto_shape::map: if (!auto_shapes_unify(*into.key, *level.key)) { return false; } [[fallthrough]];
+            case auto_shape::array: return auto_shapes_unify(*into.element, *level.element);
+            default: return true;
+        }
+    }
+
+    // A literal's level as the run walks it (detail::auto_entries_level: each value's own depths, then its place among its siblings; a
+    // map's values before its keys), the first mismatch kept in clash
+    auto_shape auto_shape_of(const expression* e, std::optional<auto_clash>& clash, const std::string& within) {
+        auto_shape out;
+        const node_type k = e->get_type();
+        if (k == node_type::array_literal_expr || k == node_type::map_literal_expr) {
+            stack_.guard(e->location);
+            const bool map = k == node_type::map_literal_expr;
+            out.kind = map ? auto_shape::map : auto_shape::array;
+            out.element = std::make_unique<auto_shape>();
+            out.element->kind = auto_shape::empty;
+            auto meet = [&](auto_shape& into, auto_shape shape, std::string where, const char* plural) {
+                if (clash) { return; }
+                std::string before = auto_shape_name(into);
+                std::string name = auto_shape_name(shape);
+                if (!auto_shapes_unify(into, shape)) { clash = auto_clash{within, std::move(where), std::move(name), std::move(before), plural}; }
+            };
+            if (!map) {
+                size_t i = 0;
+                for (const auto& el : static_cast<const array_literal_expr*>(e)->elements) {
+                    const std::string at = "element " + std::to_string(i++);
+                    meet(*out.element, auto_shape_of(el.get(), clash, within + at + ", "), at, "elements");
+                }
+                return out;
+            }
+            out.key = std::make_unique<auto_shape>();
+            out.key->kind = auto_shape::empty;
+            const auto& entries = static_cast<const map_literal_expr*>(e)->entries;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const std::string at = "entry " + std::to_string(i);
+                meet(*out.element, auto_shape_of(entries[i].second.get(), clash, within + at + "'s value, "), at + "'s value", "values");
+            }
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const std::string at = "entry " + std::to_string(i);
+                meet(*out.key, auto_shape_of(entries[i].first.get(), clash, within + at + "'s key, "), at + "'s key", "keys");
+            }
+            return out;
+        }
+        refuse_typeless_conditional(e);
+        const auto found = literal_element_types_.find(e);
+        if (found == literal_element_types_.end()) { return out; }
+        const ctype& c = found->second;
+        if (c.tentative || c.narrowed || c.is_unknown()) { return out; }
+        switch (c.kind) {
+            case ctype::int_k: out.kind = auto_shape::ints; return out;
+            case ctype::float_k: out.kind = auto_shape::scalar; out.name = "float"; return out;
+            case ctype::string_k: out.kind = auto_shape::scalar; out.name = "string"; return out;
+            case ctype::bool_k: out.kind = auto_shape::scalar; out.name = "bool"; return out;
+            case ctype::char_k: out.kind = auto_shape::scalar; out.name = "char"; return out;
+            case ctype::object_k:
+                if (c.cls.empty()) { return out; }
+                if (k == node_type::new_expr || (c.ti && c.ti->base_type == script_value_type::jai_shared_ptr_type)) {
+                    out.kind = auto_shape::handle;
+                } else if (c.ti && c.ti->base_type == script_value_type::jai_object_type && !c.ti->is_enum) {
+                    out.kind = auto_shape::value;
+                } else {
+                    return out;
+                }
+                out.name = std::string(c.cls);
+                out.exact = k == node_type::new_expr || (k == node_type::call_expr && static_cast<const call_expr*>(e)->callee->get_type() == node_type::identifier_expr &&
+                                                         static_cast<const identifier_expr*>(static_cast<const call_expr*>(e)->callee.get())->name == c.cls);
+                return out;
+            case ctype::array_k: case ctype::map_k:   // a container the run reads may be empty: its kind is certain, its values are not
+                out.kind = c.kind == ctype::map_k ? auto_shape::map : auto_shape::array;
+                out.element = std::make_unique<auto_shape>();
+                if (out.kind == auto_shape::map) { out.key = std::make_unique<auto_shape>(); }
+                return out;
+            default: return out;
+        }
+    }
+
+    // An auto declaration over a container literal one of whose values the run's deduction can never unify with the values before it:
+    // the load error the run's "requires homogeneous elements" or "requires one class type" would be, naming the declaration. An empty
+    // literal, and values whose kinds or classes their static types leave open, deduce at run time as before
+    void refuse_mixed_auto_literal(std::string_view name, const expression* init, const source_location& at) {
+        if (!init || (init->get_type() != node_type::array_literal_expr && init->get_type() != node_type::map_literal_expr)) { return; }
+        std::optional<auto_clash> clash;
+        (void)auto_shape_of(init, clash, std::string());
+        if (!clash) { return; }
+        std::string text = "cannot deduce one type for '" + std::string(name) + "' declared 'auto': ";
+        text += clash->within.empty() ? "its " : "in its " + clash->within.substr(0, clash->within.size() - 2) + ", ";
+        text += clash->where + " is '" + clash->name + "' where the " + clash->plural + " before it are '" + clash->before + "'; declare it 'var' or '";
+        const bool top_level_keys = clash->within.empty() && std::string_view(clash->plural) == "keys";
+        text += init->get_type() == node_type::array_literal_expr ? "array<var>" : top_level_keys ? "map<var, V>" : "map<K, var>";
+        diag(diag_level::error, at, text + "' to hold both");
     }
 
     JAI_NOINLINE void walk_function(const function_decl* fn) {
@@ -12108,8 +17482,13 @@ private:
         scopes_.emplace_back();
         fn_ctx ctx{fn->return_type.get(), fn->is_coroutine, fn->shown_name(),
                    fn->location.line, fn->location.column};
-        ctx.sees_fields = class_ctx_ != nullptr;
-        ctx.is_static_method = fn->is_static;
+        ctx.first_scope = scopes_.size() - 1;
+        // a function declared in an object's code holds that object, as a [this] lambda does
+        const bool enclosing_instance = !fn_stack_.empty() && fn_stack_.back().sees_fields && !fn_stack_.back().is_static_method;
+        // and one declared in a static method reads the class's statics first, as the method does
+        const bool enclosing_static = !fn_stack_.empty() && fn_stack_.back().sees_fields && fn_stack_.back().is_static_method;
+        ctx.sees_fields = class_ctx_ != nullptr && (nested_function_depth_ == 0 || enclosing_instance || enclosing_static);
+        ctx.is_static_method = fn->is_static || (nested_function_depth_ > 0 && enclosing_static) || (class_ctx_ == &class_around_ && around_->static_code);
         ctx.file = &fn->location.filename;
         // Constructor params shadowing the field they initialize (C(int hp) { this.hp = hp; })
         // is the established idiom - no field-shadow warnings on ctor params.
@@ -12118,6 +17497,9 @@ private:
         cdtor_ctx_ = is_ctor ? cdtor_ctx::construction
                    : (class_ctx_ && !fn->is_static && fn->name.size() > 1 && fn->name[0] == '~') ? cdtor_ctx::destruction : cdtor_ctx::none;
         ctx.dispatched = class_ctx_ && !fn->is_static && !fn->return_type && !is_ctor;
+        ctx.body = fn->body.get();
+        if (ctx.body && proofs_ != proof_mode::leave) { ctx.body->declared_facts = std::make_shared<std::vector<identifier_expr*>>(); ctx.body->enum_facts = std::make_shared<std::vector<expression*>>(); }
+        if (ctx.body && !reload_dependent_) { ctx.body->program_writes.clear(); ctx.body->program_uses.clear(); }
         fn_stack_.push_back(std::move(ctx));
         mode_guard enclosing(mode_stack_, scoped_region_mode(), /*scoped=*/true, /*always=*/true);
         check_spelled_type(fn->return_type.get(), fn->location);
@@ -12126,22 +17508,34 @@ private:
         const size_t narrowed = narrow_facts_.size();
         define_params(fn->parameters, fn->location, /*warn_field_shadows=*/!is_ctor);
         fn_stack_.back().in_ctor_initializers = true;
+        std::vector<std::vector<ctype>> initializer_args;
         for (const auto& init : fn->initializers) {
-            for (const auto& arg : init.arguments) { infer(arg.get()); }
+            std::vector<ctype>& given = initializer_args.emplace_back();
+            for (const auto& arg : init.arguments) { given.push_back(infer_taken(arg.get(), nullptr)); }
             if (is_ctor && init.target == "super" && init.arguments.empty()) { report_base_without_default(class_ctx_name_, fn->location); }
         }
         if (is_ctor) { check_member_initializers(fn); }
-        if (is_ctor) { check_base_initializers(fn); }
+        if (is_ctor) { check_base_initializers(fn, initializer_args); }
         fn_stack_.back().in_ctor_initializers = false;
         if (fn->body) {
             mode_guard body(mode_stack_, leading_mode(fn->body->declarations), /*scoped=*/true);
+            block_declarations_.push_back(&fn->body->declarations);
             for (auto& d : fn->body->declarations) { walk_listed(d.get()); }
+            block_declarations_.pop_back();
         }
         narrow_pop(narrowed);
         narrow_frames_.pop_back();
         check_falls_off_end(fn);
         lw_close_region(&fn->parameters, nullptr, fn->body.get());
         if (!fn->return_type && !fn->is_coroutine && fn_stack_.back().returns_seen && fn_stack_.back().returns_values) { auto_value_returns_.insert(fn); }
+        if (!fn->return_type && !fn->is_coroutine && !is_ctor && fn->body) {
+            // `auto f()` whose returns are one certain kind declares that kind for the inliner, as an untyped lambda's graft declaration does
+            const fn_ctx& done = fn_stack_.back();
+            const uint8_t kind = done.returns_seen && !done.inferred_mixed ? done.inferred_return : uint8_t(0);
+            stamp(fn->graft_return_kind, kind, uint8_t(0));
+            if (stamping()) { fn->graft_return_records = kind ? done.return_records : std::vector<proof_global>{}; }
+            else if (proofs_ == proof_mode::clear) { fn->graft_return_records.clear(); }
+        }
         if (!fn->return_type && !fn->is_coroutine && fn->body && !is_ctor && !(fn->name.size() > 1 && fn->name[0] == '~') && !fn_stack_.back().dispatched) {
             std::string reason;
             if (close_deduced_body(fn_stack_.back(), fn->body.get(), reason)) { nothing_functions_[fn] = reason; } else { nothing_functions_.erase(fn); }
@@ -12172,21 +17566,13 @@ private:
         }
     }
 
-    // C++ [dcl.fct.default]: a default argument names no parameter (it is evaluated where no parameter is bound yet)
-    void report_default_naming_parameter(const std::vector<parameter>& params, const parameter& of, const expression* e) {
-        if (!e || e->get_type() == node_type::lambda_expr) { return; }
-        stack_.guard(e->location);
-        if (e->get_type() == node_type::identifier_expr) {
-            const std::string_view name = static_cast<const identifier_expr*>(e)->name;
-            for (const auto& p : params) {
-                if (p.name == name) {
-                    diag(diag_level::error, e->location, "default value of '" + of.name + "' names parameter '" + p.name + "': a default cannot read a parameter");
-                    return;
-                }
-            }
-            return;
-        }
-        for_each_child_expression(e, [&](const expression* k) { report_default_naming_parameter(params, of, k); });
+    // A code template's parameters carry the names its caller passed, as the author wrote them: they shadow nothing the author did
+    JAI_NOINLINE void define_code_template_parameters(lambda_expr* l) {
+        const size_t before = diags_.size();
+        define_params(l->parameters, l->location);
+        diags_.erase(std::remove_if(diags_.begin() + static_cast<std::ptrdiff_t>(before), diags_.end(),
+                                    [](const check_diagnostic& d) { return d.severity == check_diagnostic::level::warning; }), diags_.end());
+        code_template_scope_ = scopes_.size() - 1;
     }
 
     void define_params(const std::vector<parameter>& params, const source_location& fn_loc, bool warn_field_shadows = true) {
@@ -12194,8 +17580,7 @@ private:
             check_spelled_type(p.type.get(), fn_loc);
             ctype pt = ctype_from_type_info(p.type.get());
             if (p.default_value) {
-                report_default_naming_parameter(params, p, p.default_value.get());
-                ctype dv = infer_expecting(p.default_value.get(), p.is_reference ? nullptr : p.type.get());
+                ctype dv = infer_taken(p.default_value.get(), !p.is_reference ? p.type.get() : p.is_const ? nullptr : storage_expected());
                 if (!p.is_reference && !pt.is_unknown() && !assignable(dv, pt)) {
                     diag(diag_level::error, p.default_value->location,
                          "default value of '" + p.name + "' declared '" +
@@ -12206,6 +17591,9 @@ private:
                         diag(diag_level::error, p.default_value->location, "cannot bind non-lvalue default to reference parameter '" + p.name + "'");
                     }
                     report_mixed_reference_conditional(p.default_value.get());
+                    report_nonlvalue_reference(p.default_value.get());
+                } else if (!p.type) {
+                    refuse_typeless_conditional(p.default_value.get());
                 }
             }
             warn_shadow("parameter", p.name, fn_loc, warn_field_shadows);
@@ -12213,10 +17601,13 @@ private:
             entry.type = pt;
             entry.dynamic = pt.is_unknown() || p.is_reference;
             entry.is_reference = p.is_reference;
+            entry.names_object = p.is_reference && class_value(pt);
+            entry.parameter_decl = const_cast<parameter*>(&p);
+            if (p.ref_escaping) { note_parameter_store(entry); }
             if (p.is_reference) {
                 entry.referent = referent_type(pt);
-                entry.reference_parameter = const_cast<parameter*>(&p);
-                if (proofs_ != proof_mode::leave) { entry.reference_parameter->ref_store_unproven = false; }
+                entry.names = pt;
+                if (proofs_ != proof_mode::leave) { entry.parameter_decl->ref_store_unproven = false; }
             }
             entry.is_handle = p.type && p.type->base_type == script_value_type::jai_shared_ptr_type;
             entry.declared = p.type.get();
@@ -12233,19 +17624,21 @@ private:
         }
     }
 
-    // Member-name / global-name collision (same source unit only - engine-registered
+    // Member-name / outer-name collision (same source unit only - engine-registered
     // names like to_string stay quiet: shadowing them is the established
     // print-integration idiom). Warning severity like every shadowing diagnostic:
-    // bare 'name' in this class's methods resolves to the MEMBER (C++ order),
-    // ::name is the spelling that still reaches the global.
+    // bare 'name' in this class's methods resolves to the MEMBER (C++ order), ::name still
+    // reaches the global, and ns::name what a namespace around the class declares.
     void warn_member_shadows_global(std::string_view kind, std::string_view name,
                                     std::string_view cls, const source_location& loc) {
-        if (global_var_names_.count(name) == 0 && functions_.count(name) == 0) { return; }
+        const std::string space = enclosing_namespace_member(name), outer = space + "::" + std::string(name);
+        if (space.empty() ? functions_.count(name) == 0 && (global_var_names_.count(name) == 0 || all_names_.count(name) == 0)
+                          : namespace_vars_.count(outer) == 0 && namespace_fns_.count(outer) == 0) { return; }
         if (lexer::is_reserved_word(name)) { return; }   // bare, the word is the keyword: no member hides a global of it
         diag(diag_level::warning, loc,
              std::string(kind) + " '" + std::string(name) + "' of class '" + std::string(cls) +
-             "' shadows the global '" + std::string(name) + "' - bare '" + std::string(name) +
-             "' in methods means the member; spell ::" + std::string(name) + " for the global");
+             "' shadows " + (space.empty() ? "the global '" + std::string(name) : "'" + outer) + "' - bare '" + std::string(name) +
+             "' in methods means the member; spell " + outer + " for the " + (space.empty() ? "global" : "namespace's"));
     }
 
     // The first base of cd that is bound final (dynamic_binder::final): empty when none is
@@ -12333,41 +17726,310 @@ private:
     // constructing (a class value is never null): reported once per class, at the field or base the cycle leaves it by
     void report_value_cycle(const class_decl* cd) {
         if (!collect_diagnostics_) { return; }
-        struct step { std::string_view cls; std::string path; const source_location* at; };
+        struct step { std::string_view cls; std::string path; const source_location* at; bool derives = true; };
         std::vector<step> pending{{cd->name, std::string(), nullptr}};
         std::unordered_set<std::string_view> seen;
         while (!pending.empty()) {
             step s = std::move(pending.back());
             pending.pop_back();
             const sclass* sc = find_sclass(s.cls);
-            if (!sc || !sc->decl) { continue; }
-            const auto reach = [&](std::string_view to, std::string path, const source_location& via) {
+            const auto reach = [&](std::string_view to, std::string path, const source_location& via, bool derives) {
                 const source_location* at = s.at ? s.at : &via;
                 if (to == cd->name) {
-                    diag(diag_level::error, *at, "class '" + std::string(cd->name) + "' holds itself by value (" + path +
-                         "): a class value is never null; make one link a 'shared_ptr<" + std::string(to) + ">' (an array or a map of them starts empty)",
-                         0, 0, /*always_error=*/true);
+                    diag(diag_level::error, *at, detail::holds_itself_text(cd->name, path), 0, 0, /*always_error=*/true);
                     return true;
                 }
-                if (seen.insert(to).second) { pending.push_back({to, std::move(path), at}); }
+                if (seen.insert(to).second) { pending.push_back({to, std::move(path), at, derives}); }
                 return false;
             };
             const std::string link = (s.path.empty() ? std::string() : s.path + " -> ") + std::string(s.cls);
+            if (!sc || !sc->decl) {   // a class that stands keeps its bases (a class it holds by value may be declared again before one is made)
+                const auto stands = s.derives && namespace_scopes_.empty() && !has_includes_ ? eng_.find_script_class(std::string(s.cls)) : nullptr;
+                if (!stands) { continue; }
+                for (const auto& base : stands->get_parent_classes()) {
+                    if (base && reach(base->get_name(), link + " : " + base->get_name(), cd->location, true)) { return; }
+                }
+                continue;
+            }
             for (std::string_view base : sc->decl->base_classes) {
-                if (reach(base, link + " : " + std::string(base), sc->decl->location)) { return; }
+                if (reach(base, link + " : " + std::string(base), sc->decl->location, s.derives)) { return; }
             }
             for (const auto& m : sc->decl->members) {
                 if (!m.declaration || m.declaration->get_type() != node_type::variable_decl) { continue; }
                 const auto* field = static_cast<const variable_decl*>(m.declaration.get());
                 if (field->is_static || !field->type || field->type->base_type != script_value_type::jai_object_type || field->type->type_name.empty()) { continue; }
-                if (reach(field->type->type_name, link + "." + std::string(field->name), field->location)) { return; }
+                if (reach(field->type->type_name, link + "." + std::string(field->name), field->location, false)) { return; }
             }
         }
+    }
+
+    // An auto member variable is the member of its initializer's type, as an auto local takes its initializer's: what a deduction reads off
+    // a certain value of a kind a member can declare; a var, null or unknown one leaves it to the run, as it leaves an auto local
+    const type_info* auto_member_type(const expression* init, const ctype& deduced) {
+        if (const type_info* literal = init ? auto_literal_type(init) : nullptr) { return literal; }
+        if ((deduced.tentative && !deduced.declared_result) || deduced.nullable_result || deduced.diagnostic_only) { return nullptr; }
+        switch (deduced.kind) {
+            case ctype::int_k: case ctype::float_k: case ctype::bool_k: case ctype::char_k: case ctype::string_k: case ctype::utf8_k:
+            case ctype::math_k: case ctype::array_k: case ctype::map_k: case ctype::object_k: case ctype::weak_k:
+                return deduction_type(deduced);
+            default: return nullptr;
+        }
+    }
+    static void declare_auto_member(variable_decl* f, const type_info* t) {
+        f->auto_spelled = true;
+        f->type = type_info_ptr(const_cast<type_info*>(t));
+        f->decl_fast_flags = variable_decl::classify_decl_fast(f->type);
+    }
+    static bool auto_member(const variable_decl* f) { return (f->auto_spelled || !f->type) && !f->function_spelling; }
+    // a member the constructors type: it starts as a spelled member of its type does (parser::default_initializer's literals), a class
+    // value or handle null until a constructor stores it
+    static void declare_constructor_typed_member(variable_decl* f, const type_info* t) {
+        declare_auto_member(f, t);
+        using svt = script_value_type;
+        const source_location& at = f->location;
+        switch (t->base_type) {
+            case svt::jai_int_type: f->initializer = std::make_shared<literal_expr>(at, script_value(script_value::ast_literal_tag{}, script_int(0))); break;
+            case svt::jai_float_type: f->initializer = std::make_shared<literal_expr>(at, script_value(script_value::ast_literal_tag{}, script_float(0.0))); break;
+            case svt::jai_bool_type: f->initializer = std::make_shared<literal_expr>(at, script_value(script_value::ast_literal_tag{}, script_bool(false))); break;
+            case svt::jai_char_type: f->initializer = std::make_shared<literal_expr>(at, script_value(script_value::ast_literal_tag{}, script_char(0))); break;
+            case svt::jai_string_type: case svt::jai_utf8_string_type:
+                f->initializer = std::make_shared<literal_expr>(at, script_value(script_value::ast_literal_tag{}, script_string()));
+                break;
+            case svt::jai_array_type: f->initializer = std::make_shared<array_literal_expr>(at, std::vector<expression_ptr>()); break;
+            case svt::jai_map_type: f->initializer = std::make_shared<map_literal_expr>(at, std::vector<std::pair<expression_ptr, expression_ptr>>()); break;
+            default: break;
+        }
+    }
+    static std::string constructor_spelling(std::string_view cls, const function_decl* ctor) {
+        std::string out = std::string(cls) + "(";
+        for (size_t i = 0; i < ctor->parameters.size(); ++i) {
+            const parameter& p = ctor->parameters[i];
+            if (i) { out += ", "; }
+            out += !p.type ? std::string("auto") : p.type->base_type == script_value_type::jai_any_type ? std::string("var") : p.type->canonical_name();
+            if (p.is_reference && (!p.type || p.type->base_type != script_value_type::jai_reference_type)) { out += "&"; }
+        }
+        return out + ")";
+    }
+    static bool constructor_typed_member(const variable_decl* f) { return !f->type && !f->function_spelling && !f->initializer && !f->is_static; }
+
+    // What an expression's own text says its type is, before any scope is read: a literal, a construction or new of a class the program
+    // declares, and in a constructor a parameter it declares with a type; unknown for what the walk types
+    ctype self_certain(const expression* e, const function_decl* ctor) {
+        switch (e->get_type()) {
+            case node_type::literal_expr:
+                switch (static_cast<const literal_expr*>(e)->value.type()) {
+                    case script_value_type::jai_int_type: return ctype::make(ctype::int_k);
+                    case script_value_type::jai_float_type: return ctype::make(ctype::float_k);
+                    case script_value_type::jai_string_type: return ctype::make(ctype::string_k);
+                    case script_value_type::jai_char_type: return ctype::make(ctype::char_k);
+                    case script_value_type::jai_bool_type: return ctype::make(ctype::bool_k);
+                    default: return {};
+                }
+            case node_type::new_expr: {
+                const ctype made = ctype_from_type_info(static_cast<const new_expr*>(e)->type.get());
+                return made.kind == ctype::object_k && find_sclass(made.cls) ? made : ctype{};
+            }
+            case node_type::call_expr: {
+                const auto* c = static_cast<const call_expr*>(e);
+                if (!c->callee || c->callee->get_type() != node_type::identifier_expr) { return {}; }
+                const std::string_view name = static_cast<const identifier_expr*>(c->callee.get())->name;
+                return find_sclass(name) && !functions_.count(name) ? ctype::object(name) : ctype{};
+            }
+            case node_type::identifier_expr: {
+                const std::string_view name = static_cast<const identifier_expr*>(e)->name;
+                if (!ctor) { return {}; }
+                for (const parameter& p : ctor->parameters) {
+                    if (p.name != name) { continue; }
+                    const type_info* t = p.type.get();
+                    while (t && t->base_type == script_value_type::jai_reference_type && !t->type_params.empty()) { t = t->type_params[0].get(); }
+                    return t && t->base_type != script_value_type::jai_any_type ? ctype_from_type_info(t) : ctype{};
+                }
+                return {};
+            }
+            default: return {};
+        }
+    }
+
+    // A constructor body's top-level `n = e;` or `this.n = e;` that stores the member (no parameter takes its name): e
+    static const expression* top_level_member_store(const declaration* d, const function_decl* ctor, std::string_view member) {
+        const expression* e = nullptr;
+        if (d->get_type() == node_type::expression_decl) { e = static_cast<const expression_decl*>(d)->expression.get(); }
+        else if (d->get_type() == node_type::statement_decl) {
+            const statement* s = static_cast<const statement_decl*>(d)->statement.get();
+            if (s && s->get_type() == node_type::expression_stmt) { e = static_cast<const expression_stmt*>(s)->expression.get(); }
+        }
+        if (!e || e->get_type() != node_type::assignment_expr) { return nullptr; }
+        const auto* a = static_cast<const assignment_expr*>(e);
+        const expression* target = a->target.get();
+        if (a->op.type != token_type::equal || !target || !a->value) { return nullptr; }
+        if (target->get_type() == node_type::identifier_expr) {
+            const bool parameter_named = std::any_of(ctor->parameters.begin(), ctor->parameters.end(), [&](const parameter& p) { return p.name == member; });
+            return static_cast<const identifier_expr*>(target)->name == member && !parameter_named ? a->value.get() : nullptr;
+        }
+        if (target->get_type() != node_type::member_expr) { return nullptr; }
+        const auto* m = static_cast<const member_expr*>(target);
+        return m->member == member && m->object && m->object->get_type() == node_type::this_expr ? a->value.get() : nullptr;
+    }
+
+    // The one type every constructor gives an auto member declared with no initializer: through `: n(e)` or a top-level `n = e;`, as
+    // `auto x = e;` deduces; a copy's `other.n` and a delegation's target give nothing of their own. typed(ctor, e) answers a given
+    // expression's type: decided false leaves the member to a later step, a null type is a var. Null with why when it is refused
+    struct member_vote { bool decided = true; const type_info* type = nullptr; std::string name; };
+    template <class Typed>
+    const type_info* constructor_given_type(const sclass& c, const variable_decl* f, Typed&& typed, std::string& why) {
+        const type_info* agreed = nullptr;
+        std::string agreed_by;
+        for (const function_decl* ctor : c.ctors) {
+            const std::string spelled = constructor_spelling(c.decl->name, ctor);
+            const parameter* copied = nullptr;
+            if (!ctor->parameters.empty() && arity_accepts(ctor->parameters, 1) && ctor->parameters[0].type && ctor->parameters[0].type->type_name == c.decl->name) { copied = &ctor->parameters[0]; }
+            const bool delegates = std::any_of(ctor->initializers.begin(), ctor->initializers.end(), [](const constructor_initializer& i) { return i.kind == constructor_initializer::kind_t::delegation; });
+            std::vector<const expression*> given;
+            for (const auto& init : ctor->initializers) {
+                if (init.kind == constructor_initializer::kind_t::field && init.target == f->name && init.value) { given.push_back(init.value.get()); }
+            }
+            if (ctor->body) {
+                for (const auto& d : ctor->body->declarations) {
+                    if (const expression* e = d ? top_level_member_store(d.get(), ctor, f->name) : nullptr) { given.push_back(e); }
+                }
+            }
+            if (copied) {
+                given.erase(std::remove_if(given.begin(), given.end(), [&](const expression* e) {
+                    if (e->get_type() != node_type::member_expr) { return false; }
+                    const auto* m = static_cast<const member_expr*>(e);
+                    return m->member == f->name && m->object && m->object->get_type() == node_type::identifier_expr &&
+                           static_cast<const identifier_expr*>(m->object.get())->name == copied->name;
+                }), given.end());
+            }
+            size_t votes = 0;
+            for (const expression* e : given) {
+                const member_vote vote = typed(ctor, e);
+                if (!vote.decided) { why.clear(); return nullptr; }
+                if (vote.name.empty()) { continue; }   // a store the walk found to be another name's
+                ++votes;
+                if (!vote.type) { why = spelled + " gives " + vote.name; return nullptr; }
+                if (agreed && agreed->canonical_name() != vote.type->canonical_name()) {
+                    why = agreed_by + " gives " + agreed->canonical_name() + ", " + spelled + " gives " + vote.type->canonical_name();
+                    return nullptr;
+                }
+                if (!agreed) { agreed = vote.type; agreed_by = spelled; }
+            }
+            if (votes == 0 && !copied && !delegates) { why = spelled + " does not assign it"; return nullptr; }
+        }
+        if (!agreed) { why = c.ctors.empty() ? "no constructor" : "no constructor assigns it"; }
+        return agreed;
+    }
+
+    // Before any body is read: an auto member whose initializer, or whose every constructor's given value, says its type by its own text
+    void type_members_by_their_text(const sclass& c) {
+        if (!c.decl || c.decl->method_instances) { return; }
+        for (const auto& m : c.decl->members) {
+            if (!m.declaration || m.declaration->get_type() != node_type::variable_decl) { continue; }
+            auto* f = static_cast<variable_decl*>(m.declaration.get());
+            if (!auto_member(f) || f->type) { continue; }
+            if (f->initializer) {
+                const ctype t = self_certain(f->initializer.get(), nullptr);
+                if (const type_info* declared = t.is_unknown() ? nullptr : deduction_type(t)) { declare_auto_member(f, declared); }
+                continue;
+            }
+            if (f->is_static) { continue; }
+            std::string why;
+            const type_info* given = constructor_given_type(c, f, [&](const function_decl* ctor, const expression* e) {
+                const auto names_member = [&](const declaration_ptr& d) { return d && d->get_type() == node_type::variable_decl && static_cast<const variable_decl*>(d.get())->name == f->name; };
+                if (ctor->body && std::any_of(ctor->body->declarations.begin(), ctor->body->declarations.end(), names_member)) {   // a local of its name: the walk's to read
+                    return member_vote{false};
+                }
+                const ctype t = self_certain(e, ctor);
+                const type_info* declared = t.is_unknown() ? nullptr : deduction_type(t);
+                return declared ? member_vote{true, declared, declared->canonical_name()} : member_vote{false};
+            }, why);
+            if (given) { declare_constructor_typed_member(f, given); }
+        }
+    }
+
+    // After its constructors are walked: an auto member with no initializer takes the one type they give it, else the load refuses it
+    void type_members_by_constructors(const sclass& c) {
+        for (const auto& m : c.decl->members) {
+            if (!m.declaration || m.declaration->get_type() != node_type::variable_decl) { continue; }
+            auto* f = static_cast<variable_decl*>(m.declaration.get());
+            if (!constructor_typed_member(f)) { continue; }
+            std::string why;
+            const type_info* given = constructor_given_type(c, f, [&](const function_decl*, const expression* e) {
+                const auto found = member_votes_.find(e);
+                if (found == member_votes_.end()) { return member_vote{}; }
+                const type_info* declared = auto_member_type(e, found->second);
+                return member_vote{true, declared, declared ? declared->canonical_name() : found->second.is_unknown() ? std::string("var") : ctype_name(found->second)};
+            }, why);
+            if (given) { declare_constructor_typed_member(f, given); }
+            else { refuse_auto_member(f, why); }
+        }
+    }
+    void refuse_auto_member(const variable_decl* f, const std::string& why) {
+        diag(diag_level::error, f->location, "'" + std::string(f->name) + "': an auto member variable takes its type from its initializer, or from every constructor giving it one type (" +
+             why + "): either pair auto with an assignment to a default value, declare an exact type, or use var");
+    }
+    std::unordered_map<const expression*, ctype> member_votes_;   // a value a constructor gives an auto member with no initializer, as the walk typed it
+
+    // A class's field: its initializer's check, and an auto one's type
+    ctype walk_class_field(const class_decl* cd, const sclass& c, variable_decl* f) {
+        warn_member_shadows_global(f->is_static ? "static field" : "field", f->name, cd->name, f->location);
+        if (!f->type && !f->function_spelling) { f->auto_spelled = true; }
+        check_spelled_type(f->type.get(), f->location);
+        if (f->auto_spelled && !f->type && !f->initializer && f->is_static) { refuse_auto_member(f, "a static member has no constructor"); }
+        const bool given_value = !f->is_static && f->default_initialized && f->type && f->type->base_type == script_value_type::jai_object_type &&
+                                 (every_constructor_initializes(c, f->name) || (unfilled_field(c) && !base_without_default(f->type->type_name).empty()));
+        if (!f->initializer || given_value) { return {}; }
+        const cdtor_ctx enclosing_cdtor = std::exchange(cdtor_ctx_, f->is_static ? cdtor_ctx::none : cdtor_ctx::construction);
+        initializing_field initializing{f->name, {}};
+        if (!f->is_static) { initializing.unready = fields_from(cd, f); }
+        initializing_field_ = f->is_static ? nullptr : &initializing;
+        ctype taken;
+        const ctype read = infer_taken(f->initializer.get(), f->auto_spelled ? nullptr : f->type.get(), f->auto_spelled ? &taken : nullptr);
+        ctype init = f->auto_spelled ? taken : read;
+        initializing_field_ = nullptr;
+        cdtor_ctx_ = enclosing_cdtor;
+        if (f->auto_spelled) {   // an auto field: its initializer's static type, the spelled member's type in both walks
+            refuse_mixed_auto_literal(f->name, f->initializer.get(), f->location);
+            refuse_typeless_conditional(f->initializer.get());
+            const ctype deduced = container_ternary_type(f->initializer.get(), init);
+            type_auto_slot(f, deduced);
+            if (!f->type) {
+                if (const type_info* t = auto_member_type(f->initializer.get(), deduced)) { declare_auto_member(f, t); }
+            }
+        }
+        if ((f->type && !f->auto_spelled) || f->function_spelling) {
+            ctype ft = declared_variable_type(f);
+            if (!ft.is_unknown() && !assignable(init, ft)) {
+                diag(diag_level::error, f->location, "cannot initialize field '" +
+                     std::string(f->name) + "' declared '" + declared_variable_type_name(f) +
+                     "' with '" + ctype_name(init) + "'" + assignment_detail(init, ft));
+            } else {
+                warn_dynamic_handle_copy(init, ft);
+                refuse_uncopyable_copy(init, ft);
+            }
+        }
+        return init;
     }
 
     void walk_class(const class_decl* cd) {
         if (auto held = eng_.get_class_definition(std::string(cd->name)); held && !held->is_script_class()) {
             diag(diag_level::error, cd->location, format_error_message(detail::k_host_class_name_taken, cd->name, cd->name));
+        } else if (!refuse_host_enum_name("class", cd->name, cd->location)) {
+            if (eng_.is_enum_name(std::string(cd->name))) {   // an earlier run's enum: its values have no class to become
+                diag(diag_level::error, cd->location, "'" + std::string(cd->name) + "' was declared an enum; a reload cannot make it a class", 0, 0, /*always_error=*/true);
+            } else if (held && held->has_live_instances()) {   // a reload: an instance of a class it makes abstract keeps no method it lacks
+                const sclass* own = find_sclass(cd->name);
+                if (const std::string abstract = own ? abstract_class_text(*own, cd->name) : std::string(); !abstract.empty()) {
+                    diag(diag_level::error, cd->location, "class '" + std::string(cd->name) + "' cannot become abstract while instances of it live: " +
+                         abstract.substr(abstract.find(": ") + 2));
+                }
+            }
+        }
+        if (cd->name == "profile::section") {
+            diag(diag_level::error, cd->location, "cannot declare class 'profile::section': profile::section is a builtin type", 0, 0, /*always_error=*/true);
+        }
+        for (const std::string_view base : cd->base_classes) {
+            if (base == "profile::section") { diag(diag_level::error, cd->location, "profile::section is a builtin type: no class derives from it", 0, 0, /*always_error=*/true); }
         }
         for (const std::string_view base : cd->base_classes) { refuse_bare_generic_class(base, cd->location); }
         check_class_bases(cd);
@@ -12378,43 +18040,37 @@ private:
         if (it == classes_.end()) { return; }
         sclass* prev_class = class_ctx_;
         std::string_view prev_name = class_ctx_name_;
+        const int prev_depth = std::exchange(nested_function_depth_, 0);
         class_ctx_ = &it->second;
         class_ctx_name_ = cd->name;
+        // the fields first, so every method reads the members' types; then the constructors, where an auto member with no initializer
+        // takes the one type they give it
         for (const auto& m : cd->members) {
-            if (!m.declaration) { continue; }
-            if (m.declaration->get_type() == node_type::variable_decl) {
+            if (m.declaration && m.declaration->get_type() == node_type::variable_decl) {
                 auto* f = static_cast<variable_decl*>(m.declaration.get());
-                warn_member_shadows_global(f->is_static ? "static field" : "field",
-                                           f->name, cd->name, f->location);
-                if (!f->type && !f->function_spelling) { f->auto_spelled = true; }
-                check_spelled_type(f->type.get(), f->location);
-                const bool listed_value = !f->is_static && f->default_initialized && f->type && f->type->base_type == script_value_type::jai_object_type &&
-                                          every_constructor_initializes(it->second, f->name);
-                if (f->initializer && !listed_value) {
-                    const cdtor_ctx enclosing_cdtor = std::exchange(cdtor_ctx_, f->is_static ? cdtor_ctx::none : cdtor_ctx::construction);
-                    initializing_field initializing{f->name, {}};
-                    if (!f->is_static) { initializing.unready = fields_from(cd, f); }
-                    initializing_field_ = f->is_static ? nullptr : &initializing;
-                    ctype init = infer_expecting(f->initializer.get(), f->auto_spelled ? nullptr : f->type.get());
-                    initializing_field_ = nullptr;
-                    cdtor_ctx_ = enclosing_cdtor;
-                    if (f->auto_spelled) { type_auto_slot(f, numeric_ternary_type(f->initializer.get(), init)); }   // an auto field: its initializer's static type
-                    if ((f->type && !f->auto_spelled) || f->function_spelling) {
-                        ctype ft = declared_variable_type(f);
-                        if (!ft.is_unknown() && !assignable(init, ft)) {
-                            diag(diag_level::error, f->location, "cannot initialize field '" +
-                                 std::string(f->name) + "' declared '" + declared_variable_type_name(f) +
-                                 "' with '" + ctype_name(init) + "'" + assignment_detail(init, ft));
-                        } else {
-                            warn_dynamic_handle_copy(init, ft);
-                        }
-                    }
-                }
-            } else if (m.declaration->get_type() == node_type::function_decl) {
+                const ctype init = walk_class_field(cd, it->second, f);
+                if (f->is_static && sandbox_scope_ti_ && stores_local_only(f, init)) [[unlikely]] { refuse_program_snapshot_scope(f); }
+            }
+        }
+        const bool constructors_first = std::any_of(cd->members.begin(), cd->members.end(), [](const class_decl::member& m) {
+            return m.declaration && m.declaration->get_type() == node_type::variable_decl && constructor_typed_member(static_cast<const variable_decl*>(m.declaration.get()));
+        });
+        if (constructors_first) {
+            for (const function_decl* ctor : it->second.ctors) { walk_function(ctor); }
+            type_members_by_constructors(it->second);
+        }
+        for (const auto& m : cd->members) {
+            if (!m.declaration || m.declaration->get_type() == node_type::variable_decl) { continue; }
+            if (m.declaration->get_type() == node_type::function_decl) {
                 auto* fn = static_cast<function_decl*>(m.declaration.get());
                 if (fn->name != cd->name) {   // ctors carry the class name by construction
                     warn_member_shadows_global(fn->is_static ? "static method" : "method",
                                                fn->name, cd->name, fn->location);
+                    if (const auto slot = detail::op_slot_for_name(fn->name); slot >= detail::op_slot::less && slot <= detail::op_slot::spaceship && declared_void(fn->return_type.get())) {
+                        diag(diag_level::error, fn->location, "operator" + std::string(fn->name) + " returns nothing, but a " + std::string(fn->name) + " b needs a value from it");
+                    }
+                } else if (constructors_first) {
+                    continue;
                 }
                 walk_function(fn);
             } else {
@@ -12423,9 +18079,25 @@ private:
         }
         class_ctx_ = prev_class;
         class_ctx_name_ = prev_name;
+        nested_function_depth_ = prev_depth;
     }
 
     std::unordered_map<const lambda_expr*, ctype> lambda_results_;   // an undeclared lambda whose returns are one certain scalar kind
+    std::unordered_map<const lambda_expr*, uint8_t> lambda_kinds_;   // the kind a call of the lambda is predicted to leave: the result it declares, else what its every return gives
+    uint8_t signature_kind(const ctype& a_function) {
+        return signature_slot(a_function) ? declared_scalar_kind(a_function.ti->type_params[0].get()) : static_kind_none;
+    }
+    uint8_t lambda_kind(const lambda_expr* l) const {
+        const auto it = l ? lambda_kinds_.find(l) : lambda_kinds_.end();
+        return it != lambda_kinds_.end() ? it->second : static_kind_none;
+    }
+    std::unordered_map<const lambda_expr*, std::vector<const call_expr*>> lambda_calls_;   // the calls through the variable declared with it that carry that kind
+    // Another function may stand in the variable (narrow_end): none of its calls carries the kind, the ones already read included
+    void forget_lambda_kind(const lambda_expr* l) {
+        const auto calls = lambda_calls_.find(l);
+        if (const auto it = lambda_kinds_.find(l); it != lambda_kinds_.end()) { it->second = static_kind_mixed; }
+        if (calls != lambda_calls_.end()) { for (const call_expr* c : calls->second) { agree(c->static_kind, static_kind_none); } }
+    }
     std::unordered_map<const lambda_expr*, const type_info*> lambda_return_types_;   // and the one type they yield, void for none (fn_ctx::returned)
     std::unordered_map<const lambda_expr*, const type_info*> lambda_stated_return_types_;   // the one type they yield with declared results read (fn_ctx::stated)
 
@@ -12469,7 +18141,11 @@ private:
 
     JAI_NOINLINE void check_lambda_captures(lambda_expr* l) {
         for (const auto& cap : l->captures) {
-            if (cap.initializer) { infer(cap.initializer.get()); continue; }   // an init-capture: its expression, in the enclosing scope
+            if (cap.initializer) {   // an init-capture: its expression, in the enclosing scope
+                infer_taken(cap.initializer.get(), nullptr);
+                refuse_typeless_conditional(cap.initializer.get());
+                continue;
+            }
             if (cap.name == "this") { continue; }   // capture-list entries are not identifier uses
             if (find_local(cap.name)) { continue; }
             if (class_ctx_ && detail::is_weak_this_capture(cap)) { continue; }
@@ -12494,17 +18170,29 @@ private:
         for (const auto& cap : l->captures) {
             if (cap.name == "this") { ctx.sees_fields = class_ctx_ != nullptr; break; }
         }
+        ctx.body = l->body && l->body->get_type() == node_type::block_stmt ? static_cast<block_stmt*>(l->body.get()) : nullptr;
+        ctx.lambda = l;
+        if (ctx.body && proofs_ != proof_mode::leave) { ctx.body->declared_facts = std::make_shared<std::vector<identifier_expr*>>(); ctx.body->enum_facts = std::make_shared<std::vector<expression*>>(); }
+        if (ctx.body && !reload_dependent_) { ctx.body->program_writes.clear(); ctx.body->program_uses.clear(); }
         fn_stack_.push_back(std::move(ctx));
     }
 
     JAI_NOINLINE void define_lambda_names(lambda_expr* l) {
-        define_params(l->parameters, l->location);
+        if (l == code_template_) [[unlikely]] { define_code_template_parameters(l); } else { define_params(l->parameters, l->location); }
+        if (l == callback_lambda_) {
+            for (size_t i = 0; i < l->parameters.size() && i < callback_elements_.size(); ++i) {
+                const parameter& p = l->parameters[i];
+                if (callback_elements_[i] == ctype::unknown || !p.declared_var() || p.is_reference || assigned_names_.count(p.name)) { continue; }
+                if (auto it = scopes_.back().find(p.name); it != scopes_.back().end()) { it->second.callback_element = callback_elements_[i]; }
+            }
+        }
         for (const auto& cap : l->captures) {
             if (!cap.initializer) {   // a named capture is the lambda's own copy of the variable, typed as it
                 if (var_entry* original = find_local(cap.name)) {
                     var_entry own = *original;
                     own.capture_alias = cap.by_reference;
                     own.capture_copy = !cap.by_reference;
+                    own.maybe_const = own.maybe_const && cap.by_reference;
                     scopes_.back().emplace(cap.name, std::move(own));
                     continue;
                 }
@@ -12521,10 +18209,14 @@ private:
         check_falls_off_end(l->return_type.get(), l->body.get(), l->location, "lambda");
         {
             const fn_ctx& done = fn_stack_.back();
-            const uint8_t kind = !l->return_type && !done.inferred_mixed && !has_includes_ ? done.inferred_return : uint8_t(0);
+            const uint8_t kind = !l->return_type && !done.inferred_mixed ? done.inferred_return : uint8_t(0);
             stamp(l->inferred_return_kind, kind, uint8_t(0));
             if (kind) { lambda_results_[l] = ctype::make(kind == 1 ? ctype::int_k : kind == 2 ? ctype::float_k : ctype::bool_k); }
             else { lambda_results_.erase(l); }
+            if (predict_kinds_) {
+                const bool falls_off = !l->return_type && (return_flow().analyze(l->body.get()).paths & (return_flow::normal | return_flow::maybe_normal));
+                lambda_kinds_[l] = l->return_type ? returned_scalar_kind(l->return_type.get()) : falls_off ? static_kind_mixed : done.returned_kind;
+            }
             std::string reason;
             const bool deduced = !l->return_type || l->contextual_return;
             if (deduced && (l->contextual_return ? !done.gives_value && !has_includes_ : close_deduced_body(done, l->body.get(), reason))) { nothing_lambdas_[l] = reason; }
@@ -12562,6 +18254,7 @@ private:
              return_type->canonical_name() + "' may reach the end of its body without returning" + (required ? "" : " (returns null)"));
     }
 
+    const type_info* sandbox_scope_ti_ = nullptr;
 };
 
 // Safety-net sweep: the program scope's names (see all_names_), and what the walk reads by name at any depth.
@@ -12576,8 +18269,8 @@ void static_checker::collect_names(const statement* node) {
     switch (node->get_type()) {
         case node_type::variable_decl: {
             auto* v = static_cast<const variable_decl*>(node);
-            collect_program_name(v->name);
-            note_program_decl(v->name, v->location);
+            collect_program_name(v->name, node);
+            if (!block_variable(node)) { note_program_decl(v->name, v->location); }
             layout_inits_[v->name].push_back(binary_call(v->initializer.get(), "layout") ? v->initializer.get() : nullptr);
             if (v->type && v->type->base_type == script_value_type::jai_reference_type && v->initializer &&
                 v->initializer->get_type() == node_type::identifier_expr) {
@@ -12599,9 +18292,10 @@ void static_checker::collect_names(const statement* node) {
         }
         case node_type::class_decl: {
             auto* c = static_cast<const class_decl*>(node);
-            if (c->method_instances) { break; }
-            collect_program_name(c->name);
-            if (c->instance_stamp == 0) { note_program_decl(c->name, c->location); }
+            if (!c->method_instances) {
+                collect_program_name(c->name);
+                if (c->instance_stamp == 0) { note_program_decl(c->name, c->location); }
+            }
             nested_scope members{collect_depth_};
             for (const auto& m : c->members) { collect_names(m.declaration.get()); }
             break;
@@ -12617,21 +18311,25 @@ void static_checker::collect_names(const statement* node) {
         case node_type::enum_decl: {
             auto* e = static_cast<const enum_decl*>(node);
             collect_program_name(e->name);
+            note_program_decl(e->name, e->location);
+            if (e->name != e->written()) { enums_.emplace(e->name, e); }   // a body's own (run().Kind): the instance of a generic made with it names it outside the body
             break;
         }
         case node_type::destructuring_decl: {
             auto* dd = static_cast<const destructuring_decl*>(node);
-            for (const auto& [name, _] : dd->names) { collect_program_name(name); }
+            for (const auto& [name, _] : dd->names) { collect_program_name(name, node); }
             if (dd->initializer) { collect_names_expr(dd->initializer.get()); }
             break;
         }
         case node_type::include_decl:
             has_includes_ = true;
             has_dynamic_includes_ = true;   // nested: a runtime include, beyond the closure
+            has_textual_include_ = true;
+            has_scoped_include_ = true;
             break;
         case node_type::import_decl:
             has_includes_ = true;
-            if (static_cast<const import_decl*>(node)->path_expr) { has_dynamic_includes_ = true; }   // a literal one is a closure unit (collect_unit_imports)
+            if (static_cast<const import_decl*>(node)->path_expr) { has_dynamic_includes_ = has_dynamic_types_ = true; }   // a literal one is a closure unit (collect_unit_imports)
             break;
         case node_type::expression_stmt:
             collect_names_expr(static_cast<const expression_stmt*>(node)->expression.get());
@@ -12737,8 +18435,6 @@ void static_checker::collect_names_expr(const expression* e) {
             auto* a = static_cast<const assignment_expr*>(e);
             if (a->target && a->target->get_type() == node_type::identifier_expr) {
                 assigned_names_.insert(static_cast<const identifier_expr*>(a->target.get())->name);
-            } else if (a->target && a->target->get_type() == node_type::member_expr && static_cast<const member_expr*>(a->target.get())->is_static) {
-                rebindable_paths_.insert(qualified_spelling(static_cast<const member_expr*>(a->target.get())));
             }
             collect_names_expr(a->target.get());
             collect_names_expr(a->value.get());
@@ -12750,11 +18446,13 @@ void static_checker::collect_names_expr(const expression* e) {
             const bool is_extend = c->callee->get_type() == node_type::identifier_expr &&
                                    static_cast<const identifier_expr*>(c->callee.get())->name == "extend";
             const bool takes_values = value_taking_library_call(c);
+            const auto* method = c->callee->get_type() == node_type::member_expr ? static_cast<const member_expr*>(c->callee.get()) : nullptr;
+            const bool calls_back = method && !method->is_static && detail::ref_write_element_callback(method->member);
             for (const auto& arg : c->arguments) {
                 collect_names_expr(arg.get());
-                if (arg && !takes_values && arg->get_type() == node_type::identifier_expr) { passed_names_.insert(static_cast<const identifier_expr*>(arg.get())->name); }
-                if (arg && !takes_values && arg->get_type() == node_type::member_expr && static_cast<const member_expr*>(arg.get())->is_static) {
-                    rebindable_paths_.insert(qualified_spelling(static_cast<const member_expr*>(arg.get())));
+                if (arg && !takes_values && arg->get_type() == node_type::identifier_expr) {
+                    const std::string_view name = static_cast<const identifier_expr*>(arg.get())->name;
+                    if (calls_back) { callback_names_.emplace_back(name, method->member); } else { passed_names_.insert(name); }
                 }
                 if (!is_extend || !arg) { continue; }
                 if (arg->get_type() == node_type::identifier_expr) {
@@ -12772,12 +18470,14 @@ void static_checker::collect_names_expr(const expression* e) {
             for (const auto& arg : static_cast<const new_expr*>(e)->arguments) { collect_names_expr(arg.get()); }
             break;
         case node_type::include_expr:
+            has_includes_ = true;
+            if (collect_depth_ > 0) { has_scoped_include_ = true; }
             collect_names_expr(static_cast<const include_expr*>(e)->path_expr.get());
             break;
         case node_type::import_expr: {
             auto* imp = static_cast<const import_expr*>(e);
             has_includes_ = true;
-            if (!imp->path_exprs.empty()) { has_dynamic_includes_ = true; }   // literal paths are closure units (collect_unit_imports)
+            if (!imp->path_exprs.empty()) { has_dynamic_includes_ = has_dynamic_types_ = true; }   // literal paths are closure units (collect_unit_imports)
             for (const auto& a : imp->path_exprs) { collect_names_expr(a.get()); }
             break;
         }
@@ -12817,6 +18517,11 @@ void static_checker::collect_names_expr(const expression* e) {
 // of the program like a top-level one (lambda bodies included: they are statements too)
 void collect_unit_imports(const std::vector<declaration_ptr>& decls, std::vector<std::string>& out) {
     auto on_statement = [&out](const statement* s) {
+        if (s->get_type() == node_type::generic_decl) {
+            const auto& named = static_cast<const generic_decl*>(s)->definition->imports;
+            out.insert(out.end(), named.begin(), named.end());
+            return;
+        }
         if (s->get_type() != node_type::import_decl) { return; }
         auto* imp = static_cast<const import_decl*>(s);
         if (!imp->path_expr) { out.push_back(imp->path); }
@@ -12829,6 +18534,23 @@ void collect_unit_imports(const std::vector<declaration_ptr>& decls, std::vector
     for (const auto& d : decls) {
         if (d && d->get_type() != node_type::import_decl) { walker.stmt(d.get()); }
     }
+}
+
+include_place::found include_place::holds(engine& eng, const std::string& name) const {
+    if (const auto asked = names.find(name); asked != names.end()) { return asked->second; }
+    if (program && program->count(name)) { return {}; }
+    const auto here = in.lock();
+    const auto id = here ? engine_access::get_symbolizer(eng)->find(name) : std::nullopt;
+    const script_value* cell = id ? here->get_value_ptr(*id) : nullptr;
+    const auto program = engine_access::get_global_environment(eng);
+    if (!cell || (program && program->get_env_var_ptr(*id) == cell)) { return {}; }
+    found result{true};
+    for (const environment* e = here.get(); e && !e->is_program_scope() && !result.declared; e = e->parent_raw()) { result.declared = e->declares(*id); }
+    if (around) {
+        const auto nearest = std::find_if(around->seen.rbegin(), around->seen.rend(), [&](const include_names::name& seen) { return seen.spelled == name; });
+        result.constant = nearest != around->seen.rend() && nearest->constant;
+    }
+    return result;
 }
 
 check_report run_static_check(engine& eng, const std::vector<declaration_ptr>& decls,
@@ -12947,6 +18669,40 @@ void collect_unit_enums(const std::vector<declaration_ptr>& decls, const std::st
     collect_enums_of(decls, unit_path, out);
 }
 
+std::string redeclaration_text(std::string_view name, std::string_view included_again) {
+    std::string result = "redeclaration of '" + std::string(name) + "' in the same scope";
+    if (!included_again.empty()) {
+        result += "; import '" + std::string(included_again.substr(included_again.find_last_of("/\\") + 1)) + "', which loads it once, instead of including it again";
+    }
+    return result;
+}
+
+static bool collect_block_enums_of(const std::vector<declaration_ptr>& decls, const std::string& unit_path, program_enum_map& out) {
+    bool result = false;
+    const declaration_ptr* top = nullptr;
+    body_walker walker;
+    walker.on_statement = [&](statement* s) {
+        if (s->get_type() != node_type::enum_decl) { return; }
+        auto* e = static_cast<enum_decl*>(s);
+        if (!e->name.starts_with('{')) { return; }
+        out[std::string(e->name)][unit_path] = std::shared_ptr<const enum_decl>(*top, e);
+        result = true;
+    };
+    walker.on_lambda = [&](const lambda_expr& l) { walker.stmt(l.body); };
+    for (const auto& d : decls) {
+        top = &d;
+        if (d && d->get_type() == node_type::namespace_decl) { result = collect_block_enums_of(static_cast<const namespace_decl*>(d.get())->declarations, unit_path, out) || result; }
+        else { walker.stmt(d); }
+    }
+    return result;
+}
+
+bool collect_block_enums(const std::vector<declaration_ptr>& decls, const std::string& unit_path, program_enum_map& out) {
+    bool held = false;
+    for (auto& [name, units] : out) { held = units.erase(unit_path) != 0 || held; }   // a re-gather replaces the unit's own entries
+    return collect_block_enums_of(decls, unit_path, out) || held;
+}
+
 // a namespace's class is named by its qualified spelling (ns::Name)
 bool collect_unit_classes(const std::vector<declaration_ptr>& decls, program_class_map& out) {
     bool result = false;
@@ -12964,6 +18720,329 @@ bool collect_unit_classes(const std::vector<declaration_ptr>& decls, program_cla
         }
     }
     return result;
+}
+
+std::string class_member(const program_class_map& classes, std::string_view cls, std::string_view name,
+                         const std::function<std::string(const std::string&)>& beyond) {
+    std::vector<std::string> order{std::string(cls)};   // depth first, as a member is looked up
+    for (size_t i = 0; i < order.size(); ++i) {
+        const std::string at = order[i];
+        if (name.substr(0, 1) == ":" && name.substr(1) == at) { return std::string(name); }
+        const auto held = classes.find(at);
+        if (held == classes.end()) {
+            if (std::string found = beyond(at); !found.empty()) { return found; }
+            continue;
+        }
+        for (const auto& type : held->second->nested_types) {
+            if (type.name == name) { return (type.visibility == class_decl::Public ? "c" : "C") + at; }
+        }
+        for (const auto& m : held->second->members) {
+            if (!m.declaration) { continue; }
+            if (m.declaration->get_type() == node_type::variable_decl) {
+                const auto& field = static_cast<const variable_decl&>(*m.declaration);
+                if (field.name == name) { return (field.is_static ? "s" : "f") + at; }
+            } else if (m.declaration->get_type() == node_type::function_decl) {
+                const auto& method = static_cast<const function_decl&>(*m.declaration);
+                if (method.name == name && name != at) { return (method.is_static ? "s" : "m") + at; }
+            } else if (m.declaration->get_type() == node_type::generic_decl) {
+                const auto& method = *static_cast<const generic_decl&>(*m.declaration).definition;
+                if (method.name == name) { return (method.is_static ? "s" : "m") + at; }
+            }
+        }
+        size_t next = i + 1;
+        for (const std::string_view base : held->second->base_classes) {
+            const auto searched = order.begin() + static_cast<std::ptrdiff_t>(i) + 1;
+            if (std::find(order.begin(), searched, base) == searched) { order.emplace(order.begin() + static_cast<std::ptrdiff_t>(next++), base); }
+        }
+    }
+    return {};
+}
+
+// what a node's copy needs of its original that the serializer leaves out: the checker's proofs and const verdicts, the parser passes'
+// resolutions, the type the checker gave a declaration spelled auto and a parameter or return a signature typed; a const verdict's key
+// origin names the copy's own node
+namespace {
+void copy_checker_stamps_impl(
+    const std::vector<const ast_node*>& originals,
+    const std::vector<ast_node*>& copies,
+    const checker_stamp_remap* remap) {
+    if (originals.size() != copies.size()) { return; }
+    for (size_t i = 0; i < originals.size(); ++i) {
+        if (!copies[i] || originals[i]->get_type() != copies[i]->get_type()) { return; }
+    }
+    auto rt = [&](const type_info* p) -> type_info* {
+        if (!p) { return nullptr; }
+        return (remap && remap->remap_type) ? remap->remap_type(remap->ctx, p) : const_cast<type_info*>(p);
+    };
+    auto rtp = [&](const type_info_ptr& p) -> type_info_ptr {
+        return (remap && remap->remap_type) ? type_info_ptr{rt(p.get())} : p;
+    };
+    auto rd = [&](const std::weak_ptr<const function_decl>& w) -> std::weak_ptr<const function_decl> {
+        if (!remap || !remap->remap_decl) { return w; }
+        if (auto locked = w.lock()) {
+            if (auto mapped = remap->remap_decl(remap->ctx, locked)) { return mapped; }
+        }
+        return {};
+    };
+    auto rpg = [&](proof_global g) -> proof_global {
+        if (remap && remap->remap_type) { g.type = rt(g.type); }
+        return g;
+    };
+    std::unordered_map<const ast_node*, ast_node*> copy_of;
+    auto copy_of_node = [&](const ast_node* original) -> const ast_node* {   // null: outside what was copied
+        if (!original) { return nullptr; }
+        if (copy_of.empty()) { for (size_t i = 0; i < originals.size(); ++i) { copy_of.emplace(originals[i], copies[i]); } }
+        const auto it = copy_of.find(original);
+        return it != copy_of.end() ? it->second : nullptr;
+    };
+    auto verdict = [&](const const_site& from, const_site& to) {
+        to = from;
+        to.origin = copy_of_node(from.origin);
+        if (from.origin && !to.origin && !from.key) { to = const_site{}; }   // an auto& bound outside what was copied
+    };
+    for (size_t i = 0; i < originals.size(); ++i) {
+        const ast_node* o = originals[i];
+        ast_node* c = copies[i];
+        c->static_kind = o->static_kind;
+        c->static_unknown = o->static_unknown;
+        c->static_decided = o->static_decided;
+        c->const_use = o->const_use;
+        c->const_use_arg = o->const_use_arg;
+        c->const_argument = o->const_argument;
+        c->result_kept = o->result_kept;
+        c->part_taken = o->part_taken;
+        c->result_holds_none = o->result_holds_none;
+        switch (o->get_type()) {
+        case node_type::identifier_expr: {
+            const auto& f = *static_cast<const identifier_expr*>(o);
+            auto& t = *static_cast<identifier_expr*>(c);
+            name_binding resolved = f.binding;   // the slot and the spelling stay the serializer's
+            resolved.slot_index = t.binding.slot_index;
+            resolved.enclosing = t.binding.enclosing;
+            resolved.global_qualified = t.binding.global_qualified;
+            t.const_alias = copy_of_node(f.const_alias);
+            if (remap) {
+                resolved.declared_ref = rt(f.binding.declared_ref);
+                resolved.declared_value = rt(f.binding.declared_value);
+                resolved.declared_fact = rt(f.binding.declared_fact);
+            }
+            t.binding = resolved;
+            t.less_compared = f.less_compared;
+            break;
+        }
+        case node_type::include_expr: static_cast<include_expr*>(c)->around = static_cast<const include_expr*>(o)->around; break;
+        case node_type::include_decl: static_cast<include_decl*>(c)->around = static_cast<const include_decl*>(o)->around; break;
+        case node_type::binary_expr: {
+            const auto& f = *static_cast<const binary_expr*>(o);
+            auto& t = *static_cast<binary_expr*>(c);
+            t.transient_element_read = f.transient_element_read;
+            t.static_operand_class = f.static_operand_class;
+            if (remap) {
+                t.enum_kind = rt(f.enum_kind);
+                t.enum_kind_flags = f.enum_kind_flags;
+            }
+            t.subscript_receiver = f.subscript_receiver;
+            t.subscript_container = rt(f.subscript_container);
+            t.proven_operator = rd(f.proven_operator);
+            t.operator_settled = f.operator_settled;
+            t.left_value = f.left_value;
+            t.left_receiver = f.left_receiver;
+            t.returned_element = f.returned_element;
+            t.subscript_text_key = f.subscript_text_key;
+            break;
+        }
+        case node_type::unary_expr: {
+            const auto& f = *static_cast<const unary_expr*>(o);
+            auto& t = *static_cast<unary_expr*>(c);
+            t.proven_operator = rd(f.proven_operator);
+            if (remap) {
+                t.enum_kind = rt(f.enum_kind);
+                t.enum_kind_flags = f.enum_kind_flags;
+            }
+            verdict(f.const_check, t.const_check);
+            break;
+        }
+        case node_type::assignment_expr: {
+            const auto& f = *static_cast<const assignment_expr*>(o);
+            auto& t = *static_cast<assignment_expr*>(c);
+            t.static_store_proof = f.static_store_proof;
+            t.static_operand_class = f.static_operand_class;
+            t.proven_operator = rd(f.proven_operator);
+            t.operator_settled = f.operator_settled;
+            t.left_value = f.left_value;
+            t.first_is_var = f.first_is_var;
+            if (remap) {
+                t.enum_kind = rt(f.enum_kind);
+                t.enum_kind_flags = f.enum_kind_flags;
+            }
+            verdict(f.const_check, t.const_check);
+            break;
+        }
+        case node_type::call_expr: {
+            const auto& f = *static_cast<const call_expr*>(o);
+            auto& t = *static_cast<call_expr*>(c);
+            t.receiver_global = rpg(f.receiver_global);
+            t.proven_callee_decl = rd(f.proven_callee_decl);
+            t.settled_overload = rd(f.settled_overload);
+            t.proven_method_decl = rd(f.proven_method_decl);
+            t.referent_method_decl = rd(f.referent_method_decl);
+            t.proven_constructor_decl = rd(f.proven_constructor_decl);
+            t.proven_operator = rd(f.proven_operator);
+            t.gives_value = f.gives_value;
+            t.builtin_receiver = f.builtin_receiver;
+            t.builtin_receiver_open = f.builtin_receiver_open;
+            t.builtin_container = rt(f.builtin_container);
+            t.math_result = f.math_result;
+            t.first_argument_text = f.first_argument_text;
+            t.first_argument_admitted = f.first_argument_admitted;
+            t.arg_captures = f.arg_captures;
+            t.regex_constant = f.regex_constant;
+            t.result_discarded = f.result_discarded;
+            verdict(f.const_check, t.const_check);
+            break;
+        }
+        case node_type::new_expr: {
+            static_cast<new_expr*>(c)->proven_constructor_decl = rd(static_cast<const new_expr*>(o)->proven_constructor_decl);
+            break;
+        }
+        case node_type::member_expr: {
+            const auto& f = *static_cast<const member_expr*>(o);
+            auto& t = *static_cast<member_expr*>(c);
+            t.place_read = f.place_read;
+            t.receiver_taken = f.receiver_taken;
+            t.enum_constant = f.enum_constant;
+            t.var_field = f.var_field;
+            t.entry_half = f.entry_half;
+            t.names_map_entry = f.names_map_entry;
+            if (!remap) { t.written_through = f.written_through; t.part_methods = f.part_methods; }   // the parallel walk's
+            t.proven_getter = rd(f.proven_getter);
+            t.call_result_discarded = f.call_result_discarded;
+            break;
+        }
+        case node_type::ternary_expr: {
+            const auto& f = *static_cast<const ternary_expr*>(o);
+            auto& t = *static_cast<ternary_expr*>(c);
+            t.class_values = f.class_values;
+            t.names_place = f.names_place;
+            break;
+        }
+        case node_type::lambda_expr: {
+            const auto& f = *static_cast<const lambda_expr*>(o);
+            auto& t = *static_cast<lambda_expr*>(c);
+            t.inferred_return_kind = f.inferred_return_kind;
+            t.const_aliases.clear();
+            for (const ast_node* taken : f.const_aliases) { if (const ast_node* const own = copy_of_node(taken)) { t.const_aliases.push_back(own); } }
+            verdict(f.const_check, t.const_check);
+            if (f.contextual_return) { t.return_type = rtp(f.return_type); t.contextual_return = true; }
+            if (f.parameters.size() == t.parameters.size()) {
+                for (size_t k = 0; k < f.parameters.size(); ++k) {
+                    const parameter& fp = f.parameters[k];
+                    parameter& tp = t.parameters[k];
+                    if (fp.contextual) { tp.type = rtp(fp.type); tp.contextual = true; }
+                    tp.ref_escaping = fp.ref_escaping;
+                    tp.follows_argument = fp.follows_argument;
+                    tp.ref_store_unproven = fp.ref_store_unproven;
+                    tp.declared_ref_escapes = fp.declared_ref_escapes;
+                }
+            }
+            break;
+        }
+        case node_type::cast_expr:
+            static_cast<cast_expr*>(c)->hands_over = static_cast<const cast_expr*>(o)->hands_over;
+            static_cast<cast_expr*>(c)->called_beside.clear();
+            for (const expression_ptr& callee : static_cast<const cast_expr*>(o)->called_beside) {   // as the copied call spells it: its own slot
+                for (size_t k = 0; k < originals.size(); ++k) {
+                    if (originals[k]->get_type() != node_type::call_expr || static_cast<const call_expr*>(originals[k])->callee != callee) { continue; }
+                    static_cast<cast_expr*>(c)->called_beside.push_back(static_cast<call_expr*>(copies[k])->callee);
+                }
+            }
+            verdict(static_cast<const cast_expr*>(o)->const_check, static_cast<cast_expr*>(c)->const_check);
+            break;
+        case node_type::range_for_stmt: {
+            const auto& f = *static_cast<const range_for_stmt*>(o);
+            auto& t = *static_cast<range_for_stmt*>(c);
+            if (f.auto_spelled) { t.element_type = rtp(f.element_type); t.auto_spelled = true; t.auto_typed = f.auto_typed; }
+            t.var_ref_escaping = f.var_ref_escaping;
+            t.element_conversion_free = f.element_conversion_free;
+            t.element_proof = rt(f.element_proof);
+            t.auto_class_value_free = f.auto_class_value_free;
+            verdict(f.const_check, t.const_check);
+            break;
+        }
+        case node_type::parallel_for_stmt: {
+            const auto& f = *static_cast<const parallel_for_stmt*>(o);
+            auto& t = *static_cast<parallel_for_stmt*>(c);
+            t.const_loops.resize(f.const_loops.size());
+            for (size_t j = 0; j < f.const_loops.size(); ++j) {
+                if (!f.const_loops[j]) { continue; }
+                t.const_loops[j] = t.const_loop_over(j);
+                verdict(f.const_loops[j]->const_check, t.const_loops[j]->const_check);
+            }
+            break;
+        }
+        case node_type::return_stmt: {
+            const auto& f = *static_cast<const return_stmt*>(o);
+            auto& t = *static_cast<return_stmt*>(c);
+            t.binds_reference = f.binds_reference;
+            t.static_return_proof = f.static_return_proof;
+            verdict(f.const_check, t.const_check);
+            break;
+        }
+        case node_type::case_stmt: static_cast<case_stmt*>(c)->static_operand_class = static_cast<const case_stmt*>(o)->static_operand_class; break;
+        case node_type::variable_decl: {
+            const auto& f = *static_cast<const variable_decl*>(o);
+            auto& t = *static_cast<variable_decl*>(c);
+            if (f.auto_spelled) {
+                t.type = rtp(f.type); t.auto_spelled = true; t.auto_typed = f.auto_typed; t.inferred_type = rtp(f.inferred_type);
+                t.auto_class_value_free = f.auto_class_value_free;
+                t.auto_literal_type = rtp(f.auto_literal_type); t.auto_literal_exact = f.auto_literal_exact;
+            }
+            t.ref_escaping = f.ref_escaping;
+            t.declared_ref_storage_enforced = f.declared_ref_storage_enforced;
+            t.reference_admission_proven = f.reference_admission_proven;
+            t.reference_converts = f.reference_converts;
+            t.decl_fast_flags = f.decl_fast_flags;
+            if (remap) { t.static_site = f.static_site; }
+            verdict(f.const_check, t.const_check);
+            break;
+        }
+        case node_type::function_decl: {
+            if (!remap) { break; }
+            const auto& f = *static_cast<const function_decl*>(o);
+            auto& t = *static_cast<function_decl*>(c);
+            t.unit = f.unit;
+            t.context = f.context;
+            t.graft_return_kind = f.graft_return_kind;
+            t.graft_return_records.clear();
+            t.graft_return_records.reserve(f.graft_return_records.size());
+            for (const auto& pg : f.graft_return_records) { t.graft_return_records.push_back(rpg(pg)); }
+            if (f.parameters.size() == t.parameters.size()) {
+                for (size_t k = 0; k < f.parameters.size(); ++k) {
+                    const parameter& fp = f.parameters[k];
+                    parameter& tp = t.parameters[k];
+                    tp.ref_escaping = fp.ref_escaping;
+                    tp.follows_argument = fp.follows_argument;
+                    tp.ref_store_unproven = fp.ref_store_unproven;
+                    tp.declared_ref_escapes = fp.declared_ref_escapes;
+                }
+            }
+            break;
+        }
+        default: break;
+        }
+    }
+}
+} // namespace
+
+void copy_checker_stamps(const std::vector<const ast_node*>& originals, const std::vector<ast_node*>& copies) {
+    copy_checker_stamps_impl(originals, copies, nullptr);
+}
+
+void copy_checker_stamps_remapped(
+    const std::vector<const ast_node*>& originals,
+    const std::vector<ast_node*>& copies,
+    const checker_stamp_remap& remap) {
+    copy_checker_stamps_impl(originals, copies, &remap);
 }
 
 } // namespace detail

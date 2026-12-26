@@ -7,6 +7,8 @@ RewriteCond %{HTTPS} !=on
 RewriteCond %{HTTP:X-Forwarded-Proto} !=https
 RewriteCond %{REQUEST_URI} !^/\.well-known/
 RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+# The examples are the Demos page's
+RewriteRule ^examples(/|/index\.html)?$ /play/index.html [R=301,L]
 </IfModule>
 
 AddDefaultCharset utf-8
@@ -15,6 +17,8 @@ AddType "text/plain; charset=utf-8" .sh .ps1 .cmd .jai
 AddType application/wasm .wasm
 AddType image/svg+xml .svg
 AddType image/x-icon .ico
+AddType video/mp4 .mp4
+AddType video/webm .webm
 
 # Text compresses to a quarter or less, the engine's WebAssembly and the game bundles (JSON) to about a third
 <IfModule mod_filter.c>
@@ -30,7 +34,7 @@ AddOutputFilterByType DEFLATE image/svg+xml application/wasm text/plain text/xml
 
 # No file name carries a version, so nothing is cached for long: a page is asked for again after five minutes, a script,
 # a stylesheet or an engine file after an hour (the engine's script and its WebAssembly share one lifetime), an image
-# after a day
+# or a video after a day
 <IfModule mod_headers.c>
 <FilesMatch "\.(html|xml|txt)$">
 Header set Cache-Control "max-age=300, must-revalidate"
@@ -38,7 +42,21 @@ Header set Cache-Control "max-age=300, must-revalidate"
 <FilesMatch "\.(css|js|json|wasm|jai)$">
 Header set Cache-Control "max-age=3600, must-revalidate"
 </FilesMatch>
-<FilesMatch "\.(svg|png|ico|jpg|jpeg|gif|webp)$">
+<FilesMatch "\.(svg|png|ico|jpg|jpeg|gif|webp|mp4|webm)$">
 Header set Cache-Control "max-age=86400"
 </FilesMatch>
+</IfModule>
+
+# The front page runs JaiScript Intro on the engine's threads, which share memory: browsers allow that only on a cross-origin
+# isolated page (play/.htaccess says the same for its folder)
+<IfModule mod_setenvif.c>
+<IfModule mod_headers.c>
+SetEnvIf Request_URI "^/(index\.html)?$" JAI_FRONT_PAGE
+Header set Cross-Origin-Opener-Policy "same-origin" env=JAI_FRONT_PAGE
+Header set Cross-Origin-Embedder-Policy "require-corp" env=JAI_FRONT_PAGE
+# an isolated page starts only workers that say the same of themselves: the samples' one runs there too
+<FilesMatch "^sample-worker\.js$">
+Header set Cross-Origin-Embedder-Policy "require-corp"
+</FilesMatch>
+</IfModule>
 </IfModule>

@@ -102,7 +102,7 @@ private:
 	shared_ptr<Screens> screens = null;
 
 	string meter(int val, int cap, int slots) {
-		int fill = iclamp(val * slots / imax(1, cap), 0, slots);
+		int fill = math::clamp(val * slots / math::max(1, cap), 0, slots);
 		return string::repeat("#", fill) + string::repeat("-", slots - fill);
 	}
 
@@ -111,8 +111,8 @@ private:
 		string left = ` ${G.world.map_name}  KILLS ${G.kills}/${G.kill_total}  SCRT ${G.secrets}/${G.secret_total}`;
 		string m = msg_t > 0 ? msg : "";
 		int room = G.w - left.size() - 2;
-		if (m.size() > room) { m = m.substr(0, imax(0, room)); }
-		string body = pad_to(left + string::repeat(" ", imax(1, G.w - left.size() - m.size() - 1)) + m, G.w);
+		if (m.size() > room) { m = m.substr(0, math::max(0, room)); }
+		string body = pad_to(left + string::repeat(" ", math::max(1, G.w - left.size() - m.size() - 1)) + m, G.w);
 		string strip = esc + "[48;5;235m" + esc + "[38;5;250m";
 		if (msg_t > 0) {
 			strip = esc + "[48;5;235m" + esc + "[" + msg_color + "m";
@@ -126,7 +126,7 @@ private:
 		auto& face = faces[face_name()];
 
 		// weapon art with walk-bob shift and fire frame
-		array<string> art = G.player.cooldown > wpn.cd - 4 || G.player.gun_kick > 0
+		const array<string>& art = G.player.cooldown > wpn.cd - 4 || G.player.gun_kick > 0
 			? WGFX_FIRE[G.player.weapon] : WGFX_IDLE[G.player.weapon];
 		int bob_shift = 1 + math::itrunc((math::sin(G.player.bob) + 1.0) * 1.4);
 
@@ -155,28 +155,28 @@ private:
 			string mseg = pad_to(mid[r], mid_w);
 			string fseg = pad_to(face[r], face_w);
 			int used = left_w + mid_w + face_w + art_w;
-			int fill = imax(0, G.w - used);
-			string aseg = pad_to(string::repeat(" ", imin(fill > 0 ? bob_shift : 0, 2)) + art[r], art_w + fill);
+			int fill = math::max(0, G.w - used);
+			string aseg = pad_to(string::repeat(" ", math::min(fill > 0 ? bob_shift : 0, 2)) + art[r], art_w + fill);
 			string hp_col = G.player.hp > 40 ? "97" : "91";
 			rows.push(esc + "[48;5;236m" + esc + "[" + hp_col + "m" + lseg +
 				esc + "[38;5;179m" + mseg +
 				esc + "[38;5;114m" + fseg +
-				esc + "[38;5;250m" + aseg.substr(0, imax(0, G.w - left_w - mid_w - face_w)) + RESET);
+				esc + "[38;5;250m" + aseg.substr(0, math::max(0, G.w - left_w - mid_w - face_w)) + RESET);
 		}
 		return rows;
 	}
 
 	// ------------------------------------------------- full-screen modes ----
 	// center the payload block on a dark field, pad every row to full width
-	array<string> screen_rows(array<string> lines, string tint) {
+	array<string> screen_rows(const array<string>& lines, string tint) {
 		array<string> rows = [];
 		int total = G.h;
-		int top = imax(0, (total - lines.size()) / 2);
+		int top = math::max(0, (total - lines.size()) / 2);
 		for (int y = 0; y < total; ++y) {
 			int li = y - top;
 			string body = "";
 			if (li >= 0 && li < lines.size()) { body = lines[li]; }
-			int padl = imax(0, (G.w - body.size()) / 2);
+			int padl = math::max(0, (G.w - body.size()) / 2);
 			rows.push(esc + "[48;5;233m" + tint + pad_to(string::repeat(" ", padl) + body, G.w) + RESET);
 		}
 		return rows;

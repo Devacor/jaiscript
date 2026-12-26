@@ -1,0 +1,16 @@
+class P {
+	int a = 1;
+	int b = 2;
+	int get() { return a; }
+}
+
+int run(int n) {
+	P p = P();
+	int s = 0;
+	for (int i = 0; i < n; ++i) {
+		s += p.get();
+	}
+	return s;
+}
+
+print(run(10000000));

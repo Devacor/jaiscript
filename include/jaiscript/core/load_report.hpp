@@ -24,12 +24,14 @@ namespace jai {
         lex,
         parse,
         generics,            // making the instances of generics
-        reparse,             // the second lex and parse of a unit that read a namespace class before its program was pooled
+        reparse,             // the second lex and parse of a unit that read a namespace class before its program was pooled, or
+                             // whose cache file carries instances of generics its program declares otherwise
         check,               // the static check's diagnostics walk
         proofs,              // the type proofs and the aggregate lowering they read
         cache_write,
         vm_compile,          // the unit's top level, on the VM
         body_compile,        // function bodies, on the VM, when first called; charged to the file that declares them
+        normalize,           // the VM's normal form of what a compile takes, charged as that compile is
         run,                 // the unit's top-level code
         template_compile,    // lexing and parsing a template the program names
         import_bookkeeping,  // resolving imports and the program's name pools: charged to no file
@@ -60,11 +62,13 @@ namespace jai {
         uint64_t source_reuses = 0;   // loads a text read earlier in the same load answered
 
         load_cache cache = load_cache::none;
-        // miss: "no file", "different source", "fingerprint", "format version", "namespace classes" or "corrupt". not_cacheable:
-        // "source text", "cache off", "filesystem off", "no cache path", "spliced files" or "another file's generics".
+        // miss: "no file", "different source", "fingerprint", "format version", "namespace classes", "spliced files", "another
+        // file's generics" or "corrupt".
+        // not_cacheable: "source text", "cache off", "filesystem off", "no cache path", "included in a block", "another file's
+        // generics" or "untrusted templates".
         std::string cache_reason;
-        // "written", "up to date", "failed", or why nothing can be written (cache_reason's "spliced files" and
-        // "another file's generics"); empty when the unit has no cache file
+        // "written", "up to date", "failed", or why nothing can be written (cache_reason's "another file's generics" and
+        // "untrusted templates"); empty when the unit has no cache file
         std::string cache_write;
         uint64_t cache_bytes = 0;     // the cache file read, or written when none was read
 

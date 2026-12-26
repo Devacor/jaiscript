@@ -6,7 +6,6 @@
 #include "ast.hpp"
 #include "body_walker.hpp"
 #include "native_stack.hpp"
-#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -17,27 +16,29 @@ namespace jai::detail {
 	// block's locals), the slots a function body gets: the VM keeps them in the program frame's window, where its typed rows and cell
 	// blocks take them, and the interpreter, which runs a program with no call frame, keeps reading them through the environment.
 	// Program-scope declarations stay in the environment (a function reads a global at call time, a re-run, an import or the host
-	// sees it there). A statement whose code could see a block-scoped name other than by its own reads keeps every name in the
-	// environment: a lambda or a nested declaration (a function, a class, a namespace, an enum, an extern) that may capture it, an
-	// include or an import that runs code in its scope, a parallel_for whose body is a function of its own, a try, a yield, a
-	// structured binding or a reference declaration. Every read of a declared name must be a resolved read, or none is slotted.
-	// Returns the program frame's slot count.
+	// sees it there). A lambda and a parallel body take the names they read from their slots, by the lists the parser gives those of a
+	// function body (lambda_expr::outer_slots, parallel_for_stmt::frame_captures); a nested function captures nothing, and its name, as
+	// an enum's, is its scope's. A computed include, whose text reads the block's names, keeps every name of its statement in the
+	// environment. Every read of a declared name must be a resolved read, or none is slotted. Each declaration takes a slot of its own
+	// across the program, as in a function body, so what the chunk keeps per slot (a reference's declared type, a reference or cursor
+	// slot) is one declaration's. Returns the program frame's slot count.
 	class program_slot_pass {
 	public:
 		std::unordered_set<const ast_node*> slotted;   // the top-level declarations whose statements took slots
 		std::unordered_set<uint64_t> names;            // the names they declare
 
+		// a_every: a statement that could take slots counts as slotted though it declares nothing
+		explicit program_slot_pass(string_symbolizer* a_symbolizer, bool a_every = false) : symbolizer_(a_symbolizer), every_(a_every) {}
+
 		size_t run(const std::vector<declaration_ptr>& declarations) {
-			size_t result = 0;
 			for (const auto& d : declarations) {
 				const statement* s = d.get();
 				if (s->get_type() == node_type::statement_decl) { s = static_cast<const statement_decl*>(s)->statement.get(); }
 				if (!s) continue;
 				switch (s->get_type()) {
 				case node_type::for_stmt: case node_type::while_stmt: case node_type::range_for_stmt: case node_type::block_stmt:
-				case node_type::if_stmt: case node_type::switch_stmt:
-					if (const size_t count = slot_statement(const_cast<statement*>(s)); count > 0) {
-						result = std::max(result, count);
+				case node_type::if_stmt: case node_type::switch_stmt: case node_type::try_stmt:
+					if (slot_statement(const_cast<statement*>(s))) {
 						slotted.insert(d.get());
 						names.insert(declared_.begin(), declared_.end());
 					}
@@ -46,7 +47,7 @@ namespace jai::detail {
 					break;
 				}
 			}
-			return result;
+			return next_slot_;
 		}
 
 	private:
@@ -56,16 +57,22 @@ namespace jai::detail {
 		bool ok_ = true;
 		std::vector<identifier_expr*> reads_;
 		std::vector<size_t*> decl_slots_;
+		std::vector<std::vector<std::pair<uint64_t, size_t>>*> taken_;   // what the statement's lambdas and parallel bodies take
+		size_t subject_slots_ = 0;   // the statement's switch subjects: slots that make no statement slotted alone
 		std::unordered_set<const identifier_expr*> resolved_;
 		std::unordered_set<uint64_t> declared_;
 		native_stack_mark stack_;
+		string_symbolizer* symbolizer_ = nullptr;
+		bool every_ = false;
 
-		size_t slot_statement(statement* s) {
+		bool slot_statement(statement* s) {
+			const size_t first = next_slot_;
 			scopes_.clear();
-			next_slot_ = 0;
 			ok_ = true;
 			reads_.clear();
 			decl_slots_.clear();
+			taken_.clear();
+			subject_slots_ = 0;
 			resolved_.clear();
 			declared_.clear();
 			scopes_.emplace_back();
@@ -76,31 +83,59 @@ namespace jai::detail {
 				walker.on_identifier = [&](identifier_expr* id) { if (declared_.count(id->symbol_id) && !resolved_.count(id)) { ok_ = false; } };
 				walker.stmt(statement_ptr(s, [](statement*) {}));
 			}
-			if (!ok_ || next_slot_ == 0) {
-				for (identifier_expr* id : reads_) { id->slot_index = SIZE_MAX; }
+			if (!ok_ || (!every_ && next_slot_ == first + subject_slots_)) {
+				for (identifier_expr* id : reads_) { id->binding.slot_index = SIZE_MAX; }
 				for (size_t* slot : decl_slots_) { *slot = SIZE_MAX; }
-				return 0;
+				for (auto* names : taken_) { names->clear(); }
+				next_slot_ = first;
+				return false;
 			}
-			return next_slot_;
+			return true;
 		}
 
-		size_t declare(uint64_t symbol) {
-			const size_t slot = next_slot_++;
+		void declare(uint64_t symbol, size_t& slot) {
+			slot = next_slot_++;
 			scopes_.back().push_back(binding{ symbol, slot });
 			declared_.insert(symbol);
-			return slot;
+			decl_slots_.push_back(&slot);
+		}
+		// a function's or an enum's name: the environment holds it, and it hides a slot's
+		void declare_unslotted(uint64_t symbol) { scopes_.back().push_back(binding{ symbol, SIZE_MAX }); }
+
+		size_t slot_of(uint64_t symbol) const {
+			for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+				for (auto b = scope->rbegin(); b != scope->rend(); ++b) { if (b->symbol == symbol) return b->slot; }
+			}
+			return SIZE_MAX;
 		}
 
 		void read(identifier_expr* id) {
 			resolved_.insert(id);
-			if (id->global_qualified) return;
-			for (size_t k = scopes_.size(); k-- > 0;) {
-				const auto& sc = scopes_[k];
-				for (size_t j = sc.size(); j-- > 0;) {
-					if (sc[j].symbol == id->symbol_id) { id->slot_index = sc[j].slot; reads_.push_back(id); return; }
-				}
+			if (id->binding.global_qualified) return;
+			id->binding.slot_index = slot_of(id->symbol_id);
+			reads_.push_back(id);
+		}
+
+		// The names `body` takes from the statement's scopes, with their slots. Its capture-list initializers are the statement's reads
+		void take(lambda_expr& body, std::vector<std::pair<uint64_t, size_t>>& taken) {
+			if (!symbolizer_) { ok_ = false; return; }
+			taken.clear();
+			taken_.push_back(&taken);
+			std::unordered_map<uint64_t, bool> listed;   // by name: an init-capture, the body's own variable
+			for (auto& cap : body.captures) {
+				const uint64_t id = cap.symbol_id != UINT64_MAX ? cap.symbol_id : symbolizer_->intern(cap.name);
+				listed.emplace(id, cap.initializer != nullptr);
+				if (cap.initializer) { expr(cap.initializer.get()); continue; }
+				cap.outer_slot = slot_of(id);
+				decl_slots_.push_back(&cap.outer_slot);
 			}
-			id->slot_index = SIZE_MAX;
+			for (uint64_t id : free_names_of(body, symbolizer_).names) {
+				const size_t slot = slot_of(id);
+				const auto capture = listed.find(id);
+				if (slot == SIZE_MAX || (capture != listed.end() && capture->second)) { continue; }
+				if (capture == listed.end() && body.default_capture == lambda_expr::capture_default::none) { ok_ = false; }   // an unlisted name in a warn_mode region: the environment's run-time error
+				taken.emplace_back(id, slot);
+			}
 		}
 
 		void block(const std::vector<declaration_ptr>& body) {
@@ -142,11 +177,10 @@ namespace jai::detail {
 			}
 			case node_type::range_for_stmt: {
 				auto* r = static_cast<range_for_stmt*>(s);
-				if (r->is_reference || r->binds_map_entry || r->variable_name_id == UINT64_MAX) { ok_ = false; return; }
+				if (r->variable_name_id == UINT64_MAX) { ok_ = false; return; }
 				expr(r->container.get());
 				scopes_.emplace_back();
-				r->variable_slot_index = declare(r->variable_name_id);
-				decl_slots_.push_back(&r->variable_slot_index);
+				declare(r->variable_name_id, r->variable_slot_index);
 				scopes_.emplace_back(); stmt(r->body.get()); scopes_.pop_back();
 				scopes_.pop_back();
 				return;
@@ -154,6 +188,11 @@ namespace jai::detail {
 			case node_type::switch_stmt: {
 				auto* sw = static_cast<switch_stmt*>(s);
 				expr(sw->condition.get());
+				if (switch_subject_temporary(*sw->condition)) {
+					sw->subject_slot = next_slot_++;
+					decl_slots_.push_back(&sw->subject_slot);
+					++subject_slots_;
+				}
 				for (const auto& c : sw->cases) {
 					expr(c->value.get());
 					scopes_.emplace_back();
@@ -167,16 +206,48 @@ namespace jai::detail {
 				}
 				return;
 			}
+			case node_type::try_stmt: {
+				auto* t = static_cast<try_stmt*>(s);
+				scopes_.emplace_back(); stmt(t->try_block.get()); scopes_.pop_back();
+				scopes_.emplace_back();
+				if (t->catch_var_id != UINT64_MAX) { declare(t->catch_var_id, t->catch_slot_index); }
+				stmt(t->catch_block.get());
+				scopes_.pop_back();
+				return;
+			}
 			case node_type::return_stmt: expr(static_cast<return_stmt*>(s)->value.get()); return;
 			case node_type::break_stmt: case node_type::continue_stmt: case node_type::fallthrough_stmt: return;
 			case node_type::variable_decl: {
 				auto* v = static_cast<variable_decl*>(s);
-				if (v->is_static || v->is_inline || v->name_id == UINT64_MAX || (v->type && v->type->is_reference())) { ok_ = false; return; }
+				if (v->is_static || v->is_inline || v->name_id == UINT64_MAX) { ok_ = false; return; }
 				expr(v->initializer.get());   // the initializer reads the names outside the declaration
-				v->slot_index = declare(v->name_id);
-				decl_slots_.push_back(&v->slot_index);
+				declare(v->name_id, v->slot_index);
 				return;
 			}
+			case node_type::destructuring_decl: {
+				auto* d = static_cast<destructuring_decl*>(s);
+				expr(d->initializer.get());
+				d->slot_indices.resize(d->names.size(), SIZE_MAX);
+				for (size_t i = 0; i < d->names.size(); ++i) { declare(d->names[i].second, d->slot_indices[i]); }
+				return;
+			}
+			case node_type::parallel_for_stmt: {
+				auto* p = static_cast<parallel_for_stmt*>(s);
+				expr(p->container.get());
+				for (const auto& c : p->extra_containers) { expr(c.get()); }
+				lambda_expr body(p->location);   // its free names are what the region reads by name
+				body.default_capture = lambda_expr::capture_default::by_reference;
+				body.body = p->body;
+				take(body, p->frame_captures);
+				body_walker region;
+				region.on_identifier = [&](identifier_expr* id) { resolved_.insert(id); };
+				region.stmt(p->body);
+				return;
+			}
+			case node_type::function_decl: declare_unslotted(static_cast<const function_decl*>(s)->name_id); return;
+			case node_type::enum_decl: declare_unslotted(static_cast<const enum_decl*>(s)->name_id); return;
+			case node_type::extern_decl: return;
+			case node_type::import_decl: expr(static_cast<import_decl*>(s)->path_expr.get()); return;
 			default:
 				ok_ = false;
 				return;
@@ -200,7 +271,9 @@ namespace jai::detail {
 			case node_type::new_expr: for (const auto& a : static_cast<new_expr*>(e)->arguments) { expr(a.get()); } return;
 			case node_type::throw_expr: expr(static_cast<throw_expr*>(e)->value.get()); return;
 			case node_type::cast_expr: expr(static_cast<cast_expr*>(e)->operand.get()); return;
-			default: ok_ = false; return;   // this/super, a lambda, a yield, an include or an import
+			case node_type::lambda_expr: { auto* l = static_cast<lambda_expr*>(e); take(*l, l->outer_slots); return; }
+			case node_type::import_expr: for (const auto& p : static_cast<import_expr*>(e)->path_exprs) { expr(p.get()); } return;
+			default: ok_ = false; return;   // this/super, a yield or an include
 			}
 		}
 	};

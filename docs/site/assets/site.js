@@ -1,6 +1,7 @@
 /* JaiScript docs: theme toggle, hand-rolled highlighter, code/output pairs, the search box. No dependencies. */
 (function () {
   "use strict";
+  var siteScript = document.currentScript;
 
   /* ---------------- theme toggle ---------------- */
   var root = document.documentElement;
@@ -35,7 +36,7 @@
   var JAI_KW = {};
   ("var auto int double float string bool char class function coroutine yield if else while for " +
    "switch case default fallthrough break continue try catch throw return include import namespace " +
-   "enum new null true false void this super override operator static private public array map " +
+   "enum enum_flags new null true false void this super override operator static private public array map " +
    "shared_ptr weak_ptr cast dynamic_cast extern skip_newline skip_flush").split(" ").forEach(function (k) { JAI_KW[k] = 1; });
   var CPP_KW = {};
   ("auto int double float bool char class struct const constexpr void return if else while for switch " +
@@ -133,7 +134,11 @@
     var isJai = el.className.indexOf("lang-jai") >= 0;
     el.innerHTML = highlight(el.textContent, isJai ? JAI_KW : CPP_KW, isJai ? JAI_TYPES : {});
   }
-  window.JaiDocs = { highlight: function (text) { return highlight(text, JAI_KW, JAI_TYPES); } };
+  // What samples.js and performance.js use of this file, for code they repaint or add
+  window.JaiDocs = {
+    highlight: function (text) { return highlight(text, JAI_KW, JAI_TYPES); },
+    gutter: gutter, copyButton: copyButton, tabs: tabs
+  };
 
   /* ---------------- line-number gutters ---------------- */
   // Every code snippet gets a line gutter; the numbers live outside the selection
@@ -141,21 +146,21 @@
   // program results, not snippets — no numbers there. One-liners stay bare.
   var numbered = document.querySelectorAll(
     ".codeblock:not(.cb-output):not(.cb-capture) pre > code");
-  for (var n = 0; n < numbered.length; n++) {
-    var codeEl = numbered[n];
+  for (var n = 0; n < numbered.length; n++) { gutter(numbered[n]); }
+  function gutter(codeEl) {
     var text = codeEl.textContent;
     if (text.charAt(text.length - 1) === "\n") { text = text.slice(0, -1); }
     var count = text.split("\n").length;
-    if (count < 2) { continue; }
-    var gutter = document.createElement("span");
-    gutter.className = "cb-gutter";
-    gutter.setAttribute("aria-hidden", "true");
+    if (count < 2) { return; }
+    var numbers = document.createElement("span");
+    numbers.className = "cb-gutter";
+    numbers.setAttribute("aria-hidden", "true");
     var nums = "";
     for (var ln = 1; ln <= count; ln++) { nums += ln + "\n"; }
-    gutter.textContent = nums;
+    numbers.textContent = nums;
     var pre = codeEl.parentNode;
     pre.classList.add("cb-numbered");
-    pre.insertBefore(gutter, codeEl);
+    pre.insertBefore(numbers, codeEl);
   }
 
   /* ---------------- code block labels ---------------- */
@@ -169,90 +174,99 @@
 
   /* ---------------- copy buttons ---------------- */
   // The gutter is a sibling of <code>, so code.textContent is already clean.
-  (function () {
-    var cbs = document.querySelectorAll(".codeblock:not(.cb-output):not(.cb-capture)");
-    for (var i = 0; i < cbs.length; i++) {
-      (function (block) {
-        var code = block.querySelector("pre > code");
-        if (!code) return;
-        var btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "cb-copy";
-        btn.textContent = "copy";
-        btn.setAttribute("aria-label", "Copy code");
-        btn.addEventListener("click", function () {
-          var body = code.textContent.replace(/\n$/, "");
-          var done = function () {
-            btn.textContent = "Copied"; btn.classList.add("done");
-            setTimeout(function () { btn.textContent = "Copy"; btn.classList.remove("done"); }, 1500);
-          };
-          var fallback = function () {
-            var range = document.createRange();
-            range.selectNodeContents(code);
-            var selection = window.getSelection();
-            selection.removeAllRanges();
-            selection.addRange(range);
-            btn.textContent = "Ctrl+C";
-          };
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(body).then(done, fallback);
-          } else { fallback(); }
-        });
-        block.appendChild(btn);
-      }(cbs[i]));
-    }
-  }());
+  var copied = document.querySelectorAll(".codeblock:not(.cb-output):not(.cb-capture)");
+  for (var c = 0; c < copied.length; c++) { copyButton(copied[c]); }
+  function copyButton(block) {
+    var code = block.querySelector("pre > code");
+    if (!code) return;
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cb-copy";
+    btn.textContent = "copy";
+    btn.setAttribute("aria-label", "Copy code");
+    btn.addEventListener("click", function () {
+      var body = code.textContent.replace(/\n$/, "");
+      var done = function () {
+        btn.textContent = "Copied"; btn.classList.add("done");
+        setTimeout(function () { btn.textContent = "Copy"; btn.classList.remove("done"); }, 1500);
+      };
+      var fallback = function () {
+        var range = document.createRange();
+        range.selectNodeContents(code);
+        var selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        btn.textContent = "Ctrl+C";
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(body).then(done, fallback);
+      } else { fallback(); }
+    });
+    block.appendChild(btn);
+  }
 
   /* ---------------- tabs ---------------- */
   // Without script every panel shows, stacked, and the tab strip stays hidden.
-  (function () {
-    var groups = document.querySelectorAll(".tabs");
-    for (var g = 0; g < groups.length; g++) {
-      (function (group) {
-        var list = group.querySelector('[role="tablist"]');
-        if (!list) return;
-        var tabs = list.querySelectorAll('[role="tab"]');
-        var select = function (index, focus) {
-          for (var i = 0; i < tabs.length; i++) {
-            var on = i === index;
-            tabs[i].setAttribute("aria-selected", on ? "true" : "false");
-            tabs[i].tabIndex = on ? 0 : -1;
-            var panel = document.getElementById(tabs[i].getAttribute("aria-controls"));
-            if (panel) { panel.hidden = !on; }
-          }
-          if (focus) { tabs[index].focus(); }
-        };
-        var showTarget = function () {
-          var id = decodeURIComponent(location.hash.slice(1));
-          var target = id && document.getElementById(id);
-          if (!target || !group.contains(target)) return;
-          for (var i = 0; i < tabs.length; i++) {
-            var panel = document.getElementById(tabs[i].getAttribute("aria-controls"));
-            if (panel && panel.contains(target)) { select(i, false); target.scrollIntoView(); return; }
-          }
-        };
-        for (var i = 0; i < tabs.length; i++) {
-          (function (index) {
-            tabs[index].addEventListener("click", function () { select(index, false); });
-            tabs[index].addEventListener("keydown", function (e) {
-              var next = -1;
-              if (e.key === "ArrowRight") next = (index + 1) % tabs.length;
-              else if (e.key === "ArrowLeft") next = (index + tabs.length - 1) % tabs.length;
-              else if (e.key === "Home") next = 0;
-              else if (e.key === "End") next = tabs.length - 1;
-              if (next < 0) return;
-              e.preventDefault();
-              select(next, true);
-            });
-          }(i));
-        }
-        list.hidden = false;
-        select(0, false);
-        showTarget();
-        window.addEventListener("hashchange", showTarget);
-      }(groups[g]));
+  var groups = document.querySelectorAll(".tabs");
+  for (var g = 0; g < groups.length; g++) { tabs(groups[g]); }
+  function tabs(group) {
+    var list = group.querySelector('[role="tablist"]');
+    if (!list) return;
+    var strip = list.querySelectorAll('[role="tab"]');
+    var select = function (index, focus) {
+      for (var i = 0; i < strip.length; i++) {
+        var on = i === index;
+        strip[i].setAttribute("aria-selected", on ? "true" : "false");
+        strip[i].tabIndex = on ? 0 : -1;
+        var panel = document.getElementById(strip[i].getAttribute("aria-controls"));
+        if (panel) { panel.hidden = !on; }
+      }
+      if (focus) { strip[index].focus(); }
+    };
+    var showTarget = function () {
+      var id = decodeURIComponent(location.hash.slice(1));
+      var target = id && document.getElementById(id);
+      if (!target || !group.contains(target)) return;
+      for (var i = 0; i < strip.length; i++) {
+        var panel = document.getElementById(strip[i].getAttribute("aria-controls"));
+        if (panel && panel.contains(target)) { select(i, false); target.scrollIntoView(); return; }
+      }
+    };
+    for (var i = 0; i < strip.length; i++) {
+      (function (index) {
+        strip[index].addEventListener("click", function () { select(index, false); });
+        strip[index].addEventListener("keydown", function (e) {
+          var next = -1;
+          if (e.key === "ArrowRight") next = (index + 1) % strip.length;
+          else if (e.key === "ArrowLeft") next = (index + strip.length - 1) % strip.length;
+          else if (e.key === "Home") next = 0;
+          else if (e.key === "End") next = strip.length - 1;
+          if (next < 0) return;
+          e.preventDefault();
+          select(next, true);
+        });
+      }(i));
     }
-  }());
+    list.hidden = false;
+    select(0, false);
+    if (group.closest("dialog")) return;   // made for one look, and no address points into it
+    showTarget();
+    window.addEventListener("hashchange", showTarget);
+  }
+
+  /* ---------------- an address into the page ---------------- */
+  // Tabs, pairs, fonts and Run buttons move the text after the browser has jumped: the place an address names is held until the
+  // page has stood for a while or the reader moves
+  if (location.hash && window.ResizeObserver) {
+    var hold = new ResizeObserver(function () {
+      var target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+      if (target) { target.scrollIntoView({ behavior: "instant" }); }
+    });
+    var letGo = function () { hold.disconnect(); };
+    hold.observe(document.body);
+    ["wheel", "touchstart", "keydown", "mousedown"].forEach(function (what) { window.addEventListener(what, letGo, { once: true, passive: true }); });
+    window.addEventListener("load", function () { setTimeout(letGo, 3000); });
+  }
 
   /* ---------------- code + output pairs ---------------- */
   // A sample and the output verified under it become one .pair; the stylesheet puts them
@@ -331,9 +345,8 @@
   // headings (search-index.js) answer until the text arrives.
   var box = document.getElementById("search-box");
   var results = document.getElementById("search-results");
-  // The path back to the site root, from the site's own stylesheet (the font stylesheet comes first)
-  var siteCss = document.querySelector('link[rel="stylesheet"][href$="assets/style.css"]');
-  var rootPrefix = (siteCss ? siteCss.getAttribute("href") : "assets/style.css").replace(/assets\/style\.css$/, "");
+  // The path back to the site root, from this script's own tag, whose address a deploy may end with a version query
+  var rootPrefix = (siteScript ? siteScript.getAttribute("src") : "assets/site.js").replace(/assets\/site\.js.*$/, "");
   var sel = -1, engine = null, searchLoad = "", textLoad = "";
 
   function expand(on) {
@@ -431,11 +444,6 @@
 
   /* ---------------- runnable samples ---------------- */
   // A page with samples loads samples.js, which adds their Run buttons; the engine itself loads on the first run
-  (function () {
-    var me = document.querySelector('script[src$="assets/site.js"]');
-    if (!me || !document.querySelector(".codeblock[data-run]")) return;
-    var runner = document.createElement("script");
-    runner.src = me.src.replace(/site\.js$/, "samples.js");
-    document.body.appendChild(runner);
-  }());
+  if (document.querySelector(".codeblock[data-run]")) loadScript("samples.js");
+  if (document.querySelector(".perf-name")) loadScript("performance.js");
 }());

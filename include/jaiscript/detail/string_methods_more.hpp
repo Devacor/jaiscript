@@ -29,7 +29,7 @@ namespace jai::detail {
             for (size_t at = 0; at < s.size();) {
                 const utf8::step st = utf8::decode(s, at);
                 if (work.spend(1)) [[unlikely]] { return work.spent(); }
-                if (!limits.memory_charge(sizeof(script_value) + st.length)) [[unlikely]] { return raise_memory_cap(limits); }
+                if (!limits.memory_admits(sizeof(script_value) + st.length)) [[unlikely]] { return raise_memory_cap(limits); }
                 a.push(ctx.make_value(s.substr(at, st.length)));   // an invalid byte is its own one-byte element: no text is lost
                 at += st.length;
             }
@@ -74,7 +74,7 @@ namespace jai::detail {
                 if (end == std::string::npos) end = s.size();
                 if (work.spend(1 + (end - start) / k_work_unit_bytes)) [[unlikely]] { return work.spent(); }
                 size_t stop = end > start && s[end - 1] == '\r' ? end - 1 : end;
-                if (!limits.memory_charge(sizeof(script_value) + (stop - start))) [[unlikely]] { return raise_memory_cap(limits); }
+                if (!limits.memory_admits(sizeof(script_value) + (stop - start))) [[unlikely]] { return raise_memory_cap(limits); }
                 a.push(ctx.make_value(s.substr(start, stop - start)));
                 start = end + 1;
             }

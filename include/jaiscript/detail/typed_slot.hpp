@@ -33,29 +33,65 @@ namespace jai::detail {
         const uint64_t id = engine_access::get_symbolizer(*eng)->intern(name);
         const script_value* method = def ? def->method_ptr(id) : nullptr;
         if (!method || !method->is_function()) { return std::nullopt; }
+        if (auto access = enforce_operator_access(def, id); !access) { return checked_result<script_value>(access.error_value()); }
         if (auto pinned = engine_access::parallel_operator_call(*eng, v, id, {})) { return pinned; }
         return make_bound_method(v, *method).as_function()(std::vector<script_value>{});
     }
 
-    // consumable: a prvalue source the caller gives up (it may alias value_in): a converting constructor takes it as its parameter
+    // A conversion method an implicit use reached that answers only an explicit request (an explicit operator int())
+    inline bool explicit_conversion_method(const class_definition* def, const char* name, engine* eng) {
+        if (!def || !engine_access::explicit_conversions_declared(*eng)) { return false; }
+        const std::optional<uint64_t> id = engine_access::get_symbolizer(*eng)->find(name);
+        return id && def->conversion_is_explicit(*id);
+    }
+    // a name the text spells: interned, or looked up where a parallel worker froze the interner (a class's name always is one)
+    inline uint64_t explicit_text_symbol(std::string_view text, engine* eng) {
+        auto* symbols = engine_access::get_symbolizer(*eng);
+        return symbols->frozen() ? symbols->find(text).value_or(0) : symbols->intern(text);
+    }
+    JAI_NOINLINE inline checked_result<slot_conversion> explicit_conversion_refusal(const class_definition* def, const char* name, engine* eng) {
+        return checked_result<slot_conversion>(make_error_code(runtime_error_code::type_mismatch), explicit_conversion_text(conversion_of_method(name)),
+                                               explicit_text_symbol(def->get_name(), eng));
+    }
+    // An explicit converting constructor an implicit use reached: its remedy was interned with the class (class_registry.cpp)
+    JAI_NOINLINE inline checked_result<slot_conversion> explicit_constructor_refusal(const script_value& source, const class_definition& target,
+                                                                                     const function_decl& ctor, engine* eng) {
+        const std::string remedy = explicit_constructor_remedy(target.get_name(), ctor.parameters[0].type ? ctor.parameters[0].type->canonical_name() : std::string("var"));
+        return checked_result<slot_conversion>(make_error_code(runtime_error_code::type_mismatch), explicit_constructor_text,
+                                               explicit_text_symbol(slot_source_type_name(source, eng), eng), explicit_text_symbol(remedy, eng));
+    }
+
+    // consumable: a prvalue source the caller gives up (it may alias value_in): a converting constructor takes it as its parameter.
+    // A declaration by value and a return convert a copy: a constructor's T& binds that copy
     inline checked_result<slot_conversion> convert_typed_slot_script_rows_impl(slot_conversion pending, const script_value& value_in,
                                                                                 const type_info_ptr& target_type, engine* eng,
-                                                                                script_value* consumable = nullptr) {
+                                                                                script_value* consumable = nullptr, slot_kind kind = slot_kind::assignment) {
         using verdict = slot_conversion::verdict;
         const script_value& v = value_in.is_reference() ? value_in.deref() : value_in;
+        if (pending.v == verdict::needs_value) {
+            return slot_conversion::converted_to(value_slot_object(v, value_in.is_reference() ? nullptr : consumable));
+        }
         const auto target = target_type->base_type;
+        bool explicit_request = false;   // a cast: an explicit conversion answers it (the cast clears what no row takes)
+        if (engine_access::explicit_conversions_declared(*eng)) {
+            execution_backend* backend = engine_access::calling_backend(*eng);
+            explicit_request = backend && backend->take_explicit_conversion_request();
+        }
         switch (pending.v) {
             case verdict::needs_to_bool: {
                 // KEEP BYTE-PARALLEL with the backends' object_to_bool_via_method
                 auto view = resolve_slot_class(v, eng);
+                if (!explicit_request && explicit_conversion_method(view.def, "to_bool", eng)) { return explicit_conversion_refusal(view.def, "to_bool", eng); }
                 bool truthy = true;
-                if (auto result = call_conversion_method(v, view.def, "to_bool", eng)) {
-                    if (!*result) {
-                        return result->error_value();   // to_bool()'s runtime error is the conversion's, like to_int()'s below
-                    }
-                    if (result->value().is_bool()) {
-                        truthy = result->value().unchecked_as_bool();
-                    }
+                auto result = call_conversion_method(v, view.def, "to_bool", eng);
+                if (!result) {
+                    return slot_conversion::of(verdict::reject);   // a class with no bool conversion
+                }
+                if (!*result) {
+                    return result->error_value();   // to_bool()'s runtime error is the conversion's, like to_int()'s below
+                }
+                if (result->value().is_bool()) {
+                    truthy = result->value().unchecked_as_bool();
                 }
                 return slot_conversion::converted_to(script_value(truthy, eng));
             }
@@ -64,6 +100,7 @@ namespace jai::detail {
                                  : target == script_value_type::jai_float_type ? "to_float"
                                  : target == script_value_type::jai_char_type ? "to_char" : "to_string";
                 auto view = resolve_slot_class(v, eng);
+                if (!explicit_request && explicit_conversion_method(view.def, name, eng)) { return explicit_conversion_refusal(view.def, name, eng); }
                 auto called = call_conversion_method(v, view.def, name, eng);
                 if (!called) {
                     return slot_conversion::of(verdict::reject);
@@ -114,24 +151,31 @@ namespace jai::detail {
                         }
                     }
                     bool matching = false;
+                    const function_decl* explicit_match = nullptr;   // C++'s explicit: a converting constructor no implicit use runs
                     for (const auto& ctor_ast : script_class->get_constructor_asts()) {
                         if (ctor_ast->parameters.size() != 1) continue;
                         const auto& param = ctor_ast->parameters[0];
+                        bool takes = false;
                         if (!param.type || param.type->type_name.empty() || param.type->base_type == script_value_type::jai_any_type) {
-                            matching = true;
-                            break;
+                            takes = true;
+                        } else if (object_src) {
+                            takes = param.type->type_name == source_name || (source_def && source_def->is_subtype_of(param.type->type_name));
+                        } else if (param.type->is_enum) {
+                            takes = parameter_admits(param, v);   // its own values
+                        } else {
+                            takes = param.type->base_type == src ||
+                                    (src == script_value_type::jai_int_type && param.type->base_type == script_value_type::jai_float_type);
                         }
-                        if (object_src) {
-                            if (param.type->type_name == source_name ||
-                                (source_def && source_def->is_subtype_of(param.type->type_name))) {
-                                matching = true;
-                                break;
-                            }
-                        } else if (param.type->base_type == src ||
-                                   (src == script_value_type::jai_int_type && param.type->base_type == script_value_type::jai_float_type)) {
-                            matching = true;
-                            break;
+                        if (!takes) continue;
+                        if (ctor_ast->is_explicit && !explicit_request) {
+                            if (!explicit_match) { explicit_match = ctor_ast.get(); }
+                            continue;
                         }
+                        matching = true;
+                        break;
+                    }
+                    if (!matching && explicit_match) {
+                        return explicit_constructor_refusal(v, *script_class, *explicit_match, eng);
                     }
                     if (!matching) {
                         return slot_conversion::of(no);
@@ -142,7 +186,7 @@ namespace jai::detail {
                 }
                 const uint64_t class_name_id = engine_access::symbolize(*eng, target_class_name);
                 script_value ctor(std::monostate{}, eng);
-                if (auto chunk_ctor = parallel_chunk_binding(*eng, class_name_id)) {   // a chunk constructs with its own constructor
+                if (auto chunk_ctor = parallel_chunk_binding(*eng, class_name_id, /*converts*/ true)) {   // a chunk constructs with its own constructor
                     if (!chunk_ctor->is_function()) {
                         return parallel_conversion_not_admitted(class_name_id).error_value();
                     }
@@ -156,9 +200,13 @@ namespace jai::detail {
                     ctor = std::move(ctor_result.value());
                 }
                 std::vector<script_value> ctor_args;
-                execution_backend* owner = consumable && !consumable->is_reference() ? engine_access::calling_backend(*eng) : nullptr;
+                const bool copied = target_type->converts_places && !object_src && !value_in.is_reference() &&
+                                    (kind == slot_kind::declaration || kind == slot_kind::return_value || kind == slot_kind::yield_value);
+                execution_backend* owner = consumable && !copied && !consumable->is_reference() ? engine_access::calling_backend(*eng) : nullptr;
                 if (owner) {
                     ctor_args.push_back(std::move(*consumable));
+                } else if (copied) {
+                    ctor_args.push_back(script_value::make_cell_reference(value_in.clone(), eng));
                 } else {
                     ctor_args.push_back(value_in);
                 }
@@ -189,16 +237,16 @@ namespace jai::detail {
 
     // The full table: the script-free core, then the script rows where the core asked.
     inline checked_result<slot_conversion> convert_for_typed_slot(const script_value& value, const type_info_ptr& target_type, engine* eng,
-                                                                  script_value* consumable = nullptr) {
+                                                                  script_value* consumable = nullptr, slot_kind kind = slot_kind::assignment) {
         if (value.deref().raw_storage_index() == script_value::TYPEID_PARALLEL_BORROW && target_type && primitive_slot_type(target_type->base_type) &&
             value.deref().parallel_object_borrow()) {
-            return convert_for_typed_slot(parallel_by_value(value.deref()), target_type, eng);   // a shared object converts as the worker's copy
+            return convert_for_typed_slot(parallel_by_value(value.deref()), target_type, eng, nullptr, kind);   // a shared object converts as the worker's copy
         }
-		auto result = convert_for_typed_slot_core(value, target_type, eng);
+		auto result = convert_for_typed_slot_core(value, target_type, eng, !consumable);
 		if (!result) { return result.error_value(); }
 		slot_conversion out = std::move(result.value());
         if (out.needs_script()) {
-            return convert_typed_slot_script_rows_impl(std::move(out), value, target_type, eng, consumable);
+            return convert_typed_slot_script_rows_impl(std::move(out), value, target_type, eng, consumable, kind);
         }
         return out;
     }

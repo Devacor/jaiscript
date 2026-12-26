@@ -8,20 +8,26 @@ set(JAISCRIPT_SOURCES
     implementation/construction.cpp
     implementation/conversion_registry.cpp
     implementation/copy_rebind.cpp
+    implementation/inline_values.cpp
     implementation/coroutine.cpp
     implementation/coroutine_snapshot.cpp
     implementation/debug/connector.cpp
     implementation/debug/controller.cpp
     implementation/engine.cpp
+    implementation/engine_clone.cpp
+    implementation/engine_sandbox.cpp
     implementation/environment.cpp
     implementation/jaibite_checker_revision.cpp
     implementation/lexer.cpp
     implementation/load_report.cpp
     implementation/no_interpreter.cpp
+    implementation/operand_place.cpp
     implementation/parallel_transform.cpp
     implementation/parse_errors.cpp
     implementation/parser.cpp
     implementation/portable_math.cpp
+    implementation/profile.cpp
+    implementation/profile_markers.cpp
     implementation/properties.cpp
     implementation/records.cpp
     implementation/generics.cpp
@@ -44,10 +50,14 @@ set(JAISCRIPT_SOURCES
     implementation/stdlib/image_jpeg.cpp
     implementation/stdlib/image_pixels.cpp
     implementation/stdlib/image_png.cpp
+    implementation/stdlib/image_webp.cpp
+    implementation/stdlib/image_webp_lossy.cpp
     implementation/stdlib/io.cpp
     implementation/stdlib/json.cpp
+    implementation/stdlib/mail.cpp
     implementation/stdlib/random.cpp
     implementation/stdlib/reflection.cpp
+    implementation/stdlib/rollback.cpp
     implementation/stdlib/stdlib.cpp
     implementation/stdlib/strings.cpp
     implementation/stdlib/time.cpp
@@ -63,8 +73,10 @@ set(JAISCRIPT_SOURCES
     implementation/vm/vm_backend.cpp
     implementation/vm/vm_compiler.cpp
     implementation/vm/vm_coverage.cpp
-    implementation/vm/vm_inline.cpp
-    implementation/vm/region_ir.cpp
+    implementation/vm/vm_normalize.cpp
+    implementation/vm/vm_profile.cpp
+    implementation/vm/reg_compiler.cpp
+    implementation/vm/reg_loop.cpp
 )
 
 # The tree-walking interpreter: the parity oracle, linked only by the verifiers (jaiscript_interpreter)
@@ -102,6 +114,10 @@ if(JAISCRIPT_INTERPRETER)
     add_library(jaiscript_interpreter STATIC $<TARGET_OBJECTS:jaiscript_objects> ${JAISCRIPT_INTERPRETER_SOURCES})
     add_library(JaiScript::jaiscript_interpreter ALIAS jaiscript_interpreter)
     target_compile_definitions(jaiscript_interpreter INTERFACE JAISCRIPT_INTERPRETER)
+    if(MSVC)
+        # the oracle recurses natively once per script call: /Ob3 makes its frames too large for the recursion the site's samples run
+        set_source_files_properties(${JAISCRIPT_INTERPRETER_SOURCES} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/Ob2>")
+    endif()
     list(APPEND jaiscript_library_targets jaiscript_interpreter)
 endif()
 # Debug and Release installs share one prefix
@@ -120,7 +136,7 @@ if(JAISCRIPT_EXPERIMENT_VM_NO_GS)
 endif()
 
 option(JAISCRIPT_ENABLE_DEBUGGER "Compile the DAP debug_connector (raw-socket VS Code attach)" ON)
-option(JAISCRIPT_ENABLE_IMAGE "Compile the image:: module (stdlib::register_image: the in-house PNG, JPEG and GIF codecs)" ON)
+option(JAISCRIPT_ENABLE_IMAGE "Compile the image:: module (stdlib::register_image: the in-house PNG, JPEG, GIF and WebP codecs)" ON)
 
 foreach(jaiscript_target ${jaiscript_library_targets})
     # Include directories

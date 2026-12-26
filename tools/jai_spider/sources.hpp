@@ -154,8 +154,7 @@ class stamp_record {
 public:
 	std::optional<jai::engine::file_stamp> stamp(const std::string& a_path) {
 		std::optional<jai::engine::file_stamp> found = stamp_of(a_path);
-		const fs::path path(a_path);
-		if (path.extension() != ".jaibite" && path.parent_path().filename() != ".cache") { asked_.try_emplace(a_path, found); }
+		if (!engines_own(a_path)) { asked_.try_emplace(a_path, found); }
 		return found;
 	}
 	// the engine loaded a_path: these bytes, under this stamp. A second load under another stamp is another version of
@@ -175,6 +174,18 @@ public:
 	const std::map<std::string, std::string>& texts() const { return texts_; }
 
 private:
+	// a jaibite cache, or a file in a .cache folder
+	static bool engines_own(std::string_view a_path) {
+		const size_t name = a_path.find_last_of("/\\");
+		const std::string_view file = name == std::string_view::npos ? a_path : a_path.substr(name + 1);
+		const size_t dot = file.rfind('.');
+		if (dot != std::string_view::npos && dot != 0 && file.substr(dot) == ".jaibite") { return true; }
+		if (name == std::string_view::npos) { return false; }
+		const std::string_view folders = a_path.substr(0, name);
+		const size_t parent = folders.find_last_of("/\\");
+		return (parent == std::string_view::npos ? folders : folders.substr(parent + 1)) == ".cache";
+	}
+
 	stamp_set loaded_;
 	stamp_set asked_;
 	std::map<std::string, std::string> texts_;

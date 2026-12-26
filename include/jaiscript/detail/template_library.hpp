@@ -23,6 +23,7 @@ namespace jai {
 		inline constexpr std::string_view k_joiner = "template#html";            // the parts of a body, joined into a web::html
 		inline constexpr std::string_view k_splice = "template#splice";          // ${expr}, ${expr:spec}: escaped text
 		inline constexpr std::string_view k_raw = "template#raw";                // raw(text) in a trusted template
+		inline constexpr std::string_view k_text = "template#text";              // a code template's text run: its parts, joined, checked against the buffer's limit
 		inline constexpr std::string_view k_dynamic = "template#dynamic";        // template(path, ...) with a path known at run time
 		inline constexpr std::string_view k_untrusted = "template#untrusted";          // untrusted_template's text, its label, its map
 		inline constexpr std::string_view k_untrusted_file = "template#untrusted_file";   // untrusted_template(path, map) with a path known at run time

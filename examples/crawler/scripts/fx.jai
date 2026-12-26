@@ -43,14 +43,14 @@ function fx_new(int kind, float x, float y, int rgb) -> Fx {
 	return f;
 }
 
-function fx_age(Fx f) -> int { return G.turn - f.turn; }
+function fx_age(const Fx& f) -> int { return G.turn - f.turn; }
 
 function fx_life(int kind) -> int { return kind == FX_BANNER ? 3 : 1; }
 
 // a new turn's key: what the last turn left fades out
 function fx_prune() -> void {
 	array<Fx> kept;
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (fx_age(f) <= fx_life(f.kind)) { kept.push(f); }
 	}
 	FX = kept;
@@ -77,7 +77,7 @@ function fx_word(int x, int y, string word, int rgb) -> void {
 // what happened to you, low in the view; stacked so a turn's hits don't overprint
 function fx_screen(string text, int rgb) -> void {
 	int slot = 0;
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (f.kind == FX_SCREEN && f.turn == G.turn) { slot += 1; }
 	}
 	Fx f = fx_new(FX_SCREEN, 0.0, 0.0, rgb);
@@ -139,7 +139,7 @@ function fx_windup(var& m) -> void {
 // one banner at a time: the newest replaces the last
 function fx_banner(string text, string sub, int rgb) -> void {
 	array<Fx> kept;
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (f.kind != FX_BANNER) { kept.push(f); }
 	}
 	FX = kept;
@@ -150,7 +150,7 @@ function fx_banner(string text, string sub, int rgb) -> void {
 }
 
 function fx_fresh() -> bool {
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (f.turn >= G.turn - 1 && f.kind != FX_BANNER) { return true; }
 	}
 	return false;
@@ -162,7 +162,7 @@ function fx_fresh() -> bool {
 function fx_animate() -> void {
 	if (!animating() || !fx_fresh()) { return; }
 	bool heavy = G.last_dmg * 4 >= G.player.total_max_hp() && G.last_dmg > 0;
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (f.kind == FX_BOLT && f.value == 3 && fx_age(f) <= 1) { heavy = true; }
 	}
 	array<int> jolt = [2, -2, 1, 0];
@@ -203,7 +203,7 @@ function gather_lights() -> void {
 	DYN_Y = [];
 	DYN_S = [];
 	DYN_N = 0;
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (f.kind != FX_BOLT || fx_age(f) > 1 || f.value == 1) { continue; }
 		FSpot at = bolt_at(f);
 		dyn_light(at.fx, at.fy, f.value == 3 ? 6.0 : 11.0);
@@ -231,20 +231,20 @@ function loot_tier(var& it) -> int {
 class FSpot { float fx; float fy; }
 
 // a bolt flies through the first three quarters of its animation and bursts in the last
-function bolt_progress(Fx f) -> float {
+function bolt_progress(const Fx& f) -> float {
 	float p = fx_age(f) >= 1 && FX_PHASE >= 1.0 ? 1.0 : FX_PHASE / 0.75;
 	return p > 1.0 ? 1.0 : p;
 }
 
 // a bolt still flying at this tile this turn: what it does there waits for it to land
-function bolt_pending(Fx f) -> bool {
-	for (auto b : FX) {
+function bolt_pending(const Fx& f) -> bool {
+	for (const auto& b : FX) {
 		if (b.kind == FX_BOLT && b.turn == f.turn && b.tx == f.x && b.ty == f.y && bolt_progress(b) < 1.0) { return true; }
 	}
 	return false;
 }
 
-function bolt_at(Fx f) -> FSpot {
+function bolt_at(const Fx& f) -> FSpot {
 	float p = bolt_progress(f);
 	return FSpot{f.x + (f.tx - f.x) * p, f.y + (f.ty - f.y) * p};
 }
@@ -368,7 +368,7 @@ function pane_tint(int x0, int y0, int x1, int y1, int rgb, float amount, float 
 // Called from draw_sprites with the pane's camera: melting monsters and bolts join the sprites,
 // numbers, slashes and alarms go over them.
 function fx_sprites() -> void {
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (fx_age(f) > 1) { continue; }
 		if (f.kind == FX_DEATH) {
 			Sprite sp = sprite_at(f.x, f.y, glyph_art(f.text), f.rgb, 1.15 * f.size, f.lift, PH + 12, -1, false);
@@ -392,7 +392,7 @@ function fx_sprites() -> void {
 }
 
 function fx_overlays() -> void {
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (fx_age(f) > 1) { continue; }
 		if ((f.kind == FX_NUMBER || f.kind == FX_DEATH) && bolt_pending(f)) { continue; }
 		if (f.kind == FX_NUMBER) { fx_draw_number(f); }
@@ -417,7 +417,7 @@ function project(float x, float y, float height, float lift) -> Projected {
 	return Projected{depth, (PW / 2.0) * (1.0 + ttx / depth), bot, iclamp(cast<int>(WALL_KPX * height / depth), 1, PH + 12)};
 }
 
-function fx_draw_number(Fx f) -> void {
+function fx_draw_number(const Fx& f) -> void {
 	Projected at = project(f.x, f.y, 1.15 * f.size, 0.0);
 	if (at.depth <= 0.0) { return; }
 	int scale = at.hgt >= 34 || f.value == 2 ? 2 : 1;
@@ -428,7 +428,7 @@ function fx_draw_number(Fx f) -> void {
 	pane_text(f.text, cast<int>(math::floor(at.sx - w * 0.5)), y, scale, pal(f.rgb), pal(0x140A0A), true, at.depth);
 }
 
-function fx_draw_slash(Fx f) -> void {
+function fx_draw_slash(const Fx& f) -> void {
 	Projected at = project(f.x, f.y, 1.15 * f.size, 0.0);
 	if (at.depth <= 0.0) { return; }
 	float reach = FX_PHASE / 0.5;
@@ -456,7 +456,7 @@ function fx_plot(int x, int y, int c, float depth) -> void {
 	VPIX[PBASE + y * STRIDE + x] = c;
 }
 
-function fx_draw_alert(Fx f) -> void {
+function fx_draw_alert(const Fx& f) -> void {
 	Projected at = project(f.x, f.y, 1.15 * f.size, f.lift);
 	if (at.depth <= 0.0) { return; }
 	int scale = at.hgt >= 30 ? 2 : 1;
@@ -466,7 +466,7 @@ function fx_draw_alert(Fx f) -> void {
 }
 
 // the blast where a bolt lands: a ring of its colour opening out, white at the heart
-function fx_draw_burst(Fx f) -> void {
+function fx_draw_burst(const Fx& f) -> void {
 	float p = bolt_progress(f);
 	if (p < 1.0 && FX_PHASE < 1.0) { return; }
 	float open = FX_PHASE >= 1.0 ? 1.0 : (FX_PHASE - 0.75) / 0.25;
@@ -493,7 +493,7 @@ function fx_draw_burst(Fx f) -> void {
 }
 
 // a slain monster's sparks: they burst from its middle and fall, fading through its colour
-function fx_draw_sparks(Fx f) -> void {
+function fx_draw_sparks(const Fx& f) -> void {
 	Projected at = project(f.x, f.y, 1.15 * f.size, f.lift);
 	if (at.depth <= 0.0) { return; }
 	int hot = pal(mix_rgb(f.rgb, 0xFFFFFF, 0.6));
@@ -517,22 +517,22 @@ function fx_draw_sparks(Fx f) -> void {
 // The boss's breath washing the view, the heartbeat rim at low health, the banner, and your own
 // numbers low in the view, on top of everything.
 function fx_screen_overlays() -> void {
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (f.kind == FX_BOLT && f.value == 4 && fx_age(f) <= 1) {
 			float wash = FX_PHASE >= 1.0 ? 0.18 : 0.65 * (1.0 - FX_PHASE * 0.6);
 			pane_tint(0, 0, PW, PH, 0xE6E6F0, wash, 1.0);
 		}
 	}
 	if (G.player.alive && G.player.hp * 10 < G.player.total_max_hp() * 3 && G.last_dmg == 0) { draw_heartbeat(); }
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (f.kind == FX_BANNER && fx_age(f) <= fx_life(FX_BANNER)) { fx_draw_banner(f); }
 	}
-	for (auto f : FX) {
+	for (const auto& f : FX) {
 		if (f.kind == FX_SCREEN && fx_age(f) <= 1) { fx_draw_screen(f); }
 	}
 }
 
-function fx_draw_screen(Fx f) -> void {
+function fx_draw_screen(const Fx& f) -> void {
 	int scale = PH >= 56 ? 3 : 2;
 	int w = tiny_width(f.text, scale);
 	int rise = cast<int>(FX_PHASE * 6);
@@ -557,7 +557,7 @@ function draw_heartbeat() -> void {
 
 // The banner: big letters on a dark band in the view's upper part, a line or two of small ones
 // under them when the view has room; it fades over its last turns.
-function fx_draw_banner(Fx f) -> void {
+function fx_draw_banner(const Fx& f) -> void {
 	int age = fx_age(f);
 	float fade = age <= 1 ? 1.0 : (age == 2 ? 0.7 : 0.45);
 	int big = imax(1, imin((PW - 4) / imax(1, f.text.size() * 6), PH / 22));

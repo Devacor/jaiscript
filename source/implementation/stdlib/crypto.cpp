@@ -857,7 +857,7 @@ namespace crypto_detail {
 		if (!a_count.is_int()) { return type_error(a_texts); }
 		const script_int count = a_count.as_int();
 		if (count < 0) { return value_error(a_negative); }
-		if (!detail::builtin_memory_charge(a_engine, static_cast<size_t>(count))) [[unlikely]] { return detail::builtin_memory_cap(a_engine); }
+		if (!detail::builtin_memory_admits(a_engine, static_cast<size_t>(count))) [[unlikely]] { return detail::builtin_memory_cap(a_engine); }
 		if (static_cast<uint64_t>(count) > std::string().max_size() - 64) { throw std::length_error("random_bytes"); }
 		a_out.assign(static_cast<size_t>(count), '\0');
 		if (!detail::os_random_bytes(a_out.data(), a_out.size())) { return value_error(a_failed); }
@@ -878,10 +878,11 @@ namespace crypto_detail {
 } // namespace crypto_detail
 
 	void register_crypto_functions(engine& eng_ref) {
+		detail::engine_access::library_names own_names(eng_ref);
 		using namespace crypto_detail;
 		engine* eng = &eng_ref;
-		detail::engine_access::serial_function(eng_ref, "crypto::sha256_file");
-		auto& ns = detail::engine_access::script_namespaces(eng_ref)[detail::engine_access::symbolize(eng_ref, "crypto")];
+		const uint64_t space_id = detail::engine_access::symbolize(eng_ref, "crypto");
+		auto& ns = detail::engine_access::script_namespaces(eng_ref)[space_id];
 		if (!ns) { ns = std::make_shared<script_namespace_data>(); }
 		using svt = script_value_type;
 		auto define = [&](const char* a_name, uint8_t a_min, uint8_t a_max, std::vector<svt> a_params, svt a_result, script_function a_function) {
@@ -891,7 +892,7 @@ namespace crypto_detail {
 			signature.params = std::move(a_params);
 			signature.result = a_result;
 			const uint64_t id = detail::engine_access::symbolize(eng_ref, a_name);
-			ns->variables[id] = script_value::make_function(std::move(a_function), &eng_ref);
+			detail::engine_access::set_namespace_entry(eng_ref, space_id, id, script_value::make_function(std::move(a_function), &eng_ref));
 			ns->signatures[id] = std::move(signature);
 		};
 		// a function of one text: its hex digest and its raw bytes

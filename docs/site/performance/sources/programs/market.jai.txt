@@ -1,0 +1,216 @@
+// market: traders buy and sell goods keyed by name. Items and traders are
+// shared objects in string-keyed maps; prices follow supply and demand, and a ranked
+// report is built as text every few ticks.
+
+const int TICKS = 1000;
+const int REPORT_EVERY = 10;
+const int TRADERS = 40;
+const int HASH_MOD = 1000000007;
+
+array<string> MATERIALS = ["iron", "oak", "silk", "salt", "amber", "copper", "wool", "glass"];
+array<string> GOODS = ["sword", "bow", "rope", "lamp", "boots", "cloak", "chest"];
+array<string> SYLLABLES = ["ka", "ro", "mi", "ta", "len", "dor", "vi", "su", "an", "el"];
+
+class Rng {
+    int state = 1;
+    Rng(int seed) { state = seed; }
+    int next() {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        return state;
+    }
+    int below(int n) { return (next() / 65536) % n; }
+}
+
+class Item {
+    string name;
+    int base_price = 10;
+    int price = 10;
+    int supply = 0;
+    int demand = 0;
+    int traded = 0;
+}
+
+class Trader {
+    string name;
+    int gold = 0;
+    map<string, int> stock;
+    int trades = 0;
+    int spent = 0;
+    int earned = 0;
+    int worth = 0;
+}
+
+int hash_text(const string& s, int seed) {
+    int result = seed;
+    for (auto c : s) {
+        result = (result * 131 + c) % HASH_MOD;
+    }
+    return result;
+}
+
+string make_name(Rng& rng) {
+    int parts = 2 + rng.below(2);
+    string result = "";
+    for (int i = 0; i < parts; i++) {
+        result += SYLLABLES[rng.below(SYLLABLES.size())];
+    }
+    return string::to_upper(result.substr(0, 1)) + result.substr(1);
+}
+
+class Market {
+    map<string, shared_ptr<Item>> items;
+    map<string, shared_ptr<Trader>> traders;
+    array<string> item_names;
+    Rng rng = Rng(31337);
+    string journal = "";
+    int journal_hash = 0;
+    int journal_lines = 0;
+
+    void setup() {
+        for (const auto& m : MATERIALS) {
+            for (const auto& g : GOODS) {
+                auto item = make_shared<Item>();
+                item.name = m + " " + g;
+                item.base_price = 5 + rng.below(60);
+                item.price = item.base_price;
+                item.supply = 5 + rng.below(20);
+                items[item.name] = item;
+                item_names.push(item.name);
+            }
+        }
+        for (int i = 0; i < TRADERS; i++) {
+            auto t = make_shared<Trader>();
+            t.name = make_name(rng);
+            if (traders.contains(t.name)) {
+                t.name += to_string(i);
+            }
+            t.gold = 500 + rng.below(1000);
+            for (int k = 0; k < 3; k++) {
+                string pick = item_names[rng.below(item_names.size())];
+                t.stock[pick] = t.stock.get(pick, 0) + 1 + rng.below(5);
+            }
+            traders[t.name] = t;
+        }
+    }
+
+    void trade(Trader& t) {
+        t.gold += 4 + rng.below(8);
+        string want = item_names[rng.below(item_names.size())];
+        Item& item = items[want];
+        item.demand += 1;
+        int afford = t.gold / item.price;
+        int qty = math::min(math::min(afford, item.supply), 1 + rng.below(3));
+        if (qty > 0) {
+            int cost = qty * item.price;
+            item.supply -= qty;
+            item.traded += qty;
+            t.gold -= cost;
+            t.spent += cost;
+            t.stock[want] = t.stock.get(want, 0) + qty;
+            t.trades++;
+            journal += format("{} bought {} {} @ {}\n", t.name, qty, want, item.price);
+            journal_lines++;
+        }
+        if (!t.stock.empty() && rng.below(2) == 0) {
+            auto owned = t.stock.keys();
+            string pick = owned[rng.below(owned.size())];
+            Item& goods = items[pick];
+            int have = t.stock[pick];
+            int count = 1 + rng.below(have);
+            int unit = goods.price * 9 / 10;
+            if (have == count) {
+                t.stock.erase(pick);
+            } else {
+                t.stock[pick] = have - count;
+            }
+            goods.supply += count;
+            goods.traded += count;
+            t.gold += count * unit;
+            t.earned += count * unit;
+            t.trades++;
+            journal += format("{} sold {} {} @ {}\n", t.name, count, pick, unit);
+            journal_lines++;
+        }
+    }
+
+    void adjust_prices() {
+        for (auto& [name, item] : items) {
+            if (item.demand > item.supply) {
+                item.price += item.price / 10 + 1;
+            } else if (item.demand * 2 < item.supply) {
+                item.price -= item.price / 20 + 1;
+            }
+            int floor = item.base_price / 2 + 1;
+            if (item.price < floor) {
+                item.price = floor;
+            }
+            if (item.price > item.base_price * 5) {
+                item.price = item.base_price * 5;
+            }
+            item.demand = 0;
+            item.supply += rng.below(3);
+        }
+    }
+
+    void tick() {
+        journal = "";
+        for (auto& [name, t] : traders) {
+            trade(t);
+        }
+        adjust_prices();
+        journal_hash = hash_text(journal, journal_hash);
+    }
+
+    int worth_of(const Trader& t) {
+        int result = t.gold;
+        for (auto [name, qty] : t.stock) {
+            result += qty * items[name].price;
+        }
+        return result;
+    }
+
+    string report(int tick_no) {
+        for (auto& [name, t] : traders) {
+            t.worth = worth_of(t);
+        }
+        auto ranked = traders.values();
+        ranked.sort((a, b) => a.worth > b.worth || (a.worth == b.worth && a.name < b.name));
+        auto hot = items.values();
+        hot.sort((a, b) => a.traded > b.traded || (a.traded == b.traded && a.name < b.name));
+
+        string result = format("== tick {} ==\n", tick_no);
+        for (int i = 0; i < 5; i++) {
+            const Trader& t = ranked[i];
+            result += format("{:>2}. {:<12} worth {:>7} gold {:>6} trades {:>4} goods {:>2}\n",
+                             i + 1, t.name, t.worth, t.gold, t.trades, t.stock.size());
+        }
+        for (int i = 0; i < 5; i++) {
+            const Item& it = hot[i];
+            result += format("    {:<14} price {:>4} (base {:>3}) traded {:>5}\n", it.name, it.price, it.base_price, it.traded);
+        }
+        return result;
+    }
+}
+
+Market market;
+market.setup();
+print("market: {} items, {} traders", market.items.size(), market.traders.size());
+
+print("begin");
+int report_hash = 0;
+string last_report = "";
+for (int t = 1; t <= TICKS; t++) {
+    market.tick();
+    if (t % REPORT_EVERY == 0) {
+        last_report = market.report(t);
+        report_hash = hash_text(last_report, report_hash);
+    }
+}
+print("end");
+
+print(last_report, skip_newline);
+int total_gold = 0;
+for (auto [name, t] : market.traders) {
+    total_gold += t.gold;
+}
+print("checksum {} journal {} lines {} gold {}", report_hash, market.journal_hash, market.journal_lines, total_gold);

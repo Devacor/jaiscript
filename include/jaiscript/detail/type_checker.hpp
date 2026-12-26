@@ -8,6 +8,7 @@
 // This header stays light — engine.hpp includes it for the mode/diagnostics API; the
 // walker lives in source/implementation/type_checker.cpp.
 
+#include <jaiscript/detail/source_loading.hpp>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -20,6 +21,8 @@
 namespace jai {
 
     class engine;
+    class environment;
+    class ast_node;
     class declaration;
     class expression;
     class class_decl;
@@ -27,6 +30,9 @@ namespace jai {
         class variable_decl;
     class enum_decl;
     class type_info;
+    struct const_site;
+    struct const_undo_log;
+    struct include_names;
     using declaration_ptr = std::shared_ptr<declaration>;
 
     struct check_diagnostic {
@@ -86,7 +92,6 @@ namespace jai {
     // proof, by kind. Independent of diagnostics; all zero after a clearing pass.
     struct proof_stats {
         uint32_t stores = 0;    // assignment_expr::static_store_proof
-        uint32_t args = 0;      // call_expr::static_arg_proofs entries == proof_same_type
         uint32_t returns = 0;   // return_stmt::static_return_proof
         uint32_t deferred = 0;  // program-table classes the walk met before the engine defined them: the unit's proofs re-stamp after the next import
     };
@@ -119,6 +124,8 @@ namespace jai {
         struct generic_definition;
 
         inline constexpr size_t k_check_diagnostic_cap = 100;
+        // a scope's second declaration of `name`; `included_again`: the file whose one declaration of it a second include read again
+        std::string redeclaration_text(std::string_view name, std::string_view included_again = {});
         // the outside name a walk records when it reads the program's constant texts (never an identifier)
         inline constexpr std::string_view k_outside_constants = "#constants";
 
@@ -159,8 +166,29 @@ namespace jai {
         std::vector<std::string> less_queries;
         std::string less_answers;
         bool less_settled = true;
-        bool empty() const { return namespace_queries.empty() && outside.empty() && less_queries.empty(); }
+        // the files the parse spliced (templates, function-body includes) and the units' files its generic instances were made
+        // from, by path and identity, and the unit's path when its cache was written: a cache file stands for the unit only at
+        // that path, while every spliced file holds those bytes and every such unit's file that text
+        std::vector<source_stamp> spliced;
+        std::string spliced_into;
+        uint64_t spliced_ladder = 0;   // the include paths and working directory a spliced path resolved against
+        bool empty() const { return namespace_queries.empty() && outside.empty() && less_queries.empty() && spliced.empty(); }
     };
+        // Where an include runs its file: in a block, a function's body or beside a host's instance variables. The variables that stand
+        // there answer a name ahead of the program's
+        struct include_place {
+            std::weak_ptr<environment> in;
+            const std::unordered_set<std::string>* program = nullptr;   // beside a host's instance variables: the program's own names, no place's
+            std::shared_ptr<const include_names> around;   // the include's, in a block or a function's body
+            struct found {
+                bool held = false, constant = false;
+                bool declared = false;   // by a function or a block there: no member of its class or its namespace
+                bool operator==(const found&) const = default;
+            };
+            std::unordered_map<std::string, found> names;   // those of its variables the file asks for
+            found holds(engine& eng, const std::string& name) const;
+            bool given() const { return around || !names.empty() || !in.expired(); }
+        };
         // One checker walk does two independent jobs: diagnostics (off -> the report stays
         // empty) and the proof pass (stamp = derive and write proofs onto the AST, clear =
         // reset every proof field, leave = never touch them, e.g. the per-call instance-
@@ -183,8 +211,18 @@ namespace jai {
             const program_enum_map* program_enums = nullptr;
             std::vector<std::string>* deferred_classes = nullptr;   // out: the program-table classes the walk met before the engine defined them
             // a loaded unit re-checked against a reload's declarations: it runs again only after the reload has migrated every live
-            // instance, so a class the engine holds under another shape is read in its new one (no receiver is old-shaped)
+            // instance, so a class the engine holds under another shape is read in its new one (no receiver is old-shaped); it stamps
+            // nothing on the unit (a const verdict, a proof), which is judged again once the reload applies (engine::change_const, the
+            // proofs' restamp)
             bool reload_dependent = false;
+            // the unit ran, and is judged again (not checked for a run to come): a namespace's variable is const as its cell's mark says now,
+            // whatever the unit's own declaration of it says
+            bool unit_ran = false;
+            // out: what a check that sees no old shape raises for the reads this one allows a migration (a field the unit's
+            // redefinition drops): a later reload's check of the unit finds them known
+            std::vector<check_diagnostic>* old_shape_reads = nullptr;
+            // out: each const site and const use the walk stamps, with what it held before (engine::change_const takes a refused change back)
+            const_undo_log* const_undo = nullptr;
             // out, sorted: every name the walk asked the engine or the program tables about, the outside declarations its verdict
             // rests on (engine.cpp keys a checked-clean stamp by what they resolve to)
             std::vector<std::string>* outside = nullptr;
@@ -197,6 +235,17 @@ namespace jai {
             // earlier declaration: the walk warns of each.
             std::vector<generic_kept_instance>* remade_failures = nullptr;
             const std::vector<generic_kept_instance>* kept_instances = nullptr;
+            // The load that gathered this unit (engine.cpp), asked only where two units define one function: a unit's place in the run,
+            // the (line, column) of every top-level literal import or include from the root down to it (the root's empty; null for a
+            // unit the load does not order), and this unit's path. Of two units' definitions of one function the one whose place, its
+            // own appended, comes later runs later: only its unit's check warns of the pair
+            const std::vector<std::pair<size_t, size_t>>* (*unit_run_chain)(void* a_load, const std::string& a_unit) = nullptr;
+            void* load = nullptr;
+            const std::string* unit_path = nullptr;
+            // the file of the unit's own text, given where its first declaration may be another file's: a file an include runs in a block
+            // starts with the text of one it includes
+            const std::string* unit_file = nullptr;
+            include_place* place = nullptr;   // where the include that runs this unit stands; its names are filled in
         };
 
         // Every top-level name `decls` declares (functions, variables, externs, destructured
@@ -205,11 +254,19 @@ namespace jai {
         void collect_unit_names(const std::vector<declaration_ptr>& decls, std::unordered_set<std::string>& out);
         // Every top-level class `decls` declares (namespace members flattened), newest wins; true when an entry changed.
         bool collect_unit_classes(const std::vector<declaration_ptr>& decls, program_class_map& out);
+        // The member `name` of the class `cls`, else of its nearest base: 'c' a class, 'C' one that is not public, 's' a static, 'f' a
+        // field or 'm' a method, then the class that declares it; empty for none. A name ":Q" is answered by itself where the class
+        // is Q or derives from it. A class `classes` does not hold is asked of `beyond`.
+        std::string class_member(const program_class_map& classes, std::string_view cls, std::string_view name,
+                                 const std::function<std::string(const std::string&)>& beyond);
         // Every free function `decls` declares at the top level or in a namespace (qualified), under the unit's path (its earlier
         // entry replaced); collect_unit_globals does the same for variables.
         void collect_unit_functions(const std::vector<declaration_ptr>& decls, const std::string& unit_path, program_function_map& out);
         void collect_unit_globals(const std::vector<declaration_ptr>& decls, const std::string& unit_path, program_global_map& out);
         void collect_unit_enums(const std::vector<declaration_ptr>& decls, const std::string& unit_path, program_enum_map& out);
+        // The enums of its blocks and lambdas outside every function, which are typed by their file's base name ({menu.jai}.Kind);
+        // false where it declares none and declared none
+        bool collect_block_enums(const std::vector<declaration_ptr>& decls, const std::string& unit_path, program_enum_map& out);
         // Every literal import path below the unit's top level (an import runs at program scope wherever it is written)
         void collect_unit_imports(const std::vector<declaration_ptr>& decls, std::vector<std::string>& out);
 
@@ -223,6 +280,19 @@ namespace jai {
         // What each '<' query's head names by the checker's own lookup over `decls`, the program's pools in `opts` and the engine:
         // one answer per query (detail/less_than.hpp)
         std::string less_than_answers(engine& eng, const std::vector<declaration_ptr>& decls, const std::vector<std::string>& queries, check_options opts);
+
+        // Cross-engine AST stamp transfer for engine::clone(): copies every checker-written
+        // proof/type stamp from originals to deserialized copies, remapping type_info* and
+        // function_decl pointers into the target engine.
+        struct checker_stamp_remap {
+            void* ctx = nullptr;
+            type_info* (*remap_type)(void*, const type_info*) = nullptr;
+            std::shared_ptr<const function_decl> (*remap_decl)(void*, const std::shared_ptr<const function_decl>&) = nullptr;
+        };
+        void copy_checker_stamps_remapped(
+            const std::vector<const ast_node*>& originals,
+            const std::vector<ast_node*>& copies,
+            const checker_stamp_remap& remap);
 
     } // namespace detail
 

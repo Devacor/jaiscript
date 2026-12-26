@@ -389,6 +389,28 @@ public:
                    "true true true 2023-11-14T22:13:20.123Z false", "now in both zones");
         });
 
+        // Whatever the machine's zone: every in-range year converts both ways, before 1970 and before the zone data begins
+        test("local_dates_convert_in_every_supported_year", [expect]() {
+            expect(R"(array<string> bad;
+                for (int y : [1, 2, 399, 400, 1582, 1600, 1601, 1602, 1900, 1901, 1960, 1969, 1970, 2038, 2100, 9998, 9999]) {
+                    for (int m : [1, 6]) {
+                        time::date l = time::local_date(y, m, 15, 12, 30, 15, 250);
+                        time::date back = time::date_from_unix(l.unix());
+                        time::date u = time::utc_date(y, m, 15, 12, 30, 15, 250);
+                        if (back.to_string() != l.to_string() || l.to_utc().to_local().to_string() != l.to_string() ||
+                            u.to_local().to_utc().to_string() != u.to_string() || u.to_local().unix_ms() != u.unix_ms() ||
+                            time::date_from_unix(u.unix()).unix_ms() != u.unix_ms() || l.add_days(1).add_days(-1).to_string() != l.to_string() ||
+                            l.add_hours(1).unix_ms() - l.unix_ms() != 3600000) {
+                            bad.push(l.to_string());
+                        }
+                    }
+                }
+                time::date edge = time::local_date(1969, 12, 31, 23, 59, 59);
+                time::date before = time::date_from_unix(-1);
+                `${bad.size()} ${(time::date_from_unix(edge.unix()).to_string() == edge.to_string())} ${before.to_utc().to_string()} ${(before.unix() == -1)} ${(time::local_date(1960, 3, 1).unix() < 0)}`;)",
+                   "0 true 1969-12-31T23:59:59.000Z true true", "round trips from year 1 to 9999");
+        });
+
         test("qualified_type_names_everywhere", [expect]() {
             expect(R"(
                 function span(time::date a, time::date b) -> float { return b - a; }
@@ -462,21 +484,57 @@ public:
             }
         });
 
-        test("parallel_bodies_reject_time_calls", [this]() {
+        test("parallel_bodies_run_calendar_dates_and_refuse_clock_reads", [this]() {
             for (bool use_vm : {false, true}) {
                 virtual_clock clk;
                 auto e = make_timed(use_vm, clk);
+                e->parallel_thread_count(8);
                 const std::string what = use_vm ? "vm" : "interpreter";
+                const int before = clk.mono_reads + clk.wall_reads;
+                auto dates = e->execute(R"(
+                    array<int> idx = [0, 1, 2, 3, 4, 5, 6, 7];
+                    array<string> days = ["", "", "", "", "", "", "", ""];
+                    parallel_for (int i : idx) { days[i] = time::utc_date(2024, 2, 27).add_days(i).format("${month_short} ${day}"); }
+                    days.join(",");)").to_string();
+                check_eq(std::string("Feb 27,Feb 28,Feb 29,Mar 1,Mar 2,Mar 3,Mar 4,Mar 5"), dates, "calendar dates (" + what + ")");
+                check_eq(before, clk.mono_reads + clk.wall_reads, "a date reads no clock (" + what + ")");
                 auto r = e->execute(R"(
                     array<float> xs = [1.0, 2.0, 3.0];
                     try { parallel_for (auto& x : xs) { x = time::engine_elapsed(); } } catch (e) { return e; }
                     return "no-error";)").to_string();
-                check_true(r.find("time:: calls are not allowed in a parallel body (engine-owned clock)") != std::string::npos, "parallel_for (" + what + "): " + r);
+                check_true(r.find("host function 'time::engine_elapsed' is marked jai::serial") != std::string::npos, "parallel_for (" + what + "): " + r);
                 auto t = e->execute(R"(
                     float stamp(float x) { return x + time::unix_time(); }
                     try { parallel_transform([1.0, 2.0], stamp); } catch (e) { return e; }
                     return "no-error";)").to_string();
-                check_true(t.find("time:: calls are not allowed in a parallel body (engine-owned clock)") != std::string::npos, "parallel_transform (" + what + "): " + t);
+                check_true(t.find("host function 'time::unix_time' is marked jai::serial") != std::string::npos, "parallel_transform (" + what + "): " + t);
+                const int made_before = clk.mono_reads + clk.wall_reads;
+                auto m = e->execute(R"(
+                    array<int> flags;
+                    for (int i = 0; i < 64; ++i) { flags.push(1); }
+                    parallel_for (auto& f : flags) { auto sw = time::stopwatch(); time::stopwatch other = sw; f = (sw.is_running() || other.is_paused()) ? 1 : 0; }
+                    int total = 0;
+                    for (int f : flags) { total += f; }
+                    total;)").to_string();
+                check_eq(std::string("0"), m, "a stopwatch made and copied in a body reads no clock (" + what + ")");
+                check_eq(made_before, clk.mono_reads + clk.wall_reads, "declaring a stopwatch in a body reads no clock (" + what + ")");
+                std::string w;
+                for (int round = 0; round < 30 && w.empty(); ++round) {
+                    const std::string got = e->execute(R"(
+                        array<float> xs;
+                        for (int i = 0; i < 64; ++i) { xs.push(0.0); }
+                        try { parallel_for (auto& x : xs) { auto sw = time::stopwatch(); sw.start(); x = sw.elapsed(); } } catch (e) { return e; }
+                        return "no-error";)").to_string();
+                    if (got.find("C++ method 'start' of 'time::stopwatch' is marked jai::serial") == std::string::npos) { w = got; }
+                }
+                check_eq(std::string(), w, "a body's own stopwatch's clock, every round (" + what + ")");
+                auto c = e->execute(R"(
+                    array<float> xs = [1.0, 2.0];
+                    time::stopwatch sw;
+                    sw.start();
+                    try { parallel_for (auto& x : xs) { x = sw.elapsed(); } } catch (e) { return e; }
+                    return "no-error";)").to_string();
+                check_true(c.find("C++ method 'elapsed' of 'time::stopwatch' is marked jai::serial") != std::string::npos, "a captured stopwatch's clock (" + what + "): " + c);
             }
         });
 

@@ -97,6 +97,12 @@ struct Player {
 #include <jaiscript/stdlib/stdlib.hpp>
 #include <iostream>
 // [/sample]
+// [sample tour-cannon]
+#include <jaiscript/core/registrar.hpp>
+#include <jaiscript/properties/macros.hpp>
+#include <jaiscript/serialization/convenience.hpp>
+#include <iostream>
+// [/sample]
 // [sample binder-spawner-class]
 #include <jaiscript/core/registrar.hpp>
 #include <jaiscript/properties/macros.hpp>
@@ -120,6 +126,29 @@ struct Player {
 // [sample coroutine-native-handle]
 #include <jaiscript/core/coroutine.hpp>
 // [/sample]
+
+namespace doc_tour_cannon {
+// [sample tour-cannon]
+class Cannon : public jai::property_owner<Cannon> {
+public:
+    JAI_PROPERTY((int64_t), shots, 0);           // scripts read and write it, saves keep it
+    JAI_METHOD(void, fire, ()) { shots += 1; }   // scripts call it
+};
+
+int main() {
+    auto eng = jai::engine::make();
+    jai::bind_registrar(eng);                    // binds the classes declared this way
+    eng->add_function("shake", [](double amount) { std::cout << "shake " << amount << "\n"; });
+
+    auto cannon = std::make_shared<Cannon>();
+    eng->add_global("cannon", eng->make_object(cannon));   // the live object, not a copy
+    eng->execute("cannon.fire(); cannon.fire(); shake(0.5);");
+
+    std::cout << jai::to_json(eng, *cannon) << "\n";
+    return 0;
+}
+// [/sample]
+}
 
 // [sample math-types]
 #pragma once
@@ -227,6 +256,16 @@ public:
 // [/sample]
 inline void Watchtower::fire(int64_t volley) { arrows -= volley; }
 inline void Watchtower::restock() { arrows = 10; }
+}
+
+namespace doc_binder_enums {
+// [sample binder-enums]
+enum class Bearing : uint8_t { north, east = 5, south };
+enum class Grants : uint32_t { none = 0, read = 1, write = 2, run = 8 };
+
+static jai::enum_registrar<Bearing> bearingRegistrar("Bearing", {{"north", Bearing::north}, {"east", Bearing::east}, {"south", Bearing::south}});
+static jai::enum_registrar<Grants> grantsRegistrar("Grants", jai::enum_flags, {{"read", Grants::read}, {"write", Grants::write}, {"run", Grants::run}});
+// [/sample]
 }
 
 namespace doc_binder_vec2 {
@@ -996,6 +1035,10 @@ public:
 			expect_script(page, "binder-jai-method-script", eng);
 		});
 
+		test("tour_cannon", [this]() {
+			expect_cpp("tour/index.html", "tour-cannon", [] { doc_tour_cannon::main(); });
+		});
+
 		test("binder_turret", [this]() {
 			cpp_sample run(*this, "embedding/02-dynamic-binder.html", "binder-turret");
 			doc_binder_turret::main();
@@ -1141,6 +1184,23 @@ public:
 			// [/sample]
 			host.finish();
 			expect_script("embedding/02-dynamic-binder.html", "binder-sprite", eng);
+		});
+
+		test("binder_enums", [this]() {
+			using namespace doc_binder_enums;
+			expect_cpp("embedding/02-dynamic-binder.html", "binder-enums", [] {
+				// [sample binder-enums]
+				auto eng = jai::engine::make();
+				jai::stdlib::register_all(eng);
+				eng->add_function("turn", [](Bearing b) { return b == Bearing::north ? Bearing::east : Bearing::south; });
+				jai::bind_registrar(eng);
+				eng->execute(R"(
+				    Grants g = Grants.read | Grants.run;
+				    print("{} {} {} {}", turn(Bearing.north), cast<int>(Bearing.south), g, cast<int>(g));
+				    print("{} {}", g.contains(Grants.write), ~g);
+				)");
+				// [/sample]
+			});
 		});
 
 		test("binder_atomics", [this]() {
@@ -1511,7 +1571,7 @@ public:
 			jai::stdlib::register_all(eng);
 			cpp_sample wall_clock(*this, page, "safety-execution-budget");
 			// [sample safety-execution-budget]
-			eng->execution_budget(0.05);
+			eng->execution_budget(0.5);
 			try {
 			    eng->execute("var caught = 0; try { while (true) { } } catch (e) { caught = 1; } caught;");
 			} catch (const std::exception& e) {
@@ -1600,6 +1660,85 @@ public:
 				auto r = eng->get_variable("risky").as_function()({eng->make_value(int64_t{0})});
 				if (!r) { std::cout << "risky(0) failed: " << eng->format_error(r) << "\n"; }   // a call reports, never throws
 				std::cout << "the engine carries on: " << eng->execute("40 + 2").as_int() << "\n";
+				// [/sample]
+			});
+		});
+
+		test("snapshot_and_clone_samples", [this]() {
+			const std::string page = "embedding/23-snapshot-and-clone.html";
+			expect_cpp(page, "snapshot-basic", [] {
+				// [sample snapshot-basic]
+				auto eng = jai::engine::make();
+				eng->execute("int counter = 0; array<int> items = [1, 2];");
+
+				{
+				    auto scope = eng->snapshot();              // [[nodiscard]] RAII checkpoint
+				    eng->execute("counter = 99; items.push(3);");
+				    // leaving scope (or scope.rollback()) restores mutable state
+				}
+				std::cout << "after rollback: " << eng->get_variable("counter").as_int()
+				          << " len=" << eng->execute("items.size()").as_int() << "\n";
+
+				{
+				    auto scope = eng->snapshot();
+				    eng->execute("counter = 5;");
+				    scope.discard();                           // keep mutations, drop checkpoint
+				}
+				std::cout << "after discard: " << eng->get_variable("counter").as_int() << "\n";
+
+				jai::held_value answer = eng->snapshot_execute("counter = 42; counter * 2;");
+				std::cout << "snapshot_execute: " << answer.as_int()
+				          << " counter=" << eng->get_variable("counter").as_int() << "\n";
+				// [/sample]
+			});
+
+			expect_cpp(page, "snapshot-hooks", [] {
+				// [sample snapshot-hooks]
+				auto eng = jai::engine::make();
+				jai::stdlib::register_all(eng);
+				eng->add_function("log", [e = eng.get()](const std::string& msg) {
+				    std::cout << msg << " (rolling_back=" << (e->rolling_back() ? "true" : "false") << ")\n";
+				});
+				eng->execute(R"(
+				    class Sound {
+				        int id = 0;
+				        int vol = 10;
+				        Sound(int i, int v) { id = i; vol = v; }
+				        void on_rollback_destroy() { log("stop:" + to_string(id)); }
+				        void on_rollback_create()  { log("restart:" + to_string(id)); }
+				        void on_rollback_update(const Sound& prev) {
+				            log("vol:" + to_string(id) + " " + to_string(prev.vol) + "->" + to_string(vol));
+				        }
+				    }
+				    array<Sound> playing = [Sound(1, 10), Sound(2, 20)];
+				)");
+				{
+				    auto scope = eng->snapshot();
+				    eng->execute("playing[0].vol = 80; playing.remove(1); playing.push(Sound(3, 30));");
+				    scope.rollback();
+				}
+				// [/sample]
+			});
+
+			expect_cpp(page, "snapshot-clone", [] {
+				// [sample snapshot-clone]
+				auto register_host = [](jai::engine& e) {
+				    jai::stdlib::register_all(e);
+				    e.add_function("host_double", [](jai::script_int x) { return x * 2; });
+				};
+
+				auto proto = jai::engine::make();
+				proto->on_clone(register_host);
+				register_host(*proto);
+				proto->execute("int base = 10; int compute(int n) { return host_double(base + n); }");
+
+				auto worker_a = proto->clone();
+				auto worker_b = proto->clone();
+				proto.reset();                                 // clones are independent of prototype
+
+				worker_a->execute("base = 20;");
+				std::cout << "a=" << worker_a->execute("compute(3)").as_int()
+				          << " b=" << worker_b->execute("compute(3)").as_int() << "\n";
 				// [/sample]
 			});
 		});

@@ -11,6 +11,7 @@
 #include <jaiscript/stdlib/stdlib.hpp>
 
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -36,7 +37,17 @@ public:
 		: opt_(opt), eng_(jai::engine::make()), coverage_(opt.coverage) {
 		if (!coverage_.empty() && !jai::engine::vm_coverage_available()) { throw std::runtime_error("--coverage needs a build with JAISCRIPT_VM_COVERAGE"); }
 		eng_->execution_budget(0.0);
+		if (!opt.disasm.empty() || !opt.manifest.empty()) {
+			auto listing = opt.disasm.empty() ? nullptr : std::make_shared<std::ofstream>(opt.disasm, std::ios::binary | std::ios::trunc);
+			auto manifest = opt.manifest.empty() ? nullptr : std::make_shared<std::ofstream>(opt.manifest, std::ios::binary | std::ios::trunc);
+			eng_->disassembly_sink([listing, manifest](const std::string& text, const std::string& facts) {
+				if (listing) { (*listing) << text << '\n'; listing->flush(); }
+				if (manifest) { (*manifest) << facts << '\n'; manifest->flush(); }
+			});
+		}
 		if (opt.workers > 0) { eng_->parallel_thread_count(static_cast<size_t>(opt.workers)); }
+		if (opt.spindown_us >= 0) { eng_->parallel_spindown_us(static_cast<size_t>(opt.spindown_us)); }
+		if (opt.spinup_us >= 0) { eng_->parallel_spinup_us(static_cast<size_t>(opt.spinup_us)); }
 		eng_->parameter_alias(opt.param_alias);
 		eng_->local_alias(opt.local_alias);
 		if (opt.miss_every) { eng_->cells_miss_every(opt.miss_every); }
@@ -87,6 +98,7 @@ public:
 			if (ec) { sound_dir.clear(); }
 		}
 		eng_->add_global("host_sound_dir", eng_->make_value(sound_dir));
+		if (opt.profile) { eng_->profile(true); }
 	}
 
 	void load_scripts() override {
@@ -134,6 +146,18 @@ public:
 
 	~jai_session() override {
 		if (!coverage_.empty()) { std::ofstream out(coverage_, std::ios::binary | std::ios::trunc); out << "jai_gloom vm\n" << eng_->vm_coverage_report(); }
+		if (opt_.profile) {
+			eng_->profile(false);
+			const jai::profile_report report = eng_->profile_report();
+			if (opt_.profile_file.empty()) {
+				std::fputs(report.text().c_str(), stderr);
+			} else {
+				std::ofstream out(opt_.profile_file, std::ios::binary | std::ios::trunc);
+				out << report.speedscope();
+				std::fprintf(stderr, "jai_gloom: profile written to %s (%llu samples, %.1f ms sampled)\n", opt_.profile_file.c_str(),
+				             static_cast<unsigned long long>(report.samples()), static_cast<double>(report.sampled_ns()) / 1e6);
+			}
+		}
 	}
 
 private:

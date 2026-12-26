@@ -69,7 +69,7 @@ private:
 	// a code -> palette index table for an art, unshaded
 	array<int> plain_lut(shared_ptr<Art> a) {
 		array<int> lut = [0];
-		for (int c = 1; c < a.rgb.size(); ++c) { lut.push(rgb_idx(a.rgb[c][0], a.rgb[c][1], a.rgb[c][2])); }
+		for (int c = 1; c < a.rgb.size(); ++c) { lut.push(rgb_idx(a.rgb[c])); }
 		return lut;
 	}
 
@@ -113,11 +113,11 @@ private:
 		c.text(tally_x, 0, tally, dim);
 		if (G.hud.msg_t > 0) {
 			int room = w - (tally_x + tally.size()) - 3;
-			string m = G.hud.msg.size() > room ? G.hud.msg.substr(0, imax(0, room)) : G.hud.msg;
+			string m = G.hud.msg.size() > room ? G.hud.msg.substr(0, math::max(0, room)) : G.hud.msg;
 			c.text_right(w - 1, 0, m, message_color(G.hud.msg_color));
 		}
 
-		int stat_w = iclamp((w - 33) / 3, 12, 17);
+		int stat_w = math::clamp((w - 33) / 3, 12, 17);
 		int x_hp = 1;
 		int x_armor = x_hp + stat_w + 1;
 		int x_face = x_armor + stat_w + 1;
@@ -130,7 +130,7 @@ private:
 		array<int> blue_digits = shades5(rgb(200, 232, 255), rgb(64, 120, 220));
 		array<int> gold_digits = shades5(rgb(255, 244, 196), rgb(214, 150, 54));
 		int hp_bar = G.player.hp > 100 ? rgb_idx(120, 220, 255) : (G.player.hp > 60 ? rgb_idx(110, 220, 90) : (G.player.hp > 30 ? rgb_idx(240, 190, 60) : rgb_idx(240, 60, 40)));
-		stat_block(c, x_hp, stat_w, "HEALTH", G.player.hp, imin(G.player.hp, 100), 100, red_digits, hp_bar);
+		stat_block(c, x_hp, stat_w, "HEALTH", G.player.hp, math::min(G.player.hp, 100), 100, red_digits, hp_bar);
 		stat_block(c, x_armor, stat_w, "ARMOR", G.player.armor, G.player.armor, 100, blue_digits, rgb_idx(90, 150, 240));
 
 		c.rect(x_face, 2, 12, 10, rgb_idx(18, 16, 22));
@@ -171,14 +171,14 @@ private:
 	}
 
 	// a labelled big number with a bar beneath it
-	void stat_block(Canvas& c, int x, int width, string label, int value, int bar, int bar_max, array<int> digits,
+	void stat_block(Canvas& c, int x, int width, string label, int value, int bar, int bar_max, const array<int>& digits,
 			int bar_color) {
 		c.text(x + 1, 1, label, rgb_idx(150, 140, 132));
 		string number = `${value}`;
 		if (host_ascii) { c.text_right(x + width - 1, 3, number, digits[1]); }
 		else { c.lettering(number, x + width - 1 - lettering_width(number, 1), 4, 1, digits, rgb_idx(16, 12, 14)); }
 		int bar_w = width - 2;
-		int filled = iclamp(bar * bar_w / imax(1, bar_max), 0, bar_w);
+		int filled = math::clamp(bar * bar_w / math::max(1, bar_max), 0, bar_w);
 		c.rect(x + 1, 10, bar_w, 1, rgb_idx(40, 36, 44));
 		c.rect(x + 1, 10, filled, 1, bar_color);
 	}
@@ -211,7 +211,7 @@ private:
 			for (int i = 0; i < 36; ++i) {
 				float t = i / 35.0 * (stops.size() - 1);
 				int k = math::itrunc(t);
-				int k2 = imin(stops.size() - 1, k + 1);
+				int k2 = math::min(stops.size() - 1, k + 1);
 				fire_colors.push(color_idx(math::mix_rgb(stops[k], stops[k2], t - k)));
 			}
 		}
@@ -220,7 +220,7 @@ private:
 			for (int i = 0; i < w * (rows + 2); ++i) { heat.push(0); }
 			fire_tick = -1;
 		}
-		int steps = fire_tick < 0 ? rows * 2 : imin(4, G.tick - fire_tick);
+		int steps = fire_tick < 0 ? rows * 2 : math::min(4, G.tick - fire_tick);
 		for (int s = 0; s < steps; ++s) { fire_step(w, rows + 2, (fire_tick < 0 ? 0 : fire_tick) + s); }
 		fire_tick = G.tick;
 		int top = height - rows;
@@ -239,7 +239,7 @@ private:
 				heat[r * w + x] = n < 90 ? 60 : 255;
 			}
 		}
-		int cool = 2 + 230 / imax(1, rows);
+		int cool = 2 + 230 / math::max(1, rows);
 		for (int y = 0; y < rows - 2; ++y) {
 			int row = y * w;
 			for (int x = 0; x < w; ++x) {
@@ -247,7 +247,7 @@ private:
 				int left = x > 0 ? heat[below - 1] : heat[below];
 				int right = x < w - 1 ? heat[below + 1] : heat[below];
 				int h = (left + heat[below] + right + heat[below + w]) / 4 - cool;
-				heat[row + x] = h < 0 ? 0 : h;
+				heat[row + x] = math::max(h, 0);
 			}
 		}
 	}
@@ -268,7 +268,7 @@ private:
 	}
 
 	// a heading in the pixel font, centered at pixel row y, at the largest scale that fits
-	int heading(Canvas& c, string s, int y, int max_scale, array<int> top_bottom, int shadow) {
+	int heading(Canvas& c, string s, int y, int max_scale, const array<int>& top_bottom, int shadow) {
 		if (host_ascii) {
 			c.text_centered(y / 2 + 1, s.split("").join(" "), top_bottom[1]);
 			return 4;
@@ -296,26 +296,26 @@ private:
 		int shadow = rgb_idx(40, 6, 8);
 		for (int ly = 0; ly < lh; ++ly) {
 			for (int lx = 0; lx < lw; ++lx) {
-				if (LOGO_ART[ly].substr(lx, 1) != "#") { continue; }
+				if (LOGO_ART[ly][lx] != '#') { continue; }
 				c.rect(x + lx - 1, y + ly - 1, 3, 3, outline);
 			}
 		}
 		for (int ly = 0; ly < lh; ++ly) {
 			for (int lx = 0; lx < lw; ++lx) {
-				if (LOGO_ART[ly].substr(lx, 1) == "#") { c.dot(x + lx + 1, y + ly + 2, shadow); }
+				if (LOGO_ART[ly][lx] == '#') { c.dot(x + lx + 1, y + ly + 2, shadow); }
 			}
 		}
 		for (int ly = 0; ly < lh; ++ly) {
 			int fill = color_idx(math::mix_rgb(top, bottom, 1.0 * ly / (lh - 1)));
 			for (int lx = 0; lx < lw; ++lx) {
-				if (LOGO_ART[ly].substr(lx, 1) == "#") { c.dot(x + lx, y + ly, fill); }
+				if (LOGO_ART[ly][lx] == '#') { c.dot(x + lx, y + ly, fill); }
 			}
 		}
 		if (!bleeding) { return; }
 		int blood = rgb_idx(150, 14, 12);
 		int drop = rgb_idx(210, 28, 22);
 		for (int lx = 0; lx < lw; ++lx) {
-			if (LOGO_ART[lh - 1].substr(lx, 1) != "#" || ember(lx, 21) % 4 != 0) { continue; }
+			if (LOGO_ART[lh - 1][lx] != '#' || ember(lx, 21) % 4 != 0) { continue; }
 			int length = 1 + ember(lx, 22) % 4;
 			c.rect(x + lx, y + lh, 1, length, blood);
 			int fall = (G.tick + ember(lx, 23) % 60) % 60;
@@ -335,7 +335,7 @@ private:
 
 		bool flicker = ember(G.tick / 3, 5) % 9 == 0;
 		math::color bone = flicker ? rgb(190, 180, 160) : rgb(248, 238, 216);
-		int logo_y = imax(2, height / 2 - 24);
+		int logo_y = math::max(2, height / 2 - 24);
 		draw_logo(c, (c.w - LOGO_ART[0].size()) / 2, logo_y, bone, rgb(160, 24, 20), true);
 		int row = (logo_y + LOGO_ART.size()) / 2 + 4;
 		c.text_centered(row, "a terminal raycaster, written in JaiScript", rgb_idx(186, 154, 130));
@@ -348,7 +348,7 @@ private:
 	}
 
 	// "key word   key word ..." centered, keys bright, words dim
-	void controls_line(Canvas& c, int row, array<string> pairs, int key_color, int word_color) {
+	void controls_line(Canvas& c, int row, const array<string>& pairs, int key_color, int word_color) {
 		int width = 0;
 		for (int i = 0; i < pairs.size(); i += 2) { width += pairs[i].size() + 1 + pairs[i + 1].size() + 4; }
 		int x = (c.w - (width - 4)) / 2;
@@ -374,14 +374,14 @@ private:
 		int height = c.h * 2;
 		c.gradient(0, height, math::mix_rgb(mood.fog, rgb(0, 0, 0), 0.3), math::mix_rgb(mood.ceiling, mood.light, 0.12));
 		array<int> gold = shades5(rgb(255, 246, 200), rgb(220, 150, 60));
-		int top = imax(2, height / 2 - 22);
+		int top = math::max(2, height / 2 - 22);
 		c.text_centered(top / 2, G.world.map_name, color_idx(mood.light));
 		int head_h = heading(c, "FLOOR CLEARED", top + 4, 2, gold, rgb_idx(8, 6, 8));
 		int row = (top + 4 + head_h) / 2 + 3;
 		int counted = G.mode_t * 2;
-		int kills = imin(G.kills, counted / 3);
-		int secrets = imin(G.secrets, counted / 9);
-		int time = imin(G.map_ticks, counted * 40);
+		int kills = math::min(G.kills, counted / 3);
+		int secrets = math::min(G.secrets, counted / 9);
+		int time = math::min(G.map_ticks, counted * 40);
 		int kp = G.kill_total > 0 ? kills * 100 / G.kill_total : 100;
 		int sp = G.secret_total > 0 ? secrets * 100 / G.secret_total : 100;
 		int label = rgb_idx(170, 160, 150);
@@ -419,7 +419,7 @@ private:
 		for (int x = 0; x < c.w; ++x) {
 			if (ember(x, 10) % 3 != 0) { continue; }
 			int depth = height / 4 + ember(x, 13) % (height / 2);
-			int length = imin(depth, G.mode_t * (2 + ember(x, 11) % 5) / 6 - ember(x, 12) % 12);
+			int length = math::min(depth, G.mode_t * (2 + ember(x, 11) % 5) / 6 - ember(x, 12) % 12);
 			for (int y = 0; y < length; ++y) { c.dot(x, y, y == length - 1 ? bead : trail); }
 		}
 		array<int> red = shades5(rgb(255, 120, 100), rgb(150, 10, 10));
@@ -438,7 +438,7 @@ private:
 		int height = c.h * 2;
 		c.gradient(0, height, rgb(10, 8, 14), rgb(70, 52, 20));
 		draw_embers(c, c.w / 3, rgb(255, 240, 170), rgb(120, 90, 30));
-		int top = imax(2, height / 2 - 24);
+		int top = math::max(2, height / 2 - 24);
 		draw_logo(c, (c.w - LOGO_ART[0].size()) / 2, top, rgb(255, 250, 220), rgb(214, 140, 40), false);
 		int row = (top + LOGO_ART.size()) / 2 + 4;
 		c.text_centered(row, "T H E   W A R D E N   I S   D O W N", rgb_idx(255, 230, 160));

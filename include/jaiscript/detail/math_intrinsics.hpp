@@ -49,15 +49,15 @@ namespace jai::detail {
         // the geometry library on vectors (distance and distance_squared take two vectors too)
         dot_, cross_, length_, length_squared_, normalize_, reflect_, project_, angle_between_, perpendicular_, rotate_,
         // the aggregate lowering's component steps (detail/aggregate_lowering.hpp), spelled with a `$` no source can write:
-        // f32$(x) a binary32 component's value, i32$(x) an int32 component's, cstore$(x, kind) a component store's
-        // narrowing, vcomp$(code, ...) one component of the component-wise family, i32add$(x) .. i32neg$(x) an ivec
-        // operator component computed in int64 and narrowed with the operator's text
-        f32_, i32_, cstore_, vcomp_, acos_,
-        i32_add_, i32_sub_, i32_mul_, i32_div_, i32_neg_,
+        // f32$(x) a binary32 component's value, cstore$(x, kind) a component store's narrowing
+        f32_, cstore_, acos_,
         // Complete scalar library; appended so existing intrinsic ids stay stable.
         trunc_, cbrt_, exp_, exp2_, log_, log2_, log10_, asin_, acos_public_, atan_, sinh_, cosh_, tanh_, sign_, fmod_, hypot_, saturate_, wrap_, is_nan_, is_inf_,
         // a vec2's direction, the vec2 of a direction, and a vec2 turned about a pivot (eval_geometry)
         angle_, from_angle_, rotate_around_,
+        // the lowering's too: words$(value, kind | (component + 1) << 8, slot) lands a vector's components (or the one) in the frame from the slot
+        // on and is true, or is false where the value is of another kind (land_words); the backends run it, no kernel does
+        words_,
         count,
         none = count
     };
@@ -106,18 +106,11 @@ namespace jai::detail {
                 if (name == "ifloor") return math_fn::ifloor;
                 if (name == "ivec2") return math_fn::ivec2_;
                 if (name == "ivec3") return math_fn::ivec3_;
-                if (name == "i32$") return math_fn::i32_;
-                if (name == "i32add$") return math_fn::i32_add_;
-                if (name == "i32sub$") return math_fn::i32_sub_;
-                if (name == "i32mul$") return math_fn::i32_mul_;
-                if (name == "i32div$") return math_fn::i32_div_;
-                if (name == "i32neg$") return math_fn::i32_neg_;
                 return math_fn::none;
             case 'v':
                 if (name == "vec2") return math_fn::vec2_;
                 if (name == "vec3") return math_fn::vec3_;
                 if (name == "vec4") return math_fn::vec4_;
-                if (name == "vcomp$") return math_fn::vcomp_;
                 return math_fn::none;
             case 'l':
                 if (name == "log") return math_fn::log_;
@@ -171,6 +164,7 @@ namespace jai::detail {
                 if (name == "tanh") return math_fn::tanh_;
                 return name == "tan" ? math_fn::tan_ : math_fn::none;
             case 'w':
+                if (name == "words$") return math_fn::words_;
                 if (name == "wrap") return math_fn::wrap_;
                 if (name == "wrap_add") return math_fn::wrap_add_;
                 if (name == "wrap_sub") return math_fn::wrap_sub_;
@@ -205,10 +199,6 @@ namespace jai::detail {
                                                    : static_cast<math_fn>(callee->math_intrinsic_cache);
     }
 
-    // A stdlib math builtin the VM may evaluate here while its name binds the registered function (engine::register_math_alias):
-    // the one-argument float family, whose stdlib (script_float) -> script_float bodies are these expressions verbatim, so an
-    // int or float argument yields the same bits either way (abs is the stdlib's float abs: an int argument converts first, unlike
-    // math::abs)
     // the math:: rows over two scalars a compiler temp carries (and a cell block runs): min, max, pow, atan2, fmod, hypot and the wrap family
     inline bool math_scalar_pair(math_fn fn) noexcept {
         switch (fn) {
@@ -222,12 +212,19 @@ namespace jai::detail {
     // pair as doubles) and keep its kind, pow, atan2, fmod and hypot compute in doubles, the wrap family takes ints only (false: not this row's
     // operands, the kernel answers with its text)
     struct scalar_num { bool is_int = false; script_int i = 0; script_float f = 0.0; script_float d() const noexcept { return is_int ? static_cast<script_float>(i) : f; } };
+    // the operand min, max or clamp picks, by its place: two ints compare exactly, any other two as doubles
+    inline bool math_picks(math_fn fn) noexcept { return fn == math_fn::min_ || fn == math_fn::max_ || fn == math_fn::clamp_; }
+    inline size_t picked_operand(math_fn fn, const scalar_num* n) noexcept {
+        const auto at_most = [n](size_t a, size_t b) { return n[a].is_int && n[b].is_int ? n[a].i <= n[b].i : n[a].d() <= n[b].d(); };
+        const auto below = [n](size_t a, size_t b) { return n[a].is_int && n[b].is_int ? n[a].i < n[b].i : n[a].d() < n[b].d(); };
+        if (fn == math_fn::clamp_) { return below(0, 1) ? 1 : below(2, 0) ? 2 : 0; }
+        return (fn == math_fn::min_ ? at_most(0, 1) : at_most(1, 0)) ? 0 : 1;
+    }
     inline bool eval_scalar_pair(math_fn fn, const scalar_num& a, const scalar_num& b, scalar_num& out) noexcept {
         switch (fn) {
         case math_fn::min_: case math_fn::max_: {
-            const bool pick_a = a.is_int && b.is_int ? (fn == math_fn::min_ ? a.i <= b.i : a.i >= b.i)
-                                                     : (fn == math_fn::min_ ? a.d() <= b.d() : a.d() >= b.d());
-            out = pick_a ? a : b;
+            const scalar_num n[2] = {a, b};
+            out = n[picked_operand(fn, n)];
             return true;
         }
         case math_fn::pow_: out.is_int = false; out.f = portable_math::pow(a.d(), b.d()); return true;
@@ -252,10 +249,15 @@ namespace jai::detail {
         case math_fn::radians_to_degrees: case math_fn::degrees_to_radians:
         case math_fn::trunc_: case math_fn::cbrt_: case math_fn::exp_: case math_fn::exp2_: case math_fn::log_: case math_fn::log2_: case math_fn::log10_:
         case math_fn::asin_: case math_fn::acos_public_: case math_fn::atan_: case math_fn::sinh_: case math_fn::cosh_: case math_fn::tanh_:
-        case math_fn::saturate_: case math_fn::sign_:
+        case math_fn::saturate_: case math_fn::sign_: case math_fn::round_:
             return true;
         default: return false;
         }
+    }
+    // std::fmax leaves the sign of a zero open; a NaN is 1, as fmin(x, 1) made it
+    inline script_float saturate_value(script_float x) noexcept {
+        if (!(x < 1.0)) { return 1.0; }
+        return x < 0.0 ? 0.0 : x;
     }
     JAI_FORCEINLINE scalar_num eval_scalar_unary(math_fn fn, script_float x) noexcept {
         scalar_num r;
@@ -263,6 +265,7 @@ namespace jai::detail {
         case math_fn::abs_: r.f = std::fabs(x); break;
         case math_fn::floor_: r.f = std::floor(x); break;
         case math_fn::ceil_: r.f = std::ceil(x); break;
+        case math_fn::round_: r.f = std::round(x); break;
         case math_fn::sqrt_: r.f = std::sqrt(x); break;
         case math_fn::sin_: r.f = portable_math::sin(x); break;
         case math_fn::cos_: r.f = portable_math::cos(x); break;
@@ -282,12 +285,16 @@ namespace jai::detail {
         case math_fn::sinh_: r.f = portable_math::sinh(x); break;
         case math_fn::cosh_: r.f = portable_math::cosh(x); break;
         case math_fn::tanh_: r.f = portable_math::tanh(x); break;
-        case math_fn::saturate_: r.f = std::fmax(0.0, std::fmin(x, 1.0)); break;
+        case math_fn::saturate_: r.f = saturate_value(x); break;
         case math_fn::sign_: r.is_int = true; r.i = static_cast<script_int>((x > 0.0) - (x < 0.0)); break;
+        case math_fn::f32_: r.f = static_cast<script_float>(static_cast<float>(x)); break;   // math_values.hpp to_f32
         default: r.is_int = true; r.i = fn == math_fn::is_nan_ ? std::isnan(x) : fn == math_fn::is_inf_ ? std::isinf(x) : 0; break;
         }
         return r;
     }
+    // the rows of a float register into a float register (r_math_f): every float-valued one-argument row and the
+    // lowering's binary32 narrowing
+    inline bool float_unary_row(math_fn fn) noexcept { return fn == math_fn::f32_ || (math_scalar_unary(fn) && fn != math_fn::sign_); }
     // a math_scalar_unary row on a number: abs keeps an int an int (false for INT64_MIN: the kernel raises its overflow text), every
     // other row reads the number as a double
     JAI_FORCEINLINE bool eval_scalar_unary_num(math_fn fn, const scalar_num& a, scalar_num& out) noexcept {
@@ -300,15 +307,6 @@ namespace jai::detail {
         out = eval_scalar_unary(fn, a.d());
         return true;
     }
-    inline bool math_alias_kernel(math_fn fn) noexcept {
-        switch (fn) {
-        case math_fn::floor_: case math_fn::ceil_: case math_fn::sqrt_: case math_fn::sin_: case math_fn::cos_: case math_fn::tan_:
-        case math_fn::radians_to_degrees: case math_fn::degrees_to_radians: case math_fn::abs_:
-            return true;
-        default: return false;
-        }
-    }
-    inline script_float eval_math_alias(math_fn fn, script_float x) noexcept { return eval_scalar_unary(fn, x).f; }   // the stdlib alias: an int argument converts first
 
     // The eased mix/unmix formulas (verbatim from the stdlib registrations), one definition for the scalar rows and the
     // vector rows
@@ -490,6 +488,12 @@ namespace jai::detail {
         return math::make(script_value_type::jai_color_type, out, unused, eng);
     }
 
+    // The first of two equal numbers, the second beside a NaN. MSVC makes minsd of a <= b ? a : b, which takes the second of 0.0 and -0.0
+    inline script_float min_value(script_float a, script_float b) noexcept { return a == b ? a : a <= b ? a : b; }
+    inline script_float max_value(script_float a, script_float b) noexcept { return a == b ? a : a >= b ? a : b; }
+    inline script_float clamp_value(script_float v, script_float lo, script_float hi) noexcept { return v < lo ? lo : (v > hi ? hi : v); }
+    inline script_float lerp_value(script_float start, script_float end, script_float percent) noexcept { return (percent * (end - start)) + start; }
+
     // One component of the component-wise family: x holds the component's operands in argument order (a scalar argument
     // repeated), widened to binary64 (the float rows) or kept as ints (abs, min, max and clamp over integral operands)
     inline script_float vec_component_value(math_fn fn, const script_float* x) noexcept {
@@ -499,13 +503,51 @@ namespace jai::detail {
             case math_fn::ceil_: return std::ceil(a);
             case math_fn::round_: return std::round(a);
             case math_fn::abs_: return std::fabs(a);
-            case math_fn::min_: return a <= x[1] ? a : x[1];
-            case math_fn::max_: return a >= x[1] ? a : x[1];
-            case math_fn::clamp_: return a < x[1] ? x[1] : (a > x[2] ? x[2] : a);
-            case math_fn::lerp_: case math_fn::mix_: return (x[2] * (x[1] - a)) + a;
+            case math_fn::min_: return min_value(a, x[1]);
+            case math_fn::max_: return max_value(a, x[1]);
+            case math_fn::clamp_: return clamp_value(a, x[1], x[2]);
+            case math_fn::lerp_: case math_fn::mix_: return lerp_value(a, x[1], x[2]);
             case math_fn::unmix_: return (x[1] == a) ? 0.0 : (x[2] - a) / (x[1] - a);
             case math_fn::remap_: return remap_value(a, x[1], x[2], x[3], x[4]);
+            case math_fn::wrap_: {
+                const script_float lower = std::min(a, x[1]), upper = std::max(a, x[1]), range = upper - lower, value = x[2] - lower;
+                return range == 0.0 ? upper : value - range * std::floor(value / range) + lower;
+            }
+            case math_fn::distance: case math_fn::distance_squared: {   // x1, y1, x2, y2
+                const script_float dx = x[2] - a, dy = x[3] - x[1], squared = dx * dx + dy * dy;
+                return fn == math_fn::distance ? std::sqrt(squared) : squared;
+            }
             default: return eased_value(fn, a, x[1], x[2], x[3]);
+        }
+    }
+    // the rows over three to five numbers (r_math_many): clamp picks an operand and keeps its kind, the others compute in doubles
+    inline bool math_scalar_many(math_fn fn) noexcept {
+        switch (fn) {
+        case math_fn::clamp_: case math_fn::lerp_: case math_fn::mix_: case math_fn::unmix_: case math_fn::remap_: case math_fn::wrap_:
+        case math_fn::mix_in_: case math_fn::mix_out_: case math_fn::mix_in_out_: case math_fn::mix_out_in_:
+        case math_fn::unmix_in_: case math_fn::unmix_out_: case math_fn::unmix_in_out_: case math_fn::unmix_out_in_:
+        case math_fn::distance: case math_fn::distance_squared:
+            return true;
+        default: return false;
+        }
+    }
+    inline constexpr size_t k_math_operands = 5;
+    inline scalar_num eval_scalar_many(math_fn fn, const scalar_num (&n)[k_math_operands]) noexcept {
+        if (fn == math_fn::clamp_) { return n[picked_operand(fn, n)]; }
+        const script_float x[k_math_operands] = {n[0].d(), n[1].d(), n[2].d(), n[3].d(), n[4].d()};
+        return scalar_num{false, 0, vec_component_value(fn, x)};
+    }
+    inline const char* numbers_text(math_fn fn) noexcept {
+        switch (fn) {
+            case math_fn::clamp_: return "math::clamp expects numeric arguments";
+            case math_fn::lerp_: return "math::lerp expects numeric arguments";
+            case math_fn::mix_: return "math::mix expects numeric arguments";
+            case math_fn::unmix_: return "math::unmix expects numeric arguments";
+            case math_fn::remap_: return "math::remap expects numeric arguments";
+            case math_fn::wrap_: return "math::wrap expects numeric arguments";
+            case math_fn::distance: return "math::distance expects numeric arguments";
+            case math_fn::distance_squared: return "math::distance_squared expects numeric arguments";
+            default: return "math:: eased mix/unmix expects numeric arguments";
         }
     }
     inline script_int vec_component_exact(math_fn fn, const script_int* x) noexcept {
@@ -604,13 +646,22 @@ namespace jai::detail {
         return math::make(any_color ? script_value_type::jai_color_type : math::family_kind(false, dims), f, out, eng);
     }
 
+    // The kind a constructor's row makes; no math kind for any other row
+    constexpr script_value_type vec_constructor_kind(math_fn fn) noexcept {
+        switch (fn) {
+            case math_fn::vec2_: return script_value_type::jai_vec2_type;
+            case math_fn::vec3_: return script_value_type::jai_vec3_type;
+            case math_fn::vec4_: return script_value_type::jai_vec4_type;
+            case math_fn::color_: return script_value_type::jai_color_type;
+            case math_fn::ivec2_: return script_value_type::jai_ivec2_type;
+            case math_fn::ivec3_: return script_value_type::jai_ivec3_type;
+            default: return script_value_type::jai_invalid_type;
+        }
+    }
+
     // math::vec2(...) ... math::ivec3(...): out of line, so the constructor's temporaries stay off the scalar kernel's frame
     JAI_MATH_COLD inline checked_result<script_value> eval_vec_constructor(math_fn fn, const script_value* const* args, size_t argc, engine* eng) {
-        const script_value_type kind = fn == math_fn::vec2_ ? script_value_type::jai_vec2_type
-                                     : fn == math_fn::vec3_ ? script_value_type::jai_vec3_type
-                                     : fn == math_fn::vec4_ ? script_value_type::jai_vec4_type
-                                     : fn == math_fn::color_ ? script_value_type::jai_color_type
-                                     : fn == math_fn::ivec2_ ? script_value_type::jai_ivec2_type : script_value_type::jai_ivec3_type;
+        const script_value_type kind = vec_constructor_kind(fn);
         if (argc > math::k_max_dims) {
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), math::ctor_arity_text(kind));
         }
@@ -1048,21 +1099,23 @@ namespace jai::detail {
     inline checked_result<script_value> call_vec_method(math_fn fn, const script_value& receiver, const std::vector<script_value>& args, engine* eng) {
         return call_vec_method(fn, receiver, args.data(), args.size(), eng);
     }
-    // ---- the aggregate lowering's component steps (detail/aggregate_lowering.hpp) ------------------------------------------
-    // vcomp$'s code: the math_fn of the component-wise family, and whether the component is the exact int row
-    inline constexpr int k_vcomp_exact = 0x100;
-    inline const char* lowering_step_text() noexcept { return "a lowered math component received a value of another type (internal)"; }
-    inline bool is_i32_narrowing(math_fn fn) noexcept { return fn >= math_fn::i32_add_ && fn <= math_fn::i32_neg_; }
-    // the overflow text of an ivec operator component (math_values.hpp int_component, int_component_negate)
-    inline const char* i32_narrowing_text(math_fn fn) noexcept {
-        switch (fn) {
-            case math_fn::i32_add_: return math::overflow_text(math::bop::add);
-            case math_fn::i32_sub_: return math::overflow_text(math::bop::sub);
-            case math_fn::i32_mul_: return math::overflow_text(math::bop::mul);
-            case math_fn::i32_div_: return math::overflow_text(math::bop::div);
-            default: return math::negate_overflow_text;
+    inline size_t words_landed(uint32_t code) noexcept { const auto kind = static_cast<script_value_type>(code & 0xFF); return code >> 8 || !math::is_vec_type(kind) ? 1 : math::dims(kind); }
+    // words$'s: put(k, v) lands what the k-th place from the call's slot on takes
+    template<class Put>
+    bool land_words(const script_value& value, uint32_t code, Put&& put, engine* eng) {
+        const auto kind = static_cast<script_value_type>(code & 0xFF);
+        if (kind == script_value_type::jai_int_type || kind == script_value_type::jai_float_type) {
+            if (value.raw_storage_index() != (kind == script_value_type::jai_int_type ? script_value::TYPEID_INT : script_value::TYPEID_FLOAT)) { return false; }
+            put(0, value);
+            return true;
         }
+        if (math::kind_of(value) != kind) { return false; }
+        const size_t one = code >> 8;
+        for (size_t k = 0; k < words_landed(code); ++k) { put(k, math::component_value(value, one ? one - 1 : k, eng)); }
+        return true;
     }
+    // ---- the aggregate lowering's component steps (detail/aggregate_lowering.hpp) ------------------------------------------
+    inline const char* lowering_step_text() noexcept { return "a lowered math component received a value of another type (internal)"; }
     JAI_MATH_COLD inline checked_result<script_value> eval_lowering_step(math_fn fn, const script_value* const* args, size_t argc, engine* eng) {
         auto internal = [&] { return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), lowering_step_text()); };
         switch (fn) {
@@ -1070,50 +1123,15 @@ namespace jai::detail {
                 if (argc != 1 || args[0]->raw_storage_index() != script_value::TYPEID_FLOAT) { return internal(); }
                 return script_value(geometry::clamped_acos(args[0]->unchecked_as_float()), eng);
             }
-            case math_fn::f32_:
-            case math_fn::i32_: {
+            case math_fn::f32_: {
                 if (argc != 1) { return internal(); }
                 const math::scalar s = math::read_scalar(*args[0]);
-                if (!s.ok) { return internal(); }
-                if (fn == math_fn::f32_) { return script_value(static_cast<script_float>(math::scalar_f32(s)), eng); }
-                auto n = math::scalar_i32(s);
-                if (!n) { return n.error_value(); }
-                return script_value(static_cast<script_int>(n.value()), eng);
+                return s.ok ? checked_result<script_value>(script_value(static_cast<script_float>(math::scalar_f32(s)), eng)) : internal();
             }
-            case math_fn::cstore_: {
+            default: {   // cstore$
                 if (argc != 2 || args[1]->raw_storage_index() != script_value::TYPEID_INT) { return internal(); }
                 uint32_t bits = 0;
                 return math::narrow_component(static_cast<script_value_type>(args[1]->unchecked_as_int()), *args[0], bits, eng);
-            }
-            case math_fn::i32_add_: case math_fn::i32_sub_: case math_fn::i32_mul_: case math_fn::i32_div_: case math_fn::i32_neg_: {
-                if (argc != 1 || args[0]->raw_storage_index() != script_value::TYPEID_INT) { return internal(); }
-                auto r = math::narrow_int_component(args[0]->unchecked_as_int(), i32_narrowing_text(fn));
-                if (!r) { return r.error_value(); }
-                return script_value(static_cast<script_int>(r.value()), eng);
-            }
-            default: {   // vcomp$
-                constexpr size_t k_max_args = 5;
-                if (argc < 2 || argc > k_max_args + 1 || args[0]->raw_storage_index() != script_value::TYPEID_INT) { return internal(); }
-                const int code = static_cast<int>(args[0]->unchecked_as_int());
-                const math_fn row = static_cast<math_fn>(code & 0xFF);
-                if (code & k_vcomp_exact) {
-                    script_int x[k_max_args] = {0, 0, 0, 0, 0};
-                    for (size_t a = 1; a < argc; ++a) {
-                        if (args[a]->raw_storage_index() != script_value::TYPEID_INT) { return internal(); }
-                        x[a - 1] = args[a]->unchecked_as_int();
-                    }
-                    auto n = math::to_i32(vec_component_exact(row, x));
-                    if (!n) { return n.error_value(); }
-                    return script_value(static_cast<script_int>(n.value()), eng);
-                }
-                script_float x[k_max_args] = {0, 0, 0, 0, 0};
-                for (size_t a = 1; a < argc; ++a) {
-                    const size_t raw = args[a]->raw_storage_index();
-                    if (raw == script_value::TYPEID_INT) { x[a - 1] = static_cast<script_float>(args[a]->unchecked_as_int()); }
-                    else if (raw == script_value::TYPEID_FLOAT) { x[a - 1] = args[a]->unchecked_as_float(); }
-                    else { return internal(); }
-                }
-                return script_value(static_cast<script_float>(math::to_f32(vec_component_value(row, x))), eng);
             }
         }
     }
@@ -1263,14 +1281,6 @@ namespace jai::detail {
                 if (!a.ok || !b.ok) { return bad_type("math scalar helper expects numeric arguments"); }
                 return scalar_pair_value(fn, a, b);
             }
-            case math_fn::wrap_: {
-                if (!math_arity_ok<math_fn::wrap_>(argc)) { return bad_arity(math_arity_of(fn).text); }
-                const num a = read(*args[0]), b = read(*args[1]), v = read(*args[2]);
-                if (!a.ok || !b.ok || !v.ok) { return bad_type("math::wrap expects numeric arguments"); }
-                const auto lower = std::min(a.d(), b.d()), upper = std::max(a.d(), b.d());
-                const auto range = upper - lower, value = v.d() - lower;
-                return script_value(range == 0.0 ? upper : value - range * std::floor(value / range) + lower, eng);
-            }
             case math_fn::floor_: {
                 if (!math_arity_ok<math_fn::floor_>(argc)) return bad_arity(math_arity_of(math_fn::floor_).text);
                 const num a = read(*args[0]);
@@ -1334,15 +1344,6 @@ namespace jai::detail {
                 if (!a.ok || !b.ok) return eval_vec_math(fn, args, argc, eng, fn == math_fn::min_ ? "math::min expects numeric arguments" : "math::max expects numeric arguments");
                 return scalar_pair_value(fn, a, b);
             }
-            case math_fn::clamp_: {
-                if (!math_arity_ok<math_fn::clamp_>(argc)) return bad_arity(math_arity_of(math_fn::clamp_).text);
-                const num v = read(*args[0]), lo = read(*args[1]), hi = read(*args[2]);
-                if (!v.ok || !lo.ok || !hi.ok) return eval_vec_math(fn, args, argc, eng, "math::clamp expects numeric arguments");
-                const bool below = v.is_int && lo.is_int ? v.i < lo.i : v.d() < lo.d();
-                const num& p = below ? lo : ((v.is_int && hi.is_int ? v.i > hi.i : v.d() > hi.d()) ? hi : v);
-                if (p.is_int) return checked_result<script_value>(script_value(p.i, eng));
-                return checked_result<script_value>(script_value(p.f, eng));
-            }
             case math_fn::sin_: {
                 if (!math_arity_ok<math_fn::sin_>(argc)) return bad_arity(math_arity_of(math_fn::sin_).text);
                 const num a = read(*args[0]);
@@ -1367,19 +1368,24 @@ namespace jai::detail {
                 if (!y.ok || !x.ok) return bad_type("math::atan2 expects numeric arguments");
                 return scalar_pair_value(fn, y, x);
             }
-            case math_fn::distance:
-            case math_fn::distance_squared: {
+            case math_fn::distance: case math_fn::distance_squared:
                 if (argc == 2) { return eval_geometry(fn, args, argc, eng); }
-                if (argc != 4) { return bad_arity(math_arity_of(fn).text); }
-                const num x1 = read(*args[0]), y1 = read(*args[1]), x2 = read(*args[2]), y2 = read(*args[3]);
-                if (!x1.ok || !y1.ok || !x2.ok || !y2.ok) {
-                    return bad_type(fn == math_fn::distance ? "math::distance expects numeric arguments"
-                                                            : "math::distance_squared expects numeric arguments");
+                [[fallthrough]];
+            case math_fn::clamp_: case math_fn::lerp_: case math_fn::mix_: case math_fn::unmix_: case math_fn::remap_: case math_fn::wrap_:
+            case math_fn::mix_in_: case math_fn::mix_out_: case math_fn::mix_in_out_: case math_fn::mix_out_in_:
+            case math_fn::unmix_in_: case math_fn::unmix_out_: case math_fn::unmix_in_out_: case math_fn::unmix_out_in_: {
+                if (!math_arity_accepts(fn, argc)) { return bad_arity(math_arity_of(fn).text); }
+                scalar_num n[k_math_operands];
+                for (size_t i = 0; i < argc; ++i) {
+                    const num v = read(*args[i]);
+                    if (!v.ok) {
+                        return fn == math_fn::wrap_ || fn == math_fn::distance || fn == math_fn::distance_squared ? bad_type(numbers_text(fn))
+                                                                                                                  : eval_vec_math(fn, args, argc, eng, numbers_text(fn));
+                    }
+                    n[i] = scalar_num{v.is_int, v.i, v.f};
                 }
-                const script_float dx = x2.d() - x1.d();
-                const script_float dy = y2.d() - y1.d();
-                const script_float d2 = dx * dx + dy * dy;
-                return checked_result<script_value>(script_value(fn == math_fn::distance ? std::sqrt(d2) : d2, eng));
+                const scalar_num r = eval_scalar_many(fn, n);
+                return r.is_int ? script_value(r.i, eng) : script_value(r.f, eng);
             }
             case math_fn::radians_to_degrees: {
                 if (!math_arity_ok<math_fn::radians_to_degrees>(argc)) return bad_arity(math_arity_of(math_fn::radians_to_degrees).text);
@@ -1408,37 +1414,6 @@ namespace jai::detail {
                 return scalar_pair_value(fn, a, b);
             }
 
-            // ---- interpolation family (formulas verbatim from the stdlib registrations) ----
-            case math_fn::lerp_:
-            case math_fn::mix_: {
-                if (!math_arity_ok<math_fn::lerp_>(argc)) return bad_arity(math_arity_of(fn).text);
-                const num s = read(*args[0]), e = read(*args[1]), t = read(*args[2]);
-                if (!s.ok || !e.ok || !t.ok) return eval_vec_math(fn, args, argc, eng, fn == math_fn::lerp_ ? "math::lerp expects numeric arguments"
-                                                                                                             : "math::mix expects numeric arguments");
-                return checked_result<script_value>(script_value((t.d() * (e.d() - s.d())) + s.d(), eng));
-            }
-            case math_fn::unmix_: {
-                if (!math_arity_ok<math_fn::unmix_>(argc)) return bad_arity(math_arity_of(math_fn::unmix_).text);
-                const num s = read(*args[0]), e = read(*args[1]), v = read(*args[2]);
-                if (!s.ok || !e.ok || !v.ok) return eval_vec_math(fn, args, argc, eng, "math::unmix expects numeric arguments");
-                return checked_result<script_value>(script_value(
-                    (e.d() == s.d()) ? 0.0 : (v.d() - s.d()) / (e.d() - s.d()), eng));
-            }
-            case math_fn::mix_in_:
-            case math_fn::mix_out_:
-            case math_fn::mix_in_out_:
-            case math_fn::mix_out_in_:
-            case math_fn::unmix_in_:
-            case math_fn::unmix_out_:
-            case math_fn::unmix_in_out_:
-            case math_fn::unmix_out_in_: {
-                if (!math_arity_ok<math_fn::mix_in_>(argc)) return bad_arity(math_arity_of(math_fn::mix_in_).text);
-                const num s_ = read(*args[0]), e_ = read(*args[1]), p_ = read(*args[2]), k_ = read(*args[3]);
-                if (!s_.ok || !e_.ok || !p_.ok || !k_.ok) return eval_vec_math(fn, args, argc, eng, "math:: eased mix/unmix expects numeric arguments");
-                const script_float r = eased_value(fn, s_.d(), e_.d(), p_.d(), k_.d());
-                return checked_result<script_value>(script_value(r, eng));
-            }
-
             case math_fn::vec2_:
             case math_fn::vec3_:
             case math_fn::vec4_:
@@ -1464,11 +1439,8 @@ namespace jai::detail {
             case math_fn::rotate_around_:
                 return eval_geometry(fn, args, argc, eng);
             case math_fn::f32_:
-            case math_fn::i32_:
             case math_fn::cstore_:
-            case math_fn::vcomp_:
             case math_fn::acos_:
-            case math_fn::i32_add_: case math_fn::i32_sub_: case math_fn::i32_mul_: case math_fn::i32_div_: case math_fn::i32_neg_:
                 return eval_lowering_step(fn, args, argc, eng);
 
             case math_fn::round_: {
@@ -1477,13 +1449,6 @@ namespace jai::detail {
                 if (!a.ok) return eval_vec_math(fn, args, argc, eng, "math::round expects a numeric argument");
                 return checked_result<script_value>(script_value(std::round(a.d()), eng));
             }
-            case math_fn::remap_: {
-                if (!math_arity_ok<math_fn::remap_>(argc)) return bad_arity(math_arity_of(math_fn::remap_).text);
-                const num v = read(*args[0]), il = read(*args[1]), ih = read(*args[2]), ol = read(*args[3]), oh = read(*args[4]);
-                if (!v.ok || !il.ok || !ih.ok || !ol.ok || !oh.ok) return eval_vec_math(fn, args, argc, eng, "math::remap expects numeric arguments");
-                return checked_result<script_value>(script_value(remap_value(v.d(), il.d(), ih.d(), ol.d(), oh.d()), eng));
-            }
-
             default:
                 return checked_result<script_value>(make_error_code(runtime_error_code::unsupported_operation),
                     "Unknown math intrinsic");

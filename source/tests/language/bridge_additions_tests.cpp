@@ -502,7 +502,34 @@ public:
                 }
                 print(picked);
             )JS", "b\n"},
-                {"structured_binding_takes_two_names", "var m = {\"a\": 1}; for (auto [a, b, c] : m) { }", "ERROR a map entry binds two names, the key and the value"},
+                {"structured_binding_of_three_names_takes_an_array", "var m = {\"a\": 1}; for (auto [a, b, c] : m) { }", "ERROR Destructuring requires an array on the right-hand side"},
+                {"structured_binding_over_arrays_by_position", R"JS(
+                    var rows = [[1, "x", 2.5], [2, "y"]];
+                    for (auto [n, s, f] : rows) { print(n, s, f); }
+                    for (const [n, s] : rows) { print(n, s); }
+                    array<array<int>> spans = [[1, 2], [3]];
+                    for (auto [a, b] : spans) { print(a, " ", b); }
+                    array<var> mixed = [pair(1, "p"), [2, "q"]];
+                    for (auto [k, v] : mixed) { print(k, v); }
+                )JS", "1x2.5\n2ynull\n1x\n2y\n1 2\n3 null\n1p\n2q\n"},
+                {"structured_binding_by_reference_aliases_both_names", R"JS(
+                    array<array<int>> pairs = [[1, 2], [3, 4]];
+                    for (auto& [a, b] : pairs) { a += 6; b *= 10; }
+                    print(pairs);
+                    var rows = [[1, 2]];
+                    for (auto& [a, b] : rows) { a = "one"; b = "two"; }
+                    print(rows);
+                    array<var> objs = [pair(1, "x")];
+                    for (auto& [k, v] : objs) { k = 5; v = "y"; }
+                    print(objs[0].first, objs[0].second);
+                    map<string, int> m = {"a": 1};
+                    for (auto& [k, v] : m) { v += 100; }
+                    for (const auto& [k, v] : m) { print(k, v); }
+                )JS", "[[7, 20], [9, 40]]\n[[\"one\", \"two\"]]\n5y\na101\n"},
+                {"structured_binding_by_reference_keeps_the_key_const", "map<string, int> m = {\"a\": 1}; for (auto& [k, v] : m) { k = \"zz\"; }", "ERROR cannot mutate 'k': map keys are read-only"},
+                {"structured_binding_by_reference_of_an_empty_element", "array<array<int>> spans = [[]]; for (auto& [a, b] : spans) { }", "ERROR Array index 0 out of bounds for array of size 0"},
+                {"structured_binding_by_reference_past_the_end", "array<array<int>> spans = [[1]]; for (auto& [a, b] : spans) { }", "ERROR Array index 1 out of bounds for array of size 1"},
+                {"structured_binding_by_reference_of_three_names", "for (auto& [a, b, c] : [[1, 2, 3]]) { }", "ERROR a structured binding of 3 names copies an array element's values"},
             };
             check_runs(cases);
         });
@@ -512,8 +539,16 @@ public:
             stdlib::register_all(*e);
             auto report = e->check("array<int> a = [1]; for (auto [x, y] : a) { }");
             check_eq((size_t)1, report.error_count());
-            check_true(!report.diagnostics.empty() && contains(report.diagnostics[0].message, "a structured binding takes a map's entries, its key and value: cannot bind 'array<int>' to [x, y]"));
+            check_true(!report.diagnostics.empty() && contains(report.diagnostics[0].message, "a structured binding takes a map's entries, or an array's elements that are arrays or have first and second: cannot bind 'array<int>' to [x, y]"));
             check_eq((size_t)0, e->check("map<string, int> m = {\"a\": 1}; for (auto [k, v] : m) { for (auto [k2, v2] : m) { int s = v + v2; } }").diagnostics.size());
+            const auto refused = [&](const std::string& a_source, const std::string& a_text) {
+                auto checked = e->check(a_source);
+                check_true(checked.error_count() == 1 && contains(checked.diagnostics[0].message, a_text), a_source);
+            };
+            refused("map<string, int> m = {\"a\": 1}; for (auto [a, b, c] : m) { }", "a map entry binds two names, the key and the value: cannot bind 'map<string,int>' to [a, b, c]");
+            refused("array<string> xs = [\"a\"]; for (auto [a, b, c] : xs) { }", "a structured binding of other than two names takes an array's elements that are arrays: cannot bind 'array<string>' to [a, b, c]");
+            refused("string s = \"ab\"; for (auto [a, b] : s) { }", "cannot bind 'string' to [a, b]");
+            check_eq((size_t)0, e->check("array<array<int>> xs = [[1, 2, 3]]; for (auto [a, b, c] : xs) { } for (auto& [a, b] : xs) { }").diagnostics.size());
         });
 
         // ------------------------------------------------------------------ foreign keywords

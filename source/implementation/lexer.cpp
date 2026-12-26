@@ -3,6 +3,7 @@
 #include "../../include/jaiscript/detail/foreign_keyword.hpp"
 #include "../../include/jaiscript/detail/format_spec.hpp"
 #include "../../include/jaiscript/detail/float_text.hpp"
+#include <algorithm>
 #include <cctype>
 #include <sstream>
 
@@ -67,6 +68,7 @@ const std::unordered_map<std::string, token_type, lexer::keyword_hash, std::equa
     {"coroutine", token_type::coroutine_keyword},
     {"yield", token_type::yield_keyword},
     {"enum", token_type::enum_keyword},
+    {"enum_flags", token_type::enum_keyword},   // the lexeme tells the kinds apart (parser::enum_declaration)
     {"new", token_type::new_keyword},
     {"protected", token_type::protected_keyword},
     {"parallel_for", token_type::parallel_for_keyword},
@@ -129,10 +131,9 @@ token lexer::next_token() {
         skip_comment();   // a shebang line: the program loader's, never the script's
     }
 
-    skip_whitespace();
-    token_line_ = line_;
-    token_column_ = column_;
-    token_offset_ = current_;
+    if (!skip_to_token()) {
+        return error_token("unterminated block comment: no */ closes it");
+    }
 
     if (is_at_end()) {
         return make_token(token_type::eof);
@@ -206,7 +207,7 @@ token lexer::next_token() {
         case '#': {
             const size_t hash_line = token_line_;
             const size_t hash_column = token_column_;
-            skip_whitespace();
+            while (skip_to_token() && match('#')) {}
             token next = next_token();
             if (next.type == token_type::include_keyword || next.type == token_type::import_keyword) {
                 return next;
@@ -241,23 +242,6 @@ token lexer::next_token() {
             return make_token(token_type::star);
             
         case '/':
-            if (match('/')) {
-                // Single line comment
-                skip_comment();
-                return next_token();
-            }
-            if (match('*')) {
-                while (!(peek() == '*' && peek_next() == '/')) {
-                    if (is_at_end()) { return error_token("unterminated block comment: no */ closes it"); }
-                    if (advance() == '\n') {
-                        line_++;
-                        column_ = 1;
-                    }
-                }
-                advance();
-                advance();
-                return next_token();
-            }
             if (match('=')) return make_token(token_type::slash_equal);
             return make_token(token_type::slash);
             
@@ -371,6 +355,31 @@ void lexer::skip_whitespace() {
 
 void lexer::skip_comment() {
     while (!is_at_end() && peek() != '\n') {
+        advance();
+    }
+}
+
+bool lexer::skip_to_token() {
+    while (true) {
+        skip_whitespace();
+        token_line_ = line_;
+        token_column_ = column_;
+        token_offset_ = current_;
+        if (peek() == '/' && peek_next() == '/') {
+            skip_comment();
+            continue;
+        }
+        if (peek() != '/' || peek_next() != '*') { return true; }
+        advance();
+        advance();
+        while (!(peek() == '*' && peek_next() == '/')) {
+            if (is_at_end()) { return false; }
+            if (advance() == '\n') {
+                line_++;
+                column_ = 1;
+            }
+        }
+        advance();
         advance();
     }
 }
@@ -567,12 +576,17 @@ token lexer::scan_number() {
 // The splice after "${": its expression's tokens and an optional format spec, through the closing '}'. False when the splice
 // failed; the lexer's error token is then in `out`.
 bool lexer::scan_splice(std::vector<token>& out, std::vector<token>& expr_tokens, std::string& spec_text, bool& has_spec) {
+    if (stack_.low()) [[unlikely]] {
+        current_ = source_.size();   // the strings around it would each report again
+        out.push_back(error_token(std::string(detail::k_nesting_too_deep_listing)));
+        return false;
+    }
     has_spec = false;
     int brace_depth = 1;
     int paren_depth = 0;
     int bracket_depth = 0;
     int ternary_depth = 0;   // top-level '?' awaiting its ':' — ternaries keep working
-    while (!is_at_end() && brace_depth > 0) {
+    while (brace_depth > 0 && (!is_at_end() || pending_index_ < pending_tokens_.size())) {
         // Recursive next_token() is safe here because pending_tokens_
         // is not being used (the caller builds into a local vector).
         // Depth bookkeeping happens on the LEXED brace tokens, not raw peeks:
@@ -665,8 +679,8 @@ void lexer::scan_template_string() {
     // Desugar `hello ${expr} world` into: ("" + "hello " + (expr) + " world")
     // Each '+' is marked joins_text: it makes its splice text, which a plain string '+' refuses for a number, bool, char or null.
     // A splice with a format spec, `${expr:spec}`, becomes a call instead:
-    // (... + (format_value((expr), "spec")) + ...) — format_value is an
-    // engine-core builtin, so both backends execute the same registered entry.
+    // (... + ::format#splice((expr), "spec") + ...) — the engine-core builtin format_value also names, under a name no script
+    // declares or shadows, so both backends execute the same registered entry whatever a script calls format_value.
     // IMPORTANT: Build into a local vector, not pending_tokens_, because
     // next_token() is called recursively for ${} expressions and would
     // drain pending_tokens_ instead of scanning the source.
@@ -715,7 +729,8 @@ void lexer::scan_template_string() {
             std::string spec_text;
             bool has_spec = false;
             if (scan_splice(result, expr_tokens, spec_text, has_spec)) {
-                emit_splice_call(result, has_spec ? symbolizer_->intern("format_value") : 0, expr_tokens, spec_text, has_spec);
+                if (has_spec) { result.push_back(token(token_type::colon_colon, symbolizer_->intern_with_view("::").second, current_location())); }
+                emit_splice_call(result, has_spec ? symbolizer_->intern(detail::k_splice_formatter) : 0, expr_tokens, spec_text, has_spec);
             }
 
         } else if (peek() == '\\') {
@@ -773,8 +788,16 @@ void lexer::scan_template_string() {
     pending_index_ = 0;
 }
 
+// "\$ ", "\$}" or "\$<tab>" at a line's first character: the text a code line's marker would otherwise start
+static bool code_marker_escape(const std::string& a_source, size_t a_backslash) {
+    if (a_backslash != 0 && a_source[a_backslash - 1] != '\n' && a_source[a_backslash - 1] != '\r') { return false; }
+    const char after = a_source[a_backslash + 2];
+    return after == ' ' || after == '\t' || after == '}';
+}
+
 // A template's text (docs/site/guide/19-templates.html): joiner(part, splice((expr)), ...) then eof. Only "\${" is an escape (a
-// literal "${"); every other byte, a backtick or a backslash included, is the page's own. Line endings read as '\n'.
+// literal "${"), and "\$" before what would start a code line; every other byte, a backtick or a backslash included, is the
+// page's own. Line endings read as '\n'.
 std::vector<token> lexer::tokenize_template(uint64_t joiner, uint64_t splice) {
     std::vector<token> result;
     const source_location start = current_location();
@@ -812,7 +835,7 @@ std::vector<token> lexer::tokenize_template(uint64_t joiner, uint64_t splice) {
             // the splice as written and where, for the error a null value raises
             const std::string description = "${" + source_.substr(splice_start, current_ - splice_start) + " at " + filename_ + ":" + std::to_string(splice_line);
             emit_splice_call(result, splice, expr_tokens, spec_text, has_spec, &description);
-        } else if (peek() == '\\' && peek_next() == '$' && current_ + 2 < source_.size() && source_[current_ + 2] == '{') {
+        } else if (peek() == '\\' && peek_next() == '$' && current_ + 2 < source_.size() && (source_[current_ + 2] == '{' || code_marker_escape(source_, current_))) {
             note_part_start();
             advance();
             current_part += advance();
@@ -831,6 +854,281 @@ std::vector<token> lexer::tokenize_template(uint64_t joiner, uint64_t splice) {
     }
     emit_literal();
     punct(token_type::right_paren, ")");
+    result.push_back(token(token_type::eof, std::string_view(), current_location()));
+    return result;
+}
+
+// A line of a template's text that is code: "$" then a space, a tab or "}" at its first character
+static bool code_line_at(std::string_view a_text, size_t a_at) {
+    if (a_at + 1 >= a_text.size() || a_text[a_at] != '$') { return false; }
+    const char after = a_text[a_at + 1];
+    return after == ' ' || after == '\t' || after == '}';
+}
+
+// A line that is exactly `marker` (blanks may follow): a code block's "${{" or "$}}"
+static bool marker_line_at(std::string_view a_text, size_t a_at, std::string_view a_marker) {
+    if (a_text.compare(a_at, a_marker.size(), a_marker) != 0) { return false; }
+    for (size_t i = a_at + a_marker.size(); i < a_text.size(); ++i) {
+        if (a_text[i] == '\r' || a_text[i] == '\n') { return true; }
+        if (a_text[i] != ' ' && a_text[i] != '\t') { return false; }
+    }
+    return true;
+}
+
+bool lexer::template_has_code_lines(std::string_view a_text) {
+    size_t at = a_text.rfind("\xEF\xBB\xBF", 0) == 0 ? 3 : 0;
+    while (at < a_text.size()) {
+        if (code_line_at(a_text, at) || marker_line_at(a_text, at, "${{")) { return true; }
+        const size_t end = a_text.find_first_of("\r\n", at);
+        if (end == std::string_view::npos) { return false; }
+        at = end + (a_text[end] == '\r' && end + 1 < a_text.size() && a_text[end + 1] == '\n' ? 2 : 1);
+    }
+    return false;
+}
+
+// A template with code lines as statements. A code line's text after its "$" is lexed as the language's own and ends with the
+// line; a "${{" line opens a block of such lines that a "$}}" line ends; the text between, splices included, is one run:
+// `template_text buffer += text(buffer, part, ...);`. A function or lambda whose result is web::html and whose body holds a run
+// declares its own buffer first and returns it last.
+std::vector<token> lexer::tokenize_template_code(const template_code_names& a_names) {
+    std::vector<token> result;
+    auto synth = [&](token_type a_type, std::string_view a_text, const source_location& a_at) {
+        result.push_back(token(a_type, symbolizer_->intern_with_view(a_text).second, a_at));
+    };
+    auto name = [&](uint64_t a_id, const source_location& a_at) {
+        result.push_back(token(token_type::identifier, symbolizer_->get_string(a_id), a_id, a_at));
+    };
+    struct open_brace {
+        bool html_function = false;  // the body of a function or lambda whose result is web::html
+        bool has_text = false;
+    };
+    std::vector<open_brace> braces;
+    std::vector<size_t> open_parens;          // the code's '(' not yet closed, by index in result
+    size_t group_close = SIZE_MAX;            // the code's last ')' and its '(', by index in result
+    size_t group_open = SIZE_MAX;
+    // `web :: html name ( ... )` or `-> web :: html` just before a '{'
+    auto html_result_before = [&]() {
+        const size_t end = result.size();
+        auto is = [&](size_t i, token_type t, std::string_view text = {}) {
+            return i < result.size() && result[i].type == t && (text.empty() || result[i].lexeme == text);
+        };
+        auto html_type_ends_at = [&](size_t i) {   // the tokens before i spell web::html
+            return i >= 3 && is(i - 1, token_type::identifier, "html") && is(i - 2, token_type::colon_colon) && is(i - 3, token_type::identifier, "web");
+        };
+        if (html_type_ends_at(end) && end >= 4 && is(end - 4, token_type::arrow)) { return true; }
+        if (end == 0 || group_close != end - 1) { return false; }
+        return group_open >= 1 && is(group_open - 1, token_type::identifier) && html_type_ends_at(group_open - 1);
+    };
+    auto buffer_declaration = [&](const source_location& a_at) {
+        synth(token_type::string_keyword, "string", a_at);
+        name(a_names.buffer, a_at);
+        synth(token_type::equal, "=", a_at);
+        result.push_back(token(token_type::string_literal, symbolizer_->intern_with_view("").second, a_at));
+        synth(token_type::semicolon, ";", a_at);
+    };
+    auto close_brace = [&](const source_location& a_at) {
+        if (braces.empty()) { return; }
+        const open_brace closing = braces.back();
+        braces.pop_back();
+        if (!closing.html_function || !closing.has_text) { return; }
+        synth(token_type::return_keyword, "return", a_at);
+        name(a_names.finish, a_at);
+        synth(token_type::left_paren, "(", a_at);
+        name(a_names.buffer, a_at);
+        synth(token_type::right_paren, ")", a_at);
+        synth(token_type::semicolon, ";", a_at);
+    };
+
+    std::vector<token> run;
+    source_location run_at = current_location();
+    std::string current_part;
+    source_location part_at = current_location();
+    auto part_separator = [&] { if (!run.empty()) { run.push_back(token(token_type::comma, symbolizer_->intern_with_view(",").second, part_at)); } };
+    auto flush_part = [&] {
+        if (current_part.empty()) { return; }
+        part_separator();
+        token tok(token_type::string_literal, symbolizer_->intern_with_view(current_part).second, part_at);
+        tok.string_value = std::move(current_part);
+        current_part.clear();
+        run.push_back(std::move(tok));
+    };
+    auto flush_run = [&] {
+        flush_part();
+        if (run.empty()) { return; }
+        for (auto it = braces.rbegin(); it != braces.rend(); ++it) {
+            if (it->html_function) { it->has_text = true; break; }
+        }
+        result.push_back(token(token_type::template_text, symbolizer_->intern_with_view("text").second, run_at));
+        name(a_names.buffer, run_at);
+        synth(token_type::plus_equal, "+=", run_at);
+        name(a_names.text, run_at);
+        synth(token_type::left_paren, "(", run_at);
+        name(a_names.buffer, run_at);
+        synth(token_type::comma, ",", run_at);
+        for (auto& part : run) { result.push_back(std::move(part)); }
+        run.clear();
+        synth(token_type::right_paren, ")", run_at);
+        synth(token_type::semicolon, ";", run_at);
+    };
+    auto note_part_start = [&] {
+        if (run.empty() && current_part.empty()) { run_at = current_location(); }
+        if (current_part.empty()) { part_at = current_location(); }
+    };
+    auto end_line = [&] {   // past the line ending at current_
+        if (peek() == '\r') { advance(); if (peek() == '\n') { advance(); } }
+        else if (peek() == '\n') { advance(); }
+        line_++; column_ = 1;
+    };
+    auto skip_line = [&] {   // past the rest of this line and its ending
+        while (!is_at_end() && peek() != '\r' && peek() != '\n') { advance(); }
+        if (!is_at_end()) { end_line(); }
+    };
+    auto failure = [&](const std::string& a_text) {   // the error where the scan stands
+        token_line_ = line_;
+        token_column_ = column_;
+        result.push_back(error_token(a_text));
+    };
+    auto push_code = [&](token a_code) {
+        if (a_code.type == token_type::left_brace) {
+            open_brace opened;
+            opened.html_function = html_result_before();
+            const source_location at = a_code.location;
+            result.push_back(std::move(a_code));
+            if (opened.html_function) { buffer_declaration(at); }
+            braces.push_back(opened);
+        } else if (a_code.type == token_type::right_brace) {
+            close_brace(a_code.location);
+            result.push_back(std::move(a_code));
+        } else {
+            if (a_code.type == token_type::left_paren) { open_parens.push_back(result.size()); }
+            else if (a_code.type == token_type::right_paren && !open_parens.empty()) {
+                group_open = open_parens.back();
+                open_parens.pop_back();
+                group_close = result.size();
+            }
+            result.push_back(std::move(a_code));
+        }
+    };
+    // a "${{" line's block: every line JaiScript to the "$}}" line found where a token may start (a "$}}" inside a string or a
+    // comment is the code's own)
+    auto code_block = [&]() -> bool {
+        const size_t opened_line = line_;
+        skip_line();
+        while (true) {
+            if (pending_index_ < pending_tokens_.size()) { push_code(next_token()); continue; }
+            if (is_at_end()) {
+                failure("the ${{ block opened at line " + std::to_string(opened_line) + " is not closed: end it with a $}} line");
+                return false;
+            }
+            const bool line_first = current_ == 0 || source_[current_ - 1] == '\n' || source_[current_ - 1] == '\r';
+            if (line_first && marker_line_at(source_, current_, "$}}")) {
+                skip_line();
+                return true;
+            }
+            if (line_first && marker_line_at(source_, current_, "${{")) {
+                failure("a ${{ line inside the ${{ block opened at line " + std::to_string(opened_line) + ": end that block with a $}} line first");
+                return false;
+            }
+            const char c = peek();
+            if (c == ' ' || c == '\t') { advance(); continue; }
+            if (c == '\r' || c == '\n') { end_line(); continue; }
+            if (c == '/' && peek_next() == '/') { while (!is_at_end() && peek() != '\r' && peek() != '\n') { advance(); } continue; }
+            if (c == '/' && peek_next() == '*') {
+                advance();
+                advance();
+                while (!is_at_end() && !(peek() == '*' && peek_next() == '/')) {
+                    if (peek() == '\r' || peek() == '\n') { end_line(); } else { advance(); }
+                }
+                if (is_at_end()) {
+                    failure("unterminated block comment: no */ closes it");
+                    return false;
+                }
+                advance();
+                advance();
+                continue;
+            }
+            token code = next_token();
+            if (code.type == token_type::eof) { continue; }
+            push_code(std::move(code));
+        }
+    };
+
+    bool line_start = true;
+    while (!is_at_end()) {
+        if (line_start && marker_line_at(source_, current_, "${{")) {
+            flush_run();
+            if (!code_block()) { return result; }
+            continue;
+        }
+        if (line_start && marker_line_at(source_, current_, "$}}")) {
+            failure("a $}} line closes no ${{ block");
+            return result;
+        }
+        if (line_start && code_line_at(source_, current_)) {
+            flush_run();
+            advance();   // '$'
+            const size_t line_end = std::min(source_.find_first_of("\r\n", current_), source_.size());
+            const size_t line = line_;
+            while (true) {
+                if (pending_index_ < pending_tokens_.size()) { push_code(next_token()); continue; }
+                while (current_ < line_end && (peek() == ' ' || peek() == '\t')) { advance(); }
+                if (current_ >= line_end) { break; }
+                if (peek() == '/' && peek_next() == '/') { while (current_ < line_end) { advance(); } break; }
+                if (peek() == '/' && peek_next() == '*') {
+                    const size_t close = std::string_view(source_).substr(current_ + 2, line_end - current_ - 2).find("*/");
+                    if (close == std::string_view::npos) {
+                        failure("a template's code line ends with its line: close the comment on it");
+                        return result;
+                    }
+                    const size_t past = current_ + 2 + close + 2;
+                    while (current_ < past) { advance(); }
+                    continue;
+                }
+                token code = next_token();
+                if (line_ != line || current_ > line_end) {
+                    result.push_back(error_token("a template's code line ends with its line: a string or template string on it closes on it"));
+                    return result;
+                }
+                push_code(std::move(code));
+            }
+            if (current_ < source_.size()) { end_line(); }
+            line_start = true;
+            continue;
+        }
+        line_start = false;
+        if (peek() == '$' && peek_next() == '{') {
+            flush_part();
+            if (run.empty()) { run_at = current_location(); }
+            advance();
+            advance();
+            std::vector<token> expr_tokens;
+            std::string spec_text;
+            bool has_spec = false;
+            part_separator();
+            const size_t splice_start = current_;
+            const size_t splice_line = line_;
+            if (!scan_splice(run, expr_tokens, spec_text, has_spec)) {
+                for (auto& t : run) { if (t.type == token_type::error) { result.push_back(std::move(t)); return result; } }
+                break;
+            }
+            const std::string description = "${" + source_.substr(splice_start, current_ - splice_start) + " at " + filename_ + ":" + std::to_string(splice_line);
+            emit_splice_call(run, a_names.splice, expr_tokens, spec_text, has_spec, &description);
+        } else if (peek() == '\\' && peek_next() == '$' && current_ + 2 < source_.size() && (source_[current_ + 2] == '{' || code_marker_escape(source_, current_))) {
+            note_part_start();
+            advance();
+            current_part += advance();
+            current_part += advance();
+        } else if (peek() == '\r' || peek() == '\n') {
+            note_part_start();
+            current_part += '\n';
+            end_line();
+            line_start = true;
+        } else {
+            note_part_start();
+            current_part += advance();
+        }
+    }
+    flush_run();
     result.push_back(token(token_type::eof, std::string_view(), current_location()));
     return result;
 }

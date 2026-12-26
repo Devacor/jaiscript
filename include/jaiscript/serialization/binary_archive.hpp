@@ -91,6 +91,8 @@ private:
         bool value_next = false;          // a map entry's key went out: its value is next
         script_map::const_iterator next{};
         std::vector<script_value> values; // a handle's payload, or an instance's property values in order
+        std::vector<std::string> names;   // an instance's property names, beside its values
+        class_definition* class_def = nullptr;   // the instance's class: its fields' declared types
         bool instance = false;            // the members of an instance written in place
         bool coroutine = false;           // a coroutine's record
     };
@@ -100,6 +102,8 @@ private:
     // The frame's next child, in its container (whose storage stays put while frames move) or in scratch when it had to be
     // made; null when the frame has none left
     const script_value* next_child(value_frame& f, script_value& scratch);
+    // Whether the frame's child being written sits in a slot declared the enum `value` is one of (an element, a key or value, a field)
+    bool declares_enum(const value_frame& f, const script_value& value) const;
 
     // Writes a leaf whole, or a container's header and the frame that writes its children; false when a getter threw into
     // the backend
@@ -187,6 +191,7 @@ public:
     std::string read_string();
 
     bool peek_null();
+    bool peek_string() const noexcept { return false; }   // the stream is untyped: an enum is the writer's number
 
     void read_null();
 
@@ -228,11 +233,17 @@ public:
 
     script_value read_value();
 
+    // The container keys (an object's or an enum's record among them) of each map read, in written order: the map itself orders them by
+    // identity
+    using container_keys = std::unordered_map<const script_map*, std::vector<script_value>>;
+    const container_keys& written_container_keys() const { return container_keys_; }
+
 private:
     std::vector<uint8_t> data_;
     size_t pos_;
     bool counts_work_ = false;
     std::unordered_set<uint32_t> handle_ids_read_;
+    container_keys container_keys_;
 
     void read_raw(void* dest, size_t size);
 

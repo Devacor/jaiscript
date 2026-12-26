@@ -1,7 +1,10 @@
 #include <jaiscript/stdlib/reflection.hpp>
+#include <unordered_set>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/class_registry.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
+#include <jaiscript/detail/const_rules.hpp>
+#include <jaiscript/detail/static_store.hpp>
 #include <jaiscript/detail/cast_kernel.hpp>
 #include <jaiscript/detail/type_name_key.hpp>
 #include <jaiscript/core/script_namespace.hpp>
@@ -39,7 +42,10 @@ inline std::string semantic_type_name(const script_value& val, engine* eng) {
     }
     if (d.is_null()) { return "null"; }
     if (d.is_bool()) { return "bool"; }
-    if (d.is_int()) { return "int"; }
+    if (d.is_int()) {
+        const type_info* tag = d.type_info_raw();
+        return tag && tag->is_enum ? tag->type_name : std::string("int");
+    }
     if (d.is_float()) { return "float"; }
     if (d.is_char()) { return "char"; }
     if (d.is_string()) { return "string"; }
@@ -169,6 +175,56 @@ template <typename T>
         detail::engine_access::get_symbolizer(*eng)->get_string(r.symbol_id2())));
 }
 
+inline bool write_static(engine* eng, class_definition& def, uint64_t id, const script_value& value) {
+    class_definition* owner = nullptr;
+    if (!def.find_static_field_in_chain(id, &owner)) { return false; }
+    // A constant must refuse the store before an overloaded assignment can change it.
+    auto result = owner->is_const_static(id) ? owner->enforce_static_write(id, value)
+        : detail::store_static_member(*owner, id, value, [&] { return clone_for_assignment(value); });
+    if (!result) { throw_kernel_error(eng, result); }
+    return true;
+}
+
+// Whether a call of the object's method may or certainly does write it: the overload the arguments pick, or, with none read, every one of the arity
+inline detail::receiver_write method_writes(engine* eng, const script_value& target, const class_definition& def, uint64_t method, const script_value* given, size_t arity) {
+    if (detail::host_method_non_const(def, method, arity)) { return {true, true}; }
+    auto* symbols = detail::engine_access::get_symbolizer(*eng);
+    detail::receiver_write_analysis analysis(detail::runtime_call_view(eng, symbols, nullptr));
+    const function_decl* const picked = given || arity == 0 ? detail::const_picked_method(def, method, given, arity) : nullptr;
+    return picked ? analysis.analyze(picked, def.get_name(), arity, {&target, {}}) : analysis.analyze_methods(def.get_name(), symbols->get_string(method), arity, {&target, {}});
+}
+
+// Const belongs to the caller's slot. The host reference check knows that slot even for a call through a function value. perhaps: set to the
+// refusal where only the arguments of a later call tell
+inline checked_result<void> writable_target(engine* eng, const std::vector<script_value>& args, const class_definition* def = nullptr,
+                                            uint64_t method = 0, size_t arity = SIZE_MAX, const script_value* given = nullptr, std::string* perhaps = nullptr) {
+    const script_value& target = args[0].deref();
+    if (detail::const_handle_value(target)) { return {}; }
+    auto* backend = detail::engine_access::calling_backend(*eng);
+    if (!backend) { return {}; }
+    auto check = backend->host_write_guard(args, 0);
+    if (check || !def) { return check; }
+    const detail::receiver_write w = method_writes(eng, target, *def, method, given, arity);
+    if (w.certain) { return check; }
+    if (perhaps && w.writes) {
+        auto* symbols = detail::engine_access::get_symbolizer(*eng);
+        *perhaps = format_error_message(check.message(), symbols->get_string(check.symbol_id()), symbols->get_string(check.symbol_id2()));
+    }
+    return {};
+}
+
+// A const's method whose overloads differ in whether they write: each call is judged by its own arguments
+struct const_bound_method_fn {
+    bound_method_fn bound;
+    std::shared_ptr<class_definition> def;
+    uint64_t method;
+    std::string refusal;
+    checked_result<script_value> operator()(const std::vector<script_value>& args) const {
+        if (method_writes(def->get_engine(), bound.this_obj, *def, method, args.data(), args.size()).certain) { throw runtime_error(refusal); }
+        return bound(args);
+    }
+};
+
 // The constructor a class name that arrived as text reaches (the global the direct spelling Class(...) resolves); a_name
 // becomes the spelling the class is registered under
 inline script_value constructor_named(engine* eng, std::string& a_name, const char* who) {
@@ -196,23 +252,6 @@ inline checked_result<script_value> construct_through_reflection(engine* eng, co
     return ctor.as_function()(args);
 }
 
-// Strict `ident(::ident)*` shape — the gate before a name string may be evaluated
-// as a member expression (never an expression-injection surface)
-inline bool is_qualified_identifier(const std::string& name) {
-    auto ident_start = [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; };
-    auto ident_char = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
-    size_t i = 0;
-    while (i < name.size()) {
-        if (!ident_start(name[i])) { return false; }
-        ++i;
-        while (i < name.size() && ident_char(name[i])) { ++i; }
-        if (i == name.size()) { return true; }
-        if (name[i] != ':' || i + 1 >= name.size() || name[i + 1] != ':') { return false; }
-        i += 2;
-    }
-    return false;
-}
-
 // Resolve the callable a free-form name means: "ns::fn" through the engine's script
 // namespaces, a bare name through the global environment — the same places direct
 // call syntax resolves.
@@ -224,7 +263,7 @@ inline script_value resolve_free_callable(engine* eng, const std::string& name, 
         auto ns_it = ns_id && member_known ? spaces.find(*ns_id) : spaces.end();
         if (ns_it != spaces.end() && ns_it->second) {
             const uint64_t member_id = *member_known;
-            if (ns_it->second->scope) {   // a function held by a namespace variable
+            if (ns_it->second->scope) {   // a namespace's function (the value its name holds, as a call reads it) or a function a namespace variable holds
                 if (auto* cell = ns_it->second->scope->get_own_value_ptr(member_id); cell && cell->deref().is_function()) {
                     return cell->deref();
                 }
@@ -232,14 +271,6 @@ inline script_value resolve_free_callable(engine* eng, const std::string& name, 
             auto var_it = ns_it->second->variables.find(member_id);
             if (var_it != ns_it->second->variables.end() && var_it->second.is_function()) {
                 return var_it->second;
-            }
-            // Script-declared namespace functions are AST overload sets, not values.
-            // Evaluating the (identifier-shape-validated) name AS the member expression
-            // mints the very callable direct syntax uses — overload pick, defaults,
-            // namespace-variable environment, byte-identical behavior by construction.
-            if (ns_it->second->functions.count(member_id) && is_qualified_identifier(name)) {
-                script_value fn = eng->execute(name);
-                if (fn.is_function()) { return fn; }
             }
         }
     } else if (const auto id = known_symbol(eng, name)) {
@@ -413,7 +444,8 @@ inline void collect_methods_of(engine* eng, const class_definition* def,
     auto* sym = detail::engine_access::get_symbolizer(*eng);
     auto surfaced = [&](uint64_t id, std::string& name_out) {
         name_out = std::string(detail::member_display_name(sym->get_string(id)));
-        if (!only.empty() && name_out != only) { return false; }
+        const uint8_t conversion = detail::conversion_of_method(name_out);   // asked for by either spelling of a conversion
+        if (!only.empty() && name_out != only && (!conversion || detail::conversion_operator_text(conversion) != only)) { return false; }
         if (name_out.empty() || name_out == def->get_name()) { return false; }
         if (name_out.rfind("_get_", 0) == 0 || name_out.rfind("_set_", 0) == 0) { return false; }
         return true;
@@ -422,7 +454,8 @@ inline void collect_methods_of(engine* eng, const class_definition* def,
     for (const auto& [id, decls] : def->script_method_overloads()) {
         if (!surfaced(id, name)) { continue; }
         for (const auto& fd : decls) {
-            out.add(name, id, static_cast<int64_t>(fd->parameters.size()), false, def,
+            // a conversion operator lists as the class declared it (operator int)
+            out.add(fd->conversion_spelling ? std::string(fd->shown_name()) : name, id, static_cast<int64_t>(fd->parameters.size()), false, def,
                     params_array_for(eng, fd->parameters));
         }
     }
@@ -454,7 +487,7 @@ inline void collect_methods_of(engine* eng, const class_definition* def,
             }
         }
     }
-    // Names in neither table (opaque add_method_by_id registrations): unknown signature
+    // Names in neither table (an opaque registration): unknown signature
     for (const auto& [id, value] : def->method_values()) {
         if (!surfaced(id, name) || !value.is_function()) { continue; }
         if (def->script_method_overloads().count(id) ||
@@ -490,13 +523,11 @@ struct instance_test {
 } // namespace reflect_detail
 
 void register_reflection_functions(engine& eng_ref) {
+    detail::engine_access::library_names own_names(eng_ref);
     engine* eng = &eng_ref;
-    auto& ns = detail::engine_access::script_namespaces(eng_ref)[detail::engine_access::get_symbolizer(eng_ref)->intern("reflect")];
-    if (!ns) { ns = std::make_shared<script_namespace_data>(); }
-
+    const uint64_t reflect_id = detail::engine_access::get_symbolizer(eng_ref)->intern("reflect");
     auto add = [&](const char* name, script_function fn) {
-        ns->variables[detail::engine_access::get_symbolizer(eng_ref)->intern(name)] =
-            script_value::make_function(std::move(fn), eng);
+        detail::engine_access::set_namespace_entry(eng_ref, reflect_id, detail::engine_access::get_symbolizer(eng_ref)->intern(name), script_value::make_function(std::move(fn), eng));
     };
 
     // Opaque host pointers (make_value(T*) on an UNREGISTERED
@@ -540,6 +571,7 @@ void register_reflection_functions(engine& eng_ref) {
             case script_value_type::jai_color_type:
             case script_value_type::jai_ivec2_type:
             case script_value_type::jai_ivec3_type: return math_type_name(val.type());
+            case script_value_type::jai_profile_section_type: return "profile::section";
             default: return "unknown";
         }
     });
@@ -580,10 +612,8 @@ void register_reflection_functions(engine& eng_ref) {
         if (!def) { return script_value(false, eng); }
         const std::string& field = args[1].as_string();
         const auto id = reflect_detail::known_symbol(eng, field);
-        if (id && def->get_all_field_defaults().count(*id)) { return script_value(true, eng); }
-        for (auto sv : def->get_static_field_names()) {
-            if (sv == field) { return script_value(true, eng); }
-        }
+        if (id && def->get_all_field_defaults().count(*id)) { return script_value(true, eng); }   // primed for a region whose body reflects
+        if (id && def->find_static_field_in_chain(*id)) { return script_value(true, eng); }
         for (const auto& prop : def->get_property_names(true)) {
             if (prop == field) { return script_value(true, eng); }
         }
@@ -595,7 +625,7 @@ void register_reflection_functions(engine& eng_ref) {
         if (!args[1].is_string()) { throw runtime_error("reflect::has_method expects a method name string"); }
         auto def = reflect_detail::resolve_class(eng, args[0], "has_method");
         if (!def) { return script_value(false, eng); }
-        const auto id = reflect_detail::listed_method_symbol(eng, def, args[1].as_string(), [&](uint64_t m) { return def->defines_method(m); });
+        const auto id = reflect_detail::listed_method_symbol(eng, def, args[1].as_string(), [&](uint64_t m) { return def->defines_method(m) || def->find_static_method_in_chain(m); });
         return script_value(id.has_value(), eng);
     });
 
@@ -644,10 +674,36 @@ void register_reflection_functions(engine& eng_ref) {
         reflect_detail::expect_args(args, 1, "instances");
         auto* def = reflect_detail::resolve_class(eng, args[0], "instances");
         if (!def) { throw runtime_error("reflect::instances expects a class or class name"); }
+        // the standalone instances in the order they became standalone, then the class-value locals of the running code (outermost call
+        // first), then each array of the class's values in the order the arrays were made, element by element (an inline element's view
+        // made now: a hot path pays nothing for the list)
         auto arr = script_value::make_array(nullptr, eng);
+        const std::vector<script_value> locals = def->value_local_objects();
+        std::unordered_set<const script_value::object_holder*> in_arrays;
+        for (const script_value& local : locals) { in_arrays.insert(local.unchecked_object_handle().get()); }
+        for (const script_array::class_record* r = def->element_arrays().head; r; r = script_array::next_record(r)) {
+            const script_array& node = script_array::record_node(r);
+            if (node.is_inline()) { continue; }
+            for (const obj_slot& slot : node.objs()) { in_arrays.insert(slot.handle.get()); }
+        }
         for (auto& inst : def->live_instances()) {
-            arr.as_array().push_back(
-                script_value::make_object(def->get_name(), std::move(inst), eng));
+            if (in_arrays.count(static_cast<const script_value::object_holder*>(inst.get()))) { continue; }
+            arr.as_array().push_back(script_value::make_object(def->get_name(), std::move(inst), eng));
+        }
+        std::unordered_set<const script_value::object_holder*> listed;
+        for (const script_value& local : locals) {
+            if (!listed.insert(local.unchecked_object_handle().get()).second) { continue; }
+            arr.as_array().push_back(script_value::make_object(def->get_name(), local.unchecked_object_handle()->unchecked_instance()->strong_from_this(), eng));
+        }
+        for (const script_array::class_record* r = def->element_arrays().head; r; r = script_array::next_record(r)) {
+            const script_array& node = script_array::record_node(r);
+            for (size_t i = 0; i < node.size(); ++i) {
+                script_value element = node.get(i, eng);
+                const auto& holder = element.unchecked_object_handle();
+                if (!holder || !holder->is_instance() || holder->unchecked_instance()->get_class_definition() != def) { continue; }
+                if (!listed.insert(holder.get()).second) { continue; }
+                arr.as_array().push_back(std::move(element));
+            }
         }
         return arr;
     });
@@ -664,8 +720,8 @@ void register_reflection_functions(engine& eng_ref) {
         const script_value& target = args[0].deref();
         if (target.is_string()) {   // class form: static read
             auto* def = reflect_detail::resolve_class(eng, target, "get");
-            if (const script_value* field = known ? def->get_static_field_ptr(id) : nullptr) {
-                return field->deref();
+            if (const script_value* field = known ? def->find_static_field_in_chain(id) : nullptr) {
+                return clone_for_assignment(*field);
             }
             throw runtime_error("reflect::get: class '" + def->get_name() +
                                 "' has no static field '" + name + "'");
@@ -674,25 +730,25 @@ void register_reflection_functions(engine& eng_ref) {
         if (!door.instance && !door.def) {
             throw runtime_error("reflect::get expects an object or class name");
         }
-        // Getter first, like direct reads: a _get_<name> method SHADOWS the field
-        // (script classes synthesize an auto-getter whose body is the verbatim field
-        // read, so this is raw-read-equivalent there; host .property() bindings and
-        // computed getters only answer here). No access check: reads see everything.
+        // Like direct reads: a plain field is its slot, else a user _get_<name> or a host .property() getter SHADOWS the
+        // field. No access check: reads see everything.
         if (known) {
-            if (door.def) {
-                script_value getter = door.def->get_method(detail::engine_access::get_symbolizer(*eng)->get_getter_id_with_view(id).first, false);
-                if (getter.is_function()) {
-                    return make_bound_method(target, getter).as_function()({});
+            const bool plain = door.instance && door.instance->plain_field_slot(id, class_definition::k_user_getter) != class_definition::k_no_field_slot;
+            if (door.def && !plain) {
+                const auto getter_id = detail::engine_access::get_symbolizer(*eng)->get_getter_id_with_view(id).first;
+                if (const script_value* getter = door.def->user_accessor(getter_id)) {
+                    if (auto check = reflect_detail::writable_target(eng, args, door.def, getter_id, 0); !check) { return check.error_value(); }
+                    return make_bound_method(target, *getter).as_function()({});
                 }
             }
             if (door.instance) {
                 if (const script_value* field = door.instance->find_field_value(id)) {
-                    return field->deref();
+                    return clone_for_assignment(*field);
                 }
             }
             if (door.def) {
-                if (const script_value* field = door.def->get_static_field_ptr(id)) {
-                    return field->deref();
+                if (const script_value* field = door.def->find_static_field_in_chain(id)) {
+                    return clone_for_assignment(*field);
                 }
             }
         }
@@ -710,34 +766,33 @@ void register_reflection_functions(engine& eng_ref) {
         const script_value& target = args[0].deref();
         if (target.is_string()) {   // class form: static write
             auto* def = reflect_detail::resolve_class(eng, target, "set");
-            if (!known || !def->get_static_field_ptr(id)) {
+            if (!known || !reflect_detail::write_static(eng, *def, id, value)) {
                 throw runtime_error("reflect::set: class '" + def->get_name() +
                                     "' has no static field '" + name + "'");
             }
-            (void)def->set_static_field(id, std::move(value));
             return script_value(std::monostate{}, eng);
         }
         auto door = reflect_detail::resolve_member_door(eng, target);
         if (!door.instance && !door.def) {
             throw runtime_error("reflect::set expects an object or class name");
         }
-        // Setter first, like direct writes: a _set_<name> method shadows the field
-        // (the script auto-setter body IS enforce_field_write + store, so this is
-        // raw-store-equivalent there; host property setters only answer here).
-        if (known && door.def) {
-            script_value setter = door.def->get_method(detail::engine_access::get_symbolizer(*eng)->get_setter_id_with_view(id).first, false);
-            if (setter.is_function()) {
-                return make_bound_method(target, setter).as_function()({std::move(value)});
+        if (auto check = reflect_detail::writable_target(eng, args); !check) { return check.error_value(); }
+        // Like direct writes: a plain field is its slot, else a user _set_<name> or a host property setter shadows the field
+        const bool plain = known && door.instance && door.instance->plain_field_slot(id, class_definition::k_user_getter | class_definition::k_user_setter) != class_definition::k_no_field_slot;
+        if (known && door.def && !plain) {
+            if (const script_value* setter = door.def->user_accessor(detail::engine_access::get_symbolizer(*eng)->get_setter_id_with_view(id).first)) {
+                const std::vector<script_value> call_args{std::move(value)};
+                const detail::reflected_arguments origin(detail::engine_access::calling_backend(*eng), args, call_args);
+                return make_bound_method(target, *setter).as_function()(call_args);
             }
         }
         if (known && door.instance && door.instance->find_field_value(id)) {
-            auto converted = door.instance->enforce_field_write(id, std::move(value));
+            auto converted = door.instance->field_store(id, value, [&] { return clone_for_assignment(value); });
             if (!converted) { reflect_detail::throw_kernel_error(eng, converted); }
             door.instance->set_field_unchecked(id, std::move(converted.value()));
             return script_value(std::monostate{}, eng);
         }
-        if (known && door.def && door.def->get_static_field_ptr(id)) {
-            (void)door.def->set_static_field(id, std::move(value));
+        if (known && door.def && reflect_detail::write_static(eng, *door.def, id, value)) {
             return script_value(std::monostate{}, eng);
         }
         throw runtime_error("reflect::set: '" +
@@ -752,9 +807,10 @@ void register_reflection_functions(engine& eng_ref) {
         const script_value& target = args[0].deref();
         if (target.is_string()) {   // class form: static method
             auto* def = reflect_detail::resolve_class(eng, target, "invoke");
-            const auto known = reflect_detail::listed_method_symbol(eng, def, name, [&](uint64_t m) { return def->get_static_method(m, false).is_function(); });
-            script_value method = known ? def->get_static_method(*known, false) : script_value::make_null(eng);
+            const auto known = reflect_detail::listed_method_symbol(eng, def, name, [&](uint64_t m) { return def->find_static_method_in_chain(m); });
+            script_value method = known ? def->static_method_in_chain(*known) : script_value::make_null(eng);
             if (method.is_function()) {
+                const detail::reflected_arguments origin(detail::engine_access::calling_backend(*eng), args, call_args);
                 return method.as_function()(call_args);
             }
             throw runtime_error("reflect::invoke: class '" + def->get_name() +
@@ -770,6 +826,8 @@ void register_reflection_functions(engine& eng_ref) {
             throw runtime_error("reflect::invoke: '" + door.def->get_name() +
                                 "' has no method '" + name + "'");
         }
+        if (auto check = reflect_detail::writable_target(eng, args, door.def, *known, call_args.size(), call_args.data()); !check) { return check.error_value(); }
+        const detail::reflected_arguments origin(detail::engine_access::calling_backend(*eng), args, call_args);
         return make_bound_method(target, dispatcher).as_function()(call_args);
     });
 
@@ -790,6 +848,11 @@ void register_reflection_functions(engine& eng_ref) {
         if (!dispatcher.is_function()) {
             throw runtime_error("reflect::bind: '" + door.def->get_name() + "' has no method '" + name + "'");
         }
+        std::string perhaps;
+        if (auto check = reflect_detail::writable_target(eng, args, door.def, *known, SIZE_MAX, nullptr, &perhaps); !check) { return check.error_value(); }
+        if (!perhaps.empty()) {
+            return script_value::make_function(reflect_detail::const_bound_method_fn{{target, dispatcher}, detail::engine_access::get_class_definition(*eng, door.def->get_name()), *known, perhaps}, eng);
+        }
         return make_bound_method(target, dispatcher);
     });
 
@@ -798,6 +861,7 @@ void register_reflection_functions(engine& eng_ref) {
         const std::string& name = reflect_detail::expect_name(args, 0, "call");
         std::vector<script_value> call_args(args.begin() + 1, args.end());
         script_value fn = reflect_detail::resolve_free_callable(eng, name, "call");
+        const detail::reflected_arguments origin(detail::engine_access::calling_backend(*eng), args, call_args);
         return fn.as_function()(call_args);
     });
 
@@ -806,6 +870,7 @@ void register_reflection_functions(engine& eng_ref) {
         std::string name = reflect_detail::expect_name(args, 0, "construct");
         std::vector<script_value> call_args(args.begin() + 1, args.end());
         const script_value ctor = reflect_detail::constructor_named(eng, name, "construct");
+        const detail::reflected_arguments origin(detail::engine_access::calling_backend(*eng), args, call_args);
         return reflect_detail::construct_through_reflection(eng, name, ctor, call_args);
     });
 
@@ -814,6 +879,7 @@ void register_reflection_functions(engine& eng_ref) {
         std::string name = reflect_detail::expect_name(args, 0, "construct_shared");
         std::vector<script_value> call_args(args.begin() + 1, args.end());
         const script_value ctor = reflect_detail::constructor_named(eng, name, "construct_shared");
+        const detail::reflected_arguments origin(detail::engine_access::calling_backend(*eng), args, call_args);
         auto result = reflect_detail::construct_through_reflection(eng, name, ctor, call_args);
         if (!result) { return result; }
         script_value value = std::move(result.value());
@@ -866,8 +932,9 @@ void register_reflection_functions(engine& eng_ref) {
     add("functions", [eng](const std::vector<script_value>& args) -> checked_result<script_value> {
         reflect_detail::expect_args(args, 0, "functions");
         std::set<std::string> names;   // sorted, deduped — the determinism contract
-        for (auto& [name_view, value] : detail::engine_access::get_global_environment(*eng)->get_all_variables()) {
-            if (!value.is_function()) { continue; }
+        // the cells are read where they are: a parallel region's lanes list the one program scope, and a copied handle would count on it
+        for (auto& [name_view, cell] : detail::engine_access::get_global_environment(*eng)->get_all_variable_cells()) {
+            if (!cell->is_function()) { continue; }
             std::string name{name_view};
             if (name.find('#') != std::string::npos || name == parallel_for_stmt::k_counted_range) { continue; }   // a builtin a desugaring calls (template#html, a counted parallel_for's range): no script names it
             if (detail::engine_access::get_class_definition(*eng, name)) { continue; }   // constructors: classes() owns them
@@ -887,8 +954,8 @@ void register_reflection_functions(engine& eng_ref) {
                 }
             }
             if (data->scope) {
-                for (auto& [vname, value] : data->scope->get_all_variables()) {
-                    if (value.deref().is_function()) {
+                for (auto& [vname, cell] : data->scope->get_all_variable_cells()) {
+                    if (cell->deref().is_function()) {
                         names.insert(ns + "::" + std::string(vname));
                     }
                 }
@@ -902,10 +969,10 @@ void register_reflection_functions(engine& eng_ref) {
     add("globals", [eng](const std::vector<script_value>& args) -> checked_result<script_value> {
         reflect_detail::expect_args(args, 0, "globals");
         std::set<std::string> names;
-        for (auto& [name_view, value] : detail::engine_access::get_global_environment(*eng)->get_all_variables()) {
-            if (value.is_function()) { continue; }
-            if (value.is_object()) {   // class-definition holders are registry internals
-                auto holder = value.get_object_holder();
+        for (auto& [name_view, cell] : detail::engine_access::get_global_environment(*eng)->get_all_variable_cells()) {
+            if (cell->is_function()) { continue; }
+            if (cell->is_object()) {   // class-definition holders are registry internals
+                const auto* holder = cell->peek_object_holder();
                 if (holder && holder->type_name() == "class_definition") { continue; }
             }
             names.insert(std::string(name_view));
@@ -949,11 +1016,11 @@ void register_reflection_functions(engine& eng_ref) {
                 }
             }
         } else if (const auto id = reflect_detail::known_symbol(eng, name)) {
-            auto found = detail::engine_access::get_global_environment(*eng)->get(*id);
-            if (found && found.value().is_function()) {
+            const script_value* found = detail::engine_access::get_global_environment(*eng)->get_env_var_ptr(*id);
+            if (found && found->is_function()) {
                 // Script functions carry their decl in the callable payload; host
                 // registrations are type-erased — they answer an EMPTY overload list
-                const script_function& fn = found.value().as_function();
+                const script_function& fn = found->as_function();
                 if (const auto* thunk = fn.target<script_callable_thunk>()) {
                     if (thunk->payload.fn && thunk->payload.fn->shared_parameters) {
                         arr.as_array().push_back(reflect_detail::params_array_for(
@@ -968,6 +1035,13 @@ void register_reflection_functions(engine& eng_ref) {
         }
         throw runtime_error("reflect::function_arguments: unknown function '" + name + "'");
     });
+
+    // These call, construct or write through the engine's own backend (get runs a getter, bind copies the class's method value), and
+    // instances walks the registry a region's constructions change. Every other entry reads what a region freezes
+    for (const char* name : {"reflect::get", "reflect::set", "reflect::invoke", "reflect::bind", "reflect::call", "reflect::construct", "reflect::construct_shared",
+                             "reflect::instances"}) {
+        detail::engine_access::serial_function(eng_ref, name);
+    }
 }
 
 // shared_ptr / raw-pointer convenience, matching every other stdlib unit

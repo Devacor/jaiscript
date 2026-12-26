@@ -1,0 +1,821 @@
+// A card battler and the league that balances it. Every player brings a deck and a way to choose cards; a duel is a
+// coroutine that yields between phases, so the league runs all tables of a round at once. Cards are closures over two
+// fighters, minions are classes with their own triggers, and what a card sets off later waits in the arena's queue.
+// Between seasons the players trade the cards that did badly.
+
+const int START_HEALTH = 60;
+const int TURN_LIMIT = 60;
+const int DECK_SIZE = 18;
+
+class Random {
+private:
+	int state;
+public:
+	Random(int seed) : state(seed % 1000003 + 17) {}
+	int below(int limit) {
+		state = (state * 1664525 + 1013904223) % 2147483648;
+		return state / 1024 % limit;
+	}
+}
+
+enum Status { poison, burn, regen, strength, weak }
+
+// What the two fighters of a duel share: chance, the queue of effects still to run, and the record of what happened.
+class Arena {
+private:
+	Random random;
+	array<function<void()>> pending;
+	map<int, array<function<void()>>> scheduled;
+	map<string, int> counts;
+	array<string> lines;
+	int turn = 0;
+public:
+	Arena(int seed) : random(seed) {}
+	Random& dice() { return random; }
+	int current_turn() { return turn; }
+	void later(function<void()> effect) { pending.push(effect); }
+	// Drops what will never run: the effects hold the fighters, and the fighters hold the arena.
+	void close() {
+		pending.clear();
+		scheduled.clear();
+	}
+	void after_turns(int turns, function<void()> effect) {
+		int due = turn + turns;
+		if (!scheduled.contains(due)) { scheduled[due] = []; }
+		scheduled[due].push(effect);
+	}
+	void next_turn() {
+		turn += 1;
+		if (!scheduled.contains(turn)) { return; }
+		for (auto& effect : scheduled[turn]) { pending.push(effect); }
+		scheduled.erase(turn);
+	}
+	// Runs what waits, and what that sets off in turn.
+	void settle() {
+		int next = 0;
+		while (next < pending.size()) {
+			auto effect = pending[next];
+			effect();
+			next += 1;
+		}
+		pending.clear();
+	}
+	void count(string what, int amount) { counts[what] = counts.get(what, 0) + amount; }
+	map<string, int>& all_counts() { return counts; }
+	void note(string line) { lines.push(format("{:>2} {}", turn, line)); }
+	array<string>& all_lines() { return lines; }
+}
+
+// A minion fights beside its owner. The base is a plain one; the others add what they do each turn or when they die.
+class Minion {
+private:
+	string title;
+	int power;
+	int health;
+public:
+	Minion(string name, int strength, int life) : title(name), power(strength), health(life) {}
+	string name() { return title; }
+	int attack_power() { return power; }
+	int life() { return health; }
+	bool is_dead() { return health <= 0; }
+	void hurt(int amount) { health -= amount; }
+	void rally(int amount) { power += amount; }
+	bool guards() { return false; }
+	void act(shared_ptr<Fighter> owner, shared_ptr<Fighter> foe) { foe.take_hit(power); }
+	void on_death(shared_ptr<Fighter> owner, shared_ptr<Fighter> foe) { }
+}
+
+class Golem : Minion {
+	Golem() : super("golem", 2, 14) {}
+	bool guards() override { return true; }
+}
+
+class Cleric : Minion {
+	Cleric() : super("cleric", 1, 7) {}
+	void act(shared_ptr<Fighter> owner, shared_ptr<Fighter> foe) override {
+		super::act(owner, foe);
+		owner.heal(3);
+	}
+}
+
+class Bomber : Minion {
+	Bomber() : super("bomber", 2, 3) {}
+	void on_death(shared_ptr<Fighter> owner, shared_ptr<Fighter> foe) override {
+		owner.arena().later(() => foe.take_hit(9));
+	}
+}
+
+class Swarm : Minion {
+	Swarm() : super("swarm", 3, 6) {}
+	void on_death(shared_ptr<Fighter> owner, shared_ptr<Fighter> foe) override {
+		for (int i = 0; i < 2; ++i) {
+			owner.arena().later(() => owner.summon(new Minion("mite", 1, 2)));
+		}
+	}
+}
+
+class Vampire : Minion {
+	Vampire() : super("vampire", 4, 5) {}
+	void act(shared_ptr<Fighter> owner, shared_ptr<Fighter> foe) override {
+		int before = foe.health();
+		super::act(owner, foe);
+		owner.heal((before - foe.health()) / 2);
+	}
+}
+
+// A relic works for its fighter through the whole duel.
+class Relic {
+	string name() = 0;
+	void at_turn_start(shared_ptr<Fighter> owner, int turn) { }
+	void after_card(shared_ptr<Fighter> owner, shared_ptr<Card> card) { }
+}
+
+class Lantern : Relic {
+	string name() override { return "lantern"; }
+	void at_turn_start(shared_ptr<Fighter> owner, int turn) override {
+		if (turn % 3 == 0) { owner.gain_energy(1); }
+	}
+}
+
+class Quill : Relic {
+private:
+	int written = 0;
+public:
+	string name() override { return "quill"; }
+	void after_card(shared_ptr<Fighter> owner, shared_ptr<Card> card) override {
+		written += 1;
+		if (written % 5 == 0) { owner.draw(1); }
+	}
+}
+
+class Whetstone : Relic {
+private:
+	int attacks = 0;
+public:
+	string name() override { return "whetstone"; }
+	void after_card(shared_ptr<Fighter> owner, shared_ptr<Card> card) override {
+		if (!card.traits().contains("damage")) { return; }
+		attacks += 1;
+		if (attacks % 6 == 0) { owner.add_status(Status::strength, 1); }
+	}
+}
+
+class Chalice : Relic {
+	string name() override { return "chalice"; }
+	void at_turn_start(shared_ptr<Fighter> owner, int turn) override { owner.heal(owner.minions().size()); }
+}
+
+shared_ptr<Relic> make_relic(string name) {
+	switch (name) {
+		case "lantern": return new Lantern();
+		case "quill": return new Quill();
+		case "whetstone": return new Whetstone();
+		case "chalice": return new Chalice();
+		default: throw "there is no relic " + name;
+	}
+}
+
+// A card is shared by every deck that holds it. Its traits say in numbers what its effect does, for the players' eyes.
+class Card {
+private:
+	string title;
+	int price;
+	map<string, int> features;
+	function<void(shared_ptr<Fighter>, shared_ptr<Fighter>)> effect;
+public:
+	Card(string name, int cost, map<string, int> traits, function<void(shared_ptr<Fighter>, shared_ptr<Fighter>)> action) :
+		title(name), price(cost), features(traits), effect(action) {}
+	string name() { return title; }
+	int cost() { return price; }
+	map<string, int>& traits() { return features; }
+	void play(shared_ptr<Fighter> me, shared_ptr<Fighter> foe) { effect(me, foe); }
+}
+
+class CardLibrary {
+private:
+	map<string, shared_ptr<Card>> cards;
+	array<string> names;
+
+	void define(string name, int cost, map<string, int> traits, function<void(shared_ptr<Fighter>, shared_ptr<Fighter>)> action) {
+		cards[name] = new Card(name, cost, traits, action);
+		names.push(name);
+	}
+	void define_attacks() {
+		define("slash", 1, {"damage": 7}, (me, foe) => me.strike(foe, 7));
+		define("heavy blow", 2, {"damage": 15}, (me, foe) => me.strike(foe, 15));
+		define("flurry", 1, {"damage": 9}, (me, foe) => { for (int i = 0; i < 3; ++i) { me.strike(foe, 3); } });
+		define("fireball", 2, {"damage": 9, "burn": 4}, (me, foe) => {
+			me.strike(foe, 9);
+			foe.add_status(Status::burn, 4);
+		});
+		define("venom dart", 1, {"poison": 4}, (me, foe) => foe.add_status(Status::poison, 4));
+		define("toxic cloud", 2, {"poison": 4, "sweep": 3}, (me, foe) => {
+			foe.add_status(Status::poison, 4);
+			foe.sweep(3);
+		});
+		define("drain", 2, {"damage": 8, "heal": 5}, (me, foe) => {
+			me.strike(foe, 8);
+			me.heal(5);
+		});
+		define("execute", 2, {"damage": 10, "finish": 10}, (me, foe) => me.strike(foe, foe.health() < 20 ? 20 : 10));
+		define("catalyst", 1, {"double poison": 1}, (me, foe) => foe.add_status(Status::poison, foe.status(Status::poison)));
+		define("time bomb", 1, {"damage": 14}, (me, foe) => me.arena().after_turns(3, () => foe.take_hit(14)));
+	}
+	void define_skills() {
+		define("guard up", 1, {"armor": 8}, (me, foe) => me.gain_armor(8));
+		define("fortress", 2, {"armor": 18}, (me, foe) => me.gain_armor(18));
+		define("mend", 1, {"heal": 7}, (me, foe) => me.heal(7));
+		define("meditate", 1, {"regen": 4}, (me, foe) => me.add_status(Status::regen, 4));
+		define("war cry", 1, {"strength": 2}, (me, foe) => me.add_status(Status::strength, 2));
+		define("cripple", 1, {"damage": 3, "weak": 2}, (me, foe) => {
+			me.strike(foe, 3);
+			foe.add_status(Status::weak, 2);
+		});
+		define("insight", 0, {"draw": 1}, (me, foe) => me.draw(1));
+		define("study", 1, {"draw": 3}, (me, foe) => me.draw(3));
+		define("last stand", 1, {"armor": 6, "desperate": 1}, (me, foe) => me.gain_armor(4 + (START_HEALTH - me.health()) / 4));
+	}
+	void define_summons() {
+		define("call golem", 2, {"minion": 14}, (me, foe) => me.summon(new Golem()));
+		define("call cleric", 2, {"minion": 11}, (me, foe) => me.summon(new Cleric()));
+		define("call bomber", 1, {"minion": 8}, (me, foe) => me.summon(new Bomber()));
+		define("call swarm", 2, {"minion": 13}, (me, foe) => me.summon(new Swarm()));
+		define("call vampire", 2, {"minion": 14}, (me, foe) => me.summon(new Vampire()));
+		define("rally", 1, {"rally": 1}, (me, foe) => {
+			for (auto& minion : me.minions()) { minion.rally(1); }
+		});
+	}
+public:
+	CardLibrary() {
+		define_attacks();
+		define_skills();
+		define_summons();
+	}
+	shared_ptr<Card> find(string name) { return cards[name]; }
+	string any_name(Random& random) { return names[random.below(names.size())]; }
+}
+
+// The cards a fighter does not hold: a draw pile and a discard pile that is shuffled back when the first is empty.
+class Deck {
+private:
+	array<shared_ptr<Card>> pile;
+	array<shared_ptr<Card>> discarded;
+	void shuffle(Random& random) {
+		for (int i = pile.size() - 1; i > 0; --i) {
+			int j = random.below(i + 1);
+			auto held = pile[i];
+			pile[i] = pile[j];
+			pile[j] = held;
+		}
+	}
+public:
+	Deck(array<string>& names, CardLibrary& library, Random& random) {
+		for (auto& name : names) { pile.push(library.find(name)); }
+		shuffle(random);
+	}
+	shared_ptr<Card> draw(Random& random) {
+		if (pile.empty()) {
+			pile = discarded;
+			discarded.clear();
+			shuffle(random);
+		}
+		if (pile.empty()) { return null; }
+		return pile.pop();
+	}
+	void discard(shared_ptr<Card> card) { discarded.push(card); }
+	int size() { return pile.size() + discarded.size(); }
+}
+
+class Fighter {
+private:
+	const int HAND_LIMIT = 8;
+	const int MINION_LIMIT = 5;
+	string title;
+	shared_ptr<Arena> shared_arena;
+	shared_ptr<Relic> relic;
+	Deck deck;
+	array<shared_ptr<Card>> held_cards;
+	array<shared_ptr<Minion>> crew;
+	map<Status, int> statuses;
+	int life = START_HEALTH;
+	int armor = 0;
+	int energy = 0;
+
+	void wear_off(Status kind) {
+		int left = status(kind) - 1;
+		if (left > 0) { statuses[kind] = left; } else { statuses.erase(kind); }
+	}
+	void lose_health(int amount, string cause) {
+		life -= amount;
+		shared_arena.count(cause, amount);
+	}
+public:
+	Fighter(string name, shared_ptr<Arena> place, shared_ptr<Relic> charm, array<string>& cards, CardLibrary& library) :
+		title(name), shared_arena(place), relic(charm), deck(cards, library, place.dice()) {}
+	string name() { return title; }
+	shared_ptr<Arena> arena() { return shared_arena; }
+	int health() { return life; }
+	int armor_left() { return armor; }
+	int energy_left() { return energy; }
+	bool is_beaten() { return life <= 0; }
+	array<shared_ptr<Card>>& hand() { return held_cards; }
+	array<shared_ptr<Minion>>& minions() { return crew; }
+	int card_count() { return deck.size() + held_cards.size(); }
+	int status(Status kind) { return statuses.get(kind, 0); }
+	void add_status(Status kind, int amount) {
+		if (amount > 0) { statuses[kind] = status(kind) + amount; }
+	}
+	void gain_armor(int amount) { armor += amount; }
+	void gain_energy(int amount) { energy += amount; }
+	void heal(int amount) {
+		int healed = math::min(amount, START_HEALTH - life);
+		if (healed <= 0) { return; }
+		life += healed;
+		shared_arena.count("healed", healed);
+	}
+	void draw(int count) {
+		for (int i = 0; i < count && held_cards.size() < HAND_LIMIT; ++i) {
+			auto card = deck.draw(shared_arena.dice());
+			if (card == null) { return; }
+			held_cards.push(card);
+		}
+	}
+	void summon(shared_ptr<Minion> minion) {
+		if (crew.size() >= MINION_LIMIT) { return; }
+		crew.push(minion);
+		shared_arena.count("summoned", 1);
+	}
+	// A blow of this fighter: strength adds to it, weakness takes a quarter.
+	void strike(shared_ptr<Fighter> foe, int amount) {
+		int damage = amount + status(Status::strength);
+		if (status(Status::weak) > 0) { damage = damage * 3 / 4; }
+		foe.take_hit(damage);
+	}
+	// A blow lands on the first guard, else on the armor and then on the fighter.
+	void take_hit(int amount) {
+		auto guard = crew.find(minion => minion.guards() && !minion.is_dead());
+		if (guard != null) {
+			guard.hurt(amount);
+			return;
+		}
+		int blocked = math::min(armor, amount);
+		armor -= blocked;
+		if (amount > blocked) { lose_health(amount - blocked, "blows"); }
+	}
+	void sweep(int amount) {
+		for (auto& minion : crew) { minion.hurt(amount); }
+	}
+	void bury_dead(shared_ptr<Fighter> foe) {
+		for (auto& minion : crew) {
+			if (minion.is_dead()) { minion.on_death(shared_from_this(), foe); }
+		}
+		int buried = crew.remove_if(minion => minion.is_dead());
+		if (buried > 0) { shared_arena.count("buried", buried); }
+	}
+	void begin_turn() {
+		armor = 0;
+		energy = 3;
+		int venom = status(Status::poison);
+		if (venom > 0) {
+			lose_health(venom, "poison");
+			wear_off(Status::poison);
+		}
+		if (status(Status::burn) > 0) {
+			lose_health(3, "burn");
+			wear_off(Status::burn);
+		}
+		if (status(Status::regen) > 0) {
+			heal(status(Status::regen));
+			wear_off(Status::regen);
+		}
+		draw(4);
+		relic.at_turn_start(shared_from_this(), shared_arena.current_turn());
+	}
+	void play_card(int index, shared_ptr<Fighter> foe) {
+		auto card = held_cards[index];
+		held_cards.remove(index);
+		energy -= card.cost();
+		card.play(shared_from_this(), foe);
+		relic.after_card(shared_from_this(), card);
+		deck.discard(card);
+	}
+	void end_turn() {
+		wear_off(Status::weak);
+		while (held_cards.size() > 2) { deck.discard(held_cards.pop()); }
+	}
+}
+
+// How a player chooses: every affordable card gets a score and the best one above zero is played.
+class Strategy {
+private:
+	map<string, float> weights;
+	float weigh(shared_ptr<Card> card) {
+		float total = 0.0;
+		for (auto& [trait, amount] : card.traits()) { total += weights.get(trait, 0.5) * amount; }
+		return total / (1.0 + card.cost());
+	}
+public:
+	Strategy(map<string, float> likes) : weights(likes) {}
+	string style() = 0;
+	float score(shared_ptr<Card> card, shared_ptr<Fighter> me, shared_ptr<Fighter> foe) = 0;
+	void learn(array<string>& played, bool won) { }
+	int choose(shared_ptr<Fighter> me, shared_ptr<Fighter> foe) {
+		int best = -1;
+		float best_score = 0.0;
+		auto& hand = me.hand();
+		for (int i = 0; i < hand.size(); ++i) {
+			auto& card = hand[i];
+			if (card.cost() > me.energy_left()) { continue; }
+			float value = score(card, me, foe);
+			if (value > best_score) {
+				best = i;
+				best_score = value;
+			}
+		}
+		return best;
+	}
+}
+
+class Aggressive : Strategy {
+	Aggressive() : super({"damage": 1.0, "burn": 1.6, "poison": 1.8, "strength": 3.0, "minion": 0.7, "armor": 0.2, "heal": 0.1}) {}
+	string style() override { return "aggressive"; }
+	float score(shared_ptr<Card> card, shared_ptr<Fighter> me, shared_ptr<Fighter> foe) override {
+		float value = weigh(card);
+		if (foe.health() < 20) { value += card.traits().get("damage", 0) + card.traits().get("finish", 0); }
+		return value;
+	}
+}
+
+class Cautious : Strategy {
+	Cautious() : super({"damage": 0.6, "burn": 1.2, "poison": 1.8, "regen": 2.0, "minion": 0.9, "armor": 0.8, "heal": 0.8, "weak": 2.5}) {}
+	string style() override { return "cautious"; }
+	float score(shared_ptr<Card> card, shared_ptr<Fighter> me, shared_ptr<Fighter> foe) override {
+		float fear = 1.0 - me.health() * 1.0 / START_HEALTH;
+		auto& traits = card.traits();
+		int comfort = traits.get("armor", 0) + traits.get("heal", 0) + traits.get("regen", 0);
+		if (me.armor_left() > 15) { fear *= 0.3; }
+		return weigh(card) + fear * comfort;
+	}
+}
+
+// Plays for the board: minions first, then what makes them stronger.
+class Commander : Strategy {
+	Commander() : super({"damage": 0.7, "poison": 1.2, "minion": 1.4, "armor": 0.5, "heal": 0.5, "draw": 1.5}) {}
+	string style() override { return "commander"; }
+	float score(shared_ptr<Card> card, shared_ptr<Fighter> me, shared_ptr<Fighter> foe) override {
+		int followers = me.minions().size();
+		if (card.traits().contains("minion") && followers >= 4) { return 0.0; }
+		return weigh(card) + 1.5 * followers * card.traits().get("rally", 0);
+	}
+}
+
+class Memory {
+	float value = 0.5;
+	int uses = 0;
+}
+
+// Trusts what won before: remembers for each card how often its duels were won, and is curious about new ones.
+class Learner : Strategy {
+private:
+	map<string, Memory> memories;
+public:
+	Learner() : super({"damage": 0.8, "poison": 1.5, "minion": 0.8, "armor": 0.5, "heal": 0.5}) {}
+	string style() override { return "learner"; }
+	float score(shared_ptr<Card> card, shared_ptr<Fighter> me, shared_ptr<Fighter> foe) override {
+		if (!memories.contains(card.name())) { return 2.0 * weigh(card); }
+		Memory& memory = memories[card.name()];
+		return weigh(card) * (0.5 + memory.value) + 2.0 / (1.0 + memory.uses);
+	}
+	void learn(array<string>& played, bool won) override {
+		for (auto& name : played) {
+			if (!memories.contains(name)) { memories[name] = Memory(); }
+			Memory& memory = memories[name];
+			memory.uses += 1;
+			memory.value += ((won ? 1.0 : 0.0) - memory.value) / (memory.uses + 2.0);
+		}
+	}
+}
+
+// One duel between two fighters. run yields the number of the turn between the phases of a turn.
+class Duel {
+private:
+	shared_ptr<Arena> place;
+	array<shared_ptr<Fighter>> fighters;
+	array<shared_ptr<Strategy>> minds;
+	array<array<string>> played_cards = [[], []];
+	int winning_side = -1;
+
+	bool is_over() { return fighters.some(fighter => fighter.is_beaten()); }
+	void clean_up() {
+		place.settle();
+		fighters[0].bury_dead(fighters[1]);
+		fighters[1].bury_dead(fighters[0]);
+		place.settle();
+	}
+	void play_cards(int side) {
+		auto me = fighters[side];
+		auto foe = fighters[1 - side];
+		while (!is_over()) {
+			int index = minds[side].choose(me, foe);
+			if (index < 0) { break; }
+			string name = me.hand()[index].name();
+			int before = foe.health();
+			me.play_card(index, foe);
+			clean_up();
+			played_cards[side].push(name);
+			place.note(format("{} plays {} ({} to {})", me.name(), name, before, foe.health()));
+		}
+	}
+public:
+	Duel(shared_ptr<Arena> arena, array<shared_ptr<Fighter>> pair, array<shared_ptr<Strategy>> thinkers) :
+		place(arena), fighters(pair), minds(thinkers) {}
+	coroutine int run() {
+		int side = place.dice().below(2);
+		while (place.current_turn() < TURN_LIMIT) {
+			auto me = fighters[side];
+			auto foe = fighters[1 - side];
+			place.next_turn();
+			me.begin_turn();
+			clean_up();
+			yield place.current_turn();
+			play_cards(side);
+			if (is_over()) { break; }
+			yield place.current_turn();
+			for (auto& minion : me.minions()) { minion.act(me, foe); }
+			me.end_turn();
+			clean_up();
+			if (is_over()) { break; }
+			side = 1 - side;
+		}
+		winning_side = fighters[0].health() == fighters[1].health() ? side : fighters[0].health() > fighters[1].health() ? 0 : 1;
+		place.close();
+	}
+	int winner() { return winning_side; }
+	int length() { return place.current_turn(); }
+	shared_ptr<Arena> arena() { return place; }
+	array<string>& played_by(int side) { return played_cards[side]; }
+	string outcome() {
+		return format("{} beats {} in {} turns", fighters[winning_side].name(), fighters[1 - winning_side].name(), length());
+	}
+	bool cards_are_complete() { return fighters.every(fighter => fighter.card_count() == DECK_SIZE); }
+}
+
+class CardRecord {
+	int played = 0;
+	int won = 0;
+	float rate() { return (won + 2.0) / (played + 4.0); }
+}
+
+class Player {
+private:
+	string title;
+	shared_ptr<Strategy> mind;
+	string relic;
+	array<string> cards;
+	float points = 1000.0;
+	int win_count = 0;
+	int loss_count = 0;
+public:
+	Player(string name, shared_ptr<Strategy> strategy, string charm, array<string> deck) :
+		title(name), mind(strategy), relic(charm), cards(deck) {}
+	string name() { return title; }
+	shared_ptr<Strategy> strategy() { return mind; }
+	string relic_name() { return relic; }
+	array<string>& deck() { return cards; }
+	float rating() { return points; }
+	int wins() { return win_count; }
+	int losses() { return loss_count; }
+	void record(bool won, float change) {
+		points += change;
+		if (won) { win_count += 1; } else { loss_count += 1; }
+	}
+	// Trades the card with the worst record for another one.
+	void trade(map<string, CardRecord>& records, string offered) {
+		int worst = 0;
+		float worst_rate = 2.0;
+		for (int i = 0; i < cards.size(); ++i) {
+			float rate = records.contains(cards[i]) ? records[cards[i]].rate() : 0.5;
+			if (rate < worst_rate) {
+				worst = i;
+				worst_rate = rate;
+			}
+		}
+		cards[worst] = offered;
+	}
+	string deck_summary() {
+		map<string, int> copies;
+		for (auto& card : cards) { copies[card] = copies.get(card, 0) + 1; }
+		array<string> parts;
+		for (auto& [card, count] : copies) {
+			if (count > 1) { parts.push(format("{} x{}", card, count)); }
+		}
+		return parts.join(", ");
+	}
+}
+
+// A duel in progress and who sits at the table.
+class Table {
+	shared_ptr<Duel> duel;
+	coroutine<int> steps;
+	array<shared_ptr<Player>> seats;
+}
+
+class League {
+private:
+	CardLibrary library;
+	Random random;
+	array<shared_ptr<Player>> players;
+	map<string, CardRecord> records;
+	map<string, int> totals;
+	map<int, int> lengths;
+	map<string, map<string, int>> style_wins;
+	int duel_count = 0;
+	int broken_duels = 0;
+	array<string> last_lines;
+
+	array<string> random_deck() {
+		array<string> cards;
+		for (int i = 0; i < DECK_SIZE; ++i) { cards.push(library.any_name(random)); }
+		return cards;
+	}
+	shared_ptr<Duel> set_up(array<shared_ptr<Player>>& seats) {
+		auto arena = new Arena(random.below(1000000));
+		array<shared_ptr<Fighter>> fighters;
+		array<shared_ptr<Strategy>> minds;
+		for (auto& player : seats) {
+			fighters.push(new Fighter(player.name(), arena, make_relic(player.relic_name()), player.deck(), library));
+			minds.push(player.strategy());
+		}
+		return new Duel(arena, fighters, minds);
+	}
+	// The points a win brings: more against a stronger player.
+	float stake(float winner, float loser) {
+		float gap = (loser - winner) / 200.0;
+		return 16.0 * (1.0 + gap / (1.0 + math::abs(gap)));
+	}
+	void count_style_win(string winner, string loser) {
+		if (!style_wins.contains(winner)) { style_wins[winner] = {}; }
+		map<string, int>& row = style_wins[winner];
+		row[loser] = row.get(loser, 0) + 1;
+	}
+	void finish(Table& table) {
+		auto duel = table.duel;
+		auto winner = table.seats[duel.winner()];
+		auto loser = table.seats[1 - duel.winner()];
+		float change = stake(winner.rating(), loser.rating());
+		winner.record(true, change);
+		loser.record(false, -change);
+		count_style_win(winner.strategy().style(), loser.strategy().style());
+		for (int side = 0; side < 2; ++side) {
+			bool won = side == duel.winner();
+			for (auto& name : duel.played_by(side)) {
+				if (!records.contains(name)) { records[name] = CardRecord(); }
+				CardRecord& record = records[name];
+				record.played += 1;
+				if (won) { record.won += 1; }
+			}
+			table.seats[side].strategy().learn(duel.played_by(side), won);
+		}
+		for (auto& [what, amount] : duel.arena().all_counts()) { totals[what] = totals.get(what, 0) + amount; }
+		int bucket = duel.length() / 10 * 10;
+		lengths[bucket] = lengths.get(bucket, 0) + 1;
+		duel_count += 1;
+		if (!duel.cards_are_complete()) { broken_duels += 1; }
+		last_lines = duel.arena().all_lines();
+		last_lines.push(duel.outcome());
+	}
+	// Runs every table of a round a phase at a time, until the last one has finished.
+	void play_round(array<Table> tables) {
+		while (!tables.empty()) {
+			for (auto& table : tables) {
+				int turn = 0;
+				if (!table.steps.advance(turn)) { finish(table); }
+			}
+			tables.remove_if(table => table.steps.done());
+		}
+	}
+	array<Table> pair_up(int round) {
+		array<Table> tables;
+		int count = players.size();
+		for (int i = 0; i < count / 2; ++i) {
+			int a = i == 0 ? 0 : 1 + (round + i - 1) % (count - 1);
+			int b = 1 + (round + count - i - 2) % (count - 1);
+			array<shared_ptr<Player>> seats = [players[a], players[b]];
+			auto duel = set_up(seats);
+			tables.push(Table{duel, duel.run(), seats});
+		}
+		return tables;
+	}
+public:
+	League(int seed, int player_count) : random(seed) {
+		array<string> names = ["Ada", "Bram", "Cleo", "Dirk", "Esme", "Finn", "Greta", "Hugo", "Iris", "Jory", "Kaya", "Lars"];
+		array<function<shared_ptr<Strategy>()>> minds = [
+			() => new Aggressive(), () => new Cautious(), () => new Commander(), () => new Learner()
+		];
+		array<string> relics = ["lantern", "quill", "whetstone", "chalice"];
+		for (int i = 0; i < player_count; ++i) {
+			players.push(new Player(names[i], minds[i % minds.size()](), relics[random.below(relics.size())], random_deck()));
+		}
+	}
+	void play_season() {
+		for (int round = 0; round < players.size() - 1; ++round) { play_round(pair_up(round)); }
+		for (auto& player : players) { player.trade(records, library.any_name(random)); }
+	}
+	array<shared_ptr<Player>> standings() {
+		return array::sort(players, [](shared_ptr<Player> a, shared_ptr<Player> b) {
+			return a.rating() != b.rating() ? a.rating() > b.rating() : a.name() < b.name();
+		});
+	}
+	// A knock-out among the best players: the first against the last, and two won duels take a pairing.
+	void play_finals(int entrants) {
+		array<shared_ptr<Player>> remaining = array::slice(standings(), 0, entrants);
+		while (remaining.size() > 1) {
+			array<shared_ptr<Player>> winners;
+			array<string> results;
+			for (int i = 0; i < remaining.size() / 2; ++i) {
+				array<shared_ptr<Player>> seats = [remaining[i], remaining[remaining.size() - 1 - i]];
+				array<int> won = [0, 0];
+				int turns = 0;
+				while (won[0] < 2 && won[1] < 2) {
+					auto duel = set_up(seats);
+					for (int turn : duel.run()) { turns = math::max(turns, turn); }
+					won[duel.winner()] += 1;
+				}
+				winners.push(seats[won[0] > won[1] ? 0 : 1]);
+				results.push(format("{} {}-{} {} ({})", seats[0].name(), won[0], won[1], seats[1].name(), turns));
+			}
+			print("last {}: {}", remaining.size(), results.join(", "));
+			remaining = winners;
+		}
+		print("champion: {}, with {}", remaining[0].name(), remaining[0].deck_summary());
+	}
+	void print_standings() {
+		print("{:<7}{:<12}{:<11}{:>7}{:>6}{:>8}", "player", "style", "relic", "rating", "wins", "losses");
+		for (auto& player : standings()) {
+			print("{:<7}{:<12}{:<11}{:>7.1f}{:>6}{:>8}", player.name(), player.strategy().style(), player.relic_name(),
+				player.rating(), player.wins(), player.losses());
+		}
+		for (auto& [winner, row] : style_wins) {
+			array<string> parts;
+			for (auto& [loser, count] : row) { parts.push(format("{} {}", loser, count)); }
+			print("{} beat {}", winner, parts.join(", "));
+		}
+	}
+	void print_cards(int limit) {
+		array<string> names = records.keys();
+		names.sort([&](string a, string b) {
+			return records[a].rate() != records[b].rate() ? records[a].rate() > records[b].rate() : a < b;
+		});
+		for (int i = 0; i < limit; ++i) {
+			CardRecord& best = records[names[i]];
+			string low = names[names.size() - 1 - i];
+			CardRecord& worst = records[low];
+			print("{:<13}{:>6} {:.3f}   {:<13}{:>6} {:.3f}", names[i], best.played, best.rate(), low, worst.played, worst.rate());
+		}
+	}
+	void print_totals() {
+		array<string> parts;
+		for (auto& [what, amount] : totals) { parts.push(format("{} {}", what, amount)); }
+		print("totals: {}", parts.join(", "));
+		parts.clear();
+		for (auto& [length, count] : lengths) { parts.push(format("{}+: {}", length, count)); }
+		print("turns: {}", parts.join(", "));
+		print("the end of the last duel:");
+		for (auto& line : array::slice(last_lines, last_lines.size() - 5)) { print("  {}", line); }
+	}
+	void check() {
+		float sum = 0.0;
+		for (auto& player : players) { sum += player.rating(); }
+		if (math::abs(sum - 1000.0 * players.size()) > 0.001) { print("FAILED: the ratings add up to {:.3f}", sum); }
+		if (broken_duels > 0) { print("FAILED: {} duels lost or made cards", broken_duels); }
+	}
+	int checksum() {
+		int sum = duel_count;
+		for (auto& player : standings()) {
+			sum = (sum * 31 + math::ifloor(player.rating() * 100.0) + player.wins()) % 1000000007;
+		}
+		for (auto& [name, record] : records) { sum = (sum * 31 + record.played * 7 + record.won) % 1000000007; }
+		for (auto& [what, amount] : totals) { sum = (sum * 31 + amount) % 1000000007; }
+		return sum;
+	}
+	int duels() { return duel_count; }
+}
+
+void main() {
+	const int SEASONS = 28;
+	League league(321, 12);
+	for (int season = 1; season <= SEASONS; ++season) {
+		league.play_season();
+		if (season % 7 == 0) {
+			auto leader = league.standings()[0];
+			print("season {}: {} duels, {} leads with {:.1f}", season, league.duels(), leader.name(), leader.rating());
+		}
+	}
+	league.print_standings();
+	league.play_finals(8);
+	league.print_cards(6);
+	league.print_totals();
+	league.check();
+	print("checksum {}", league.checksum());
+}
+main();

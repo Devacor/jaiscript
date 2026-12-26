@@ -58,15 +58,15 @@ public:
 	}
 
 	void rect(int x, int y, int rw, int rh, int color) {
-		for (int yy = imax(0, y); yy < imin(h * 2, y + rh); ++yy) {
-			for (int xx = imax(0, x); xx < imin(w, x + rw); ++xx) { px[yy * w + xx] = color; }
+		for (int yy = math::max(0, y); yy < math::min(h * 2, y + rh); ++yy) {
+			for (int xx = math::max(0, x); xx < math::min(w, x + rw); ++xx) { px[yy * w + xx] = color; }
 		}
 	}
 
 	// one color per pixel row from top to bottom, from rows y0 to y1 (exclusive)
 	void gradient(int y0, int y1, math::color top, math::color bottom) {
-		for (int y = imax(0, y0); y < imin(h * 2, y1); ++y) {
-			int c = color_idx(math::mix_rgb(top, bottom, 1.0 * (y - y0) / imax(1, y1 - y0 - 1)));
+		for (int y = math::max(0, y0); y < math::min(h * 2, y1); ++y) {
+			int c = color_idx(math::mix_rgb(top, bottom, 1.0 * (y - y0) / math::max(1, y1 - y0 - 1)));
 			for (int x = 0; x < w; ++x) { px[y * w + x] = c; }
 		}
 	}
@@ -87,7 +87,7 @@ public:
 	void text_right(int x_end, int row, string s, int color) { text(x_end - s.size(), row, s, color); }
 
 	// an Art (defs.jai) at pixel (x, y), through a code -> color table
-	void art(shared_ptr<Art> a, int x, int y, array<int> lut) {
+	void art(shared_ptr<Art> a, int x, int y, const array<int>& lut) {
 		for (int ay = 0; ay < a.h; ++ay) {
 			for (int ax = 0; ax < a.w; ++ax) {
 				int code = a.pix[ay * a.w + ax];
@@ -97,16 +97,16 @@ public:
 	}
 
 	// s in the 3x5 font with its top-left at pixel (x, y), a color per font row, a shadow below right
-	void lettering(string s, int x, int y, int scale, array<int> shades, int shadow) {
+	void lettering(string s, int x, int y, int scale, const array<int>& shades, int shadow) {
 		for (int pass = 0; pass < 2; ++pass) {
 			for (int i = 0; i < s.size(); ++i) {
-				string ch = s.substr(i, 1);
+				char ch = s[i];
 				if (!FONT5.has(ch)) { continue; }
 				auto& glyph_rows = FONT5[ch];
 				int gx = x + i * 4 * scale;
 				for (int ry = 0; ry < 5; ++ry) {
 					for (int rx = 0; rx < 3; ++rx) {
-						if (glyph_rows[ry].substr(rx, 1) != "#") { continue; }
+						if (glyph_rows[ry][rx] != '#') { continue; }
 						if (pass == 0 && shadow >= 0) { rect(gx + (rx + 1) * scale, y + (ry + 1) * scale, scale, scale, shadow); }
 						if (pass == 1) { rect(gx + rx * scale, y + ry * scale, scale, scale, shades[ry]); }
 					}

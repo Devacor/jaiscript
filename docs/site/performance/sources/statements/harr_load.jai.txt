@@ -1,0 +1,19 @@
+class P {
+	int a = 1;
+	int b = 2;
+}
+
+int run(int n) {
+	array<shared_ptr<P>> a = [];
+	for (int i = 0; i < 1024; ++i) {
+		a.push(new P());
+	}
+	int s = 0;
+	for (int i = 0; i < n; ++i) {
+		const auto& q = a[i & 1023];
+		s += q.a;
+	}
+	return s;
+}
+
+print(run(10000000));

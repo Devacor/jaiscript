@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <jaiscript/detail/regex_library.hpp>
 #include <jaiscript/detail/regex.hpp>
 #include <jaiscript/detail/work_budget.hpp>
@@ -110,12 +111,6 @@ namespace jai::detail::regex_library {
 		return n;
 	}
 
-	inline size_t byte_of_character(const std::string& text, script_int index) {
-		size_t at = 0;
-		for (script_int k = 0; k < index && at < text.size(); ++k) { at += utf8::decode(text, at).length; }
-		return at;
-	}
-
 	// Positions of successive matches, counted once through the text
 	struct position_counter {
 		const std::string& text;
@@ -128,6 +123,12 @@ namespace jai::detail::regex_library {
 			chars += character_count(text, byte, offset);
 			byte = offset;
 			return chars;
+		}
+		// On to the character at `index`; false: the text ends ahead of it, or it is negative
+		bool move_to(script_int index) {
+			if (!utf8) { chars = static_cast<script_int>(byte = static_cast<size_t>(std::clamp<script_int>(index, 0, static_cast<script_int>(text.size())))); }
+			for (; utf8 && chars < index && byte < text.size(); ++chars) { byte += utf8::decode(text, byte).length; }
+			return chars == index;
 		}
 	};
 
@@ -319,16 +320,15 @@ namespace jai::detail::regex_library {
 		}
 		R matches(const std::vector<script_value>& args) const { return full_match(self(args), subject_arg(args, 1, "matches", eng)); }
 
-		script_value search_from(const regex_value& rv, const subject_text& s, size_t from) const {
-			const std::string& text = s.text();
+		script_value search_from(const regex_value& rv, const subject_text& s, position_counter counter) const {
+			const std::string& text = counter.text;
 			search_budget budget(eng);
 			regex::searcher searcher(*rv.re, s.kind(), budget.poll());
 			std::vector<size_t> slots;
-			if (!searcher.find(text, from, true, slots)) {
+			if (!searcher.find(text, counter.byte, true, slots)) {
 				budget.settle(searcher);
 				return script_value(std::monostate{}, eng);
 			}
-			position_counter counter{text, s.utf8};
 			return make_match(match_of(rv.re, text, s.utf8, slots, counter));
 		}
 
@@ -336,17 +336,13 @@ namespace jai::detail::regex_library {
 			const regex_value& rv = self(args);
 			const subject_text s = subject_arg(args, 1, "search", eng);
 			require_subject(*rv.re, s);
-			const std::string& text = s.text();
-			size_t from = 0;
+			position_counter from{s.text(), s.utf8};
 			if (args.size() == 3) {
 				const script_value& p = args[2].deref();
 				if (!p.is_int()) { raise("regex: search expects an int start position, got " + kind_name(p, eng)); }
-				const script_int start = p.as_int();
-				const script_int size = s.utf8 ? character_count(text, 0, text.size()) : static_cast<script_int>(text.size());
-				if (start < 0 || start > size) {
-					raise("regex: search position " + std::to_string(start) + " is outside the text (0 to " + std::to_string(size) + ")");
+				if (const script_int start = p.as_int(); !from.move_to(start)) {
+					raise("regex: search position " + std::to_string(start) + " is outside the text (0 to " + std::to_string(from.at(from.text.size())) + ")");
 				}
-				from = s.utf8 ? byte_of_character(text, start) : static_cast<size_t>(start);
 			}
 			return search_from(rv, s, from);
 		}
@@ -366,7 +362,7 @@ namespace jai::detail::regex_library {
 			for (size_t from = 0; from <= text.size() && searcher.find(text, from, true, slots);) {
 				const size_t begin = slots[0], end = slots[1];
 				budget.match();
-				if (!limits.memory_charge(sizeof(script_value) + sizeof(regex_match) + (end - begin))) [[unlikely]] { return raise_memory_cap(limits); }
+				if (!limits.memory_admits(sizeof(script_value) + sizeof(regex_match) + (end - begin))) [[unlikely]] { return raise_memory_cap(limits); }
 				items.push(make_match(match_of(rv.re, text, s.utf8, slots, counter)));
 				from = end == begin ? regex::next_character(text, end, s.kind()) : end;
 			}
@@ -430,7 +426,7 @@ namespace jai::detail::regex_library {
 			budget.settle(searcher);
 			out.append(text, last, std::string::npos);
 			auto& limits = engine_access::execution_limits(*eng);
-			if (!limits.memory_charge(out.size())) [[unlikely]] { return raise_memory_cap(limits); }
+			if (!limits.memory_admits(out.size())) [[unlikely]] { return raise_memory_cap(limits); }
 			return text_value(eng, std::move(out), s.utf8);
 		}
 
@@ -453,7 +449,7 @@ namespace jai::detail::regex_library {
 			auto& limits = engine_access::execution_limits(*eng);
 			bool denied = false;
 			auto push = [&](size_t at, size_t count) {
-				if (denied || !limits.memory_charge(sizeof(script_value) + count)) { denied = true; return; }
+				if (denied || !limits.memory_admits(sizeof(script_value) + count)) { denied = true; return; }
 				items.push(text_value(eng, text.substr(at, count), s.utf8));
 			};
 			search_budget budget(eng);
@@ -564,7 +560,7 @@ namespace jai::detail::regex_library {
 		if (argc != 1 || !text_of(args[0], s)) { return false; }
 		const regex_value& rv = *static_cast<const regex_value*>(self);
 		library::require_subject(*rv.re, s);
-		out = rv.lib->search_from(rv, s, 0);
+		out = rv.lib->search_from(rv, s, {s.text(), s.utf8});
 		return true;
 	}
 	bool match_text_lane(void* self, const script_value& receiver, const script_value*, size_t argc, script_value& out) {
@@ -609,14 +605,15 @@ namespace jai::detail::regex_library {
 			})
 			.build();
 		dynamic_binder<regex_match>(eng, "regex::match").build();
+		engine_access::library_class(eng, "regex");
+		engine_access::library_class(eng, "regex::match");
 
 		const auto regex_class = engine_access::get_class_definition(eng, "regex");
 		const auto match_class = engine_access::get_class_definition(eng, "regex::match");
 		auto lib = std::make_shared<library>(library{&eng, type_ids{regex_class->get_type_id(), match_class->get_type_id()}, regex_class.get(), match_class.get()});
 
 		auto method = [&](class_definition& def, const char* name, size_t arity, script_function fn) {
-			def.add_method(name, std::move(fn), arity);
-			def.note_host_overload(engine_access::symbolize(eng, name), arity, true);
+			def.add_host_method(name, /*writes=*/false, std::move(fn), arity);
 		};
 		class_definition& rc = *regex_class;
 		method(rc, "matches", 1, library_call<&library::matches>{lib});
@@ -652,7 +649,7 @@ namespace jai::detail::regex_library {
 				return refused(e, "regex::escape expects one string, got " + (a.size() == 1 ? kind_name(a[0], e) : std::to_string(a.size()) + " arguments"));
 			}
 			return text_value(e, regex::escape(t.text()), t.utf8);
-		}, 1);
+		}, std::vector<param_type_info>{ script_value_type::jai_string_type });
 
 		class_definition& mc = *match_class;
 		method(mc, "text", 0, [lib](const std::vector<script_value>& a) -> R {

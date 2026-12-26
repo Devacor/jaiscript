@@ -171,7 +171,6 @@ void json_archive_writer::write_string(const std::string& value) {
 void json_archive_writer::write_binary(const void* data, size_t size) {
     static const char hexd[] = "0123456789abcdef";
     begin_scalar();
-    out_.reserve(out_.size() + size * 2 + 2);
     out_ += '"';
     const uint8_t* bytes = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < size; ++i) {
@@ -326,7 +325,9 @@ void json_archive_writer::begin_value(const script_value& given, std::vector<wri
 
         case script_value_type::jai_map_type: {
             const auto& map = value.as_map();
-            if (map_needs_tag(value)) {
+            // A map used as a key can itself have the shape of an encoded text key.
+            const bool key = !frames.empty() && frames.back().shape == write_shape::tagged_map && frames.back().phase == 1;
+            if (map_needs_tag(value) || (key && map.size() == 1 && map.begin()->first.as_string() == "$utf8")) {
                 open_value('{');
                 write_value_key("$map", false);
                 open_value('[');
@@ -366,7 +367,7 @@ void json_archive_writer::begin_value(const script_value& given, std::vector<wri
         }
 
         default:
-            write_leaf(value);
+            write_leaf(value, frames.empty() ? nullptr : &frames.back());
             return;
     }
 }
@@ -463,12 +464,7 @@ const script_value* json_archive_writer::next_child(write_frame& f, script_value
         }
         case write_shape::map: {
             if (f.next == f.source.as_map().end()) { return nullptr; }
-            const script_value& k = f.next->first;
-            if (k.is_string()) {
-                write_value_key(k.as_string(), !f.first);
-            } else {
-                write_value_key(k.to_string(), !f.first);
-            }
+            write_value_key(f.next->first.as_string(), !f.first);
             f.first = false;
             const script_value* child = &f.next->second;
             ++f.next;
@@ -555,7 +551,7 @@ void json_archive_writer::write_value_separator(bool comma) {
 
 void json_archive_writer::append_indentation() {
     const size_t width = detail::saturating_text_size(static_cast<size_t>(json_depth_), static_cast<size_t>(indent_));
-    if (charges_indentation_ && engine_ref_ && !detail::engine_access::execution_limits(*engine_ref_).memory_charge_items(1, width)) [[unlikely]] {
+    if (charges_indentation_ && engine_ref_ && !detail::engine_access::execution_limits(*engine_ref_).memory_admits_items(1, out_.size() > SIZE_MAX - width ? SIZE_MAX : out_.size() + width)) [[unlikely]] {
         detail::throw_memory_cap(detail::engine_access::execution_limits(*engine_ref_));
     }
     out_.append(width, ' ');
@@ -570,14 +566,13 @@ void json_archive_writer::write_value_key(std::string_view key, bool comma) {
 
 bool json_archive_writer::map_needs_tag(const script_value& value) {
     const auto& map = value.as_map();
-    auto string_like = [](script_value_type t) { return t == script_value_type::jai_string_type || t == script_value_type::jai_utf8_string_type; };
-    for (const auto& [k, v] : map) {
-        if (!string_like(k.type())) return true;
+    for (const auto& entry : map) {
+        if (!entry.first.is_string()) { return true; }
     }
-    if (!map.empty()) return false;
+    if (!map.empty()) { return false; }
     const auto ti = value.get_type_info();
-    const auto kt = ti ? ti->key_type() : nullptr;
-    return kt && !string_like(kt->base_type) && kt->base_type != script_value_type::jai_any_type &&
+    const auto kt = ti && ti->is_map() ? ti->key_type() : nullptr;
+    return kt && kt->base_type != script_value_type::jai_string_type && kt->base_type != script_value_type::jai_any_type &&
            kt->base_type != script_value_type::jai_null_type;
 }
 
@@ -589,7 +584,26 @@ namespace {
     }
 }
 
-void json_archive_writer::write_leaf(const script_value& val) {
+bool json_archive_writer::declares_enum(const write_frame& f, const script_value& value) const {
+    const type_info* slot = nullptr;
+    const type_info_ptr tag = f.source.get_type_info();
+    switch (f.shape) {
+        case write_shape::array:
+            if (tag && tag->is_array()) { slot = tag->element_type().get(); }
+            break;
+        case write_shape::map:
+        case write_shape::tagged_map:
+            if (tag && tag->is_map()) { slot = f.shape == write_shape::tagged_map && f.phase == 1 ? tag->key_type().get() : tag->value_type().get(); }
+            break;
+        case write_shape::instance:
+            return member_declares_enum(f.class_def, f.names[f.index - 1], value);
+        case write_shape::fields:
+            break;
+    }
+    return slot && slot->is_enum && slot->enum_owns(value.type_info_raw());
+}
+
+void json_archive_writer::write_leaf(const script_value& val, const write_frame* parent) {
     switch (val.type()) {
         case script_value_type::jai_null_type:
             out_.append("null");
@@ -600,6 +614,16 @@ void json_archive_writer::write_leaf(const script_value& val) {
             break;
 
         case script_value_type::jai_int_type:
+            // an enum's value in a slot no type declares it for: the record a load turns back into the enum (a declared slot's is the number)
+            if (const script_value& held = val.deref(); held.raw_storage_index() == script_value::TYPEID_INT && held.type_info_raw() && held.type_info_raw()->is_enum &&
+                !(parent && declares_enum(*parent, held))) [[unlikely]] {
+                out_.append("{\"$type\":\"");
+                append_escaped(held.type_info_raw()->type_name);
+                out_.append("\",\"$val\":");
+                append_json_integer(out_, held.unchecked_as_int());
+                out_ += '}';
+                break;
+            }
             append_json_integer(out_, val.as_int());
             break;
 
@@ -615,11 +639,15 @@ void json_archive_writer::write_leaf(const script_value& val) {
             break;
         }
 
-        case script_value_type::jai_utf8_string_type:
+        case script_value_type::jai_utf8_string_type: {
+            const bool key = parent && parent->shape == write_shape::tagged_map && parent->phase == 1;
+            if (key) { out_.append("{\"$utf8\":"); }
             out_ += '"';
             append_escaped(val.deref().unchecked_as_utf8().bytes);
             out_ += '"';
+            if (key) { out_ += '}'; }
             break;
+        }
 
         case script_value_type::jai_vec2_type:
         case script_value_type::jai_vec3_type:
@@ -778,6 +806,11 @@ bool json_archive_reader::peek_null() {
     uint32_t n;
     if (!next_node(n, /*peek_only=*/true)) return false;
     return nodes_[n].tag == JTag::Null;
+}
+
+bool json_archive_reader::peek_string() {
+    uint32_t n;
+    return next_node(n, /*peek_only=*/true) && nodes_[n].tag == JTag::Str;
 }
 
 void json_archive_reader::read_null() {

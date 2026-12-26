@@ -21,6 +21,8 @@ JaiDoom is a fan project, not affiliated with or endorsed by id Software; DOOM i
 
 ## Play
 
+In the browser, with nothing to install: https://jaiscript.com/play/index.html#jaidoom (Freedoom Phase 1). In a terminal:
+
 1. Build the runner (see `../../docs/BUILD.md`), or drop `jaiscript.exe` next to `play.bat`.
 2. Double-click `play.bat` (Windows) or run `./play.sh` (Linux, macOS, Git Bash).
 
@@ -87,6 +89,7 @@ jaiscript jaidoom.jai -- bootstrap               # fetch the data without the sc
 jaiscript jaidoom.jai -- --mute                  # no music or sound
 jaiscript p10_timedemo.jai                       # the deterministic benchmark (prints a frame hash and a state hash)
 jaiscript p10_timedemo.jai -- 120x78 sext        # the same in sextants (fit 0: the extreme pixels; workers 1: parallel blit)
+jaiscript p11_walls.jai                          # every wall texture of Freedoom's maps is found and stays in place (-- freedoom2)
 jaiscript shots.jai -- fight 105 tics 6          # the docs page's frames as .ans files (title.ans, fight.ans)
 jaiscript shots.jai -- fight 105 tics 6 pix sext # the same frames in sextants (panel adds fight_panel.ans: the J panel)
 ```

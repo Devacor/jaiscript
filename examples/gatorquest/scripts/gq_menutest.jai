@@ -79,6 +79,7 @@ int active_chars() {
 
 int run_menutest(string base_dir, int port) {
 	SAVE_DIR = base_dir + "/menutest";
+	NET_LISTEN_ADDRESS = "127.0.0.1";
 	file::make_directories(SAVE_DIR + "/chars");
 	array<string> old = file::list_directory(SAVE_DIR + "/chars");
 	for (int i = 0; i < old.size(); ++i) { file::remove(SAVE_DIR + "/chars/" + old[i]); }
@@ -101,7 +102,7 @@ int run_menutest(string base_dir, int port) {
 	mt_keys("down enter");
 	check(TM_PAGE == "host" && TM_SEL == 1, "Host a game opens the host page on Start hosting");
 	shared_ptr<net_server> blocker = new net_server();
-	bool blocked = blocker.listen(port + 1);
+	bool blocked = blocker.listen(port + 1, NET_LISTEN_ADDRESS);
 	title_key("up");
 	mt_clear_field(6);
 	mt_type(to_string(port + 1));

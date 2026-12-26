@@ -79,6 +79,8 @@ namespace jai::census {
     void hit_named(site s, const char* name, size_t name_size, uint32_t flags) noexcept;
     // the vm's position: the instruction about to run and its chunk row (coverage_general, coverage_cell)
     void set_position(uint16_t op, const void* row, uint32_t ip, const char* name, const char* file, uint32_t line) noexcept;
+    // the calling thread has no position: the row it names and that row's texts are about to die or move
+    void clear_position() noexcept;
 
     // A deep copy in flight: the outermost scope is the event, nested scopes and add_weight add to its weight (the values
     // the copy produced). finish names the copy's node so its death can be timed; src is the source's node (null: none).

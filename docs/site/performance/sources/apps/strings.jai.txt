@@ -1,0 +1,60 @@
+// String building: renders a paged inventory report, each row formatted from padded fields and appended to its page's
+// text, each page closed with a totals line.
+const int PAGES = 750;
+const int ROWS = 100;
+
+class Rng {
+	int state = 0;
+
+	Rng(int seed) {
+		state = seed;
+	}
+
+	int next() {
+		state = (state * 1103515245 + 12345) & 0x7FFFFFFF;
+		return state >> 16;
+	}
+}
+
+string make_name(Rng& rng, const array<string>& syllables) {
+	string name = "";
+	int count = 1 + rng.next() % 4;
+	for (int s = 0; s < count; ++s) {
+		name += syllables[rng.next() % syllables.size()];
+	}
+	return name;
+}
+
+string render_page(Rng& rng, int page_number, const array<string>& syllables, const array<string>& statuses) {
+	string page = `Inventory page ${page_number}\n`;
+	int total_cents = 0;
+	for (int row = 0; row < ROWS; ++row) {
+		int id = page_number * ROWS + row;
+		string name = make_name(rng, syllables);
+		int quantity = rng.next() % 100000;
+		int cents = rng.next() % 1000000;
+		string status = statuses[rng.next() % statuses.size()];
+		page += `| ${id:>6} | ${name:<16} | ${quantity:>7} | ${cents / 100:>6}.${cents % 100:02} | ${status:<4} |\n`;
+		total_cents += cents;
+	}
+	page += `Total: ${total_cents / 100}.${total_cents % 100:02}\n`;
+	return page;
+}
+
+time::stopwatch clock;
+clock.start();
+Rng rng = Rng(20261126);
+array<string> syllables = ["ka", "lo", "mi", "ra", "tu", "sen", "dor", "vel", "an", "is", "or", "eth", "qua", "zim", "pol", "ri"];
+array<string> statuses = ["ok", "late", "void", "held"];
+int result = 0;
+for (int p = 0; p < PAGES; ++p) {
+	string page = render_page(rng, p, syllables, statuses);
+	int size = page.size();
+	result = (result * 31 + size) & 0xFFFFFFFF;
+	result = (result * 31 + page[size / 3]) & 0xFFFFFFFF;
+	result = (result * 31 + page[size / 2]) & 0xFFFFFFFF;
+	result = (result * 31 + page[size - 2]) & 0xFFFFFFFF;
+}
+float elapsed = clock.elapsed() * 1000.0;
+print("result {}", result);
+print("time_ms {:.3f}", elapsed);

@@ -2,7 +2,8 @@
 """Check every href/src on the site.
 
 Relative links must point at a file that exists (a link that starts with / is read from the
-site root, as the not-found page's are); a #fragment must name an id in the target page;
+site root, as the not-found page's are; a file under HOSTED lies beside the published site and not
+in git, so its address is listed); a #fragment must name an id in the target page;
 external URLs are listed, never fetched.
 
     python site_tools/check_links.py
@@ -18,6 +19,7 @@ from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
 
 SITE = pathlib.Path(__file__).resolve().parent.parent / "site"
+HOSTED = SITE / "assets" / "intro"
 
 
 class Collector(HTMLParser):
@@ -65,6 +67,9 @@ def main():
             if parts.path:
                 path = unquote(parts.path)
                 target = (SITE / path.lstrip("/") if path.startswith("/") else page.parent / path).resolve()
+                if HOSTED in target.parents and not target.exists():
+                    external.setdefault(target.relative_to(SITE).as_posix(), []).append("%s:%d" % (rel, line))
+                    continue
                 if not target.exists():
                     failures.append("%s:%d: <%s %s=%r> target does not exist" % (rel, line, tag, key, v))
                     continue

@@ -95,6 +95,24 @@ public:
                 "{\"i\": 4000, \"sum\": 8002000}");
         });
 
+        test("locals_inside_a_callback_are_its_own_and_what_it_captured", [this]() {
+            check_both(
+                "string seen;\n"
+                "int plain(int a) { int twice = a * 2; if (a == 1) { seen += `${debug::locals()} ${debug::locals(1)}\\n`; } return twice; }\n"
+                "void run() {\n"
+                "    int bias = 4; array<int> xs = [3, 1, 2];\n"
+                "    array<int> a = array::map(xs, plain);\n"
+                "    array<int> b = array::map(xs, [bias](int v) -> int { int w = v + bias; if (v == 1) { seen += `${debug::locals()}\\n`; } return w; });\n"
+                "    array<int> c = array::map(xs, [&](int v) -> int { bias += v; int w = v + bias; if (v == 2) { seen += `${debug::locals()} ${debug::locals(1)}\\n`; } return w; });\n"
+                "    seen += `${bias}`;\n"
+                "}\n"
+                "run();\n",
+                "{\"a\": 1, \"twice\": 2} {\"bias\": 4, \"xs\": [3, 1, 2]}\n"
+                "{\"bias\": 4, \"v\": 1, \"w\": 5}\n"
+                "{\"bias\": 10, \"v\": 2, \"w\": 12} {\"a\": [6, 2, 4], \"b\": [7, 5, 6], \"bias\": 10, \"xs\": [3, 1, 2]}\n"
+                "10");
+        });
+
         test("a_rethrow_keeps_where_the_error_was_raised", [this]() {
             check_both(
                 "string seen;\n"                                                   // 1

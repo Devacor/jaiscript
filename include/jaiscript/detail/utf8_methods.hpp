@@ -6,7 +6,7 @@
 // utf8_string's builtin methods: the string library with character positions. Every string method serves a utf8_string receiver
 // (the bodies read and write through unchecked_text); a string it returns comes back as a utf8_string. The methods that count or
 // place characters are the character forms: size/length, at/front/back, substr, find/rfind, the find_*_of family, insert, erase,
-// the pads, reverse and split(""). Positions translate through the node's caches (ASCII flag, remembered positions, breadcrumbs),
+// remove_prefix/remove_suffix, a trim of given characters, the pads, reverse and split(""). Positions translate through the node's caches (ASCII flag, remembered positions, breadcrumbs),
 // written only while no parallel region runs. Needs engine.hpp ahead of it.
 
 #include <jaiscript/detail/builtin_methods.hpp>
@@ -92,7 +92,8 @@ namespace jai::detail {
             const size_t len = utf8::length(n, cache);
             pos = utf8::normalize(pos, len);
             if (pos < 0) return pos;
-            return static_cast<script_int>(utf8::byte_of(n, std::min(static_cast<size_t>(pos), len), cache));
+            if (pos > static_cast<script_int>(len)) return static_cast<script_int>(n.bytes.size() + 1);   // past the end stays past it
+            return static_cast<script_int>(utf8::byte_of(n, static_cast<size_t>(pos), cache));
         };
         const builtin_method string_substr = get("substr");
         m[sym->intern("substr")] = [=](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> R {
@@ -159,19 +160,57 @@ namespace jai::detail {
             return R(ctx.make_value());
         };
 
+        // a text's characters as numbers to compare: its code points, a byte that starts none a number of its own
+        auto codes = [](const std::string& s) {
+            std::vector<uint32_t> out;
+            for (size_t at = 0; at < s.size();) { const utf8::step st = utf8::decode(s, at); out.push_back(st.valid ? st.codepoint : 0x110000u + static_cast<unsigned char>(s[at])); at += st.length; }
+            return out;
+        };
+
+        // the counted removals and the trims of a character set
+        for (const char* name : {"remove_prefix", "remove_suffix"}) {
+            const builtin_method string_remove = get(name);
+            const bool prefix = name[7] == 'p';
+            m[sym->intern(name)] = [=](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> R {
+                if (args.size() != 1 || !args[0].is_int()) return string_remove(ctx, self, args);
+                const bool cache = utf8::may_cache(ctx);
+                const script_utf8& n = node(self);
+                const size_t len = utf8::length(n, cache);
+                const size_t count = std::min(len, saturating_count(std::max<script_int>(args[0].unchecked_as_int(), 0)));
+                const size_t cut = utf8::byte_of(n, prefix ? count : len - count, cache);
+                std::string& bytes = self.unchecked_as_utf8_ref().bytes;
+                if (prefix) { bytes.erase(0, cut); } else { bytes.erase(cut); }
+                return R(ctx.make_value());
+            };
+        }
+        struct trim_kind { const char* name; bool left; bool right; };
+        for (const trim_kind tk : {trim_kind{"trim", true, true}, trim_kind{"trim_left", true, false}, trim_kind{"trim_right", false, true}}) {
+            const builtin_method string_trim = get(tk.name);
+            m[sym->intern(tk.name)] = [=](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> R {
+                const std::string* set = args.size() == 1 ? args[0].text_bytes() : nullptr;
+                if (!set || std::none_of(set->begin(), set->end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; })) return string_trim(ctx, self, args);   // ASCII bytes are characters
+                const std::vector<uint32_t> chars = codes(*set);
+                const std::vector<uint32_t> text = codes(node(self).bytes);
+                auto kept = [&](uint32_t c) { return std::find(chars.begin(), chars.end(), c) == chars.end(); };
+                const size_t first = tk.left ? static_cast<size_t>(std::find_if(text.begin(), text.end(), kept) - text.begin()) : 0;
+                const size_t last = tk.right ? static_cast<size_t>(text.rend() - std::find_if(text.rbegin(), text.rend(), kept)) : text.size();
+                const bool cache = utf8::may_cache(ctx);
+                const size_t b0 = utf8::byte_of(node(self), first, cache), b1 = utf8::byte_of(node(self), std::max(first, last), cache);
+                std::string& bytes = self.unchecked_as_utf8_ref().bytes;
+                bytes = bytes.substr(b0, b1 - b0);
+                return R(ctx.make_value());
+            };
+        }
+
         // the character-set searches: a position of a character in (or not in) the argument's characters
         struct set_search { const char* name; bool last; bool negate; };
         for (const set_search ss : {set_search{"find_first_of", false, false}, set_search{"find_last_of", true, false}, set_search{"find_first_not_of", false, true}, set_search{"find_last_not_of", true, true}}) {
             const builtin_method string_search = get(ss.name);
             m[sym->intern(ss.name)] = [=](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> R {
                 if (args.empty() || args.size() > 2 || !args[0].text_bytes() || (args.size() == 2 && !args[1].is_int())) return string_search(ctx, self, args);
-                const bool cache = utf8::may_cache(ctx);
                 const script_utf8& n = node(self);
-                const std::string& set = *args[0].text_bytes();
-                std::vector<uint32_t> chars;
-                for (size_t at = 0; at < set.size();) { const utf8::step st = utf8::decode(set, at); chars.push_back(st.valid ? st.codepoint : 0x110000u + static_cast<unsigned char>(set[at])); at += st.length; }
-                std::vector<uint32_t> text;
-                for (size_t at = 0; at < n.bytes.size();) { const utf8::step st = utf8::decode(n.bytes, at); text.push_back(st.valid ? st.codepoint : 0x110000u + static_cast<unsigned char>(n.bytes[at])); at += st.length; }
+                const std::vector<uint32_t> chars = codes(*args[0].text_bytes());
+                const std::vector<uint32_t> text = codes(n.bytes);
                 const script_int len = static_cast<script_int>(text.size());
                 script_int start = ss.last ? len - 1 : 0;
                 if (args.size() == 2) {
@@ -203,19 +242,9 @@ namespace jai::detail {
                 const script_int want = args[0].unchecked_as_int();
                 if (want <= static_cast<script_int>(len)) return R(ctx.make_value());
                 const size_t total = saturating_count(want) - len;
-                if (!builtin_memory_charge(ctx.get_engine(), total, fill.size())) [[unlikely]] { return builtin_memory_cap(ctx.get_engine()); }
+                if (!builtin_memory_admits(ctx.get_engine(), total, fill.size())) [[unlikely]] { return builtin_memory_cap(ctx.get_engine()); }
                 const size_t left = pk.side < 0 ? total : pk.side > 0 ? 0 : total / 2;
-                auto tiled = [&](size_t characters) {
-                    std::string out;
-                    for (size_t at = 0; characters > 0; --characters) {
-                        if (at == fill.size()) { at = 0; }
-                        const size_t width = utf8::decode(fill, at).length;
-                        out.append(fill, at, width);
-                        at += width;
-                    }
-                    return out;
-                };
-                const std::string lhs = tiled(left), rhs = tiled(total - left);
+                const std::string lhs = utf8::tiled(fill, left, true), rhs = utf8::tiled(fill, total - left, true);
                 std::string& bytes = self.unchecked_as_utf8_ref().bytes;
                 bytes = lhs + bytes + rhs;
                 return R(ctx.make_value());
@@ -237,7 +266,7 @@ namespace jai::detail {
         const builtin_method string_chars = get("utf8_chars");
         m[sym->intern("split")] = [=](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> R {
             const std::string* sep = args.empty() ? nullptr : args[0].text_bytes();
-            if (args.size() == 1 && sep && sep->empty()) {   // the empty separator: the characters
+            if (sep && sep->empty() && (args.size() == 1 || (args.size() == 2 && args[1].is_int()))) {   // the empty separator: the characters (a limit does not count there, as a string's)
                 R r = string_chars(ctx, self, std::vector<script_value>{});
                 if (!r) return r;
                 return utf8_result(ctx, std::move(r.value()));

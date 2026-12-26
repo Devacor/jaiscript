@@ -1,0 +1,15 @@
+int run(int n) {
+	map<string, int> m = {};
+	array<string> ks = [];
+	for (int i = 0; i < 1024; ++i) {
+		ks.push("key" + to_string(i));
+		m[ks[i]] = i;
+	}
+	int s = 0;
+	for (int i = 0; i < n; ++i) {
+		s += m[ks[i & 1023]];
+	}
+	return s;
+}
+
+print(run(10000000));

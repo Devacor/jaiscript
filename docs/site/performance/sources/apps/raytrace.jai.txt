@@ -1,0 +1,142 @@
+// Ray tracer: renders four spheres over a checkered floor lit by one light, with diffuse shading, shadow rays and mirror
+// reflections, through a small vector class with operators, and hashes the 8-bit pixels.
+const int WIDTH = 96;
+const int HEIGHT = 72;
+const int MAX_DEPTH = 3;
+const float EPSILON = 0.0001;
+const float FAR = 1000.0;
+
+class Vec {
+	float x = 0.0;
+	float y = 0.0;
+	float z = 0.0;
+
+	Vec() {}
+
+	Vec(float a_x, float a_y, float a_z) {
+		x = a_x;
+		y = a_y;
+		z = a_z;
+	}
+
+	Vec operator+(const Vec& o) { return Vec(x + o.x, y + o.y, z + o.z); }
+	Vec operator-(const Vec& o) { return Vec(x - o.x, y - o.y, z - o.z); }
+	Vec operator*(float k) { return Vec(x * k, y * k, z * k); }
+	Vec times(const Vec& o) { return Vec(x * o.x, y * o.y, z * o.z); }
+	float dot(const Vec& o) { return x * o.x + y * o.y + z * o.z; }
+
+	Vec normalized() {
+		float scale = 1.0 / math::sqrt(x * x + y * y + z * z);
+		return Vec(x * scale, y * scale, z * scale);
+	}
+}
+
+class Sphere {
+	Vec center;
+	float radius = 0.0;
+	Vec color;
+	float reflect = 0.0;
+
+	Sphere(Vec a_center, float a_radius, Vec a_color, float a_reflect) {
+		center = a_center;
+		radius = a_radius;
+		color = a_color;
+		reflect = a_reflect;
+	}
+}
+
+class Hit {
+	float distance = FAR;
+	Vec point;
+	Vec normal;
+	Vec color;
+	float reflect = 0.0;
+}
+
+class Scene {
+	array<Sphere> spheres;
+	Vec light = Vec(-3.0, 5.0, -2.0);
+
+	Scene() {
+		spheres.push(Sphere(Vec(0.0, 0.0, 3.0), 1.0, Vec(0.9, 0.2, 0.2), 0.3));
+		spheres.push(Sphere(Vec(-2.0, -0.25, 4.0), 0.75, Vec(0.2, 0.8, 0.3), 0.1));
+		spheres.push(Sphere(Vec(2.0, -0.4, 2.5), 0.6, Vec(0.3, 0.4, 0.9), 0.5));
+		spheres.push(Sphere(Vec(0.6, -0.75, 1.4), 0.25, Vec(0.9, 0.8, 0.2), 0.0));
+	}
+
+	Hit closest(const Vec& origin, const Vec& direction) {
+		Hit hit;
+		for (Sphere& sphere : spheres) {
+			Vec offset = origin - sphere.center;
+			float b = offset.dot(direction);
+			float c = offset.dot(offset) - sphere.radius * sphere.radius;
+			float discriminant = b * b - c;
+			if (discriminant > 0.0) {
+				float t = -b - math::sqrt(discriminant);
+				if (t > EPSILON && t < hit.distance) {
+					hit.distance = t;
+					hit.point = origin + direction * t;
+					hit.normal = (hit.point - sphere.center).normalized();
+					hit.color = sphere.color;
+					hit.reflect = sphere.reflect;
+				}
+			}
+		}
+		if (direction.y < -EPSILON) {
+			float t = (-1.0 - origin.y) / direction.y;
+			if (t > EPSILON && t < hit.distance) {
+				hit.distance = t;
+				hit.point = origin + direction * t;
+				hit.normal = Vec(0.0, 1.0, 0.0);
+				bool light_square = (cast<int>(hit.point.x + 2000.0) + cast<int>(hit.point.z + 2000.0)) % 2 == 0;
+				hit.color = light_square ? Vec(0.9, 0.9, 0.9) : Vec(0.2, 0.2, 0.2);
+				hit.reflect = 0.15;
+			}
+		}
+		return hit;
+	}
+
+	Vec trace(const Vec& origin, const Vec& direction, int depth) {
+		Hit hit = closest(origin, direction);
+		if (hit.distance >= FAR) {
+			float sky = 0.5 + 0.5 * direction.y;
+			return Vec(0.4, 0.6, 1.0) * sky;
+		}
+		Vec start = hit.point + hit.normal * EPSILON;
+		Vec to_light = light - hit.point;
+		float light_distance = math::sqrt(to_light.dot(to_light));
+		Vec light_direction = to_light * (1.0 / light_distance);
+		float diffuse = math::max(0.0, hit.normal.dot(light_direction));
+		if (diffuse > 0.0 && closest(start, light_direction).distance < light_distance) {
+			diffuse = 0.0;
+		}
+		Vec result = hit.color * (0.1 + 0.9 * diffuse);
+		if (hit.reflect > 0.0 && depth < MAX_DEPTH) {
+			Vec bounce = direction - hit.normal * (2.0 * direction.dot(hit.normal));
+			result = result * (1.0 - hit.reflect) + trace(start, bounce, depth + 1) * hit.reflect;
+		}
+		return result;
+	}
+}
+
+int to_byte(float channel) {
+	return cast<int>(math::max(0.0, math::min(1.0, channel)) * 255.0 + 0.5);
+}
+
+time::stopwatch clock;
+clock.start();
+Scene scene;
+Vec eye = Vec(0.0, 0.5, -1.5);
+int result = 0;
+for (int py = 0; py < HEIGHT; ++py) {
+	for (int px = 0; px < WIDTH; ++px) {
+		Vec direction = Vec((px - WIDTH * 0.5) / HEIGHT, (HEIGHT * 0.5 - py) / HEIGHT, 1.0).normalized();
+		Vec color = scene.trace(eye, direction, 0);
+		result = (result * 31 + to_byte(color.x)) & 0xFFFFFFFF;
+		result = (result * 31 + to_byte(color.y)) & 0xFFFFFFFF;
+		result = (result * 31 + to_byte(color.z)) & 0xFFFFFFFF;
+	}
+}
+float elapsed = clock.elapsed() * 1000.0;
+print("result {}", result);
+print("time_ms {:.3f}", elapsed);

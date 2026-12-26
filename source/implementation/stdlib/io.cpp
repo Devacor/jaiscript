@@ -49,6 +49,10 @@ namespace stdlib {
         switch (v.raw_storage_index()) {
             case script_value::TYPEID_STRING: out += v.unchecked_as_string(); return;
             case script_value::TYPEID_INT: {
+                if (const type_info* shown = detail::shown_enum(v)) [[unlikely]] {
+                    if (const std::string* name = detail::enum_shown_name(*shown, v)) { out += *name; } else { detail::append_enum_value_text(out, *shown, v); }
+                    return;
+                }
                 char digits[24];
                 auto res = std::to_chars(digits, digits + sizeof(digits), v.unchecked_as_int());
                 out.append(digits, res.ptr);
@@ -174,13 +178,12 @@ namespace stdlib {
     }
 
     // print(...) over its arguments; literal: format_values' rule for the first argument
-    inline checked_result<script_value> print_values(engine* eng, const std::vector<script_value>& raw_args, bool literal) {
+    inline checked_result<script_value> print_values_to(std::ostream& out, engine* eng, const std::vector<script_value>& raw_args, bool literal) {
         // every value shows its display text, as to_string(x) and `${x}` do; a container's or an object's is never a format string
         std::vector<script_value> shown;
         if (auto failed = show_arguments(eng, raw_args, shown)) { return std::move(*failed); }
         const bool first_was_shown = !raw_args.empty() && !detail::plain_text_value(raw_args[0]);
         const std::vector<script_value>& args = shown.empty() ? raw_args : shown;
-        std::ostream& out = eng ? detail::engine_access::get_output_stream(*eng) : std::cout;
 
         if (args.empty()) {
             out << std::endl;
@@ -265,6 +268,17 @@ namespace stdlib {
         return script_value(std::monostate{}, eng);
     }
 
+    // on a parallel region's chunk the text waits in the chunk, and the join writes it out in element order
+    inline checked_result<script_value> print_values(engine* eng, const std::vector<script_value>& raw_args, bool literal) {
+        if (eng && detail::engine_access::region_defers_output(*eng)) {
+            std::ostringstream text;
+            checked_result<script_value> result = print_values_to(text, eng, raw_args, literal);
+            detail::engine_access::defer_region_output(*eng, std::move(text).str());
+            return result;
+        }
+        return print_values_to(eng ? detail::engine_access::get_output_stream(*eng) : std::cout, eng, raw_args, literal);
+    }
+
     // Special types for controlling print behavior
     struct skip_newline_t {};
     struct skip_flush_t {};
@@ -292,9 +306,10 @@ namespace stdlib {
     }
 
     void register_io_functions(engine& eng_ref) {
+        detail::engine_access::library_names own_names(eng_ref);
         engine* eng = &eng_ref;
-        dynamic_binder<skip_newline_t>(eng_ref, "skip_newline_t").build();
-        dynamic_binder<skip_flush_t>(eng_ref, "skip_flush_t").build();
+        dynamic_binder<skip_newline_t>(eng_ref, "skip_newline_t").clone_by_copy().build();
+        dynamic_binder<skip_flush_t>(eng_ref, "skip_flush_t").clone_by_copy().build();
         
         auto skip_newline_ptr = std::make_shared<skip_newline_t>();
         auto skip_flush_ptr = std::make_shared<skip_flush_t>();
@@ -319,8 +334,7 @@ namespace stdlib {
         };
         // format, vformat and to_string give a string whatever they are passed: the registration states it, as a typed binding's does
         const auto add_text_function = [&eng_ref](const std::string& name, script_function fn) {
-            detail::engine_access::stage_host_result(eng_ref, script_value_type::jai_string_type);
-            eng_ref.add_variadic_function(name, std::move(fn));
+            detail::engine_access::register_variadic(eng_ref, name, std::move(fn), script_value_type::jai_string_type);
         };
         add_text_function("format", [eng](const std::vector<script_value>& args) -> checked_result<script_value> {
             return format_values(eng, args.data(), args.size(), false);

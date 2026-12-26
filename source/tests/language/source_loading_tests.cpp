@@ -184,6 +184,10 @@ public:
 			[number](int v) { return "return " + number(v) + ";" + pad(v); },
 			[](int v) { return "return (;" + pad(v); },
 			[](folder& f) { f.write("root.jai", "int probe() { include \"dep.jai\"; return 0; }\nreturn probe();\n"); }, run_root});
+		result.push_back({"block_include", "dep.jai",
+			[number](int v) { return "found = " + number(v) + ";" + pad(v); },
+			[](int v) { return "found = (;" + pad(v); },
+			[](folder& f) { f.write("root.jai", "int found = 0;\n{ include \"dep.jai\"; }\nreturn found;\n"); }, run_root});
 		result.push_back({"literal_template", "page.spider", text_page, broken_page,
 			[](folder& f) { f.write("root.jai", "return template(\"page.spider\").to_string();\n"); }, run_root});
 		result.push_back({"dynamic_template", "page.spider", text_page, broken_page,
@@ -196,6 +200,10 @@ public:
 			[number](int v) { return "return " + number(v) + ";" + pad(v); },
 			[](int v) { return "return (;" + pad(v); },
 			[](folder& f) { f.write("holder.jai", "int sl_spliced() { include \"dep.jai\"; return 0; }\n"); }, call_after_import("holder.jai", "sl_spliced();")});
+		result.push_back({"module_block_include", "dep.jai",
+			[number](int v) { return "sl_found = " + number(v) + ";" + pad(v); },
+			[](int v) { return "sl_found = (;" + pad(v); },
+			[](folder& f) { f.write("holder.jai", "int sl_found = 0;\n{ include \"dep.jai\"; }\nint sl_block() { return sl_found; }\n"); }, call_after_import("holder.jai", "sl_block();")});
 		result.push_back({"module_template", "page.spider", text_page, broken_page,
 			[](folder& f) { f.write("holder.jai", "string sl_page() { return template(\"page.spider\").to_string(); }\n"); }, call_after_import("holder.jai", "sl_page();")});
 		result.push_back({"generic_file", "box.jai",
@@ -467,10 +475,10 @@ public:
 			}
 		});
 
-		test("a_load_that_spans_a_save_shows_the_observer_both_versions", [this]() {
-			// two functions splice one file and a save lands between the two splices: the program holds two versions of the
-			// file until its next check, and the observer saw the file twice, under two stamps, so a host can tell
-			bool spanned = false;
+		test("a_save_that_lands_during_a_load_gives_every_splice_of_the_file_one_version", [this]() {
+			// two functions splice one file and a save lands at one stamp query of the load: the load asks the file's stamp once
+			// while no script runs, so both splices take the text it read, the observer saw that read alone, and the next check
+			// runs the save
 			for (int at = 1; at <= 8; ++at) {
 				for (const bool before : {true, false}) {
 					const std::string where = std::string(" (save ") + (before ? "before" : "after") + " query " + std::to_string(at) + ")";
@@ -484,17 +492,12 @@ public:
 					save.arm(at, before, [&] { f.write("dep.jai", "return 2; "); });
 					const script_int loaded = eng->execute_file(f.path("root.jai")).as_int();
 					save.disarm();
-					check_true(loaded == 101 || loaded == 102 || loaded == 202, "each splice is a whole version" + where + ": " + std::to_string(loaded));
-					if (loaded == 102) {
-						spanned = true;
-						check_eq(size_t(2), seen.count("dep.jai"), "the observer saw both reads" + where);
-						check_true(seen.loads.size() >= 2 && seen.saw("dep.jai", "return 1;") && seen.saw("dep.jai", "return 2; "), "one of each version" + where);
-					}
-					check_true(stamped_as_saved(seen, f, "dep.jai"), "each under the stamp its bytes were saved with" + where);
+					check_true(loaded == 101 || loaded == 202, "both splices are one version" + where + ": " + std::to_string(loaded));
+					check_eq(size_t(1), seen.count("dep.jai"), "the observer saw one read" + where);
+					check_true(stamped_as_saved(seen, f, "dep.jai"), "under the stamp its bytes were saved with" + where);
 					check_eq(script_int(save.fired ? 202 : 101), eng->execute_file(f.path("root.jai")).as_int(), "the next check runs one version" + where);
 				}
 			}
-			check_true(spanned, "some landing fell between the two splices");
 		});
 
 		test("the_observer_sees_each_whole_read_once_with_the_stamp_of_its_bytes", [this]() {
@@ -525,6 +528,73 @@ public:
 			f.write("dep.jai", "return 60;");
 			check_eq(script_int(361), eng->execute_file(f.path("root.jai")).as_int());
 			check_eq(removed, seen.loads.size(), "an empty observer removes it");
+		});
+
+		// While no script code runs (a load's gather, its imports' checks, the parses that splice a template) the load asks each file's
+		// stamp once; a run closes that stretch, since its code may save a file the load reads again
+		test("a_load_asks_a_files_stamp_once_in_each_stretch_without_script_code", [this]() {
+			folder f("asked_once");
+			std::map<std::string, int> asked;
+			auto eng = make_engine();
+			stdlib::register_all(*eng);
+			stdlib::register_web(*eng);
+			eng->jaibite_cache(false);
+			eng->add_include_path(f.dir.string());
+			eng->file_stamp_source([&asked](const std::string& a_path) {
+				++asked[std::filesystem::path(a_path).filename().string()];
+				return disk_stamp(a_path);
+			});
+			f.write("root.jai", "import \"mid.jai\";\nreturn sl_mid() + sl_leaf();\n");
+			f.write("mid.jai", "import \"leaf.jai\";\nint sl_mid() { return template(\"page.spider\").to_string().to_int(); }\n");
+			f.write("leaf.jai", "int sl_leaf() { return template(\"page.spider\").to_string().to_int() * 10; }\n");
+			f.write("page.spider", "4");
+			check_eq(script_int(44), eng->execute_file(f.path("root.jai")).as_int());
+			std::string counts;
+			for (const auto& [file, times] : asked) { counts += file + "=" + std::to_string(times) + " "; }
+			const std::map<std::string, int> most = {{"root.jai", 3}, {"mid.jai", 3}, {"leaf.jai", 4}, {"page.spider", 4}};
+			for (const auto& [file, limit] : most) {
+				check_true(asked[file] <= limit, "asked at most " + std::to_string(limit) + " times: " + file + " (" + counts + ")");
+			}
+			f.write("page.spider", "5");
+			check_eq(script_int(55), eng->execute_file(f.path("root.jai")).as_int(), "an edit between loads is seen");
+			std::filesystem::remove(f.dir / "leaf.jai");
+			std::string gone;
+			try { eng->execute_file(f.path("root.jai")); } catch (const std::exception& e) { gone = e.what(); }
+			check_true(gone.find("leaf.jai") != std::string::npos, "a file deleted between loads is missed: " + gone);
+			f.write("leaf.jai", "int sl_leaf() { return 7; }\n");
+			check_eq(script_int(12), eng->execute_file(f.path("root.jai")).as_int(), "and found again once it is added back");
+		});
+
+		// a program that saves a file and loads it again inside one execute loads the later save: the code that ran between the two
+		// loads ended the stretch the first load's stamps were asked in
+		test("a_file_saved_and_loaded_twice_inside_one_execute_loads_the_later_save", [this]() {
+			for (const bool stamp_source : {false, true}) {
+				// with the file system's stamps every save has one length (a save in the load's tick is told apart by its bytes); a
+				// host's stamp source has no such rule, so each save there has a length of its own
+				const std::string where = stamp_source ? " (a host's stamp source)" : " (the file system's stamps)";
+				const auto version = [stamp_source](int v) { return std::to_string(v) + (stamp_source ? pad(v) : std::string()); };
+				folder f("saved_twice");
+				auto eng = make_engine();
+				stdlib::register_all(*eng);
+				stdlib::register_web(*eng);
+				eng->jaibite_cache(false);
+				eng->import_recheck_interval(0);
+				eng->add_include_path(f.dir.string());
+				if (stamp_source) { eng->file_stamp_source(disk_stamp); }
+				eng->add_function("sl_save", [](const std::string& a_path, const std::string& a_text) {
+					std::ofstream(a_path, std::ios::binary | std::ios::trunc) << a_text;
+					return true;
+				});
+				const auto module_text = [&](int v) { return "int sl_v() { return " + version(v) + "; }\\n"; };
+				f.write("mod.jai", "int sl_v() { return " + version(0) + "; }\n");
+				const std::string module = f.dir.generic_string() + "/mod.jai";
+				const std::string page = f.dir.generic_string() + "/page.spider";
+				check_eq(std::string("1|2|3|4"), trimmed(eng->execute(
+					"sl_save(\"" + module + "\", \"" + module_text(1) + "\");\nimport \"" + module + "\";\nstring seen = to_string(sl_v());\n"
+					"sl_save(\"" + module + "\", \"" + module_text(2) + "\");\nimport \"" + module + "\";\nseen += \"|\" + to_string(sl_v());\n"
+					"string page = \"" + page + "\";\nsl_save(page, \"" + version(3) + "\");\nseen += \"|\" + string::trim(template(page).to_string());\n"
+					"sl_save(page, \"" + version(4) + "\");\nseen += \"|\" + string::trim(template(page).to_string());\nseen;").to_string()), "each load takes the save before it" + where);
+			}
 		});
 
 		// A unit that names bare a namespace class another file declares parses again once its program is pooled. That parse

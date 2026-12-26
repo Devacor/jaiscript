@@ -1,6 +1,7 @@
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
+#include <algorithm>
 #include <string>
 
 // Every append spelling builds in place (amortized O(1) per append) and stays a value: a copy taken before an append keeps its text,
@@ -108,6 +109,51 @@ public:
 			)", "abab abab ababab ab-ab xyxy qq", "the operand is the value before the append");
 		});
 
+		test("a_consumed_self_append_is_the_stored_text", [this]() {
+			both(R"(
+				class Holder { var v = 0; }
+				string id(string v) { return v; }
+				string init() { string s = "ab"; string r = (s = s + "!"); return r + "/" + s; }
+				string ret() { string s = "ab"; return s = s + "!"; }
+				string arg() { string s = "ab"; string got = id(s = s + "!"); return got + "/" + s; }
+				string chained() { string s = "ab"; string t = "x"; t = s = s + "!"; return t + "/" + s; }
+				string cond() { string s = "ab"; if ((s = s + "!") == "ab!") { return "yes/" + s; } return "no/" + s; }
+				string elem() { string s = "ab"; array<string> box = [""]; box[0] = (s = s + "!"); return box[0] + "/" + s; }
+				string field() { string s = "ab"; Holder h; h.v = (s = s + "!"); return h.v + "/" + s; }
+				string compound() { string s = "ab"; string acc = "<"; acc += (s = s + "!"); return acc + "/" + s; }
+				string splice() { string s = "ab"; string got = `<${s = s + "!"}>`; return got + "/" + s; }
+				string method() { string s = "ab"; int n = (s = s + "!").size(); return to_string(n) + "/" + s; }
+				string logical() { string s = "ab"; bool ok = (s = s + "!") == "ab!" && (s = s + "?") == "ab!?"; return to_string(ok) + "/" + s; }
+				string out = "";
+				for (int r = 0; r < 2; ++r) {
+					out += init() + "|" + ret() + "|" + arg() + "|" + chained() + "|" + cond() + "|" + elem() + "|" + field() + "|" + compound() + "|" +
+					       splice() + "|" + method() + "|" + logical() + "|";
+				}
+				out
+			)", "ab!/ab!|ab!|ab!/ab!|ab!/ab!|yes/ab!|ab!/ab!|ab!/ab!|<ab!/ab!|<ab!>/ab!|3/ab!|true/ab!?|"
+			    "ab!/ab!|ab!|ab!/ab!|ab!/ab!|yes/ab!|ab!/ab!|ab!/ab!|<ab!/ab!|<ab!>/ab!|3/ab!|true/ab!?|", "every consumer takes the value the store left");
+		});
+
+		test("a_consumed_self_append_through_every_operand_and_target", [this]() {
+			both(R"(
+				string g = "g";
+				string operands() { string s = "a"; string x = "?"; string a = (s = s + x); string b = (s = s + s); string c = (s = s + g); return a + "," + b + "," + c + "/" + s; }
+				string var_slot() { var s = "ab"; var r = (s = s + "!"); return r + "/" + s; }
+				string kept() { string s = "ab"; string r = (s = s + "!"); s = s + "?"; r = r + "#"; return r + "/" + s; }
+				string looped() { string s = ""; string last = ""; for (int i = 0; i < 3; ++i) { last = (s = s + "x"); } return last + "/" + s; }
+				string until() { string s = ""; int n = 0; while ((s = s + "x").size() < 4) { n += 1; } return s + "/" + to_string(n); }
+				string through(string& s) { string r = (s = s + "!"); return r; }
+				string returned(string& s) { return s = s + "?"; }
+				string references() { string ch = "ab"; string r = through(ch); string q = returned(ch); string& alias = ch; string z = (alias = alias + "#"); return r + "," + q + "," + z + "/" + ch; }
+				string captured() { string s = "ab"; auto grow = [&]() { string r = (s = s + "!"); return r; }; string r = grow(); return r + "/" + s; }
+				string out = "";
+				for (int r = 0; r < 2; ++r) { out += operands() + "|" + var_slot() + "|" + kept() + "|" + looped() + "|" + until() + "|" + references() + "|" + captured() + "|"; }
+				{ string t = "cd"; string u = (t = t + "!"); out += u + "/" + t + "|"; }
+				out
+			)", "a?,a?a?,a?a?g/a?a?g|ab!/ab!|ab!#/ab!?|xxx/xxx|xxxx/3|ab!,ab!?,ab!?#/ab!?#|ab!/ab!|"
+			    "a?,a?a?,a?a?g/a?a?g|ab!/ab!|ab!#/ab!?|xxx/xxx|xxxx/3|ab!,ab!?,ab!?#/ab!?#|ab!/ab!|cd!/cd!|", "a slot, a var slot, a reference and a capture alike");
+		});
+
 		test("a_chain_reads_its_target_first_and_stores_last", [this]() {
 			both(R"(
 				string g = "g";
@@ -184,7 +230,7 @@ public:
 			   "the target before the statement, each operand at its step, a raise storing nothing, user operators untouched");
 		});
 
-		test("a_chain_joins_objects_and_containers_and_refuses_a_scalar_where_the_concatenation_does", [this]() {
+		test("a_chain_joins_objects_and_refuses_a_scalar_or_a_container_where_the_concatenation_does", [this]() {
 			both(R"(
 				class P { string to_string() { return "P"; } }
 				P p;
@@ -196,10 +242,14 @@ public:
 				string err = "";
 				try { [[warn_mode]] m = m + "a" + 2; } catch (e) { err = e; }
 				string q = "q";
-				q = q + [1, 2] + {"a": 1};
-				s + " " + to_string(n) + " " + to_string(m) + " " + q + " " + err
-			)", "xP|12.5null 6 1 q[1, 2]{\"a\": 1} cannot apply '+' to 'int' and 'string': stringify it with to_string(x) or `${x}`",
-			   "objects and containers join their texts; a number beside a string raises at its step and stores nothing");
+				var xs = [1, 2];
+				string qerr = "";
+				try { q = q + "r" + xs; } catch (e) { qerr = e; }
+				q = `${q}${xs}`;
+				s + " " + to_string(n) + " " + to_string(m) + " " + q + " " + err + " " + qerr
+			)", "xP|12.5null 6 1 q[1, 2] cannot apply '+' to 'int' and 'string': stringify it with to_string(x) or `${x}` "
+			    "cannot apply '+' to 'string' and 'array': stringify it with to_string(x) or `${x}`",
+			   "an object joins its to_string; a number or a container beside a string raises at its step and stores nothing, and a splice takes the container");
 		});
 
 		test("an_object_operand_runs_its_to_string_where_the_chain_does", [this]() {
@@ -224,7 +274,7 @@ public:
 				int n = 7;
 				string t = a + "-" + p + b + to_string(n) + to_string('c') + to_string(2.5) + to_string(true);
 				string u = `${a}|${p}|${b}|${n}`;
-				string w = "x" + a + [1] + b;
+				string w = "x" + a + `${[1]}` + b;
 				t + " " + u + " " + w
 			)", "a-Pb17c2.5true a|P|b1|7 xa[1]b1", "an operand after an object's to_string reads the value it left");
 		});
@@ -307,27 +357,121 @@ public:
 			}
 		});
 
+		// Every spelling of a growing text meets the cap with its text on every backend. The interpreter holds a chain's intermediate (and a
+		// utf8_string target's copy) beside the target where the vm appends in place, so the backends stop within a factor of two of each other (and the boxes' share)
 		test("the_memory_cap_trips_where_the_concatenation_charges", [this]() {
 			const std::string spellings[] = {
 				"s += \"xxxxxxxx\";", "s += 'x';", "s = s + \"xxxxxxxx\";", "s = s + \"x\" + to_string(7) + \"y\";", "h.s += \"xxxxxxxx\";",
 				"h.s += 'x';", "a[0] += \"xxxxxxxx\";", "m[\"k\"] += \"xxxxxxxx\";", "g = g + \"xx\" + \"yy\";", "Holder::st += \"xxxxxxxx\";",
 				"s += w + t[0] + \"yy\";", "s += \"x\" + w;", "s = s + t[0] + w;", "s = s + t[1] + \"y\" + t[0];",
+				"u += w + \"x\" + \"yy\";",
 			};
 			for (const auto& step : spellings) {
-				std::string texts[2];
-				for (int b = 0; b < 2; ++b) {
+				std::string texts[3];
+				int64_t counts[3] = {};
+				for (int b = 0; b < 3; ++b) {
 					auto e = jai::foundry::make_default_engine();
 					e->set_backend(b ? jai::backend_type::vm : jai::backend_type::interpreter);
+					if (b == 2) { e->vm_reference_mode(true); }
 					jai::stdlib::register_all(e);
+					e->execution_budget(0);
 					e->memory_cap(256 * 1024);
 					auto r = e->execute("class Holder { string s; static string st = \"\"; }\nstring g = \"\";\nstring last = \"\";\n"
 					                    "int run() { string s = \"\"; Holder h; array<string> a = [\"\"]; map<string, string> m = {\"k\": \"\"}; int n = 0;\n"
-					                    "string w = \"wwww\"; array<string> t = [\"tttttt\", \"u\"];\n"
+					                    "string w = \"wwww\"; array<string> t = [\"tttttt\", \"u\"]; utf8_string u = \"\";\n"
 					                    "try { while (true) { " + step + " ++n; } } catch (err) { last = err + \"@\" + to_string(s.size()); }\nreturn n; }\nint n = run();\nto_string(n) + \"|\" + last");
 					texts[b] = r.to_string();
+					counts[b] = std::stoll(texts[b].substr(0, texts[b].find('|')));
+					check_true(texts[b].find("|Script memory cap exceeded (262144 bytes) - raise engine::memory_cap or break up the work@") != std::string::npos,
+						"the cap's text: " + step + " -> " + texts[b]);
 				}
-				check_eq(texts[0], texts[1], "both backends trip at the same step: " + step);
-				check_true(texts[0].find("Script memory cap exceeded") != std::string::npos, "the cap's text: " + step + " -> " + texts[0]);
+				const int64_t least = std::min({ counts[0], counts[1], counts[2] }), most = std::max({ counts[0], counts[1], counts[2] });
+				check_true(least > 0 && most <= 2 * least + least / 32 + 2, "the backends stop within a factor of two: " + step + " -> " + texts[0] + " / " + texts[1] + " / " + texts[2]);
+			}
+		});
+
+		test("a_chain_whose_head_another_holder_shares_meets_the_cap", [this]() {
+			// `head + a + b` pushed in a loop, whoever else holds the head's text (the constant table, a local that lives on, a global): every
+			// backend meets the cap with its text, within a factor of two of the others (the interpreter holds each chain's intermediate)
+			const std::string head = "piece ", tail = " with a tail past the small buffer", mark = "!";
+			const size_t cap = 300000;
+			struct shape { const char* what; std::string setup; std::string body; };
+			const std::string two = "to_string(i) + \"" + tail + "\"", three = two + " + \"" + mark + "\"";
+			const shape shapes[] = {
+				{ "a literal head, two steps", "", "string s = \"" + head + "\" + " + two + "; kept.push(s);" },
+				{ "a literal head, two steps, as an argument", "", "kept.push(\"" + head + "\" + " + two + ");" },
+				{ "a literal head, three steps", "", "string s = \"" + head + "\" + " + three + "; kept.push(s);" },
+				{ "a local head that lives on, two steps", "string head = \"" + head + "\";", "string digits = to_string(i); string s = head + digits + \"" + tail + "\"; kept.push(s);" },
+				{ "a local head that lives on, three steps", "string head = \"" + head + "\";", "string digits = to_string(i); string s = head + digits + \"" + tail + "\" + \"" + mark + "\"; kept.push(s);" },
+				{ "a global head, two steps", "", "string digits = to_string(i); string s = HEAD + digits + \"" + tail + "\"; kept.push(s);" },
+			};
+			const std::string cap_text = "Script memory cap exceeded (" + std::to_string(cap) + " bytes) - raise engine::memory_cap or break up the work ";
+			for (const shape& one : shapes) {
+				int64_t made[3] = {};
+				for (int b = 0; b < 3; ++b) {
+					auto e = jai::foundry::make_default_engine();
+					e->set_backend(b == 0 ? jai::backend_type::interpreter : jai::backend_type::vm);
+					if (b == 2) { e->vm_reference_mode(true); }
+					jai::stdlib::register_all(e);
+					e->execution_budget(0);
+					e->execute("array<string> kept = [];\nint made = 0;\nstring HEAD = \"" + head + "\";\n"
+					           "function fill() -> string { " + one.setup + " try { for (int i = 0; i < 100000; ++i) { " + one.body +
+					           " made = i + 1; } return \"full\"; } catch (e) { return \"\" + e; } }\n0;");
+					e->memory_cap(cap);
+					std::string out = e->execute("fill();").to_string();
+					e->memory_cap(0);
+					made[b] = e->execute("made;").as_int();
+					check_eq(cap_text, out + " ", std::string(b == 0 ? "interpreter: " : b == 1 ? "vm: " : "vm-reference: ") + one.what);
+				}
+				const int64_t least = std::min({ made[0], made[1], made[2] }), most = std::max({ made[0], made[1], made[2] });
+				check_true(least > 0 && most <= 2 * least + least / 32 + 2, std::string("the backends stop within a factor of two: ") + one.what + " -> " +
+					std::to_string(made[0]) + " / " + std::to_string(made[1]) + " / " + std::to_string(made[2]));
+			}
+		});
+
+		test("a_char_joins_as_text_behind_text_and_adds_ahead_of_it", [this]() {
+			both(R"(
+				class Holder { public: string s = "s"; }
+				array<string> a = ["a"]; map<string, string> m = {"k": "m"};
+				string turn(string t) { a[0] = t; m["k"] = t; return "!"; }
+				string run() {
+					char c = 'c'; char d = 'd'; string w = "w"; string s = "s"; var v = "v"; Holder h; string out = "";
+					s = s + c + d; s = s + w + c; s = s + c + w + '-'; s += c + w; s += w + c + d; s = s + d; out += s + "|";
+					v = v + c + d; v += w + c; v = v + c; out += v + "|";
+					h.s = h.s + c + d; h.s = h.s + w + c; out += h.s + "|";
+					a[0] = a[0] + c + d; a[0] = a[0] + turn("x") + c; out += a[0] + "|";
+					m["k"] = m["k"] + c + w; m["k"] = m["k"] + turn("y") + c; out += m["k"] + "|";
+					string before = s; s = s + c + d; out += `${before.size()} ${s.size()}|`;
+					string kept = a[0]; a[0] = a[0] + turn("z") + w; out += kept + a[0];
+					return out;
+				}
+				run()
+			)", "scdwccw-cwwcdd|vcdwcc|scdwc|acd!c|xcw!c|14 16|yy!w", "a char beside text is its letter, and an element is read ahead of what stands behind it");
+		});
+
+		test("no_spelling_holds_a_second_copy_of_the_text", [this]() {
+			// a megabyte of text under a cap of one and a half: a step that copied its target would pass it
+			const std::pair<const char*, const char*> targets[] = {
+				{"string s = \"\";", "s"}, {"auto s = \"\";", "s"}, {"var s = \"\";", "s"}, {"string kept = \"\"; string& s = kept;", "s"}, {"g = \"\";", "g"},
+				{"Holder h;", "h.s"}, {"array<string> a = [\"\"];", "a[0]"}, {"map<string, string> m = {\"k\": \"\"};", "m[\"k\"]"},
+			};
+			for (const auto& [declared, target] : targets) {
+				for (const char* chain : {" + w", " + 'c'", " + w + w", " + one()", " + w + one()", " + one() + w", " + d[0] + w + d[1]", " + one() + d[0] + one()", " + `${w}${one()}`", " + w + 'c'", " + 'c' + 'd'", " + 'c' + one()"}) {
+					const std::string t = target, append = t + " = " + t + chain + ";";
+					const std::string_view declares = declared;
+					if (std::string_view(chain) == " + 'c' + 'd'" && (declares.starts_with("var ") || declares.find("string& ") != std::string_view::npos)) { continue; }   // not known to be text at load
+					auto e = jai::foundry::make_default_engine();
+					e->set_backend(jai::backend_type::vm);
+					jai::stdlib::register_all(e);
+					e->memory_cap(size_t(3) << 19);
+					std::string got;
+					try {
+						got = e->execute("string g = \"\"; class Holder { public: string s = \"\"; } string one() { return \"1\"; }\n"
+							"bool run() { string big = \"0123456789abcdef\"; string w = \"w\"; array<string> d = [\"2\", \"3\"]; for (int i = 0; i < 8; ++i) { big += big; } " + std::string(declared) +
+							" for (int i = 0; i < 256; ++i) { " + t + " += big; } int had = " + t + ".size(); for (int i = 0; i < 5; ++i) { " + append + " } return had == 1048576 && " + t + ".size() > had; } run()").to_string();
+					} catch (const std::exception& ex) { got = ex.what(); }
+					check_eq(std::string("true"), got, std::string(declared) + " " + append);
+				}
 			}
 		});
 

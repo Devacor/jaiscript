@@ -181,7 +181,7 @@ array<int> dsl_range(array<string>& parts, string key, int lo, int hi) {
 	return [ab[0].to_int(lo), ab[1].to_int(hi)];
 }
 
-int index_of_name(array<string> names, string n, int def) {
+int index_of_name(const array<string>& names, string n, int def) {
 	for (int i = 0; i < names.size(); ++i) {
 		if (names[i] == n) { return i; }
 	}

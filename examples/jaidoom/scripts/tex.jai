@@ -1,5 +1,5 @@
 // JaiDOOM tex.jai — graphics lumps: PLAYPAL/COLORMAP, flats, patches,
-// TEXTURE1 composites. Everything decodes into flat arrays (the texture
+// TEXTURE1 and TEXTURE2 composites. Everything decodes into flat arrays (the texture
 // directory at map start, patch column tables and composites lazily); PALCM
 // prefolds colormap band x palette index -> interned terminal color.
 
@@ -62,18 +62,25 @@ function gfx_init() -> void {
 		PATCH_COL0.push(0);
 	}
 
-	// TEXTURE1: count and offsets, then each def: name8, masked, w, h, coldir, npatches, and per
-	// patch origin x, origin y, PNAMES index, stepdir, colormap
-	int t1 = LUMP_POS[lump_num("TEXTURE1")];
-	binary::reader dir = WAD.reader().seek(t1);
-	binary::reader def = WAD.reader();
-	int ntex = dir.int32();
 	TEX_NAMES = {};
 	TEX_W = []; TEX_H = []; TEX_READY = []; TEX_PIX = []; TEX_PFIRST = []; TEX_NPATCH = [];
 	TP_OX = []; TP_OY = []; TP_PIDX = [];
+	texture_list("TEXTURE1");
+	if (lump_num("TEXTURE2") >= 0) { texture_list("TEXTURE2"); }   // every IWAD but the shareware one
+	SKY_TEX = tex_id("SKY1");
+	FLAT_CACHE = {};
+}
+
+// a texture lump: count and offsets, then each def: name8, masked, w, h, coldir, npatches, and per
+// patch origin x, origin y, PNAMES index, stepdir, colormap
+function texture_list(string lump) -> void {
+	int at = LUMP_POS[lump_num(lump)];
+	binary::reader dir = WAD.reader().seek(at);
+	binary::reader def = WAD.reader();
+	int ntex = dir.int32();
 	for (int t = 0; t < ntex; ++t) {
-		def.seek(t1 + dir.int32());
-		TEX_NAMES[def.text(8)] = t;
+		def.seek(at + dir.int32());
+		TEX_NAMES[def.text(8)] = TEX_W.size();
 		def.skip(4);
 		TEX_W.push(def.int16());
 		TEX_H.push(def.int16());
@@ -90,8 +97,6 @@ function gfx_init() -> void {
 		TEX_READY.push(0);
 		TEX_PIX.push([]);
 	}
-	SKY_TEX = tex_id("SKY1");
-	FLAT_CACHE = {};
 }
 
 function tex_id(string name) -> int {

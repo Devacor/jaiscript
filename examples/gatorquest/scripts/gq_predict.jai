@@ -90,8 +90,7 @@ void pred_snap(ClientView& v, int now) {
 }
 
 float pred_lerp_t(int now) {
-	float t = (now - PRED_T0) / (PRED_DUR * 1.0);
-	return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+	return math::saturate((now - PRED_T0) / (PRED_DUR * 1.0));
 }
 
 float pred_lunge(int now, bool x) {
@@ -102,8 +101,8 @@ float pred_lunge(int now, bool x) {
 }
 
 // where the local gator is drawn (tiles): the predicted step, the correction still gliding out, a lunge
-float pred_draw_x(int now) { return PRED_FX + (PRED_X - PRED_FX) * pred_lerp_t(now) + CORR_X + pred_lunge(now, true); }
-float pred_draw_y(int now) { return PRED_FY + (PRED_Y - PRED_FY) * pred_lerp_t(now) + CORR_Y + pred_lunge(now, false); }
+float pred_draw_x(int now) { return math::lerp(PRED_FX, PRED_X, pred_lerp_t(now)) + CORR_X + pred_lunge(now, true); }
+float pred_draw_y(int now) { return math::lerp(PRED_FY, PRED_Y, pred_lerp_t(now)) + CORR_Y + pred_lunge(now, false); }
 
 // ----------------------------------------------------------------- input ---
 void pred_send(int seq, int dir) {

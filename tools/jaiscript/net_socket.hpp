@@ -19,6 +19,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+#include <string>
 
 namespace jai_runner {
 
@@ -55,5 +56,24 @@ inline void net_listen_options(net_socket s) {
 	::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
 }
 #endif
+
+// A non-blocking listener on one IPv4 address of this machine (0.0.0.0: every one), or net_bad_socket and the reason in error
+inline net_socket net_listen(const std::string& host, long long port, int backlog, std::string& error) {
+	if (!net_ready()) { error = "winsock unavailable"; return net_bad_socket; }
+	sockaddr_in address{};
+	address.sin_family = AF_INET;
+	address.sin_port = htons(static_cast<unsigned short>(port));
+	if (::inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) { error = "not an IPv4 address: " + host; return net_bad_socket; }
+	const net_socket result = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (result == net_bad_socket) { error = "socket() failed"; return net_bad_socket; }
+	net_listen_options(result);
+	if (::bind(result, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || ::listen(result, backlog) != 0) {
+		net_close_socket(result);
+		error = "bind/listen failed (port taken?)";
+		return net_bad_socket;
+	}
+	net_set_nonblocking(result);
+	return result;
+}
 
 } // namespace jai_runner

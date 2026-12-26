@@ -123,6 +123,28 @@ public:
             check_eq(eng->execute("d.getBaseStatic()").as<int>(), 30);
         });
         
+        // C++ name lookup: the nearest class that declares the name answers, whichever kind of member it is there
+        test("a_static_of_a_derived_class_hides_a_base_static_of_its_name", [&]() {
+            const std::string method_over_field = "class B { static int both = 7; static int base() { return both; } } class D : B { static int both() { return 5; } static int go() { return both() + 1; } int own() { return both() * 2; } }"
+                " class E : D { int far() { return both() + 3; } static int of() { return both(); } } ";
+            const std::string field_over_method = "class B { static int both() { return 7; } static int base() { return both(); } } class D : B { static int both = 5; static int go() { return both + 1; } int own() { both += 1; return both; } }"
+                " class E : D { int far() { return both + 3; } } ";
+            check_eq(std::string("5 6 10 5 8 5 7 7 5"), make_engine()->execute(method_over_field +
+                "D d; E e; auto f = D::both; `${D::both()} ${D::go()} ${d.own()} ${E::both()} ${e.far()} ${E::of()} ${B::both} ${B::base()} ${f()}`").to_string());
+            check_eq(std::string("5 6 6 6 9 7 7 9"), make_engine()->execute(field_over_method +
+                "D d; E e; string s = `${D::both} ${D::go()} ${d.own()} ${E::both} ${e.far()} ${B::both()} ${B::base()}`; D::both = 9; `${s} ${D::both}`").to_string());
+            check_eq(std::string("Cannot assign to static member: field 'both' not found 7"), make_engine()->execute(method_over_field +
+                "string s = \"\"; try { D::both = 3; } catch (e) { s = e; } `${s} ${B::both}`").to_string());
+            // a reload gives the name to the derived class, and takes it away again
+            auto eng = make_engine();
+            eng->execute("class B { static int both = 7; } class D : B { static int go() { int s = 0; for (int i = 0; i < 3; ++i) { s += both; } return s; } }");
+            check_eq(std::string("21"), eng->execute("`${D::go()}`").to_string());
+            eng->execute("class D : B { static int both() { return 5; } static int go() { int s = 0; for (int i = 0; i < 3; ++i) { s += both(); } return s; } }");
+            check_eq(std::string("15 7"), eng->execute("`${D::go()} ${B::both}`").to_string());
+            eng->execute("class D : B { static int go() { int s = 0; for (int i = 0; i < 3; ++i) { s += both; } return s; } }");
+            check_eq(std::string("21"), eng->execute("`${D::go()}`").to_string());
+        });
+
         test("static_field_errors", [&]() {
             auto eng = make_engine();
             

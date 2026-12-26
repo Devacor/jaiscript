@@ -66,20 +66,20 @@ function dev_reload_test() -> int {
 	int hash_before = G.hash;
 	int fails = 0;
 
-	file::write(path, string::replace(original, "float AMBIENT = 0.34;", "float AMBIENT = 0.9;"));
+	auto _ = file::write(path, string::replace(original, "float AMBIENT = 0.34;", "float AMBIENT = 0.9;"));
 	string said = dev_wait();
 	string brighter = gloom_frame(0.0, "", 0.0, 0.0, 0.0);
 	fails += dev_check(said.substr(0, 8) == "reloaded", `an edit reloads (said: ${said})`);
 	fails += dev_check(brighter != before, "the edited light changes the frame");
 	fails += dev_check(AMBIENT > 0.8, "the new value is live");
 
-	file::write(path, string::replace(original, "float AMBIENT = 0.34;", "float AMBIENT = ;"));
+	auto _ = file::write(path, string::replace(original, "float AMBIENT = 0.34;", "float AMBIENT = ;"));
 	said = dev_wait();
 	string kept = gloom_frame(0.0, "", 0.0, 0.0, 0.0);
 	fails += dev_check(said.substr(0, 15) == "reload rejected", `a broken edit is rejected (said: ${said})`);
 	fails += dev_check(kept == brighter, "a rejected edit leaves the look as it was");
 
-	file::write(path, original);
+	if (!file::write(path, original)) { fails += dev_check(false, "tune.jai is written back as it was"); }
 	said = dev_wait();
 	string restored = gloom_frame(0.0, "", 0.0, 0.0, 0.0);
 	fails += dev_check(said.substr(0, 8) == "reloaded", `restoring reloads (said: ${said})`);

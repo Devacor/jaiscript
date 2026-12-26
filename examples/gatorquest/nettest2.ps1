@@ -9,7 +9,7 @@ $game = Join-Path $here "scripts\gatorquest.jai"
 $tmp = Join-Path $env:TEMP "gatorquest_nettest2_$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $common = @("--no-pause", "--backend=$Backend", $game, "--")
-$host_p = Start-Process -FilePath $Exe -ArgumentList ($common + @("serve", "port", "$Port", "ticks", "150", "nosave", "seed", "4")) -RedirectStandardOutput "$tmp\host.txt" -RedirectStandardError "$tmp\host_err.txt" -PassThru -NoNewWindow
+$host_p = Start-Process -FilePath $Exe -ArgumentList ($common + @("serve", "port", "$Port", "address", "127.0.0.1", "ticks", "150", "nosave", "seed", "4")) -RedirectStandardOutput "$tmp\host.txt" -RedirectStandardError "$tmp\host_err.txt" -PassThru -NoNewWindow
 Start-Sleep -Milliseconds 1500
 $a = Start-Process -FilePath $Exe -ArgumentList ($common + @("client", "127.0.0.1", "port", "$Port", "name", "Alpha", "frames", "200", "say", '"hello from alpha"', "walk", "2")) -RedirectStandardOutput "$tmp\a.txt" -RedirectStandardError "$tmp\a_err.txt" -PassThru -NoNewWindow
 $b = Start-Process -FilePath $Exe -ArgumentList ($common + @("client", "127.0.0.1", "port", "$Port", "name", "Bravo", "frames", "200", "say", '"bravo says hi"', "walk", "6")) -RedirectStandardOutput "$tmp\b.txt" -RedirectStandardError "$tmp\b_err.txt" -PassThru -NoNewWindow

@@ -601,13 +601,15 @@ var ART_SRC = {
 		".rr."]}
 };
 
+math::ivec3 FLASH_RGB = math::ivec3(170, 150, 140);   // what a hit adds to every color of a sprite
+
 // a parsed sprite: codes row-major (0 transparent), a color and a palette key per code
 class Art {
 public:
 	int w = 0;
 	int h = 0;
 	array<int> pix = [];
-	array<array<int>> rgb = [];
+	array<math::ivec3> rgb = [];
 	array<string> keys = [];
 }
 
@@ -625,7 +627,7 @@ function parse_art(var src) -> shared_ptr<Art> {
 	shared_ptr<Art> art = new Art();
 	art.h = rows.size();
 	art.w = rows[0].size();
-	art.rgb = [[0, 0, 0]];
+	art.rgb = [math::ivec3(0, 0, 0)];
 	art.keys = ["."];
 	for (int y = 0; y < art.h; ++y) {
 		string row = rows[y];
@@ -634,7 +636,7 @@ function parse_art(var src) -> shared_ptr<Art> {
 			if (ch == ".") { art.pix.push(0); continue; }
 			if (!codes.has(ch)) {
 				codes[ch] = art.rgb.size();
-				art.rgb.push(pal[ch]);
+				art.rgb.push(rgb_of(pal[ch]));
 				art.keys.push(ch);
 			}
 			art.pix.push(codes[ch]);

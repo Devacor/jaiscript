@@ -42,7 +42,6 @@ public:
             jai::stdlib::register_all(eng);
             if (variant == 1) {
                 eng->type_proofs(false);
-                eng->ir_passes(false);
             }
             std::string got;
             try {
@@ -50,7 +49,7 @@ public:
             } catch (const std::exception& e) {
                 got = std::string("threw: ") + e.what();
             }
-            check_eq(expected, got, std::string(what) + (variant == 0 ? " (default engine)" : " (proofs and passes off)"));
+            check_eq(expected, got, std::string(what) + (variant == 0 ? " (default engine)" : " (proofs off)"));
         }
     }
 
@@ -237,7 +236,6 @@ public:
                 jai::stdlib::register_all(eng);
                 if (variant == 1) {
                     eng->type_proofs(false);
-                    eng->ir_passes(false);
                 }
                 std::string got;
                 try {
@@ -265,7 +263,7 @@ public:
                 } catch (const std::exception& e) {
                     got = std::string("threw: ") + e.what();
                 }
-                check_eq(std::string("at71|175bt|a7"), got, variant == 0 ? "default engine" : "proofs and passes off");
+                check_eq(std::string("at71|175bt|a7"), got, variant == 0 ? "default engine" : "proofs off");
             }
         });
 

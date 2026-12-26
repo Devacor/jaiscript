@@ -1,5 +1,6 @@
 // Closed typed loops run from their back edge as one cell block. These are the contract controls
 // for that shape: every shape lands the same on the interpreter and the vm.
+#include "../agreed_answer.hpp"
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
@@ -60,7 +61,7 @@ public:
 		const std::string interp = run_on(false, script, proofs);
 		const std::string vm = run_on(true, script, proofs);
 		check_eq(interp, vm, std::string(label) + ": both backends");
-		if (!expected.empty()) { check_eq(expected, vm, std::string(label) + ": expected"); }
+		check_answer(expected, vm, std::string(label) + ": expected");
 	}
 
 	void forge_tests() override {
@@ -75,14 +76,14 @@ public:
 		test("overflow_after_stores_keeps_the_stores_and_the_text", [this]() {
 			// acc += k with k = 2^62: the first addition gives 2^62, the second overflows, so the
 			// second iteration's stores are complete and the third never starts
-			both(std::string(k_prelude) + "run(0, 4, 2048, 4611686018427387904);", "", "late overflow");
+			both(std::string(k_prelude) + "run(0, 4, 2048, 4611686018427387904);", k_raises, "late overflow");
 			const std::string vm = run_on(true, std::string(k_prelude) + "run(0, 4, 2048, 4611686018427387904);");
 			check_true(vm.rfind("throw:", 0) == 0, "the overflow raises: " + vm);
 			check_true(vm.find(":77") != std::string::npos, "two iterations of stores retained (7*1+7*2+8*3+8*4 = 77): " + vm);
 		});
 		test("non_int_element_mid_loop_falls_back_with_the_same_text", [this]() {
 			const std::string script = std::string(k_prelude) + "STRIPS[0][2] = \"x\"; run(0, 4, 2048, 1);";
-			both(script, "", "string element on the third iteration");
+			both(script, k_raises, "string element on the third iteration");
 			const std::string vm = run_on(true, script);
 			check_true(vm.rfind("throw:", 0) == 0, "the declaration rejects the string: " + vm);
 			check_true(vm.find(":77") != std::string::npos, "two iterations of stores retained: " + vm);

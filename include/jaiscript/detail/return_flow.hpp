@@ -118,12 +118,13 @@ namespace jai::detail {
 				}
 				case node_type::switch_stmt: {
 					const auto* choice = static_cast<const switch_stmt*>(s);
-					result next = choice->default_case ? sequence(choice->default_case->body) : result{};
-					result r = next;
-					for (size_t i = choice->cases.size(); i-- > 0;) {
-						result current = sequence(choice->cases[i]->body);
+					result next;   // the last body ends the switch
+					result r;
+					if (choice->default_case) { r.paths = 0; }   // some body runs
+					for (size_t i = choice->body_count(); i-- > 0;) {
+						result current = sequence(choice->body_at(i));
 						uint8_t paths = current.paths;
-						if ((paths & falls_through) || (choice->cases[i]->has_fallthrough && (paths & normal))) {
+						if ((paths & falls_through) || (!choice->is_default(i) && choice->cases[choice->case_of_body(i)]->has_fallthrough && (paths & normal))) {
 							paths = static_cast<uint8_t>((paths & ~(falls_through | normal)) | next.paths);
 							current.may_throw = current.may_throw || next.may_throw;
 						}
@@ -148,7 +149,6 @@ namespace jai::detail {
 			return static_cast<uint8_t>((paths & ~normal) | ((paths & normal) ? maybe_normal : 0));
 		}
 
-		// a char is truthy whatever its value (the runtime's is_truthy)
 		static std::optional<bool> literal_truth(const expression* e) {
 			if (!e) { return true; }
 			if (e->get_type() != node_type::literal_expr) { return std::nullopt; }
@@ -156,7 +156,7 @@ namespace jai::detail {
 			if (v.is_bool()) { return v.unchecked_as_bool(); }
 			if (v.is_int()) { return v.unchecked_as_int() != 0; }
 			if (v.is_float()) { return v.unchecked_as_float() != 0.0; }
-			if (v.is_char()) { return true; }
+			if (v.is_char()) { return v.unchecked_as_char() != 0; }
 			if (v.is_string()) { return !v.unchecked_as_string().empty(); }
 			if (v.is_null()) { return false; }
 			return std::nullopt;
@@ -170,12 +170,6 @@ namespace jai::detail {
 			return {paths, body.may_throw || !always};
 		}
 	};
-
-	inline bool has_complete_return(const function_decl& fn) {
-		if (!fn.body) { return false; }
-		const auto r = return_flow(fn.return_type.get()).analyze(fn.body.get());
-		return !(r.paths & (return_flow::normal | return_flow::maybe_normal | return_flow::bare_return));
-	}
 
 }
 

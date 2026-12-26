@@ -53,7 +53,7 @@ public:
 		while (true) { yield; }
 	}
 
-	float player_dist() { return math::sqrt(dist2(x, y, G.player.px, G.player.py)); }
+	float player_dist() { return math::distance(x, y, G.player.px, G.player.py); }
 
 	bool sees_player() {
 		if (player_dist() > 13.0) { return false; }
@@ -68,7 +68,7 @@ public:
 	void move_toward(float tx, float ty) {
 		float dx = tx - x;
 		float dy = ty - y;
-		float len = math::sqrt(dx * dx + dy * dy);
+		float len = math::distance(x, y, tx, ty);
 		if (len < 0.0001) { return; }
 		float step = speed * TICK;
 		float nx = x + dx / len * step;
@@ -81,7 +81,7 @@ public:
 		if (!alive) { return; }
 		hp = hp - dmg;
 		flash = 4;
-		G.fx.blood(x, y, 0.5, imin(6, 2 + dmg / 6));
+		G.fx.blood(x, y, 0.5, math::min(6, 2 + dmg / 6));
 		if (hp <= 0) {
 			die();
 			return;
@@ -251,17 +251,16 @@ public:
 	void shoot() {
 		float dx = G.player.px - x;
 		float dy = G.player.py - y;
-		float d = math::sqrt(dx * dx + dy * dy);
+		float d = player_dist();
 		if (d < 0.001) { return; }
 		G.fx.muzzle(x, y, dx / d, dy / d);
-		int hit_pct = imax(12, 66 - math::itrunc(d * 5.0));
+		int hit_pct = math::max(12, 66 - math::itrunc(d * 5.0));
 		if (RNG.chance(hit_pct) && G.world.los_clear(x, y, G.player.px, G.player.py)) {
 			G.player.damage(RNG.roll(2, 6), "turret fire");
 		} else {
 			// tracer smacks the wall behind you
 			float wd = G.world.wall_dist(x, y, dx / d, dy / d) - 0.1;
-			float t = d + 1.5;
-			if (t > wd) { t = wd; }
+			float t = math::min(d + 1.5, wd);
 			G.fx.wall_hit(x + dx / d * t, y + dy / d * t);
 		}
 	}

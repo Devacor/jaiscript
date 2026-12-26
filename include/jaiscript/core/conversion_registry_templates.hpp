@@ -104,6 +104,12 @@ inline script_value conversion_registry::convert_to_script(const T& value) const
     return entry->to_script(*entry, &value);
 }
 
+template<typename T>
+inline script_value conversion_registry::convert_to_script_taking(T& value) const {
+    if (const conversion_entry* entry = find_entry(type_id::of<T>()); entry && entry->move_to_script) { return entry->move_to_script(*entry, &value); }
+    return convert_to_script<T>(value);
+}
+
 // Template implementations for conversion_manager methods
 
 template<typename T>

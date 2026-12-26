@@ -32,33 +32,6 @@ namespace jpeg_detail {
 
 	inline uint32_t read_16(const uint8_t* a_bytes) { return (uint32_t {a_bytes[0]} << 8) | a_bytes[1]; }
 
-	// The orientation (1 to 8) an EXIF block (an APP1 payload after "Exif\0\0": a TIFF header and IFD0) records; 1 when it records none
-	uint8_t exif_orientation(const uint8_t* a_tiff, size_t a_size) {
-		if (a_size < 8) { return 1; }
-		bool little = false;
-		if (a_tiff[0] == 'I' && a_tiff[1] == 'I') {
-			little = true;
-		} else if (a_tiff[0] != 'M' || a_tiff[1] != 'M') {
-			return 1;
-		}
-		auto u16 = [&](size_t a_at) { return little ? uint32_t {a_tiff[a_at]} | (uint32_t {a_tiff[a_at + 1]} << 8) : read_16(a_tiff + a_at); };
-		auto u32 = [&](size_t a_at) { return little ? u16(a_at) | (u16(a_at + 2) << 16) : (u16(a_at) << 16) | u16(a_at + 2); };
-		if (u16(2) != 42) { return 1; }
-		const uint32_t directory = u32(4);
-		if (directory < 8 || directory > a_size - 2) { return 1; }
-		const uint32_t entries = u16(directory);
-		for (uint32_t i = 0; i < entries; ++i) {
-			const uint64_t entry = uint64_t {directory} + 2 + uint64_t {12} * i;
-			if (entry + 12 > a_size) { return 1; }
-			if (u16(static_cast<size_t>(entry)) != 0x0112) { continue; }
-			// a SHORT, one of it, held in the entry itself
-			if (u16(static_cast<size_t>(entry) + 2) != 3 || u32(static_cast<size_t>(entry) + 4) != 1) { return 1; }
-			const uint32_t value = u16(static_cast<size_t>(entry) + 8);
-			return value >= 1 && value <= 8 ? static_cast<uint8_t>(value) : 1;
-		}
-		return 1;
-	}
-
 	struct huffman_table {
 		static constexpr unsigned k_fast_bits = 9;
 		bool defined = false;

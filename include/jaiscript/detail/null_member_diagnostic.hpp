@@ -44,6 +44,7 @@ inline std::string_view null_member_message(const expression* receiver, bool as_
 // A non-null receiver with no member table at all (int, float, bool, char, function, ...):
 // {0} = the receiver's base type spelling, {1} = the member
 inline constexpr std::string_view scalar_member_message = "{0} has no member '{1}'";
+inline constexpr std::string_view profile_section_no_member = "profile::section has no member '{0}'";
 
 // `C.s` where C names a class (its value is the constructor): a dot reaches an instance's members, a class's own are C::s.
 // The class name when the receiver is that shape, else empty.
@@ -154,7 +155,9 @@ inline uint64_t callee_name_symbol(const expression* callee) {
 // Interned base-type spellings, filled once at backend init: error paths never intern
 // (parallel workers run against a frozen symbolizer)
 struct base_type_symbols {
-    static constexpr size_t count = static_cast<size_t>(k_last_script_value_type) + 1;   // every kind: utf8_string and the math kinds follow jai_invalid_type
+    // utf8_string and the math kinds follow jai_invalid_type; profile::section, the last kind, spells itself where it is met (its
+    // type's symbol), so this table, a member of each backend, keeps its size
+    static constexpr size_t count = static_cast<size_t>(script_value_type::jai_color_type) + 1;
     uint64_t ids[count] = {};
     template <typename Symbolizer>
     void intern(const Symbolizer& symbolizer) {
@@ -182,7 +185,7 @@ inline not_callable_text not_callable_diagnostic(uint64_t name_id, script_value_
                                                  std::string_view class_name, uint64_t class_id) {
     const std::string_view spelling = class_name.empty() ? base_type_spelling(base) : class_name;
     const uint64_t type_id = class_name.empty() ? base_id : class_id;
-    if (class_name.empty() && base == script_value_type::jai_null_type) {
+    if (class_name.empty() && (base == script_value_type::jai_null_type || base == script_value_type::jai_function_type)) {   // a function that cannot be called is a null one, which keeps its declared type
         return name_id == 0 ? not_callable_text{"Cannot call null: it is not a function", 0, 0}
                             : not_callable_text{"Cannot call '{0}': it is null, not a function", name_id, 0};
     }

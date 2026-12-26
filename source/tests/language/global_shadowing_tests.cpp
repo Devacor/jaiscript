@@ -6,12 +6,18 @@
 
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
+#include <jaiscript/detail/engine_access.hpp>
 #include <jaiscript/detail/environment.hpp>
+#include <jaiscript/detail/lookup_epochs.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
 #include <string>
 #include <functional>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <random>
+#include <tuple>
+#include <vector>
 #include <jaiscript/testing/temporary_directory.hpp>
 
 using namespace jai;
@@ -24,18 +30,30 @@ public:
 	global_shadowing_tests() : suite("Global Shadowing") {}
 
 	void every_backend(const std::string& label, const std::string& expected, const std::function<std::string(engine&)>& body) {
-		for (bool vm : { false, true }) {
+		for (const std::string form : { "interp", "vm", "registers", "vm reference" }) {
 			for (bool proofs : { true, false }) {
 				auto e = jai::foundry::make_default_engine();
-				e->set_backend(vm ? backend_type::vm : backend_type::interpreter);
+				e->set_backend(form == "interp" ? backend_type::interpreter : backend_type::vm);
+				if (form == "registers") { detail::engine_access::register_vm(*e, true); }
+				if (form == "vm reference") { e->vm_reference_mode(true); }
 				stdlib::register_all(*e);
 				if (!proofs) { e->type_proofs(false); }
 				std::string got;
 				try { got = body(*e); }
 				catch (const std::exception& ex) { got = std::string("throw:") + ex.what(); }
-				check_eq(expected, got, label + (vm ? " vm" : " interp") + (proofs ? "" : " proofs off"));
+				check_eq(expected, got, label + " " + form + (proofs ? "" : " proofs off"));
 			}
 		}
+	}
+
+	// The mint pushes what it makes on `kept`, once under each declaration
+	void two_runs(const std::string& label, const std::string& expected, const std::string& mint, const std::string& first = "int G = 1;", const std::string& second = "int G = 5;",
+	              const std::string& reads = "`${kept[0]()} ${kept[1]()} ${kept[0]()} ${kept[1]()}`;", uint64_t serial = 0, uint64_t run = 0) {
+		every_backend(label, expected, [&](engine& e) {
+			detail::engine_access::get_symbolizer(e)->numbers_from(serial, run);
+			for (const std::string& source : { std::string("var kept = [];"), first, mint, second, mint }) { e.execute(source); }
+			return e.execute(reads).as_string();
+		});
 	}
 
 	void forge_tests() override {
@@ -179,12 +197,12 @@ public:
 		});
 		test("a_same_unit_reload_flips_a_declaration_between_plain_and_inline", [this]() {
 			// the edit converts the cell in place: plain to inline keeps the value (an inline declaration adopts), inline to plain follows
-			// the same-unit rule (an initializer re-runs; without one the value stays unless the declared type changed); another unit
-			// then sees the cell's current kind
+			// the same-unit rule (an initializer re-runs; without one the value stays, converted as cast<T> would when the declared type
+			// changed); another unit then sees the cell's current kind
 			const auto dir = jai::foundry::test_temp_directory() / "inline_flip";
 			std::filesystem::create_directories(dir);
 			const std::string file = (dir / "flip.jai").string();
-			every_backend("flip", "4 4 55 55 55 55 0.0 conflict flip.jai|1 1 3", [&](engine& e) {
+			every_backend("flip", "4 4 55 55 55 55 55.0 conflict flip.jai|1 1 3", [&](engine& e) {
 				auto run = [&](const std::string& text) { { std::ofstream(file, std::ios::trunc) << text; } return e.execute_file(file).to_string(); };
 				std::string out = run("int F = 4; F");
 				out += " " + run("inline int F = 9; F");
@@ -333,8 +351,10 @@ public:
 				return e.execute("{ var G = 20; out = out + \" \" + to_string(G); } out = out + \" \" + to_string(G); out;").as_string();
 			});
 		});
+		// A file run again at its path is its unit run again: it writes its cells in place and declares its names again, so its cell is
+		// the newest binding once more, over the one another unit declared since
 		test("a_file_reloaded_at_its_path_is_the_same_unit_and_writes_in_place", [this]() {
-			every_backend("reload", "102 5", [](engine& e) {
+			every_backend("reload", "102 2", [](engine& e) {
 				e.disable(jai::permissions::filesystem);
 				const std::string path = "D:/virtual/shadowing/unit_a.jai";
 				e.execute_file_source(path, "var G = 1; function f() { return G; }");
@@ -342,6 +362,193 @@ public:
 				e.execute_file_source(path, "var G = 2; function f() { return G + 100; }");
 				return e.execute("to_string(f()) + \" \" + to_string(G)").as_string();
 			});
+		});
+		// One text run twice around another unit's declaration of G: what each run made reads the G that run saw, though the two share their compiled body
+		test("what_two_runs_of_a_text_make_keeps_each_runs_binding", [this]() {
+			const auto lambda = [](const std::string& capture, const std::string& body) { return "kept.push(" + capture + "() { " + body + " });"; };
+			const auto in_a_function = [&lambda](const std::string& capture, const std::string& body) { return "function mk(int c) { " + lambda(capture, body) + " }\nmk(1);"; };
+			const std::string sum = "int s = 0; for (int i = 0; i < 3; ++i) { s += G; } return s;";
+			two_runs("read once", "1 5 1 5", lambda("[]", "return G;"));
+			two_runs("a loop", "3 15 3 15", lambda("[]", sum));
+			two_runs("minted in a function", "3 15 3 15", in_a_function("[]", sum));
+			two_runs("a capture", "3 15 3 15", in_a_function("[c]", sum));
+			two_runs("a capture by reference", "3 15 3 15", in_a_function("[&c]", sum));
+			for (const bool converted : { false, true }) {
+				const std::string how = converted ? ", converted" : "";
+				const auto mint = [&](const std::string& body) { return converted ? in_a_function("[c]", body) : lambda("[]", body); };
+				two_runs("stores" + how, "10 14 19 23", mint("for (int i = 0; i < 3; ++i) { G += 1; G = G + 1; ++G; } return G;"));
+				two_runs("consts" + how, "3 15 3 15", mint(sum), "const int G = 1;", "const int G = 5;");
+				two_runs("a function" + how, "3 20 3 20", mint("return G(2);"), "auto G = [](int a) { return a + 1; };", "auto G = [](int a) { return a * 10; };");
+				two_runs("an array" + how, "6 60 6 60", mint("int s = 0; for (int i = 0; i < 3; ++i) { s += G[i]; } return s;"), "array<int> G = [1, 2, 3];", "array<int> G = [10, 20, 30];");
+				two_runs("a map" + how, "3 102 5 104", mint("G[\"k\"] += 1; G[\"k\"] += 1; return G[\"k\"];"), "map<string, int> G = {\"k\": 1};", "map<string, int> G = {\"k\": 100};");
+				two_runs("a switch" + how, "one five one five", mint("switch (G) { case 1: return \"one\"; case 5: return \"five\"; default: return \"none\"; }"));
+				two_runs("a method" + how, "3 15 3 15", mint("int s = 0; for (int i = 0; i < 3; ++i) { s += G.get(); } return s;"),
+				         "class P { int v; P(int a) { v = a; } int get() { return v; } }\nP G = P(1);", "P G = P(5);");
+				two_runs("a class, then a variable of its name" + how, "7 9 7 9", mint("int s = 0; for (int i = 0; i < 3; ++i) { s = G().v; } return s;"),
+				         "class G { int v = 7; }", "class P { int v = 9; }\nauto G = []() { return P(); };");
+				two_runs("a lambda in the lambda" + how, "3 15 3 15", mint("auto g = []() { return G; }; int s = 0; for (int i = 0; i < 3; ++i) { s += g(); } return s;"));
+				two_runs("a generic lambda" + how, "2 6 2 6", mint("auto g = [](auto a) { return a + G; }; return g(1);"));
+				two_runs("workers" + how, "[1, 2, 3] [5, 10, 15] [1, 2, 3] [5, 10, 15]", mint("array<int> r = parallel_transform([1, 2, 3], [](int a) { return a * G; }); return r;"));
+			}
+			two_runs("a default argument", "1 5 1 5", "kept.push([](int a = G) { return a; });");
+			two_runs("a lambda of a generic", "2 6 2 6", "void put<T>(T a) { kept.push([a]() { return a + G; }); }\nput(1);");
+			two_runs("a method's lambda", "1 5 1 5", "class K { int v = 1; void put() { kept.push([this]() { return G * v; }); } }\nK k; k.put();");
+			two_runs("a function, which its next declaration replaces nowhere it is held", "1 5 1 5", "function mk() { function own() -> int { return G; } kept.push(own); }\nmk();");
+		});
+		// Two such functions on one body call each other: the frame a tail call reuses, and the one a return goes back to, read their own function's cells
+		test("two_runs_functions_of_one_body_call_each_other", [this]() {
+			const std::string calls = "`${kept[0](1)} ${kept[0](2)} ${kept[1](1)} ${kept[1](2)}`;";
+			two_runs("a tail call", "1 5 1 5", "kept.push([](int n) { if (n == 0) { return G; } return kept[n - 1](0); });", "int G = 1;", "int G = 5;", calls);
+			two_runs("a tail call, converted", "1 5 1 5", "function mk(int c) { kept.push([c](int n) { if (n == 0) { return G * c; } return kept[n - 1](0); }); }\nmk(1);", "int G = 1;", "int G = 5;", calls);
+			two_runs("a call in the middle", "1111 1551 5115 5555", "kept.push([](int n) { int a = G; if (n > 0) { a = a * 100 + kept[n - 1](0); } return a * 10 + G; });", "int G = 1;", "int G = 5;", calls);
+			two_runs("a call in the middle, converted", "1111 1551 5115 5555",
+			         "function mk(int c) { kept.push([c](int n) { int a = G; if (n > 0) { a = a * 100 + kept[n - 1](0); } return a * 10 + G; }); }\nmk(1);", "int G = 1;", "int G = 5;", calls);
+		});
+		// a handle keeps the unit and run of its function: the next run of the declaration makes another function
+		test("a_coroutine_handle_keeps_the_binding_of_the_run_that_declared_its_function", [this]() {
+			const std::string reads = "auto a = kept[0]; auto b = kept[1]; `${a.next()} ${b.next()} ${a.next()} ${b.next()}`;";
+			two_runs("a coroutine", "1 5 1 5", "coroutine int co() { for (int i = 0; i < 9; ++i) { yield G; } }\nkept.push(co());", "int G = 1;", "int G = 5;", reads);
+			two_runs("a nested coroutine", "1 5 1 5", "function mk() { coroutine int co() { for (int i = 0; i < 9; ++i) { yield G; } } kept.push(co()); }\nmk();", "int G = 1;", "int G = 5;", reads);
+		});
+		// The name is declared after both functions are made: one unit's declaration is a forward reference both read; the second unit's is newer than either
+		test("two_runs_functions_read_a_name_declared_later", [this]() {
+			every_backend("forward name", "2 2|9 2 9 2", [](engine& e) {
+				const std::string mint = "extern int G; kept.push([]() { return G; });";
+				e.execute("var kept = [];");
+				e.execute(mint);
+				e.execute("int G = 2;");
+				e.execute(mint);
+				std::string out = e.execute("`${kept[0]()} ${kept[1]()}`;").as_string();
+				e.execute("int G = 9;");
+				return out + "|" + e.execute("`${kept[0]()} ${kept[1]()} ${kept[0]()} ${kept[1]()}`;").as_string();
+			});
+		});
+		// The numbers the cached lookups are kept under and the runs are counted by have no width to outgrow: an engine of any age keeps the rule
+		test("an_engine_of_any_age_keeps_each_runs_binding", [this]() {
+			const std::string body = "int s = 0; for (int i = 0; i < 30; ++i) { int k = i; auto again = [&]() { return k * 0 + G; }; s += again(); } return s;";
+			for (const uint64_t serial : { (1ull << 32) - 40, (1ull << 40) - 40, (1ull << 48) - 40, (1ull << 63) - 40 }) {
+				for (const uint64_t run : { 0ull, (1ull << 23) - 3, (1ull << 32) - 3 }) {
+					const std::string age = " at " + std::to_string(serial) + ", run " + std::to_string(run);
+					two_runs("a lambda" + age, "30 150 30 150", "kept.push([]() { " + body + " });", "int G = 1;", "int G = 5;", "`${kept[0]()} ${kept[1]()} ${kept[0]()} ${kept[1]()}`;", serial, run);
+					two_runs("a closure" + age, "30 150 30 150", "function mk(int c) { kept.push([c]() { " + body + " }); }\nmk(1);", "int G = 1;", "int G = 5;",
+					         "`${kept[0]()} ${kept[1]()} ${kept[0]()} ${kept[1]()}`;", serial, run);
+				}
+			}
+		});
+		// A different text each time, every one declaring the name: as many cells, and as many views, as texts
+		test("many_units_that_declare_one_name_each_keep_their_own", [this]() {
+			every_backend("many units", "300 45150 45150 300", [](engine& e) {
+				e.execute("var kept = [];");
+				for (int i = 1; i <= 300; ++i) { e.execute("int G = " + std::to_string(i) + "; kept.push([]() { return G; });"); }
+				e.execute("int total_of(bool backwards) { int s = 0; for (int i = 0; i < kept.size(); ++i) { s += kept[backwards ? kept.size() - 1 - i : i](); } return s; }");
+				return e.execute("`${G} ${total_of(false)} ${total_of(true)} ${kept[299]()}`;").as_string();
+			});
+		});
+		// Against the plain model: a number met again means the state it was given in, and a view's number stands while no environment changed
+		test("a_lookup_epoch_met_again_means_the_state_it_was_given_in", [this]() {
+			for (const uint64_t given : { uint64_t(0), (uint64_t(1) << 40) - 500, (uint64_t(1) << 63) - 500 }) {
+				detail::lookup_epochs epochs;
+				epochs.skip_to(given);
+				std::mt19937 random(7);
+				std::map<uint64_t, int> cells;                                       // by the run that declared them
+				std::map<uint64_t, std::tuple<int, uint64_t, int>> whole;            // now()'s answers: environments' changes, view, bindings
+				std::map<uint64_t, std::tuple<uint64_t, uint64_t, int>> in_scope;    // as_seen's: environment, view, bindings
+				std::map<std::tuple<int, uint64_t, int>, uint64_t> standing;
+				int changes = 0, moves = 0;
+				uint64_t run = 1, last_run = 1;
+				bool holds = true, stands = true;
+				for (int step = 0; step < 20000; ++step) {
+					const auto pick = random() % 100;
+					if (pick < 2) {
+						if (const auto oldest = cells.empty() ? cells.end() : std::next(cells.begin(), random() % cells.size()); oldest != cells.end() && random() % 2) {
+							epochs.drop_cell(oldest->first);
+							if (--oldest->second == 0) { cells.erase(oldest); }
+						}
+						run = random() % 3 ? ++last_run : 1 + random() % last_run;   // the newest run, or an outer one that is still live
+						epochs.add_cell(run);
+						++cells[run];
+						epochs.bindings_moved(run);
+						++moves;
+						++changes;
+					} else if (pick < 12) {
+						epochs.change();
+						++changes;
+					} else if (pick < 60) {
+						if (pick == 12) { ++last_run; }
+						run = random() % (last_run + 1);
+						epochs.enter(run);
+					}
+					const auto after = cells.upper_bound(run);
+					const uint64_t view = after == cells.begin() ? 0 : std::prev(after)->first;
+					const std::tuple<int, uint64_t, int> state{ changes, view, moves };
+					const auto [held, fresh] = whole.try_emplace(epochs.now(), state);
+					holds = holds && (fresh || held->second == state);
+					const auto [number, first] = standing.try_emplace(state, epochs.now());
+					stands = stands && (first || number->second == epochs.now());
+					const uint64_t environment = 1 + random() % 3;
+					const std::tuple<uint64_t, uint64_t, int> seen{ environment, view, moves };
+					if (!cells.empty()) {
+						const auto [kept, minted] = in_scope.try_emplace(epochs.as_seen(environment), seen);
+						holds = holds && (minted || kept->second == seen) && epochs.as_seen(environment) == kept->first;
+					}
+				}
+				check(holds, "a number names one state");
+				check(stands, "a state keeps its number");
+			}
+		});
+		// A text the host runs again from inside its own run: the outer run's code reads what it saw before and after
+		test("a_unit_run_again_inside_its_own_run_keeps_each_runs_binding", [this]() {
+			every_backend("nested run", "1,5,1,|1 5 1 5", [](engine& e) {
+				const std::string mint = "function mk(int c) { kept.push([c]() { int s = 0; for (int i = 0; i < 3; ++i) { s = G * c; } return s; }); }\nmk(1); again(); out += `${kept[0]()},`;";
+				bool inner = false;
+				e.add_function("again", [&e, &inner, &mint]() {
+					if (inner) { return; }
+					inner = true;
+					e.execute("int G = 5;");
+					e.execute(mint);
+					e.execute("out += `${kept[1]()},`;");
+				});
+				e.execute("var kept = []; string out = \"\";");
+				e.execute("int G = 1;");
+				e.execute(mint);
+				return e.execute("out + `|${kept[0]()} ${kept[1]()} ${kept[0]()} ${kept[1]()}`;").as_string();
+			});
+		});
+		// A hook line executed every frame while other units declare the name it reads: each run reads the newest cell
+		test("a_hook_string_run_again_reads_the_newest_declaration", [this]() {
+			every_backend("hook", "6 36 54", [](engine& e) {
+				const std::string hook = "for (int i = 0; i < 3; ++i) { total += G; }";
+				e.execute("int total = 0;");
+				std::string out;
+				for (const std::string declaration : { "int G = 1;", "int G = 5;", "int G = 3;" }) {
+					e.execute(declaration);
+					e.execute(hook);
+					e.execute(hook);
+					out += (out.empty() ? "" : " ") + std::to_string(e.execute("total;").as_int());
+				}
+				return out;
+			});
+		});
+		// A name nothing interned has no id (UINT64_MAX), which is also how a scope's table marks a free slot
+		test("a_name_without_an_id_is_in_no_scope", [this]() {
+			jai::detail::env_id_set<> ids;
+			jai::detail::env_id_map<int> cells;
+			for (uint64_t id = 1; id <= 40; ++id) {
+				check_false(ids.contains(UINT64_MAX), std::to_string(id));
+				check_true(cells.find(UINT64_MAX) == nullptr, std::to_string(id));
+				ids.insert(id);
+				cells[id] = 1;
+			}
+			ids.erase(7);
+			check_false(ids.contains(UINT64_MAX - 1), "nor is an erased slot's mark");
+			check_false(ids.contains(7));
+			check_true(ids.contains(40) && cells.find(40));
+			auto e = make_engine();
+			e->execute("int a = 1; int b = 2; int c = 3; int d = 4; int f = 5; int g = 6;");
+			const auto program = jai::detail::engine_access::get_global_environment(*e);
+			check_false(program->contains(UINT64_MAX));
+			check_true(program->get_value_ptr(UINT64_MAX) == nullptr);
+			check_false(static_cast<bool>(program->get(UINT64_MAX)));
 		});
 	}
 };

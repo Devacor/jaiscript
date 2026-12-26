@@ -72,8 +72,7 @@ function game_save(string path) -> bool {
 		"anim": {"phase": ANIM_PHASE, "tick": ANIM_TICK, "btn_ld": BTN_LD, "btn_tics": BTN_TICS},
 		"stats": {"kills": KILLS, "kill_total": KILL_TOTAL, "items": ITEMS_TAKEN, "item_total": ITEM_TOTAL}
 	};
-	file::write(path, to_json(st));
-	return file::exists(path);
+	return file::write(path, to_json(st)) && file::exists(path);
 }
 
 function ld_farr(var& src) -> array<float> {

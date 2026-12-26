@@ -1,0 +1,19 @@
+local P = {}; P.__index = P
+
+function P.new()
+	return setmetatable({a = 1, b = 2}, P)
+end
+
+function P:setn(x)
+	self.a = x
+end
+
+local function run(n)
+	local p = P.new()
+	for i = 0, n - 1 do
+		p:setn(i)
+	end
+	return p.a
+end
+
+print(run(10000000))

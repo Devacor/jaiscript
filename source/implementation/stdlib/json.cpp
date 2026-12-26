@@ -15,6 +15,7 @@
 #include <jaiscript/serialization/binary_archive.hpp>
 #include <jaiscript/serialization/json_archive.hpp>
 #include <jaiscript/serialization/convenience.hpp>
+#include "../serialization/factory_record.hpp"
 #include <algorithm>
 #include <memory>
 #include <limits>
@@ -77,6 +78,7 @@ namespace stdlib {
             throw runtime_error("Cannot load hybrid script class '" + class_def->get_name() + "': its C++ base '" + base_name +
                                 "' is not default constructible and has no load_and_construct");
         }
+        if (!class_def->abstract_text().empty()) { throw runtime_error(class_def->abstract_text()); }
         auto layer = object ? class_def->create_instance() : nullptr;
         if (!layer) {
             throw runtime_error("Failed to reconstruct hybrid script class '" + class_def->get_name() + "'");
@@ -93,6 +95,19 @@ namespace stdlib {
         detail::engine_access::record_field_migration(*eng, def.get_name(), id, outcome, &saved, result);
     }
 
+    // Whether storing a saved value copies saved objects: it holds a handle where the declared type, or an array or map in it, holds a class value
+    bool holds_saved_handle(const script_value& v, const type_info_ptr& declared) {
+        const auto kind = declared ? declared->base_type : script_value_type::jai_any_type;
+        if (kind == script_value_type::jai_array_type) {
+            return v.is_array() && !v.unchecked_get_array_storage()->is_typed() &&
+                   std::ranges::any_of(v.as_array(), [inner = declared->element_type()](const script_value& element) { return holds_saved_handle(element, inner); });
+        }
+        if (kind == script_value_type::jai_map_type) {
+            return v.is_map() && std::ranges::any_of(v.as_map(), [inner = declared->value_type()](const auto& entry) { return holds_saved_handle(entry.second, inner); });
+        }
+        return kind == script_value_type::jai_object_type && v.is_object() && v.is_shared_ptr_type();
+    }
+
     // One saved member onto a constructed object (the rebuilder and load_saved_fields share it); false when a store threw
     // into the backend
     bool store_saved_member(engine* eng, const script_value& instance, class_instance& inst, class_definition& def,
@@ -106,6 +121,15 @@ namespace stdlib {
             // a saved null goes the way any saved value does: a handle or a function field takes it as `= null` stores it (an
             // expired weak handle saves as null), and a field of any other declared type holds no null
             if (declared && declared->base_type != script_value_type::jai_any_type) {
+                // the field shows the saved objects until their post_load has run, then copies them
+                if (detail::engine_access::restoring_data(*eng) && holds_saved_handle(v, declared) && detail::saved_value_in_shape(v, declared, eng, false)) {
+                    script_value lent = v;
+                    if (auto held = v.is_object() ? v.get_class_instance() : nullptr) { lent.set_type_info(held->get_class_definition()->get_type_info()); }
+                    record_load_retype(eng, def, member_id, field_migration_outcome::converted, v, &lent);
+                    inst.set_field_unchecked(member_id, lent);
+                    detail::engine_access::defer_field_copy(*eng, instance, member_id, lent);
+                    return true;
+                }
                 auto converted = detail::field_store_convert_no_script(v, declared, eng);
                 if (!converted) {
                     if (!typed_who.empty()) {
@@ -123,6 +147,7 @@ namespace stdlib {
             return true;
         }
         if (def.script_declares_user_accessor(field.setter_id)) { return true; }   // an accessor with no field holds no state
+        if (def.is_read_only_property(member_id)) { return true; }   // a getter-only host property keeps its constructed value
         script_value setter = inst.get_method(field.setter_id, false);
         if (!setter.is_function()) { return true; }
         auto written = [&]() {
@@ -198,6 +223,17 @@ namespace stdlib {
 		return true;
 	}
 
+	std::string enum_misfit_text(const type_info& a_enum, const script_value& a_given) {
+		const script_value& given = a_given.deref();
+		if (const std::string* text = given.text_bytes()) {
+			return "'" + (text->size() > 64 ? text->substr(0, 64) + "..." : *text) + "' is not a value of '" + a_enum.type_name + "'";
+		}
+		if (given.raw_storage_index() == script_value::TYPEID_INT && !(given.type_info_raw() && given.type_info_raw()->is_enum)) {
+			return std::to_string(given.unchecked_as_int()) + " is not a value of '" + a_enum.type_name + "'";
+		}
+		return {};
+	}
+
 	const std::string* unread_instance_record(const script_map& map) {
 		archive_record_keys keys;
 		if (!read_archive_record_keys(map, keys) || keys.id || keys.ref || !keys.type || !keys.val) { return nullptr; }
@@ -243,6 +279,7 @@ namespace stdlib {
 					handles.payloads.try_emplace(id, std::move(payload));
 				}
 				for (const auto& [key, child] : map) {
+					if (key.is_map() || key.is_array()) { pending.push_back(key); }
 					if (child.is_map() || child.is_array()) { pending.push_back(child); }
 				}
 			} else if (value.is_array()) {
@@ -430,13 +467,14 @@ namespace stdlib {
 			script_map::const_iterator next{};
 			size_t index = 0;
 			size_t count = 0;
-			script_value key;              // the member the child rebuilds for, a pair's rebuilt key, or a coroutine frame's handle
+			script_value key;              // an entry's rebuilt key, or a coroutine frame's handle
 			script_value member{std::monostate{}, nullptr};   // a coroutine frame: the record member the child rebuilds for
 			bool have_key = false;
 			bool finished = false;         // an instance whose setter threw: the in-flight exception leaves the load
 			script_int handle_id = 0;      // a handle frame's id, or the id an instance frame's object registered under
 			script_int version = 1;        // an instance frame's saved $version, for its post_load
 			bool weak = false;
+			const std::vector<script_value>* container_keys = nullptr;   // a binary map frame's container keys as written (index walks them)
 			const std::vector<detail::engine_access::load_field>* order = nullptr;   // an instance frame's restore order (index walks it)
 			const detail::engine_access::load_field* field = nullptr;                // the member the child rebuilds for
 		};
@@ -478,22 +516,13 @@ namespace stdlib {
 					}
 					const script_int version = keys.version ? keys.version->as_int() : 1;
 					if (open_instance(*keys.val, keys.type->as_string(), version, handle_id)) { return false; }
-				}
-			}
-			if (json_string_keys_ && map.size() == 1) {
-				const auto& [tag, payload] = *map.begin();
-				if (tag.is_string() && tag.as_string() == "$char" && payload.is_int() && payload.as_int() >= 0 && payload.as_int() <= 255) {
-					out = script_value(static_cast<script_char>(payload.as_int()), eng_);
+				} else if (enum_record(keys, out)) {
 					return true;
 				}
-				if (tag.is_string() && tag.as_string() == "$float" && payload.is_string()) {
-					const std::string& text = payload.as_string();
-					if (text == "inf" || text == "-inf" || text == "nan") {
-						out = script_value(text == "nan" ? std::numeric_limits<double>::quiet_NaN() : text == "inf" ? std::numeric_limits<double>::infinity()
-						                                                                                     : -std::numeric_limits<double>::infinity(), eng_);
-						return true;
-					}
-				}
+			}
+			if (scalar_record(value, out)) { return true; }
+			if (json_string_keys_ && map.size() == 1) {
+				const auto& [tag, payload] = *map.begin();
 				if (tag.is_string() && tag.as_string() == "$map" && payload.is_array() && pairs_well_formed(payload)) {
 					frame f(shape::pairs, payload, script_value::make_map(nullptr, nullptr, eng_), eng_);
 					f.count = payload.unchecked_array_node()->size() * 2;
@@ -503,7 +532,29 @@ namespace stdlib {
 			}
 			frame f(shape::map, value, script_value::make_map(json_string_keys_ ? detail::engine_access::get_type_info_string(*eng_) : nullptr, nullptr, eng_), eng_);
 			f.next = map.begin();
+			if (handles_.container_keys) {
+				if (auto written = handles_.container_keys->find(&map); written != handles_.container_keys->end()) { f.container_keys = &written->second; }
+			}
 			frames_.push_back(std::move(f));
+			return false;
+		}
+
+		// A JSON {"$char": n} or {"$float": "inf"} record's scalar, the value binary holds in its place
+		bool scalar_record(const script_value& value, script_value& out) const {
+			if (!json_string_keys_ || !value.is_map() || value.as_map().size() != 1) { return false; }
+			const auto& [tag, payload] = *value.as_map().begin();
+			if (tag.is_string() && tag.as_string() == "$char" && payload.is_int() && payload.as_int() >= 0 && payload.as_int() <= 255) {
+				out = script_value(static_cast<script_char>(payload.as_int()), eng_);
+				return true;
+			}
+			if (tag.is_string() && tag.as_string() == "$float" && payload.is_string()) {
+				const std::string& text = payload.as_string();
+				if (text == "inf" || text == "-inf" || text == "nan") {
+					out = script_value(text == "nan" ? std::numeric_limits<double>::quiet_NaN() : text == "inf" ? std::numeric_limits<double>::infinity()
+					                                                                                     : -std::numeric_limits<double>::infinity(), eng_);
+					return true;
+				}
+			}
 			return false;
 		}
 
@@ -537,6 +588,22 @@ namespace stdlib {
 				}
 			}
 			return script_value(std::monostate{}, eng_);
+		}
+
+		// An enum's value from a slot no type declares: {"$type": E, "$val": name} for an enum E of the program. A text or an int
+		// that is no value of E is refused; any other record is the data it is (false)
+		bool enum_record(const archive_record_keys& keys, script_value& out) const {
+			if (!keys.type || !keys.val || keys.version || keys.id || keys.ref || !keys.type->is_string()) { return false; }
+			const std::string& name = keys.type->as_string();
+			const auto id = detail::engine_access::get_symbolizer(*eng_)->find(name);
+			if (!id || !detail::engine_access::is_enum_name(*eng_, *id)) { return false; }
+			const type_info& named = *detail::engine_access::get_type_info_object(*eng_, name);
+			if (auto taken = detail::enum_slot_value(named, *keys.val, eng_, true)) {
+				out = std::move(*taken);
+				return true;
+			}
+			if (const std::string misfit = enum_misfit_text(named, *keys.val); !misfit.empty()) { throw serialization_error(misfit); }
+			return false;
 		}
 
 		bool pairs_well_formed(const script_value& payload) {
@@ -588,9 +655,10 @@ namespace stdlib {
 			return script_value::make_empty_weak_ptr(detail::engine_access::get_type_info_weak_ptr(*eng_, nullptr), eng_);
 		}
 
-		// A load constructs: a class with a zero-argument constructor runs it as Name() would whatever its access, its initializer
-		// list included (a hybrid's builds its C++ base), and its error or throw is the load's; a class without one is created
-		// without one, its C++ base through load_hybrid's ladder, then its field initializers. False leaves the map a map
+		// A load constructs: a binding's deserialization factory builds its type from the saved members, as from_binary's does; a
+		// class with a zero-argument constructor runs it as Name() would whatever its access, its initializer list included (a
+		// hybrid's builds its C++ base), and its error or throw is the load's; a class without one is created without one, its C++
+		// base through load_hybrid's ladder, then its field initializers. False leaves the map a map
 		bool open_instance(script_value fields, std::string type_name, script_int version, script_int handle_id) {
 			std::shared_ptr<class_definition> class_def = detail::engine_access::get_class_definition(*eng_, type_name);
 			if (!class_def) {
@@ -602,11 +670,23 @@ namespace stdlib {
 				}
 				type_name = spelled;
 			}
-			script_value ctor = eng_->get_variable(type_name);
-			if (!ctor.is_function()) { return false; }
 			script_value instance(std::monostate{}, eng_);
 			const std::shared_ptr<class_definition> cpp_base = class_def->is_script_class() ? class_def->find_cpp_base_class() : nullptr;
-			if (detail::engine_access::script_class_default_constructible(*eng_, *class_def)) {
+			const auto* metadata = class_def->is_script_class() ? nullptr : detail::engine_access::get_serialization_registry(*eng_).get_class_metadata(type_name);
+			if (metadata && metadata->custom_construct) {
+				std::vector<std::string> names;
+				std::vector<script_value> values;
+				for (const auto& [key, value] : fields.as_map()) {
+					if (key.is_string()) {
+						script_value scalar(std::monostate{}, eng_);
+						names.push_back(key.as_string());
+						values.push_back(scalar_record(value, scalar) ? std::move(scalar) : value);
+					}
+				}
+				instance = serialization::construct_through_factory(eng_, nullptr, *metadata, names, values, static_cast<uint32_t>(version));
+			} else if (script_value ctor = eng_->get_variable(type_name); !ctor.is_function()) {
+				return false;
+			} else if (detail::engine_access::script_class_default_constructible(*eng_, *class_def)) {
 				checked_result<script_value> constructed = [&]() {
 					detail::engine_access::construction_access_waiver waiver(eng_);
 					detail::engine_access::load_callout callout(eng_);
@@ -616,15 +696,17 @@ namespace stdlib {
 					throw runtime_error(eng_->format_error(constructed));
 				}
 				if (detail::engine_access::backend_unwinding(*eng_)) {
-					throw runtime_error(detail::engine_access::backend_exception_text(*eng_));
+					detail::engine_access::throw_backend_unwind(*eng_);
 				}
 				instance = std::move(constructed.value());
 			} else if (cpp_base) {
 				instance = load_hybrid(eng_, fields.as_map(), class_def, *cpp_base);
 			} else {
+				if (!class_def->abstract_text().empty()) { throw runtime_error(class_def->abstract_text()); }
 				auto created = class_def->create_instance();
 				if (!created) { return false; }
 				instance = script_value::make_class_object(*class_def, created, eng_);
+				detail::engine_access::load_callout callout(eng_);
 				detail::engine_access::get_execution_backend(*eng_)->apply_field_initializers(created, class_def);
 			}
 			strong_ptr<class_instance> created_instance = instance.is_object() ? instance.get_class_instance() : nullptr;
@@ -657,12 +739,25 @@ namespace stdlib {
 					}
 					break;
 				}
-				case shape::map:
-					if (f.next == f.source.as_map().end()) { return false; }
-					f.key = f.next->first;
-					child = &f.next->second;
+				case shape::map: {
+					const auto& map = f.source.as_map();
+					if (f.next == map.end()) { return false; }
+					if (f.container_keys && (f.next->first.is_map() || f.next->first.is_array())) {   // the key is a value to rebuild, then its entry's
+						const script_value& key = (*f.container_keys)[f.index];
+						if (!f.have_key) {
+							child = &key;
+							break;
+						}
+						child = &map.find(key)->second;
+						++f.index;
+					} else {
+						f.key = f.next->first;
+						f.have_key = true;
+						child = &f.next->second;
+					}
 					++f.next;
 					break;
+				}
 				case shape::coroutine:
 					if (f.next == f.source.as_map().end()) { return false; }
 					f.member = f.next->first;
@@ -689,6 +784,14 @@ namespace stdlib {
 					script_value pair = f.source.unchecked_array_node()->get(f.index / 2, eng_);
 					scratch_ = pair.unchecked_array_node()->get(f.index % 2, eng_);
 					++f.index;
+					// Only the key of a $map pair uses this tag. Ordinary JSON objects keep their own "$utf8" member.
+					if (!f.have_key && scratch_.is_map() && scratch_.as_map().size() == 1) {
+						const auto& [tag, text] = *scratch_.as_map().begin();
+						if (tag.is_string() && tag.as_string() == "$utf8" && text.is_string()) {
+							deliver(f, script_value::make_utf8(text.as_string(), eng_));
+							return true;
+						}
+					}
 					break;
 				}
 				case shape::handle:
@@ -708,12 +811,10 @@ namespace stdlib {
 				case shape::array:
 					const_cast<std::vector<script_value>&>(f.built.as_array()).push_back(std::move(child));
 					break;
-				case shape::map:
-					const_cast<script_map&>(f.built.as_map()).emplace(f.key, std::move(child));
-					break;
 				case shape::coroutine:
 					const_cast<script_map&>(f.built.as_map()).emplace(f.member, std::move(child));
 					break;
+				case shape::map:
 				case shape::pairs:
 					if (!f.have_key) {
 						f.key = std::move(child);
@@ -752,6 +853,12 @@ namespace stdlib {
 				case shape::instance:
 					if (!f.finished) { run_post_load(f); }
 					return std::move(f.built);
+				case shape::map:
+				case shape::pairs:
+					if (f.built.unchecked_as_map().has_class_keys()) {
+						detail::engine_access::defer_post_load(*eng_, f.built, 0);
+					}
+					return std::move(f.built);
 				case shape::coroutine: {
 					const script_map& record = f.built.as_map();
 					detail::load_coroutine_record(*eng_, f.key, record, coroutine_receiver(record));
@@ -775,9 +882,11 @@ namespace stdlib {
 	}
 
 	// One archive's script value back to live values: classes by name, handles by id
-	script_value load_archive_value(engine* eng, const script_value& value, bool json_string_keys) {
+	script_value load_archive_value(engine* eng, const script_value& value, bool json_string_keys,
+	                                const std::unordered_map<const script_map*, std::vector<script_value>>* container_keys) {
 		archive_handles handles;
 		handles.root = &value;
+		handles.container_keys = container_keys;
 		return reconstruct_archive_value(eng, value, json_string_keys, handles);
 	}
 
@@ -796,13 +905,27 @@ namespace stdlib {
 		detail::engine_access::load_session session(eng);
 		serialization::binary_archive_reader reader(data, eng);
 		reader.count_work();
-		script_value result = load_archive_value(eng, reader.read_value(), false);
+		const script_value read = reader.read_value();
+		script_value result = load_archive_value(eng, read, false, &reader.written_container_keys());
 		session.complete();
 		return result;
 	}
 
+	// The saved objects' hooks run as the parse ends: the conversion copies some of them into value slots. The plain records' hooks end the conversion
+	static script_value load_document(engine* eng, const script_type& type, const std::string& data,
+	                                  script_value (*parse)(engine*, const std::string&), std::string_view who, std::string_view document) {
+		detail::engine_access::load_rule rule(eng, who);
+		const script_value parsed = parse(eng, data);
+		detail::engine_access::load_session session(eng);
+		auto built = detail::json_to_type(*eng, parsed, type.info(), who, document);
+		if (!built) { throw runtime_error(eng->format_error(built)); }
+		session.complete();
+		return std::move(built.value());
+	}
+
     // Register JSON and binary serialization functions with an engine
     void register_json_functions(engine& eng_ref) {
+        detail::engine_access::library_names own_names(eng_ref);
         engine* eng = &eng_ref;
         // serial: an archive reaches the engine's class registry and the objects a value holds
         eng_ref.add_variadic_function("to_json", [eng](const std::vector<script_value>& args) -> script_value {
@@ -829,10 +952,7 @@ namespace stdlib {
 		}, serial);
 		// from_json<T>(text): the document as a T, a class built from an object by jai::make_record's rules
 		eng_ref.add_function("from_json", [eng](const script_type& type, const std::string& json) -> script_value {
-			detail::engine_access::load_rule rule(eng, "from_json");
-			auto built = detail::json_to_type(*eng, parse_json_text(eng, json), type.info(), "from_json", "the JSON");
-			if (!built) { throw runtime_error(eng->format_error(built)); }
-			return std::move(built.value());
+			return load_document(eng, type, json, parse_json_text, "from_json", "the JSON");
 		}, serial, returns<type_arg>);
         
         eng_ref.add_variadic_function("to_binary", [eng](const std::vector<script_value>& args) -> script_value {
@@ -863,10 +983,7 @@ namespace stdlib {
         }, serial);
 		// from_binary<T>(bytes): the archive's value as a T, by from_json<T>'s rules
 		eng_ref.add_function("from_binary", [eng](const script_type& type, const std::string& bytes) -> script_value {
-			detail::engine_access::load_rule rule(eng, "from_binary");
-			auto built = detail::json_to_type(*eng, parse_binary_bytes(eng, bytes), type.info(), "from_binary", "the data");
-			if (!built) { throw runtime_error(eng->format_error(built)); }
-			return std::move(built.value());
+			return load_document(eng, type, bytes, parse_binary_bytes, "from_binary", "the data");
 		}, serial, returns<type_arg>);
 
         eng_ref.add_function("base64_encode", [eng](const std::string& input) -> script_value {

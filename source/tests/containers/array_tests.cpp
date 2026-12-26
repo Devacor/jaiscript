@@ -323,40 +323,6 @@ public:
             check_eq(vec[2].as<int>(), 3);
         });
 
-        // TODO: Implement array concatenation operator
-        // test("array_concatenation", [&]() {
-        //     auto eng = make_engine();
-
-        //     eng->execute(R"(
-        //         auto arr1 = [1, 2, 3];
-        //         auto arr2 = [4, 5, 6];
-        //         auto combined = arr1 + arr2;
-        //     )");
-
-        //     auto result = eng->execute("combined");
-        //     auto vec = result.as<std::vector<script_value>>();
-        //     check_eq(vec.size(), 6);
-        //     check_eq(vec[0].as<int>(), 1);
-        //     check_eq(vec[5].as<int>(), 6);
-        // });
-
-        // TODO: Implement array slice method
-        // test("array_slice_operation", [&]() {
-        //     auto eng = make_engine();
-
-        //     eng->execute(R"(
-        //         auto arr = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-        //         auto slice = array::slice(arr, 2, 5);
-        //     )");
-
-        //     auto result = eng->execute("slice");
-        //     auto vec = result.as<std::vector<script_value>>();
-        //     check_eq(vec.size(), 3);
-        //     check_eq(vec[0].as<int>(), 2);
-        //     check_eq(vec[1].as<int>(), 3);
-        //     check_eq(vec[2].as<int>(), 4);
-        // });
-
         test("concatenate_arrays", [&]() {
             auto eng = make_engine();
             stdlib::register_all(eng);

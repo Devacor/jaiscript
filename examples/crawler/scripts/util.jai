@@ -43,10 +43,10 @@ function idx(int x, int y) -> int { return y * MAP_W + x; }
 function in_bounds(int x, int y) -> bool { return x >= 0 && y >= 0 && x < MAP_W && y < MAP_H; }
 
 // The generator comes by reference: a copy would draw the number the real one then draws again.
-function pick(var& rng, array<string> lines) -> string { return lines[rng.next(lines.size())]; }
+function pick(var& rng, const array<string>& lines) -> string { return lines[rng.next(lines.size())]; }
 
 // an index drawn by weight: one draw from rng, whatever the weights
-function pick_weighted(var& rng, array<int> weights) -> int {
+function pick_weighted(var& rng, const array<int>& weights) -> int {
 	int total = 0;
 	for (int w : weights) { total += w; }
 	int roll = rng.next(total);

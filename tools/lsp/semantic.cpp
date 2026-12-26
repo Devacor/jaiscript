@@ -551,12 +551,13 @@ uint32_t program_view::global_symbol(unit_model& m, const std::string& qualified
 		case jai::node_type::class_decl: s.detail = class_detail(static_cast<const jai::class_decl*>(e.node)); break;
 		case jai::node_type::enum_decl: {
 			auto* en = static_cast<const jai::enum_decl*>(e.node);
-			s.detail = "enum " + qualified + " { ";
+			s.detail = (en->is_flags ? "enum_flags " : "enum ") + qualified + " { ";
 			for (size_t i = 0; i < en->values.size(); ++i) { s.detail += (i ? ", " : "") + std::string(en->values[i].first); }
 			s.detail += " }";
 			break;
 		}
 		case jai::node_type::namespace_decl: s.detail = "namespace " + qualified; break;
+		case jai::node_type::destructuring_decl: s.detail = (static_cast<const jai::destructuring_decl*>(e.node)->declares_vars() ? "var " : "auto ") + qualified; break;
 		default: s.detail = "auto " + qualified; break;
 	}
 	return add_symbol(m, std::move(s));
@@ -634,7 +635,7 @@ uint32_t program_view::enum_value_symbol(unit_model& m, const jai::enum_decl* e,
 	s.type = "int";
 	size_t index = 0;
 	for (size_t i = 0; i < e->values.size(); ++i) { if (e->values[i].first == value) { index = i; } }
-	s.detail = std::string(e->name) + "." + s.name + " = " + std::to_string(index);
+	s.detail = std::string(e->name) + "." + s.name + " = " + std::to_string(e->numbers[index]) + (e->is_flags ? " (bit " + std::to_string(index) + ")" : std::string());
 	if (unit* owner = unit_of_node(e)) {
 		text_pos cursor = pos_of(e->location);
 		for (size_t i = 0; i < e->values.size(); ++i) {
@@ -990,7 +991,7 @@ void semantic_walker::walk_decl(const jai::declaration* d) {
 				if (scopes_.empty()) {
 					occur(*span, view_.global_symbol(m_, qualify(name)), true);
 				} else {
-					declare_local(name, *span, symbol_kind::local, "auto", {});
+					declare_local(name, *span, symbol_kind::local, dd->declares_vars() ? "var" : "auto", {});
 				}
 			}
 			break;
@@ -1004,6 +1005,7 @@ void semantic_walker::walk_decl(const jai::declaration* d) {
 }
 
 void semantic_walker::walk_variable(const jai::variable_decl* v) {
+	if (v->names_outside()) { return; }
 	if (v->initializer) { walk_expr(v->initializer.get()); }
 	nav_type t;
 	std::string shown = v->function_spelling ? "function" : type_text(v->type.get());
@@ -1298,7 +1300,7 @@ void semantic_walker::walk_expr(const jai::expression* e) {
 			auto* id = static_cast<const jai::identifier_expr*>(e);
 			if (id->name == k_placeholder) { capture_scope(); return; }
 			const std::string_view written = written_name(id->name);
-			uint32_t s = resolve_name(written, id->global_qualified);
+			uint32_t s = resolve_name(written, id->binding.global_qualified);
 			if (s != UINT32_MAX && written.size() != id->name.size() && m_.symbols[s].kind == symbol_kind::class_type) {
 				if (const jai::class_decl* made = view_.find_instance(id->name)) {
 					s = view_.instance_symbol(m_, std::string(made->name), std::string(written));
@@ -1312,8 +1314,8 @@ void semantic_walker::walk_expr(const jai::expression* e) {
 			}
 			if (s != UINT32_MAX) {
 				expr_symbol_[e] = s;
-				text_span span = name_span(id->location, written);
-				if (!span_spells(u_, span, written) && id->global_qualified) {
+				text_span span = name_span(id->location, last_segment(written));
+				if (!span_spells(u_, span, written) && id->binding.global_qualified) {
 					span.start.col += 2;
 					span.end.col += 2;
 				}

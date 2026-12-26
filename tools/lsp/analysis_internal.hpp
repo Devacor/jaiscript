@@ -201,7 +201,7 @@ inline const std::vector<std::string_view>& language_keywords() {
 		"bool", "break", "char", "class", "const", "continue", "else", "false", "float", "for", "function", "if",
 		"int", "map", "array", "namespace", "null", "override", "private", "public", "return", "static", "string",
 		"this", "true", "void", "while", "auto", "var", "super", "weak_ptr", "shared_ptr", "try", "catch", "throw",
-		"switch", "case", "default", "fallthrough", "include", "import", "coroutine", "yield", "enum", "new",
+		"switch", "case", "default", "fallthrough", "include", "import", "coroutine", "yield", "enum", "enum_flags", "new",
 		"protected", "parallel_for", "nocopy", "cast", "extern", "inline", "double", "utf8_string"
 	};
 	return words;

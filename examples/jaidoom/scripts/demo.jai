@@ -73,8 +73,7 @@ function demo_write(string path) -> bool {
 	path = data_path(path);
 	var d = {"seed": DEMO_SEED, "mapname": DEMO_MAP, "wad": DEMO_WAD, "skill": DEMO_SKILL,
 		"nightmare": DEMO_NM, "tics": DEMO_TICS};
-	file::write(path, to_json(d));
-	return file::exists(path);
+	return file::write(path, to_json(d)) && file::exists(path);
 }
 
 function demo_load(string path) -> bool {

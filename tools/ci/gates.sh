@@ -2,13 +2,13 @@
 # The CI gates, one per argument, so the workflow can give each its own step and a
 # local run can reproduce any of them:
 #
-#   BIN=build/bin tools/ci/gates.sh tests-interp tests-vm tests-vm-reference fuzz fuzz-vm-reference fuzz-order gloom demoreel crawler gatorquest embed-quickstart lsp lsp-latency spider selftest site checker-revision
+#   BIN=build/bin tools/ci/gates.sh tests-interp tests-vm tests-vm-reference fuzz fuzz-vm-reference fuzz-order gloom old-reel crawler gatorquest embed-quickstart lsp lsp-latency spider selftest site checker-revision
 #   tools/ci/gates.sh all
 #
 # BIN is the directory holding the built executables (default: build/bin under the
 # repository root; a relative BIN is taken from the repository root too). FUZZ_ITERATIONS
 # sets a fuzz run's program count (default 300) and FUZZ_CORPUS a directory it keeps divergent programs in. The milestone gates outside `all`
-# (gloom-workers, gloom-long, timedemo, amalgamation) are the battery's (tools/ci/battery.sh).
+# (gloom-workers, gloom-long, timedemo, amalgamation, coverage, moves) are the battery's (tools/ci/battery.sh).
 #
 # The android gate cross-compiles the library and the suites with the Android NDK (libc++, the standard library Apple
 # platforms use too; the 32-bit ABI catches pointer-size assumptions). It builds and runs nothing else, and skips with a
@@ -18,7 +18,7 @@
 #
 # The wasm gate builds the engine as WebAssembly (tools/jaiscript_web, the site's Play pages) with Emscripten, a 32-bit
 # libc++ target that runs, on WebAssembly threads (JAISCRIPT_WASM_THREADS), and plays GLOOM's (serial and on four workers),
-# the crawler's and the demoreel's shims headless under Node
+# the crawler's and the old reel's shims headless under Node
 # (tools/jaiscript_web/run_node.mjs) to the hashes the native gates expect, then runs tools/jaiscript_web/catches.jai, which
 # needs the library's own catches and the browser's entropy and sleeps its way past its execution budget, and
 # tools/ci/math_determinism.jai, whose hash of the math functions' results every platform prints. It skips with a message
@@ -29,6 +29,15 @@
 # bug of an optimized lane. `fuzz-order` runs the ordering band with call arguments. tests-vm-reference runs the suite with
 # --backend=vm-reference.
 #
+# The coverage gate builds the suites with JAISCRIPT_VM_COVERAGE (the vm counts what each instruction runs and why) in a Release
+# tree of its own and runs the two suites whose checks no other build compiles, Path Census and Normal Form, on the interpreter,
+# the VM and the VM reference. COVERAGE_BUILD_DIR names the tree (default build-coverage, relative to the repository root).
+#
+# The moves gate builds the suites and the fuzzer with JAISCRIPT_STACK_MOVES (the vm's value stack moves at every push, the block it
+# left filled) in a Release tree of its own and runs every suite on the VM and the VM reference and a short differential fuzz run: a pointer
+# into the stack kept while script ran is a wrong answer there, or a write told on stderr, which fails the gate too. MOVES_BUILD_DIR names
+# the tree (default build-moves).
+#
 # The asan gate builds its own Debug tree under AddressSanitizer (with UndefinedBehaviorSanitizer on GCC and Clang, at -O1;
 # MSVC has no UBSan) and runs the suites on the interpreter and the VM, then a short differential fuzz run that must also
 # report no crash. ASAN_BUILD_DIR names the tree (default build-asan, relative to the repository root) and FUZZ_ITERATIONS
@@ -37,13 +46,13 @@
 #
 # The clang gate builds the suites with Clang and runs them on the VM and the interpreter: Clang spells some names unlike MSVC
 # (a function-local class is its bare name), so a suite green on MSVC can fail there. CLANG_CXX names clang++ (else clang++ on
-# PATH, else Visual Studio's), CLANG_BUILD_DIR the tree (default build-clang); it skips with a message when no clang++ is found.
+# PATH, else Visual Studio's), CLANG_BUILD_DIR the tree (default build-clang), CLANG_BUILD_TYPE=Debug the build whose asserts see the VM's chained steps (MSVC's has none); it skips with a message when no clang++ is found.
 #
 # The checker-revision gate runs no binary: the committed include/jaiscript/detail/jaibite_checker_revision.hpp is the value
 # tools/ci/checker_revision.py computes from the library's code in this checkout, after the generator's own checks.
 #
 # HASH_BACKENDS names the backends the runner's hash gates (gatorquest, timedemo) run (default "vm interp"; the per-change
-# tier passes "vm" unless its interpreter tier is picked, tools/ci/targeted.sh). GLOOM, the demoreel, the crawler and the
+# tier passes "vm" unless its interpreter tier is picked, tools/ci/targeted.sh). GLOOM, the old reel, the crawler and the
 # quickstart link the library without the interpreter: their gates run the VM, and skip when HASH_BACKENDS leaves it out.
 set -euo pipefail
 
@@ -63,8 +72,8 @@ GLOOM_SHOWCASE_HALF=e1e62cb65c9774fe
 GLOOM_SHOWCASE_ASCII=d8e16c271412bf5d
 GLOOM_SOUND="24 effects, 136535 bytes, bank 4270573572, 25 cues 1838541177"
 GLOOM_SHIM_FRAMES=20918499
-DEMOREEL_STREAM=04c2f0009cddf0e4
-DEMOREEL_JULIA_STREAM=2006425744
+OLD_REEL_STREAM=04c2f0009cddf0e4
+OLD_REEL_JULIA_STREAM=2006425744
 CRAWLER_STATE=2459230215
 CRAWLER_GOD_STATE=4133945146
 CRAWLER_FRAMES=a36b9a559cf181a17c6d5d20ea7eadf7e0f6ae4c4c4682b70576dc1dd84916d1
@@ -77,8 +86,8 @@ GATORQUEST_TITLE_FRAMES=4000157523
 GLOOM_LONG_FRAME=dfd969ed5a336dca
 GLOOM_LONG_STATE=1503537018
 TIMEDEMO_STATE=1746772898
-TIMEDEMO_FRAME=667628107
-TIMEDEMO_SEXT_FRAME=319676015
+TIMEDEMO_FRAME=3787136379
+TIMEDEMO_SEXT_FRAME=3585595484
 TIMEDEMO_SEXT_STATE=1790055606
 
 # Deep-recursion tests outgrow Linux's 8 MB main-thread stack in Debug builds; the
@@ -97,10 +106,11 @@ run() {
 	"$@"
 }
 
-# Runs the command with its output shown and a CR-stripped copy kept in $LOG.
+# Runs the command with its output shown and a CR-stripped copy kept in $LOG, each line passed on as it ends: tr held a long run's
+# progress lines in its pipe buffer, which a gate's watchdog took for silence
 run_logged() {
 	echo "+ $*"
-	"$@" 2>&1 | tr -d '\r' | tee "$LOG"
+	"$@" 2>&1 | awk '{ gsub(/\r/, ""); print; fflush() }' | tee "$LOG"
 }
 
 want() {
@@ -111,25 +121,27 @@ HASH_BACKENDS="${HASH_BACKENDS:-vm interp}"
 hash_on() { case " $HASH_BACKENDS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # JAI_TEST_SHARD=i/n runs one shard of the suites (jaiscript_tests --shard; tools/ci/ci_lib.sh jai_suites); --progress prints a
-# dot per test, the output the watchdog reads as progress. JAI_TEST_SHARDS=n runs a suite as n shards at once, each its own process
-# and log, printed in shard order when all have ended (the Debug suites are single-threaded: a 4-vCPU runner takes them in a third
-# of the time).
+# dot per test, the output the watchdog reads as progress. JAI_TEST_SHARDS=n runs a suite as n shards, each its own process
+# and log, printed in shard order as they end (the Debug suites are single-threaded: a 4-vCPU runner takes them in a third of the
+# time); JAI_TEST_AT_ONCE=k keeps at most k of them running (default all).
 suite_run() {
-	local backend="$1" shards="${JAI_TEST_SHARDS:-1}" dir i failed=0 pids=()
+	local backend="$1" shards="${JAI_TEST_SHARDS:-1}" at_once="${JAI_TEST_AT_ONCE:-${JAI_TEST_SHARDS:-1}}" dir i failed=0 pids=()
 	if [ -n "${JAI_TEST_SHARD:-}" ] || [ "$shards" -le 1 ]; then
 		run "$BIN/jaiscript_tests" --progress --backend="$backend" ${JAI_TEST_SHARD:+"--shard=$JAI_TEST_SHARD"}
 		return
 	fi
 	dir="$(mktemp -d)"
-	echo "+ $BIN/jaiscript_tests --progress --backend=$backend, shards 0..$((shards - 1)) of $shards at once"
-	for ((i = 0; i < shards; i++)); do
-		"$BIN/jaiscript_tests" --progress --backend="$backend" "--shard=$i/$shards" > "$dir/$i.log" 2>&1 &
-		pids+=($!)
-	done
-	for ((i = 0; i < shards; i++)); do
-		wait "${pids[$i]}" || failed=1
-		echo "-- shard $i/$shards"
-		tr -d '\r' < "$dir/$i.log"
+	echo "+ $BIN/jaiscript_tests --progress --backend=$backend, shards 0..$((shards - 1)) of $shards, $at_once at once"
+	for ((i = 0; i < shards + at_once; i++)); do
+		if [ "$i" -ge "$at_once" ] && [ "$((i - at_once))" -lt "$shards" ]; then
+			wait "${pids[$((i - at_once))]}" || failed=1
+			echo "-- shard $((i - at_once))/$shards"
+			tr -d '\r' < "$dir/$((i - at_once)).log"
+		fi
+		if [ "$i" -lt "$shards" ]; then
+			"$BIN/jaiscript_tests" --progress --backend="$backend" "--shard=$i/$shards" > "$dir/$i.log" 2>&1 &
+			pids+=($!)
+		fi
 	done
 	rm -rf "$dir"
 	[ "$failed" = 0 ] || { echo "::error::jaiscript_tests --backend=$backend: a shard failed"; return 1; }
@@ -257,38 +269,38 @@ print("amalgamation: every listed implementation file is included")
 PYEOF
 }
 
-gate_demoreel() {
-	if vm_only demoreel; then
-		run "$BIN/jai_demoreel" --smoke --expect "$DEMOREEL_STREAM"
+gate_old_reel() {
+	if vm_only old-reel; then
+		run "$BIN/jai_old_reel" --smoke --expect "$OLD_REEL_STREAM"
 	fi
 	# the runner's presenter at a width the reel draws rows in parallel, through EIGHT's text cards: each backend's parallel
 	# rows must reproduce the VM's serial frames, in both pixel modes
-	cd "$ROOT/examples/demoreel"
+	cd "$ROOT/examples/old_reel"
 	local pix serial
 	for pix in sext half; do
-		run_logged "$BIN/jaiscript" --backend=vm demoreel.jai -- frames 90 w 120 h 40 scene 0 pix "$pix" workers 0
-		want "demoreel $pix serial: the text cards were not drawn" "rows serial \| pixels $pix \| text in [1-9][0-9]* frames"
+		run_logged "$BIN/jaiscript" --backend=vm old_reel.jai -- frames 90 w 120 h 40 scene 0 pix "$pix" workers 0
+		want "old-reel $pix serial: the text cards were not drawn" "rows serial \| pixels $pix \| text in [1-9][0-9]* frames"
 		serial="$(grep -Eo 'stream hash [0-9]+' "$LOG")"
 		for backend in vm interp; do
 			hash_on "$backend" || continue
-			run_logged "$BIN/jaiscript" --backend="$backend" demoreel.jai -- frames 90 w 120 h 40 scene 0 pix "$pix" workers 1
-			want "demoreel $pix $backend: parallel rows did not reproduce the serial frames ($serial)" "$serial \|"
-			want "demoreel $pix $backend: the rows did not run in parallel through the text cards" "rows parallel \| pixels $pix \| text in [1-9][0-9]* frames"
+			run_logged "$BIN/jaiscript" --backend="$backend" old_reel.jai -- frames 90 w 120 h 40 scene 0 pix "$pix" workers 1
+			want "old-reel $pix $backend: parallel rows did not reproduce the serial frames ($serial)" "$serial \|"
+			want "old-reel $pix $backend: the rows did not run in parallel through the text cards" "rows parallel \| pixels $pix \| text in [1-9][0-9]* frames"
 		done
 	done
 	# EIGHT's FOUR slide reloads scenes/live/spin_tweaked.jai while it runs, with parallel rows on
 	for backend in vm interp; do
 		hash_on "$backend" || continue
-		run_logged "$BIN/jaiscript" --backend="$backend" demoreel.jai -- frames 40 w 120 h 40 scene 0 at 23.4 pix sext workers 1
-		want "demoreel $backend: EIGHT did not reload its live module" "live reloads 1\$"
+		run_logged "$BIN/jaiscript" --backend="$backend" old_reel.jai -- frames 40 w 120 h 40 scene 0 at 23.4 pix sext workers 1
+		want "old-reel $backend: EIGHT did not reload its live module" "live reloads 1\$"
 	done
 	# the soundtrack's cues and the video frames
-	vm_only demoreel || return 0
-	local out="${TMPDIR:-/tmp}/demoreel_gate_$$"
-	run_logged "$BIN/jaiscript" demoreel.jai -- midi "$out/cues"
-	want "demoreel midi: expected one cue a scene" "^13 cues -> "
-	run_logged "$BIN/jaiscript" demoreel.jai -- video "$out/video" every 10 frames 60
-	want "demoreel video: expected six frames" "^video: 6 frames"
+	vm_only old-reel || return 0
+	local out="${TMPDIR:-/tmp}/old_reel_gate_$$"
+	run_logged "$BIN/jaiscript" old_reel.jai -- midi "$out/cues"
+	want "old-reel midi: expected one cue a scene" "^13 cues -> "
+	run_logged "$BIN/jaiscript" old_reel.jai -- video "$out/video" every 10 frames 60
+	want "old-reel video: expected six frames" "^video: 6 frames"
 	rm -rf "$out"
 }
 
@@ -446,9 +458,9 @@ gate_wasm() {
 	run_logged node "$runner" "$engine" scripts/crawler.jai smoke seed 6 turns 1500
 	want "wasm crawler: expected STATE_HASH $CRAWLER_STATE" "STATE_HASH: $CRAWLER_STATE\$"
 	# JULIA's rows run through parallel_transform, whose borrows tag container pointers
-	cd "$ROOT/examples/demoreel"
-	run_logged node "$runner" "$engine" demoreel.jai scene 2 frames 20 pix sext
-	want "wasm demoreel: expected JULIA's stream hash $DEMOREEL_JULIA_STREAM" "stream hash $DEMOREEL_JULIA_STREAM \|"
+	cd "$ROOT/examples/old_reel"
+	run_logged node "$runner" "$engine" old_reel.jai scene 2 frames 20 pix sext
+	want "wasm old reel: expected JULIA's stream hash $OLD_REEL_JULIA_STREAM" "stream hash $OLD_REEL_JULIA_STREAM \|"
 	cd "$ROOT/tools/jaiscript_web"
 	run_logged node "$runner" --budget 1 "$engine" catches.jai
 	want "wasm catches: expected the library's own catches, an entropy-seeded random and sleeps that outlast the budget" "^-1 42 caught true\$"
@@ -457,7 +469,8 @@ gate_wasm() {
 	want "wasm math: expected the math functions' committed hash (tools/ci/math_determinism.jai)" "^portable math: PASS\$"
 }
 
-# The public headers (include/jaiscript less detail/, vm/, testing/ and net/openssl_tls.hpp, which needs OpenSSL's) each
+# The library's sources compile with GCC (it refuses code MSVC and Clang take; the clang gate builds them with Clang), the
+# public headers (include/jaiscript less detail/, vm/, testing/ and net/openssl_tls.hpp, which needs OpenSSL's) each
 # compile alone, the pages whose samples build a whole program compile with the includes they show
 # (docs/site_tools/check_sample_includes.py), and tools/ci/host_warnings.cpp, a host file over the headers the embedding pages name, builds under
 # -Wall -Wextra -Werror, and each case of tools/ci/must_not_compile.cpp fails to compile with its message: with HEADER_CXX, else with each of g++ and clang++ found (on Windows, Visual Studio's clang++ when
@@ -525,7 +538,7 @@ gate_clang() {
 	# on Windows the Visual Studio environment gives clang++ the MSVC headers and libraries
 	. "$ROOT/tools/ci/ci_lib.sh"
 	echo "clang: $("$cxx" --version | head -n 1 | tr -d '')"
-	if ! jai_cmake "$log" -Wno-deprecated -S "$ROOT" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang 		-DCMAKE_CXX_COMPILER=clang++ -DJAISCRIPT_INSTALL=OFF || 		! jai_cmake "$log" --build "$build" --target jaiscript_tests jai_home_intrusive jai_home_external; then
+	if ! jai_cmake "$log" -Wno-deprecated -S "$ROOT" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE="${CLANG_BUILD_TYPE:-Release}" -DCMAKE_C_COMPILER=clang 		-DCMAKE_CXX_COMPILER=clang++ -DJAISCRIPT_INSTALL=OFF || 		! jai_cmake "$log" --build "$build" --target jaiscript_tests jai_home_intrusive jai_home_external; then
 		grep -aE "error:|ninja: error|CMake Error" "$log" | head -12 | cut -c1-240
 		rm -f "$log"
 		echo "::error::clang: the suites do not build with $cxx"
@@ -546,6 +559,16 @@ gate_headers() {
 		! -path 'jaiscript/testing/*' ! -name openssl_tls.hpp | sort)
 	work="$(mktemp -d)"
 	for cxx in "${compilers[@]}"; do
+		if [[ "$(basename "$cxx")" == g++* ]]; then
+			echo "headers: $cxx, the library's sources"
+			bad="$(cd "$ROOT" && find source/implementation source/interpreter -name '*.cpp' | sort | xargs -P "${JAI_BUILD_JOBS:-4}" -I{} "$BASH" -c \
+				'"$1" -std=c++20 -Iinclude -Isource -fsyntax-only "$2" > "$3/$(printf %s "$2" | tr / _).log" 2>&1 || echo "$2"' _ "$cxx" {} "$work")"
+			for h in $bad; do
+				failed=1
+				echo "::error::$h does not compile with $cxx"
+				grep -m 3 -E "error" "$work/$(printf %s "$h" | tr / _).log" | cut -c1-240
+			done
+		fi
 		echo "headers: $cxx, ${#headers[@]} headers alone"
 		bad="$(printf '%s\n' "${headers[@]}" | xargs -P "${JAI_BUILD_JOBS:-4}" -I{} "$BASH" -c \
 			'printf "#include <%s>\n" "$2" | "$1" -std=c++20 -I"$3" -fsyntax-only -x c++ - > "$4/$(printf %s "$2" | tr / _).log" 2>&1 || echo "$2"' \
@@ -574,7 +597,7 @@ gate_headers() {
 	done
 	rm -rf "$work"
 	[ "$failed" = 0 ] || exit 1
-	echo "headers: every public header compiles alone, the samples need no include their page hides, the host file builds warning-free and the rejected programs fail with their messages"
+	echo "headers: the library compiles with each g++, every public header compiles alone, the samples need no include their page hides, the host file builds warning-free and the rejected programs fail with their messages"
 }
 
 gate_embed_quickstart() {
@@ -621,6 +644,54 @@ gate_checker_revision() {
 	run "$py" "$ROOT/tools/ci/checker_revision.py" --check
 }
 
+# switch_tree <gate> <tree> <option> <target>...: a Release tree of its own with a testing build's option on; its path in SWITCH_TREE
+switch_tree() {
+	local gate="$1" build="$2" option="$3" log pid
+	shift 3
+	case "$build" in /* | [A-Za-z]:*) ;; *) build="$ROOT/$build" ;; esac
+	log="$(mktemp)"
+	. "$ROOT/tools/ci/ci_lib.sh"
+	{ jai_cmake "$log" -S "$ROOT" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release "-D$option=ON" -DJAISCRIPT_LTCG=OFF \
+		-DJAISCRIPT_BUILD_EXAMPLES=OFF -DJAISCRIPT_BUILD_LSP=OFF -DJAISCRIPT_BUILD_SPIDER=OFF -DJAISCRIPT_INSTALL=OFF &&
+		jai_cmake "$log" --build "$build" --target "$@" -j "${JAI_BUILD_JOBS:-4}"; } &
+	pid=$!
+	# the build writes its log, not this gate's output: a line a minute keeps the watchdog from reading the build as a hang
+	while kill -0 "$pid" 2> /dev/null; do sleep 60; echo "$gate: building ($(tr -d '\r' < "$log" | grep -a '^\[' | tail -n 1 | cut -c1-40))"; done
+	if ! wait "$pid"; then
+		grep -aE "error C[0-9]+|error:|ninja: error|CMake Error" "$log" | head -12 | cut -c1-240
+		rm -f "$log"
+		echo "::error::$gate: the suites do not build with $option"
+		exit 1
+	fi
+	rm -f "$log"
+	SWITCH_TREE="$build"
+}
+
+gate_moves() {
+	local build out backend
+	switch_tree moves "${MOVES_BUILD_DIR:-build-moves}" JAISCRIPT_STACK_MOVES jaiscript_tests jaiscript_fuzz
+	build="$SWITCH_TREE"
+	out="$(mktemp)"
+	for backend in vm vm-reference; do run "$build/bin/jaiscript_tests" --progress --backend="$backend" 2>&1 | tee -a "$out"; done
+	run "$build/bin/jaiscript_fuzz" --regvm --isolate --iterations "${FUZZ_ITERATIONS:-300}" 2>&1 | tee -a "$out"
+	if grep -aq "value stack was written after it moved" "$out"; then
+		grep -a "value stack was written after it moved" "$out" | sort | uniq -c | head -20 | cut -c1-240
+		rm -f "$out"
+		echo "::error::moves: a pointer into the value stack was written through after the stack moved"
+		exit 1
+	fi
+	rm -f "$out"
+}
+
+gate_coverage() {
+	local build backend suite
+	switch_tree coverage "${COVERAGE_BUILD_DIR:-build-coverage}" JAISCRIPT_VM_COVERAGE jaiscript_tests
+	build="$SWITCH_TREE"
+	for backend in interpreter vm vm-reference; do
+		for suite in "Path Census" "Normal Form"; do run "$build/bin/jaiscript_tests" --progress --backend="$backend" "$suite"; done
+	done
+}
+
 gate_asan() {
 	local build msvc=0 dll
 	build="${ASAN_BUILD_DIR:-build-asan}"
@@ -652,8 +723,11 @@ gate_asan() {
 	# ASan clears the stack an exception unwinds only on a stack of at most 64 MiB (__asan_handle_no_return); past that the
 	# unwound frames stay poisoned and a later test reads them as a stack-use-after-scope
 	ulimit -s 61440 2>/dev/null || true
-	suite_run interpreter
-	suite_run vm
+	# a process under the checker keeps growing: short shards, a few at once, hold a 16 GB machine; one backend's finding hides no other's
+	local JAI_TEST_SHARDS="${ASAN_TEST_SHARDS:-32}" JAI_TEST_AT_ONCE="${ASAN_TEST_AT_ONCE:-3}" red=0
+	suite_run interpreter || red=1
+	suite_run vm || red=1
+	[ "$red" = 0 ] || exit 1
 	FUZZ_ITERATIONS="${FUZZ_ITERATIONS:-100}"
 	fuzz_run --timeout-ms 2000
 	want "asan fuzz: expected no crash" "^crashes: +0\b"
@@ -683,8 +757,8 @@ toolchain_of() {
 }
 if [ "${1:-}" = --toolchain ]; then toolchain_of "${2:?usage: gates.sh --toolchain <gate>}"; exit 0; fi
 
-ALL=(tests-interp tests-vm tests-vm-reference fuzz fuzz-vm-reference fuzz-order gloom demoreel crawler gatorquest embed-quickstart lsp lsp-latency spider selftest site checker-revision)
-MILESTONE=(gloom-workers gloom-long timedemo amalgamation)
+ALL=(tests-interp tests-vm tests-vm-reference fuzz fuzz-vm-reference fuzz-order gloom old-reel crawler gatorquest embed-quickstart lsp lsp-latency spider selftest site checker-revision)
+MILESTONE=(gloom-workers gloom-long timedemo amalgamation coverage moves)
 CROSS=(android clang headers wasm)
 SANITIZER=(asan)
 
@@ -693,8 +767,8 @@ SANITIZER=(asan)
 
 for gate in "$@"; do
 	case "$gate" in
-		tests-interp | tests-vm | tests-vm-reference | fuzz | fuzz-vm-reference | fuzz-order | gloom | demoreel | crawler | gatorquest | embed-quickstart | lsp | lsp-latency | spider | selftest | site | checker-revision) ;;
-		gloom-workers | gloom-long | timedemo | amalgamation | android | asan | clang | headers | wasm) ;;
+		tests-interp | tests-vm | tests-vm-reference | fuzz | fuzz-vm-reference | fuzz-order | gloom | old-reel | crawler | gatorquest | embed-quickstart | lsp | lsp-latency | spider | selftest | site | checker-revision) ;;
+		gloom-workers | gloom-long | timedemo | amalgamation | coverage | moves | android | asan | clang | headers | wasm) ;;
 		*) echo "unknown gate: $gate (${ALL[*]} all; milestone: ${MILESTONE[*]}; cross: ${CROSS[*]}; sanitizer: ${SANITIZER[*]})" >&2; exit 2 ;;
 	esac
 	echo "== gate: $gate"

@@ -18,10 +18,23 @@ namespace jai::detail {
 	template<class T> inline script_int order_sign(const T& a_order) noexcept {
 		return a_order < 0 ? -1 : a_order > 0 ? 1 : 0;
 	}
+	// A bool beside an int compares as C++ promotes it, false as 0 and true as 1 (==, !=, the orderings and <=>, on both backends);
+	// arithmetic, and a bool beside a float or a char, keep refusing
+	inline bool bool_beside_int(size_t a_left, size_t a_right) noexcept {
+		return (a_left == script_value::TYPEID_BOOL && a_right == script_value::TYPEID_INT) || (a_left == script_value::TYPEID_INT && a_right == script_value::TYPEID_BOOL);
+	}
+	inline script_int bool_promoted_int(const script_value& a_value) noexcept {
+		return a_value.raw_storage_index() == script_value::TYPEID_BOOL ? script_int(a_value.unchecked_as_bool()) : a_value.unchecked_as_int();
+	}
+	// two handles to one object: equal, and equivalent, before any class operator is asked
+	inline bool same_handle_object(const script_value& a_left_in, const script_value& a_right_in) {
+		const auto& a_left = a_left_in.deref(); const auto& a_right = a_right_in.deref();
+		return a_left.is_shared_ptr_type() && a_right.is_shared_ptr_type() && (a_left <=> a_right) == 0;
+	}
 	inline std::optional<bool> builtin_identity_equal(const script_value& a_left_in, const script_value& a_right_in) {
 		const auto& a_left = a_left_in.deref(); const auto& a_right = a_right_in.deref();
 		if (a_left.is_function() && a_right.is_function()) { return (a_left <=> a_right) == 0; }
-		if (a_left.is_shared_ptr_type() && a_right.is_shared_ptr_type()) { return (a_left <=> a_right) == 0; }
+		if (same_handle_object(a_left, a_right)) { return true; }
 		if (a_left.is_weak_ptr() && a_right.is_weak_ptr()) {
 			const auto left = a_left.get_weak_ptr(), right = a_right.get_weak_ptr();
 			return !left.owner_before(right) && !right.owner_before(left);
@@ -176,12 +189,13 @@ namespace jai::detail {
 		auto result = [&](script_int a_order) { return script_value(a_order, a_engine); };
 		if (a_left.is_null() && a_right.is_null()) { return result(0); }
 		if (a_left.is_bool() && a_right.is_bool()) { return result(script_int(a_left.unchecked_as_bool()) - script_int(a_right.unchecked_as_bool())); }
+		if (bool_beside_int(a_left.raw_storage_index(), a_right.raw_storage_index())) { return result(order_sign(bool_promoted_int(a_left) <=> bool_promoted_int(a_right))); }
 		if (a_left.is_function() && a_right.is_function()) { return result(order_sign(a_left <=> a_right)); }
 		if (a_left.is_object() && a_right.is_object()) {
 			const auto left = a_left.get_object_holder(), right = a_right.get_object_holder();
 			if (left && right && left->is_coroutine_handle() && right->is_coroutine_handle()) { return result(order_sign(a_left <=> a_right)); }
 		}
-		if (a_left.is_shared_ptr_type() && a_right.is_shared_ptr_type()) { return result(order_sign(a_left <=> a_right)); }
+		if (same_handle_object(a_left, a_right)) { return result(0); }   // two objects order by their class's operators, which the caller asks
 		if (a_left.is_weak_ptr() && a_right.is_weak_ptr()) {
 			const auto left = a_left.get_weak_ptr(), right = a_right.get_weak_ptr();
 			return result(left.owner_before(right) ? -1 : right.owner_before(left) ? 1 : 0);

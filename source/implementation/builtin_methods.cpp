@@ -11,22 +11,84 @@
 #include <jaiscript/detail/string_element.hpp>
 #include <jaiscript/detail/arg_capture.hpp>
 #include <jaiscript/detail/char_promotion.hpp>
+#include <jaiscript/detail/enum_value.hpp>
 #include <jaiscript/detail/utf8_operands.hpp>
 #include <jaiscript/detail/utf8_text.hpp>
 #include <jaiscript/detail/container_enforce.hpp>
+#include <jaiscript/detail/element_access.hpp>
 #include <jaiscript/detail/map_entry_binding.hpp>
 #include <jaiscript/detail/float_text.hpp>
 #include <jaiscript/detail/structural_ordering.hpp>
 #include <jaiscript/detail/value_text.hpp>
+
+namespace jai::detail {
+script_value locked_weak_handle(const script_value& weak, engine* eng) {
+    auto locked = weak.get_weak_ptr().lock();
+    if (!locked) { return script_value(std::monostate{}, eng); }
+    script_value result(std::monostate{}, eng);
+    // the handle type: a declared weak_ptr<T> names T itself; one a var holds goes by the var's type, so its handle is to the object's own class
+    auto weak_type_info = weak.get_type_info();
+    if (!weak_type_info || !weak_type_info->element_type()) {
+        result.set_object_holder(locked);
+        return detail::engine_access::marked_shared_handle(*eng, std::move(result));
+    }
+    if (weak_type_info->element_type()->base_type == script_value_type::jai_object_type) {
+        result.set_type_info(type_info_ptr{detail::engine_access::get_type_info_shared_ptr(*eng, weak_type_info->element_type().get())});
+    } else {
+        result.set_type_info(weak_type_info->element_type());
+    }
+    result.set_object_holder(locked);
+    return result;
+}
+
+checked_result<script_value> convert_pushed_element(engine* eng, script_value& element, const type_info_ptr& element_type) {
+    if (element_type && element_type->base_type == script_value_type::jai_shared_ptr_type) { return convert_owned_element(eng, element, element_type); }
+    if (container_moves_in(element)) { return container_taken_element(eng, element, element_type); }
+    if (element.raw_storage_index() == script_value::TYPEID_OBJECT && result_object_is_sole(element)) {
+        const class_definition* def = element.unchecked_object_handle()->unchecked_instance()->get_class_definition();
+        if (def && !def->nocopy() && !(def->is_script_class() && def->value_tree_copies_observably())) {
+            if (!element_type || element_type->base_type == script_value_type::jai_any_type) { return std::move(element); }
+            return convert_container_element_taking(eng, element, element_type);
+        }
+    }
+    return convert_container_element(eng, element, element_type);
+}
+}
 #include <jaiscript/detail/string_methods_more.hpp>
 #include <jaiscript/detail/utf8_methods.hpp>
 #include <jaiscript/detail/binary_data.hpp>
 #include <jaiscript/detail/work_budget.hpp>
+#include <jaiscript/detail/parallel_transform.hpp>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <unordered_set>
 
 namespace jai {
+
+checked_result<script_value> call_function_value(execution_backend* backend, builtin_callee& callee, const callback_arguments& args) {
+    std::vector<script_value>& list = callee.list;
+    struct release { std::vector<script_value>& v; ~release() { v.clear(); } } done{list};
+    for (size_t i = 0; i < args.count; ++i) {
+        script_value& a = *args.values[i];
+        if (args.element && args.element->position == i) {
+            list.push_back(script_value::make_element_reference(args.element->array, args.element->index, callee.eng, args.element->type));
+            continue;
+        }
+        if (((args.references >> i) & 1u) && !a.is_reference()) { a = script_value::make_cell_reference(std::move(a), callee.eng); }
+        list.push_back(a);
+        if (((args.owned >> i) & 1u) && a.is_shared_ptr_type()) { a = script_value::make_null(callee.eng); }
+    }
+    const script_function& function = callee.callable.unchecked_as_function();
+    // a script function's parameters take the handles out of the list, so they count what they count in any call
+    execution_backend* const owner = function.target<script_callable_thunk>() || function.target<bound_method_fn>() || function.target<script_static_method_dispatch>() ? backend : nullptr;
+    struct owned_list {
+        execution_backend* backend;
+        std::vector<script_value>* previous;
+        ~owned_list() { if (backend) { backend->exchange_owned_arguments(previous); } }
+    } owned{owner, owner ? owner->exchange_owned_arguments(&list) : nullptr};
+    return function(list);
+}
 
 namespace {
 
@@ -62,7 +124,7 @@ namespace {
         for (const auto& [key,value] : entries) {
             if (work.spend(4)) [[unlikely]] { return work.spent(); }
             if (keyType && keyType->base_type != script_value_type::jai_any_type && keyType->base_type != script_value_type::jai_null_type &&
-                !detail::map_key_kind_admits(key.type(), detail::map_key_kind(*keyType))) {
+                !detail::map_key_admits(key, *keyType, engine)) {
                 return checked_result<script_value>(make_error_code(runtime_error_code::map_key_type_mismatch), "Cannot use '{0}' as a key of type '{1}'", detail::engine_access::symbolize(*engine, detail::container_value_type_name(key)), detail::engine_access::symbolize(*engine, detail::type_info_display_name(keyType)));
             }
             script_value output = value.clone_element();
@@ -75,16 +137,39 @@ namespace {
                 output = std::move(converted.value());
             }
             if (keyType && keyType->base_type != script_value_type::jai_any_type && keyType->base_type != script_value_type::jai_null_type &&
-                key.type() != detail::map_key_kind(*keyType)) {
-                auto converted_key = detail::map_key_in_kind(key, detail::map_key_kind(*keyType), engine);
+                detail::map_key_off_kind(key, *keyType)) {
+                auto converted_key = detail::map_key_in_type(key, *keyType, engine);
                 if (!converted_key) { return converted_key.error_value(); }
                 stored.emplace_back(std::move(converted_key.value()), std::move(output));
                 continue;
             }
             stored.emplace_back(key.clone_element(), std::move(output));
         }
+        if (ctx.unwinding()) { return ctx.make_value(); }
         auto& target = *(copy ? result : a_left).unchecked_get_map_storage();
         for (auto& [key, value] : stored) { target[std::move(key)] = std::move(value); }
+        return result;
+    }
+
+    // keys() and values(): the map's keys or values in key order, as an array of its key or value type (every entry already holds that
+    // type, as a slice's elements hold their array's); a var side, and an enum's own table (stamped int, holding the enum's values), give
+    // an untyped array
+    checked_result<script_value> map_column(const builtin_method_context& a_context, const script_value& a_self, const std::vector<script_value>& a_args, bool a_keys) {
+        if (!a_args.empty()) {
+            return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), a_keys ? "keys() takes no arguments" : "values() takes no arguments");
+        }
+        const auto& map = a_self.unchecked_as_map();
+        const type_info* tag = map.enum_values() ? nullptr : a_self.type_info_raw();
+        type_info_ptr column = tag ? (a_keys ? tag->key_type() : tag->value_type()) : nullptr;
+        if (column && (column->base_type == script_value_type::jai_any_type || column->base_type == script_value_type::jai_null_type)) { column = nullptr; }
+        script_value result = script_value::make_array(std::move(column), a_context.get_engine());
+        script_array& node = *result.unchecked_get_array_storage();
+        node.reserve(map.size());
+        detail::work_meter work(a_context.get_engine());
+        for (const auto& [key, value] : map) {
+            node.push((a_keys ? key : value).clone_element());
+            if (work.spend(1)) [[unlikely]] { return work.spent(); }
+        }
         return result;
     }
 
@@ -130,23 +215,39 @@ namespace {
         auto& str = self.unchecked_text_ref(ctx.get_engine());
         if (target_len <= static_cast<script_int>(str.size())) { return ctx.make_value(); }
         const size_t total = detail::saturating_count(target_len) - str.size();
-        if (!detail::builtin_memory_charge(ctx.get_engine(), total)) [[unlikely]] { return detail::builtin_memory_cap(ctx.get_engine()); }
+        if (!detail::builtin_memory_admits(ctx.get_engine(), total)) [[unlikely]] { return detail::builtin_memory_cap(ctx.get_engine()); }
         if (total > std::string().max_size() - 64) { throw std::length_error("pad"); }
         const size_t left = side < 0 ? total : side > 0 ? 0 : total / 2;
-        auto tiled = [&](size_t n) {
-            std::string out;
-            out.reserve(n);
-            while (out.size() < n) { out.append(fill, 0, std::min(fill.size(), n - out.size())); }
-            return out;
-        };
-        str = tiled(left) + str + tiled(total - left);
+        str = detail::utf8::tiled(fill, left, false) + str + detail::utf8::tiled(fill, total - left, false);
         if (detail::work_meter work(ctx.get_engine()); work.spend_bytes(str.size())) [[unlikely]] { return work.spent(); }
         return ctx.make_value();
     }
+    // A script callback's own declaration: the parameters it spells and the return type it declares (null for a host callable)
+    const std::vector<parameter>* callback_parameters(const script_value& callback, type_info_ptr* declared_return = nullptr) {
+        const script_value& c = callback.deref();
+        if (c.raw_storage_index() != script_value::TYPEID_FUNCTION) return nullptr;
+        const auto* thunk = c.unchecked_function_node().script;
+        if (!thunk) return nullptr;
+        const script_callable& p = thunk->payload;
+        if (p.kind == script_callable::kind_type::function && p.fn) {
+            if (declared_return) { *declared_return = p.fn->return_type; }
+            return &p.fn->parameters();
+        }
+        if ((p.kind == script_callable::kind_type::method || p.kind == script_callable::kind_type::static_method) && p.ast()) {
+            if (declared_return) { *declared_return = p.ast()->return_type; }
+            return &p.ast()->parameters;
+        }
+        return nullptr;
+    }
+
     // The argument positions a builtin's callback binds by reference (a script T& parameter, a host T& that writes back):
     // those take the builtin's elements as lvalues, as std::sort hands its comparator the elements it sorts
     uint32_t callback_lvalue_positions(const script_value& callback, size_t argc) {
         uint32_t positions = 0;
+        if (const auto* parameters = callback_parameters(callback)) {
+            for (size_t i = 0; i < argc && i < parameters->size(); ++i) { positions |= uint32_t{(*parameters)[i].is_reference} << i; }
+            return positions;
+        }
         for (size_t i = 0; i < argc; ++i) {
             if (static_cast<uint8_t>(detail::callee_binding(callback, i, false, argc)) & static_cast<uint8_t>(detail::arg_binding::reference)) {
                 positions |= 1u << i;
@@ -161,7 +262,7 @@ namespace {
     void merge_sort_any_order(std::vector<script_value>& values, Less&& less) {
         const size_t count = values.size();
         if (count < 2) { return; }
-        std::vector<script_value> other(values);
+        std::vector<script_value> other(count, script_value(std::monostate{}, nullptr));   // no second handle per element: a comparator reads their counts
         auto merge = [&](std::vector<script_value>& from, std::vector<script_value>& to, size_t low, size_t width, size_t end) {
             const size_t mid = std::min(low + width, end), high = std::min(low + 2 * width, end);
             size_t i = low, j = mid, k = low;
@@ -244,99 +345,249 @@ namespace {
     // C++'s reference return for a builtin that hands back a stored element (front, back, first, last, map get): an
     // object, array or map comes back as a reference to its slot, so binding it to var/auto/T copies, var&/T& and a
     // member call reach the stored value; scalars and strings are copies already
-    bool stored_result_is_heavy(const script_value& v) {
+    bool stored_result_is_heavy(const builtin_method_context& ctx, const script_value& v) {
         const size_t k = v.deref().raw_storage_index();
+        if (ctx.takes_handle && v.raw_storage_index() == script_value::TYPEID_OBJECT) {
+            const type_info* const tag = v.type_info_raw();
+            return !tag || tag->base_type != script_value_type::jai_shared_ptr_type || tag->dynamic_pointee || tag->dynamic_slot;
+        }
         return k == script_value::TYPEID_OBJECT || k == script_value::TYPEID_ARRAY || k == script_value::TYPEID_MAP;
     }
 
     script_value stored_element_result(const builtin_method_context& ctx, script_value& self, size_t index) {
         const script_array* node = self.unchecked_array_node();
         script_value element = node->get(index, ctx.get_engine());
-        if (!stored_result_is_heavy(element)) { return element; }
+        if (!stored_result_is_heavy(ctx, element)) { return element; }
         const auto tag = self.get_type_info();
         return script_value::make_element_reference(self.unchecked_get_array_storage(), index, ctx.get_engine(), tag ? tag->element_type() : nullptr);
     }
 
-    // A builtin's callback, prepared by the backend once for the builtin's whole run
+    // A builtin's callback, called by the backend (execution_backend::call_back)
     class builtin_callback {
-        const script_function& fn_;
-        execution_backend* backend_ = nullptr;
-        prepared_callback* prepared_ = nullptr;
+        mutable builtin_callee callee_;
+        mutable execution_backend* backend_ = nullptr;
+        detail::engine_access::run_pin pin_;   // a sleep in the callback blocks
+        mutable std::vector<script_value> declared_;
     public:
-        builtin_callback(const script_value& callback, engine* eng) : fn_(callback.deref().unchecked_as_function()) {
-            backend_ = eng ? detail::engine_access::get_execution_backend(*eng) : nullptr;
-            prepared_ = backend_ ? backend_->prepare_callback(callback) : nullptr;
-        }
-        ~builtin_callback() { if (prepared_) { backend_->release_callback(prepared_); } }
+        builtin_callback(const script_value& callback, engine* eng) : callee_{callback.deref(), eng}, pin_(eng) {}
         builtin_callback(const builtin_callback&) = delete;
         builtin_callback& operator=(const builtin_callback&) = delete;
-        checked_result<script_value> operator()(const std::vector<script_value>& args) const { return prepared_ ? prepared_->call(args) : fn_(args); }
+        JAI_FORCEINLINE checked_result<script_value> call(const callback_arguments& args) const {
+            if (!backend_) { backend_ = callee_.eng ? detail::engine_access::calling_backend(*callee_.eng) : nullptr; }
+            return backend_ ? backend_->call_back(callee_, args) : call_function_value(nullptr, callee_, args);
+        }
+        checked_result<script_value> operator()(const script_value& a) const {
+            script_value* at = const_cast<script_value*>(&a);
+            return call({&at, 1});
+        }
+        JAI_FORCEINLINE checked_result<script_value> operator()(const script_value& a, const script_value& b) const {   // a comparison's
+            script_value* at[] = {const_cast<script_value*>(&a), const_cast<script_value*>(&b)};
+            return call({at, 2});
+        }
+        // an untyped callback's call: each T& position's reference is declared the type given
+        checked_result<script_value> call_declared(const callback_arguments& args, const type_info_ptr& declared) const {
+            struct release { std::vector<script_value>& v; ~release() { v.clear(); } } done{declared_};
+            script_value* at[32];
+            declared_.resize(args.count, script_value(std::monostate{}, nullptr));
+            for (size_t i = 0; i < args.count; ++i) {
+                at[i] = args.values[i];
+                if (!((args.references >> i) & 1u)) { continue; }
+                script_value& a = *args.values[i];
+                if (args.element && args.element->position == i) {
+                    declared_[i] = script_value::make_element_reference(args.element->array, args.element->index, callee_.eng, args.element->type);
+                } else {
+                    if (!a.is_reference()) { a = script_value::make_cell_reference(std::move(a), callee_.eng); }
+                    declared_[i] = a;
+                }
+                detail::declare_untyped_element_reference(declared_[i], declared, callee_.eng);
+                at[i] = &declared_[i];
+            }
+            return call({at, args.count, args.owned});
+        }
     };
 
-    // A callback call whose lvalue positions get a cell holding the element; the element takes the cell's value back
-    // after the call (the builtin works on its own copies of the container's elements)
-    // call_args: the builtin's buffer for the call's arguments, reused call to call (empty after the call)
-    checked_result<script_value> call_with_lvalues(const builtin_callback& callback, uint32_t positions,
-                                                   std::initializer_list<script_value*> elements, engine* eng, std::vector<script_value>& call_args) {
-        struct release { std::vector<script_value>& a; ~release() { a.clear(); } } done{call_args};
-        call_args.clear();
-        size_t i = 0;
-        for (script_value* e : elements) {
-            call_args.push_back((positions >> i++) & 1 ? script_value::make_cell_reference(script_value(e->deref()), eng) : *e);
-        }
-        auto result = callback(call_args);
-        i = 0;
-        for (script_value* e : elements) {
-            if ((positions >> i) & 1) {
-                const script_value& now = call_args[i].deref();
-                const bool same_object = now.raw_storage_index() == script_value::TYPEID_OBJECT && e->raw_storage_index() == script_value::TYPEID_OBJECT &&
-                                         now.unchecked_object_handle().get() == e->unchecked_object_handle().get() && now.type_info_raw() == e->type_info_raw();
-                if (!same_object) {
-                    script_value taken = now;
-                    *e = std::move(taken);
-                }
-            }
-            ++i;
-        }
-        return result;
+    // the declared element type of an untyped callback's container, the builtin's context an untyped_method_context
+    JAI_FORCEINLINE type_info_ptr untyped_callback_element(const builtin_method_context& a_context) {
+        return detail::declared_element_type(*static_cast<const untyped_method_context&>(a_context).declared);
     }
-    checked_result<script_value> call_with_lvalues(const builtin_callback& callback, uint32_t positions,
-                                                   std::initializer_list<script_value*> elements, engine* eng) {
-        std::vector<script_value> call_args;
-        call_args.reserve(elements.size());
-        return call_with_lvalues(callback, positions, elements, eng, call_args);
+    // A variable of the builtin's a callback's T& may name, and once the call left it boxed the value it holds
+    void own_callback_variable(script_value& a_variable) {
+        if (a_variable.is_reference()) {
+            script_value now = a_variable.deref();
+            a_variable = std::move(now);
+        }
     }
 
-    // A script callback's own declaration: the parameters it spells and the return type it declares (null for a host callable)
-    const std::vector<parameter>* callback_parameters(const script_value& callback, type_info_ptr* declared_return = nullptr) {
-        const script_value& c = callback.deref();
-        if (c.raw_storage_index() != script_value::TYPEID_FUNCTION) return nullptr;
-        const auto* thunk = c.unchecked_as_function().target<script_callable_thunk>();
-        if (!thunk) return nullptr;
-        const script_callable& p = thunk->payload;
-        if (p.kind == script_callable::kind_type::function && p.fn) {
-            if (declared_return) { *declared_return = p.fn->return_type; }
-            return &p.fn->parameters();
+    // A callback call whose T& positions name the builtin's own copies of the container's elements, which hold after it what the callback wrote.
+    // Declared: an untyped callback's (the context an untyped_method_context), each reference declared the declared element type, so each read
+    // through it holds what the element holds, as a range-for's auto& does
+    template <bool Declared = false>
+    checked_result<script_value> call_with_lvalues(const builtin_callback& callback, uint32_t positions, std::initializer_list<script_value*> elements, [[maybe_unused]] const builtin_method_context& ctx) {
+        for (script_value* e : elements) { own_callback_variable(*e); }
+        auto result = [&]() {
+            if constexpr (Declared) { return callback.call_declared({elements.begin(), elements.size(), 0, positions}, untyped_callback_element(ctx)); }
+            else { return callback.call({elements.begin(), elements.size(), 0, positions}); }
+        }();
+        for (script_value* e : elements) { own_callback_variable(*e); }
+        return result;
+    }
+
+    // A callback may return bool&. Test and read the same value.
+    bool predicate_true(const script_value& v) {
+        const script_value& d = v.deref();
+        return d.is_bool() && d.unchecked_as_bool();
+    }
+
+    // A callback's T& may name an element or a global: the builtin's result owns its value
+    script_value take_callback_value(script_value& a_result) {
+        return a_result.is_reference() ? a_result.deref().clone_element() : std::move(a_result);
+    }
+
+    // The elements a predicate keeps, a byte each: none are listed until one goes
+    void element_goes(std::vector<uint8_t>& a_kept, size_t a_index, size_t a_count) {
+        if (a_kept.empty()) { a_kept.assign(a_count, 1); }
+        a_kept[a_index] = 0;
+    }
+    // Tells the references to the array's elements which stay. False: all of them do, and nothing was pushed behind them
+    bool elements_go(script_array& a_array, std::vector<uint8_t>& a_kept, size_t a_count) {
+        if (a_kept.empty() && (a_array.live_elem_refs || a_array.size() > a_count)) { a_kept.assign(a_count, 1); }
+        if (a_array.live_elem_refs) [[unlikely]] { a_array.views_kept(a_kept); }
+        return !a_kept.empty();
+    }
+
+    // remove_if over an inline array: each element's view for the predicate (a spare re-pointed, no snapshot of views) and the
+    // survivors kept in place; a predicate that changes the array's structure demotes it under the watch, which hands over the
+    // elements' objects as they were, and the call finishes on them as it does on a boxed array's snapshot
+    checked_result<script_value> remove_if_inline(const builtin_method_context& ctx, script_array& node, const builtin_callback& predicate, uint32_t lvalues) {
+        engine* eng = ctx.get_engine();
+        std::vector<script_value> spilled;
+        struct watch_end { script_array& node; ~watch_end() { node.inline_watch_structure(nullptr); } } watch{node};
+        node.inline_watch_structure(&spilled);
+        const size_t count = node.size();
+        std::vector<uint8_t> kept_at;
+        script_int removed_count = 0;
+        detail::work_meter work(eng);
+        for (size_t i = 0; i < count; ++i) {
+            script_value elem = spilled.empty() ? node.get(i, eng) : spilled[i];
+            auto call_result = lvalues ? call_with_lvalues(predicate, lvalues, {&elem}, ctx) : predicate(elem);
+            if (!call_result) { return call_result.error_value(); }
+            if (ctx.unwinding()) { return ctx.make_value(); }
+            if (work.spend(1)) [[unlikely]] { return work.spent(); }
+            const bool drop = predicate_true(call_result.value());
+            if (drop) { ++removed_count; element_goes(kept_at, i, count); }
+            if (!spilled.empty() && lvalues) { spilled[i] = std::move(elem); }
         }
-        if ((p.kind == script_callable::kind_type::method || p.kind == script_callable::kind_type::static_method) && p.ast()) {
-            if (declared_return) { *declared_return = p.ast()->return_type; }
-            return &p.ast()->parameters;
+        node.inline_watch_structure(nullptr);
+        const bool told = elements_go(node, kept_at, count);
+        if (spilled.empty()) {
+            if (told) { node.retain_selected(kept_at); }
+            return ctx.make_value(removed_count);
         }
-        return nullptr;
+        std::vector<script_value> kept;
+        for (size_t i = 0; i < count; ++i) {
+            if (kept_at.empty() || kept_at[i]) { kept.push_back(spilled[i]); }
+        }
+        node.clear();
+        for (auto& v : kept) { node.push(std::move(v)); }
+        return ctx.make_value(removed_count);
+    }
+
+    // the array holds, element for element, what the copy took (the same kind, length and bits: a predicate that wrote it left it as it was)
+    bool holds_elements_of(const script_array& node, const script_array& copy) {
+        static_assert(sizeof(strong_ptr<script_string>) == sizeof(void*) && sizeof(obj_slot) == 2 * sizeof(void*) && sizeof(script_value) == 16, "a lane's bits are its elements' identities");
+        if (node.kind() != copy.kind() || node.is_inline() || node.element_record() || node.size() != copy.size()) { return false; }
+        auto same = [](const auto& a_left, const auto& a_right) {
+            return a_left.size() == a_right.size() && (a_left.empty() || std::memcmp(a_left.data(), a_right.data(), a_left.size() * sizeof(a_left[0])) == 0);
+        };
+        switch (node.kind()) {
+            case script_array::kind_t::i64: return same(node.ints(), copy.ints());
+            case script_array::kind_t::f64: return same(node.floats(), copy.floats());
+            case script_array::kind_t::str: return same(node.strs(), copy.strs());
+            case script_array::kind_t::obj: return same(node.boxed_objs(), copy.boxed_objs());
+            case script_array::kind_t::hetero: return same(node.values(), copy.values());
+            default: return same(node.bytes(), copy.bytes());
+        }
+    }
+
+    // A copy of an array's elements for the length of a call, in the buffer the engine keeps for one
+    class elements_copy {
+        std::unique_ptr<script_array>* home_;
+        std::unique_ptr<script_array> held_;
+    public:
+        elements_copy(const script_array& node, engine* eng) : home_(eng && !detail::engine_access::parallel_region_active(*eng) ? &detail::engine_access::spare_elements(*eng) : nullptr) {
+            if (home_) { held_ = std::move(*home_); }
+            if (!held_) { held_ = std::make_unique<script_array>(); }
+            held_->assign_buffer(node);
+        }
+        elements_copy(const elements_copy&) = delete;
+        elements_copy& operator=(const elements_copy&) = delete;
+        ~elements_copy() {
+            const bool small = held_->size() <= 256;
+            held_->retain_selected({}, true);   // first to last
+            if (home_ && small && !*home_) { *home_ = std::move(held_); }
+        }
+        script_array& operator*() const noexcept { return *held_; }
+    };
+
+    // remove_if over a typed or boxed array: the predicates read a copy of the elements as they stood, so a predicate that changes the array
+    // changes nothing the call decides (review #31); an array they left as it was keeps its survivors in place, else it takes them from the
+    // copy, and what the call drops dies after the array holds only its survivors, first to last
+    checked_result<script_value> remove_if_in_place(const builtin_method_context& ctx, script_array& node, const builtin_callback& predicate) {
+        engine* eng = ctx.get_engine();
+        script_int removed_count = 0;
+        const size_t count = node.size();
+        if (!count) { return ctx.make_value(removed_count); }
+        const elements_copy copied(node, eng);
+        script_array& before = *copied;
+        std::vector<uint8_t> kept_at;
+        detail::work_meter work(eng);
+        for (size_t i = 0; i < count; ++i) {
+            script_value element = before.get(i, eng);
+            script_value* at = &element;
+            auto call_result = predicate.call({&at, 1, 1u});
+            if (!call_result) { return call_result.error_value(); }
+            if (ctx.unwinding()) { return ctx.make_value(); }
+            if (work.spend(1)) [[unlikely]] { return work.spent(); }
+            const bool drop = predicate_true(call_result.value());
+            if (drop) { ++removed_count; element_goes(kept_at, i, count); }
+        }
+        const bool told = elements_go(node, kept_at, count);
+        if (holds_elements_of(node, before)) {
+            before.clear();   // every element the copy holds is the array's too: nothing dies here
+            if (told) { node.retain_selected(kept_at, true); }
+            return ctx.make_value(removed_count);
+        }
+        std::vector<script_value> kept;
+        for (size_t i = 0; i < count; ++i) {
+            if (kept_at.empty() || kept_at[i]) { kept.push_back(before.get(i, eng)); }
+        }
+        if (node.is_typed()) {
+            node.clear();
+            for (auto& v : kept) { node.push(std::move(v)); }
+        } else {
+            node.replace_values(std::move(kept));
+        }
+        return ctx.make_value(removed_count);
     }
 
     // The array helpers' element callback (map, for_each, find, find_index, some, every, reduce): the element, then its index when the
     // callback declares a parameter for it, as JavaScript's and C#'s do. A T& element parameter is the live element (an element
-    // reference, the array's element type its constraint), as std::for_each hands its function the element itself.
-    struct element_callback {
+    // reference, the array's element type its constraint), as std::for_each hands its function the element itself. Declared (an untyped
+    // callback, the context an untyped_method_context): the element reference is declared the declared element type, so each read
+    // through it holds the element, as a range-for's auto& does
+    template <bool Declared> struct untyped_callback_part {};
+    template <> struct untyped_callback_part<true> { type_info_ptr declared_element; };
+    template <bool Declared>
+    struct element_callback : untyped_callback_part<Declared> {
         builtin_callback fn;
         uint32_t lvalues;
         bool with_index;
         size_t leading;   // arguments ahead of the element (reduce's accumulator)
         type_info_ptr element_type;
 
-        element_callback(const script_value& callback, size_t lead, const script_value& self, engine* eng)
+        element_callback(const script_value& callback, size_t lead, const script_value& self, engine* eng, [[maybe_unused]] const builtin_method_context& ctx)
             : fn(callback, eng), lvalues(0), with_index(false), leading(lead), work(eng) {
+            if constexpr (Declared) { this->declared_element = untyped_callback_element(ctx); }
             const auto* params = callback_parameters(callback);
             counted = !params;
             with_index = params && params->size() >= lead + 2;
@@ -347,30 +598,49 @@ namespace {
             }
         }
 
-        mutable std::vector<script_value> args;   // one buffer for the builtin's whole run
         mutable detail::work_meter work{nullptr};
         bool counted = false;   // a host callable is no call entry, so the walk counts its calls; a script callback's are the backend's
 
         checked_result<script_value> call(const strong_ptr<script_array>& array, size_t i, script_value* lead, engine* eng) const {
-            struct release { std::vector<script_value>& a; ~release() { a.clear(); } } done{args};
             if (counted && work.spend(1)) [[unlikely]] { return work.spent(); }
-            if (leading) { args.push_back((lvalues & 1) ? script_value::make_cell_reference(script_value(lead->deref()), eng) : *lead); }
-            args.push_back(((lvalues >> leading) & 1) ? script_value::make_element_reference(array, i, eng, element_type) : array->get(i, eng));
-            if (with_index) { args.push_back(script_value(static_cast<script_int>(i), eng)); }
-            auto result = fn(args);
+            if (!with_index && !lvalues) {
+                script_value element = array->get(i, eng);
+                script_value* at[] = {leading ? lead : &element, &element};
+                return fn.call({leading ? at : at + 1, leading + 1, 3u});   // every argument is the builtin's own
+            }
+            return call_with_positions(array, i, lead, eng);
+        }
+
+        // a leading lvalue, an element by reference or the index
+        JAI_NOINLINE checked_result<script_value> call_with_positions(const strong_ptr<script_array>& array, size_t i, script_value* lead, engine* eng) const {
+            const bool named = ((lvalues >> leading) & 1) != 0;
+            script_value element = named ? script_value::make_null(eng) : array->get(i, eng);
+            script_value index(static_cast<script_int>(i), eng);
+            script_value* const all[] = {lead, &element, &index};
+            script_value* const* const at = leading ? all : all + 1;
+            const size_t argc = leading + (with_index ? 2 : 1);
+            if (leading && (lvalues & 1)) { own_callback_variable(*lead); }
+            auto result = [&]() {
+                if constexpr (Declared) {
+                    const callback_element by_reference{array, i, this->declared_element, leading};
+                    return fn.call_declared({at, argc, 3u, lvalues, named ? &by_reference : nullptr}, this->declared_element);
+                } else {
+                    const callback_element by_reference{array, i, element_type, leading};
+                    return fn.call({at, argc, 3u, lvalues, named ? &by_reference : nullptr});
+                }
+            }();
             if (leading && (lvalues & 1)) {
-                script_value taken = args[0].deref();
-                *lead = std::move(taken);
+                // an answer that names the accumulator is moved, not copied, when nothing else (a closure's reference) holds its cell
+                auto* cell = lead->holds_place() ? nullptr : lead->get_reference_holder();
+                if (cell && result && !result.value().holds_place() && result.value().get_reference_holder() == cell &&
+                    cell->plain_cell() && lead->held_reference().use_count() == 2) {
+                    return std::move(*cell->cell());
+                }
+                own_callback_variable(*lead);
             }
             return result;
         }
     };
-
-    // A predicate's answer: true only for a bool true, as filter and remove_if read theirs
-    bool predicate_true(const script_value& v) {
-        const script_value& d = v.deref();
-        return d.is_bool() && d.unchecked_as_bool();
-    }
 
     // A map callback (key, value): the value position aliases the entry (a map-entry reference, the map's value type as its
     // constraint), the key position gets a copy (a map key is const, as std::map's is)
@@ -379,12 +649,45 @@ namespace {
         const auto map_type = map_value.get_type_info();
         const auto& map = map_value.unchecked_as_map();
         const auto it = map.find(key);
-        std::vector<script_value> call_args{
-            (positions & 1) ? script_value::make_cell_reference(script_value(key), eng) : key,
-            (positions & 2) ? script_value::make_map_entry_reference(map_value.unchecked_get_map_storage(), key, it != map.end() ? &it->second : nullptr,
-                                                                     eng, map_type ? map_type->value_type() : nullptr)
-                            : it->second };
-        return callback(call_args);
+        return callback((positions & 1) ? script_value::make_cell_reference(script_value(key), eng) : key,
+                        (positions & 2) ? script_value::make_map_entry_reference(map_value.unchecked_get_map_storage(), key, it != map.end() ? &it->second : nullptr,
+                                                                                 eng, map_type ? map_type->value_type() : nullptr)
+                                        : it->second);
+    }
+    // an untyped callback's (the context an untyped_method_context): the entry reference declared the declared value type
+    checked_result<script_value> call_map_entry(const builtin_callback& callback, uint32_t positions, script_value& map_value, const script_value& key,
+                                                const untyped_method_context& ctx) {
+        engine* eng = ctx.get_engine();
+        const type_info_ptr value_type = untyped_callback_element(ctx);
+        const auto& map = map_value.unchecked_as_map();
+        const auto it = map.find(key);
+        if (!(positions & 2)) { return callback((positions & 1) ? script_value::make_cell_reference(script_value(key), eng) : key, it->second); }
+        script_value value = script_value::make_map_entry_reference(map_value.unchecked_get_map_storage(), key, it != map.end() ? &it->second : nullptr, eng, value_type);
+        detail::declare_untyped_element_reference(value, value_type, eng);
+        return callback((positions & 1) ? script_value::make_cell_reference(script_value(key), eng) : key, value);
+    }
+
+    // The last argument of call_map_entry: the engine for a typed builtin (Declared false), the untyped_method_context
+    // for an untyped callback, whose overload declares the references it hands the callback
+    template <bool Declared>
+    JAI_FORCEINLINE decltype(auto) lvalue_context(const builtin_method_context& a_context) {
+        if constexpr (Declared) { return static_cast<const untyped_method_context&>(a_context); }
+        else { return a_context.get_engine(); }
+    }
+
+    // A method that calls back per element, registered as its typed instantiation (Declared false); its untyped one (Declared true, called
+    // with an untyped_method_context) goes into the table a declared container reference over an untyped container calls
+    template <class Body>
+    Body with_untyped_callback(std::unordered_map<uint64_t, builtin_method_fn>& a_table, uint64_t a_id, Body a_body) {
+        a_table.emplace(a_id, [](const builtin_method_context& a_context, script_value& a_self, const std::vector<script_value>& a_args) -> checked_result<script_value> {
+            return Body{}.template operator()<true>(a_context, a_self, a_args);
+        });
+        return a_body;
+    }
+
+    // contains, has, get and remove on a typed map: the key a store refuses raises, found or not
+    std::optional<error_propagator> map_method_refusal(const builtin_method_context& ctx, const script_value& self, const script_value* found_key, const script_value& key) {
+        return detail::map_method_key_refusal(detail::engine_access::get_symbolizer(*ctx.get_engine()), self.type_info_raw(), found_key, key);
     }
 
     // The size argument of resize, assign, reserve and array<T>(n, v): a non-negative int
@@ -402,6 +705,7 @@ namespace {
     // The element std::vector<T>(n) and resize(n) append: T's zero, an empty container, a null handle, or a T its default
     // constructor builds
     checked_result<script_value> value_initialized_element(engine* a_engine, const type_info_ptr& a_element_type) {
+        if (a_element_type && a_element_type->is_enum) { return detail::enum_default_value(a_element_type, a_engine); }   // its first value, an enum_flags' none
         script_value made(std::monostate{}, a_engine);
         if (a_element_type) {
             switch (a_element_type->base_type) {
@@ -420,8 +724,13 @@ namespace {
                     break;
                 }
                 case script_value_type::jai_object_type: {
-                    auto global = detail::engine_access::get_global_environment(a_engine);
-                    auto constructor = global ? global->get(std::string(a_element_type->type_name)) : checked_result<script_value>(make_error_code(runtime_error_code::undefined_variable));
+                    // a parallel chunk builds with its own constructor value: the engine's is one value whose count no two chunks may move
+                    const uint64_t name_id = detail::engine_access::symbolize(*a_engine, a_element_type->type_name);
+                    auto chunk_constructor = detail::parallel_chunk_binding(*a_engine, name_id);
+                    if (chunk_constructor && !chunk_constructor->is_function()) { return detail::parallel_default_construction_not_admitted(name_id).error_value(); }
+                    auto global = chunk_constructor ? nullptr : detail::engine_access::get_global_environment(a_engine);
+                    auto constructor = chunk_constructor ? checked_result<script_value>(std::move(*chunk_constructor))
+                                     : global ? global->get(name_id) : checked_result<script_value>(make_error_code(runtime_error_code::undefined_variable));
                     if (!constructor || !constructor.value().is_function()) {
                         const detail::error_text text = detail::no_constructor_text(a_engine, *a_element_type);
                         return checked_result<script_value>(make_error_code(runtime_error_code::undefined_variable), text.format, text.id);
@@ -447,7 +756,7 @@ namespace {
             storage->truncate(a_size);
             return a_context.make_value();
         }
-        if (!detail::builtin_memory_charge(eng, a_size - old_size, sizeof(script_value))) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+        if (eng && !detail::memory_grow_array(detail::engine_access::execution_limits(*eng), *storage, a_size - old_size)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
         const auto array_type = a_self.get_type_info();
         const type_info_ptr element_type = array_type ? array_type->element_type() : nullptr;
         script_value fill(std::monostate{}, eng);
@@ -459,15 +768,22 @@ namespace {
         }
         storage->reserve(a_size);
         detail::work_meter work(eng);
-        for (size_t i = old_size; i < a_size; ++i) {
+        for (size_t i = old_size; i < a_size;) {
             auto element = a_fill ? detail::convert_container_element(eng, fill, element_type) : value_initialized_element(eng, element_type);
             if (!element || a_context.unwinding()) {
                 storage->truncate(old_size);   // std::vector::resize's strong guarantee: a failed grow changes nothing
                 if (!element) { return element.error_value(); }
                 return a_context.make_value();
             }
-            storage->push(std::move(element.value()));
-            if (work.spend(1)) [[unlikely]] {
+            // an element whose copies share what it holds (a scalar, a string, a handle) is every element's value: a run of its copies
+            const size_t run = element.value().element_copies_shallow() ? detail::work_meter::run_of(a_size - i) : 1;
+            if (run == 1) {
+                storage->push(std::move(element.value()));
+            } else {
+                storage->push_copies(run, element.value());
+            }
+            i += run;
+            if (work.spend(run)) [[unlikely]] {
                 storage->truncate(old_size);
                 return work.spent();
             }
@@ -495,6 +811,8 @@ namespace {
             } else {
                 auto element = detail::convert_container_element(eng, fill, element_type);
                 if (!element) { return element.error_value(); }
+                if (a_context.unwinding()) { return a_context.make_value(); }   // the element keeps its value
+                if (i >= storage->size()) { break; }   // the copy shrank the array
                 storage->set(i, std::move(element.value()));
             }
             if (a_context.unwinding()) { return a_context.make_value(); }
@@ -502,6 +820,31 @@ namespace {
         }
         return a_context.make_value();
     }
+}
+
+std::optional<checked_result<void>> detail::made_entry_assigned(script_value& entry, const script_value& value, const type_info_ptr& element_type, engine* eng) {
+    if (!names_class(element_type.get()) || container_element_compatible(value, element_type, eng)) { return std::nullopt; }
+    const uint64_t assign_id = engine_access::get_symbolizer(*eng)->intern("=");
+    const auto def = engine_access::get_class_definition(eng, element_type->type_name);
+    const script_value* const assign = def ? def->assignment_operator_ptr(assign_id) : nullptr;
+    if (!assign || !assign->is_function() || !binary_operator_accepts(def.get(), assign_id, value.deref())) { return std::nullopt; }
+    JAISCRIPT_TRY_ASSIGN(auto made, value_initialized_element(eng, element_type));
+    if (engine_access::backend_unwinding(*eng)) { return checked_result<void>{}; }
+    script_value* const at = entry.get_reference_holder()->resolve_target();
+    if (!at) { return checked_result<void>(make_error_code(runtime_error_code::invalid_reference), "Reference to a removed map entry"); }
+    *at = made;
+    return user_assign_operator(made, value, eng, element_type.get());   // apart from the entry, which the operator may move or remove
+}
+
+// An instance of exactly an inline array's class: its cells are copied into the buffer, and no copy of the instance is made first
+static bool inline_takes_cells(const script_array& node, const script_value& element) {
+    return node.is_inline() && !node.inline_watched() && node.inline_admits(element);
+}
+
+// The element a push or an insert stores for its argument (int to float for an array<float>): a temporary in the call's own list moves in
+static checked_result<script_value> element_of_argument(const builtin_method_context& ctx, const script_value& argument, const type_info_ptr& element_type) {
+    return ctx.args_owned ? detail::convert_pushed_element(ctx.get_engine(), const_cast<script_value&>(argument), element_type)
+                          : detail::convert_owned_element(ctx.get_engine(), argument, element_type);
 }
 
 // Initialize built-in method registries with interned method names for O(1) lookup
@@ -529,20 +872,14 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             return detail::element_type_error(ctx.get_string_symbolizer(), runtime_error_code::array_element_type_mismatch, "Cannot push '{0}' to array<{1}>", args[0], element_type);
         }
 
-        // Convert element if needed (e.g., int -> float for array<float>)
-        auto converted_result = detail::convert_owned_element(ctx.get_engine(), args[0], element_type);
-        if (!converted_result) { return converted_result.error_value(); }
-        script_value converted = std::move(converted_result.value());
-
-        // engine::memory_cap chokepoint: deny the growth before it exists
-        if (engine* eng = ctx.get_engine()) {
-            auto& limits = detail::engine_access::execution_limits(*eng);
-            const size_t bytes = sizeof(script_value) + (converted.is_string() ? converted.unchecked_as_string().size() : 0);
-            if (!limits.memory_charge(bytes)) [[unlikely]] {
-                return detail::raise_memory_cap(limits);
-            }
+        if (script_array& node = *self.unchecked_get_array_storage(); node.is_inline() && !node.inline_watched() && node.inline_append(const_cast<script_value&>(args[0]))) [[unlikely]] {
+            return ctx.make_value();
         }
 
+        auto converted_result = element_of_argument(ctx, args[0], element_type);
+        if (!converted_result) { return converted_result.error_value(); }
+        if (ctx.unwinding()) { return ctx.make_value(); }   // its copy constructor threw
+        script_value converted = std::move(converted_result.value());
         self.unchecked_get_array_storage()->push(std::move(converted));
         return ctx.make_value();
     }},
@@ -751,23 +1088,22 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 			script_value result = script_value::make_array(element_type, a_context.get_engine());
 			auto& result_node = *result.unchecked_get_array_storage();
 			detail::work_meter work(a_context.get_engine());
-			for (script_int i = start; i < end; ++i) {
+			for (script_int i = start; i < end && static_cast<size_t>(i) < node->size(); ++i) {   // an element's copy constructor may shorten the array
 				result_node.push(node->get(static_cast<size_t>(i), a_context.get_engine()).clone_element());
 				if (work.spend(1)) [[unlikely]] { return work.spent(); }
 			}
 			return result;
 		}},
 
-		{symbolizer->intern("filter"), [](const builtin_method_context& a_context, script_value& a_self, const std::vector<script_value>& a_args) -> checked_result<script_value> {
+		{symbolizer->intern("filter"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("filter"), []<bool Declared = false>(const builtin_method_context& a_context, script_value& a_self, const std::vector<script_value>& a_args) -> checked_result<script_value> {
 			if (a_args.size() != 1) { return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "filter() takes exactly one argument"); }
 			if (!a_args[0].is_function()) { return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), "filter() requires a function argument"); }
 			auto* eng = a_context.get_engine();
 			const auto array = a_self.unchecked_get_array_storage();
-			const element_callback callback(a_args[0], 0, a_self, eng);
+			const element_callback<Declared> callback(a_args[0], 0, a_self, eng, a_context);
 			script_value result = a_context.copy_array_result ? script_value::make_array(callback.element_type, eng) : a_context.make_value();
 			std::vector<uint8_t> selected;
 			const size_t count = array->size();
-			if (!a_context.copy_array_result) { selected.reserve(count); }
 			for (size_t i = 0; i < count && i < array->size(); ++i) {
 				auto answer = callback.call(array, i, nullptr, eng);
 				if (!answer) { return answer.error_value(); }
@@ -775,15 +1111,13 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 				const bool keep = predicate_true(answer.value()) && i < array->size();
 				if (a_context.copy_array_result) {
 					if (keep) { result.unchecked_get_array_storage()->push(array->get(i, eng).clone_element()); }
-				} else { selected.push_back(keep ? uint8_t{1} : uint8_t{0}); }
+				} else if (!keep) { element_goes(selected, i, count); }
 			}
-			if (a_context.copy_array_result) { return result; }
-			if (array->live_elem_refs) [[unlikely]] { array->views_kept(selected); }
-			array->retain_selected(selected);
-			return a_context.make_value();
-		}},
+			if (!a_context.copy_array_result && elements_go(*array, selected, count)) { array->retain_selected(selected); }
+			return result;
+		})},
 
-		{symbolizer->intern("sort"), [](const builtin_method_context& a_context, script_value& a_self, const std::vector<script_value>& a_args) -> checked_result<script_value> {
+		{symbolizer->intern("sort"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("sort"), []<bool Declared = false>(const builtin_method_context& a_context, script_value& a_self, const std::vector<script_value>& a_args) -> checked_result<script_value> {
 			if (a_args.size() > 1) {
 				return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "sort() takes zero or one argument");
 			}
@@ -791,7 +1125,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 				return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), "sort() comparator must be a function");
 			}
 			auto& node = *a_self.unchecked_get_array_storage();
-			auto* backend = detail::engine_access::get_execution_backend(*a_context.get_engine());
+			auto* backend = detail::engine_access::calling_backend(*a_context.get_engine());   // a parallel chunk compares on its own backend
 			detail::work_meter work(a_context.get_engine());
 			if (a_args.empty() && node.is_typed() && backend && backend->native_less_available()) {
 				// Direct buffer sorting: no boxing, snapshot or script comparison calls.
@@ -831,6 +1165,12 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 
 			// Pin the starting receiver even if callback reentry replaces its variable.
 			auto pinnedNode = a_self.unchecked_get_array_storage();
+			// an inline array sorts its elements' views and then moves cells and views together (R18); a comparator that changes the
+			// array's structure demotes it under the watch, and the snapshot's write-back below finishes on the elements' objects
+			std::vector<script_value> spilled;
+			struct watch_end { script_array& node; ~watch_end() { node.inline_watch_structure(nullptr); } } watch{node};
+			const bool inline_order = node.is_inline() && !node.inline_watched();
+			if (inline_order) { node.inline_watch_structure(&spilled); }
 			// User comparisons operate on a snapshot: callback reentry cannot invalidate
 			// std::sort's iterators. Commit the ordering only after every comparison succeeds.
 			std::vector<script_value> values = node.is_typed() ? node.materialize_values(a_context.get_engine()) : node.values();
@@ -839,9 +1179,6 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 			const builtin_callback* predicate = comparator ? &*comparator : nullptr;
 			const bool hasNaN = a_args.empty() && backend && backend->native_less_available() && std::any_of(values.begin(), values.end(), [](const script_value& a_value) { return a_value.is_float() && std::isnan(a_value.unchecked_as_float()); });
 			const uint32_t lvalues = predicate ? callback_lvalue_positions(a_args[0], 2) : 0;
-			std::vector<script_value> arguments;
-			if (predicate && !lvalues) { arguments.resize(2, a_context.make_value()); }
-			if (lvalues) { arguments.reserve(2); }
 			std::optional<error_propagator> error;
 			struct SortAborted {};
 			detail::engine_access::run_pin pin(a_context.get_engine());   // the comparisons are the builtin's callbacks
@@ -865,33 +1202,38 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 					}
 					checked_result<script_value> result = [&]() {
 						if (lvalues) {
-							return call_with_lvalues(*predicate, lvalues, {const_cast<script_value*>(&a_left), const_cast<script_value*>(&a_right)}, a_context.get_engine(), arguments);
+							return call_with_lvalues<Declared>(*predicate, lvalues, {const_cast<script_value*>(&a_left), const_cast<script_value*>(&a_right)}, a_context);
 						}
-						arguments[0] = a_left;
-						arguments[1] = a_right;
-						return (*predicate)(arguments);
+						return (*predicate)(a_left, a_right);
 					}();
 					if (!result) { error = result.error_value(); throw SortAborted{}; }
 					if (backend && backend->is_unwinding()) { throw SortAborted{}; }
-					if (!result.value().is_bool()) {
+					const script_value& answer = result.value().deref();
+					if (!answer.is_bool()) {
 						error = error_propagator{make_error_code(runtime_error_code::type_mismatch), "sort() comparator must return bool"};
 						throw SortAborted{};
 					}
-					return result.value().unchecked_as_bool();
+					return answer.unchecked_as_bool();
 				});
 			} catch (const SortAborted&) {
 				if (error) { return *error; }
 				return a_context.make_value(); // preserve the backend's script throw
 			}
-			if (node.is_typed()) {
+			node.inline_watch_structure(nullptr);
+			if (inline_order && node.is_inline()) {
+				std::vector<size_t> order;
+				order.reserve(values.size());
+				for (const auto& value : values) { order.push_back(node.inline_index_of(value)); }
+				node.inline_permute(order);
+			} else if (node.is_typed()) {
 				node.clear();
 				for (auto& value : values) { node.push(std::move(value)); }
 			} else {
-				node.values() = std::move(values);
+				node.replace_values(std::move(values));
 			}
 			if (node.live_elem_refs) [[unlikely]] { node.views_permuted(); }
 			return a_context.make_value();
-		}},
+		})},
 
         {symbolizer->intern("reverse"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (!args.empty()) {
@@ -917,13 +1259,14 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             return ctx.make_value(false);
         }
 
+        const size_t moved = node.size() - 1 - static_cast<size_t>(index);
         if (node.live_elem_refs) [[unlikely]] { node.views_erased_at(static_cast<size_t>(index)); }
-        node.erase_at(static_cast<size_t>(index));
-        if (detail::work_meter work(ctx.get_engine()); work.spend(node.size() - static_cast<size_t>(index))) [[unlikely]] { return work.spent(); }
+        node.erase_at(static_cast<size_t>(index));   // the element's destructor may change the array
+        if (detail::work_meter work(ctx.get_engine()); work.spend(moved)) [[unlikely]] { return work.spent(); }
         return ctx.make_value(true);
     }},
 
-        {symbolizer->intern("remove_if"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("remove_if"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("remove_if"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
 		if (args.size() != 1) {
 			return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "remove_if() takes exactly one argument");
 		}
@@ -941,20 +1284,24 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 		// can mutate THIS array (arrays share strong_ptr storage), and a push/clear
 		// would reallocate the buffer and dangle a live iterator. Evaluate against the
 		// snapshot, collect survivors, then write them back.
-		std::vector<script_value> snapshot = node.is_typed()
-			? node.materialize_values(ctx.get_engine()) : node.values();
+		if (node.is_inline() && !node.inline_watched()) { return remove_if_inline(ctx, node, predicate, lvalues); }
+		if (!lvalues && !node.element_record()) { return remove_if_in_place(ctx, node, predicate); }
+		struct elements_found {
+			std::vector<script_value> values;
+			~elements_found() { detail::release_first_to_last(values); }
+		} snapshot{ node.is_typed() ? node.materialize_values(ctx.get_engine()) : node.values() };
 		std::vector<script_value> kept;
-		kept.reserve(snapshot.size());
+		kept.reserve(snapshot.values.size());
 		std::vector<uint8_t> kept_at;
 		detail::work_meter work(ctx.get_engine());
-		for (auto& elem : snapshot) {
-			auto call_result = lvalues ? call_with_lvalues(predicate, lvalues, {&elem}, ctx.get_engine()) : predicate({elem});
+		for (auto& elem : snapshot.values) {
+			auto call_result = lvalues ? call_with_lvalues<Declared>(predicate, lvalues, {&elem}, ctx) : predicate(elem);
 			if (!call_result) {
 				return call_result.error_value();
 			}
 			if (ctx.unwinding()) { return ctx.make_value(); }
 			if (work.spend(1)) [[unlikely]] { return work.spent(); }
-			if (call_result.value().is_bool() && call_result.value().unchecked_as_bool()) {
+			if (predicate_true(call_result.value())) {
 				++removed_count;          // dropped
 				kept_at.push_back(0);
 			} else {
@@ -967,10 +1314,10 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 			node.clear();
 			for (auto& v : kept) { node.push(std::move(v)); }
 		} else {
-			node.values() = std::move(kept);
+			node.replace_values(std::move(kept));
 		}
 		return ctx.make_value(removed_count);
-	}},
+	})},
 
 
         {symbolizer->intern("join"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
@@ -992,13 +1339,13 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             const auto& strs = node->strs();
             size_t total = strs.size() > 1 ? sep.size() * (strs.size() - 1) : 0;
             for (const auto& h : strs) { total += h->size(); }
-            if (!detail::builtin_memory_charge(eng, total)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
-            std::string result;
-            result.reserve(total);
+            if (!detail::builtin_memory_admits(eng, total)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+            std::string result(total, '\0');   // sized once: each separator and piece is copied in place, no append per element
+            char* at = result.data();
             detail::work_meter work(eng);
             for (size_t i = 0; i < strs.size(); ++i) {
-                if (i) { result += sep; }
-                result += *strs[i];
+                if (i && !sep.empty()) { std::memcpy(at, sep.data(), sep.size()); at += sep.size(); }
+                if (const std::string& piece = *strs[i]; !piece.empty()) { std::memcpy(at, piece.data(), piece.size()); at += piece.size(); }
                 if (work.spend(1 + (sep.size() + strs[i]->size()) / detail::k_work_unit_bytes)) [[unlikely]] { return work.spent(); }
             }
             return ctx.make_value(std::move(result));
@@ -1011,7 +1358,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             total += e.is_string() ? e.unchecked_as_string().size() : 8;
             walked = walked || !detail::plain_text_value(e);
         });
-        if (!detail::builtin_memory_charge(eng, total)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+        if (!detail::builtin_memory_admits(eng, total)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
         std::string result;
         result.reserve(total);
 
@@ -1031,7 +1378,11 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             if (elem.is_string()) {
                 result += elem.unchecked_as_string();
             } else if (elem.is_int()) {
-                result += std::to_string(elem.unchecked_as_int());
+                if (const type_info* shown = detail::shown_enum(elem)) [[unlikely]] {
+                    if (const std::string* name = detail::enum_shown_name(*shown, elem)) { result += *name; } else { detail::append_enum_value_text(result, *shown, elem); }
+                } else {
+                    result += std::to_string(elem.unchecked_as_int());
+                }
             } else if (elem.is_float()) {
                 result += script_value::float_text(elem.unchecked_as_float());
             } else if (elem.is_bool()) {
@@ -1062,7 +1413,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
     }},
 
 		// Dot map retains the input T in place; array::map selects the callback's declared result type.
-        {symbolizer->intern("map"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("map"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("map"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
 		if (args.size() != 1) {
 			return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "map() takes exactly one argument");
 		}
@@ -1071,20 +1422,21 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 		}
 		engine* eng = ctx.get_engine();
 		const strong_ptr<script_array> array = self.unchecked_get_array_storage();
-		const element_callback callback(args[0], 0, self, eng);
+		const element_callback<Declared> callback(args[0], 0, self, eng, ctx);
 		type_info_ptr declared;
 		callback_parameters(args[0], &declared);
 		const bool typed = declared && declared->base_type != script_value_type::jai_any_type && declared->base_type != script_value_type::jai_null_type &&
 						   declared->base_type != script_value_type::jai_reference_type && declared->base_type != script_value_type::jai_function_type &&
 						   declared->base_type != script_value_type::jai_invalid_type && declared->base_type != script_value_type::jai_cpp_bound_type;
 		type_info_ptr element_type = ctx.copy_array_result ? (typed ? declared : nullptr) : callback.element_type;
-		script_value result = script_value::make_array(element_type, eng);
+		const bool declared_var = ctx.copy_array_result && declared && declared->base_type == script_value_type::jai_any_type;
+		script_value result = script_value::make_array(declared_var ? declared : element_type, eng);
 		const size_t count = array->size();
 		for (size_t i = 0; i < count && i < array->size(); ++i) {
 			auto mapped = callback.call(array, i, nullptr, eng);
 			if (!mapped) { return mapped.error_value(); }
 			if (ctx.unwinding()) { return ctx.make_value(); }
-			script_value value = mapped.value().is_reference() ? mapped.value().deref().clone_element() : std::move(mapped.value());
+			script_value value = take_callback_value(mapped.value());
 			if (element_type) {
 				if (!detail::container_element_compatible(value, element_type, eng)) {
 					return detail::element_type_error(ctx.get_string_symbolizer(), runtime_error_code::array_element_type_mismatch, "Cannot push '{0}' to array<{1}>", value, element_type);
@@ -1103,11 +1455,11 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 		target = std::move(output);
 		target.live_elem_refs = refs;
 		return ctx.make_value();
-	}},
+	})},
 
 		// reduce(f, init): f(accumulator, element) over the elements in order, starting from init; reduce(f) starts from the first element
 
-        {symbolizer->intern("reduce"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("reduce"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("reduce"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.empty() || args.size() > 2) {
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "reduce() takes a function and an optional initial value");
         }
@@ -1129,19 +1481,19 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             accumulator = array->get(0, eng).clone_element();
             start = 1;
         }
-        const element_callback callback(args[0], 1, self, eng);
+        const element_callback<Declared> callback(args[0], 1, self, eng, ctx);
         const size_t count = array->size();
         for (size_t i = start; i < count && i < array->size(); ++i) {
             auto next = callback.call(array, i, &accumulator, eng);
             if (!next) { return next.error_value(); }
             if (ctx.unwinding()) { return ctx.make_value(); }
-            accumulator = next.value().is_reference() ? script_value(next.value().deref()) : std::move(next.value());
+            accumulator = take_callback_value(next.value());
         }
         return accumulator;
-    }},
+    })},
 
         // for_each(f): f(element) for every element in order (a T& parameter changes the element)
-        {symbolizer->intern("for_each"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("for_each"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("for_each"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.size() != 1) {
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "for_each() takes exactly one argument");
         }
@@ -1150,7 +1502,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
         }
         engine* eng = ctx.get_engine();
         const strong_ptr<script_array> array = self.unchecked_get_array_storage();
-        const element_callback callback(args[0], 0, self, eng);
+        const element_callback<Declared> callback(args[0], 0, self, eng, ctx);
         const size_t count = array->size();
         for (size_t i = 0; i < count && i < array->size(); ++i) {
             auto done = callback.call(array, i, nullptr, eng);
@@ -1158,10 +1510,10 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             if (ctx.unwinding()) { return ctx.make_value(); }
         }
         return ctx.make_value();
-    }},
+    })},
 
         // find(f): the first element f answers true for, or null
-        {symbolizer->intern("find"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("find"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("find"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.size() != 1) {
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "find() takes exactly one argument");
         }
@@ -1170,7 +1522,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
         }
         engine* eng = ctx.get_engine();
         const strong_ptr<script_array> array = self.unchecked_get_array_storage();
-        const element_callback callback(args[0], 0, self, eng);
+        const element_callback<Declared> callback(args[0], 0, self, eng, ctx);
         const size_t count = array->size();
         for (size_t i = 0; i < count && i < array->size(); ++i) {
             auto answer = callback.call(array, i, nullptr, eng);
@@ -1179,10 +1531,10 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             if (predicate_true(answer.value()) && i < array->size()) { return array->get(i, eng).clone_element(); }
         }
         return ctx.make_value();
-    }},
+    })},
 
         // find_index(f): the index of the first element f answers true for, or -1
-        {symbolizer->intern("find_index"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("find_index"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("find_index"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.size() != 1) {
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "find_index() takes exactly one argument");
         }
@@ -1191,7 +1543,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
         }
         engine* eng = ctx.get_engine();
         const strong_ptr<script_array> array = self.unchecked_get_array_storage();
-        const element_callback callback(args[0], 0, self, eng);
+        const element_callback<Declared> callback(args[0], 0, self, eng, ctx);
         const size_t count = array->size();
         for (size_t i = 0; i < count && i < array->size(); ++i) {
             auto answer = callback.call(array, i, nullptr, eng);
@@ -1200,10 +1552,10 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             if (predicate_true(answer.value())) { return ctx.make_value(static_cast<script_int>(i)); }
         }
         return ctx.make_value(script_int(-1));
-    }},
+    })},
 
         // some(f): whether f answers true for any element (false for an empty array); stops at the first
-        {symbolizer->intern("some"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("some"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("some"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.size() != 1) {
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "some() takes exactly one argument");
         }
@@ -1212,7 +1564,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
         }
         engine* eng = ctx.get_engine();
         const strong_ptr<script_array> array = self.unchecked_get_array_storage();
-        const element_callback callback(args[0], 0, self, eng);
+        const element_callback<Declared> callback(args[0], 0, self, eng, ctx);
         const size_t count = array->size();
         for (size_t i = 0; i < count && i < array->size(); ++i) {
             auto answer = callback.call(array, i, nullptr, eng);
@@ -1221,10 +1573,10 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             if (predicate_true(answer.value())) { return ctx.make_value(true); }
         }
         return ctx.make_value(false);
-    }},
+    })},
 
         // every(f): whether f answers true for every element (true for an empty array); stops at the first that is not
-        {symbolizer->intern("every"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("every"), with_untyped_callback(out.untyped_array_callbacks, symbolizer->intern("every"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.size() != 1) {
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "every() takes exactly one argument");
         }
@@ -1233,7 +1585,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
         }
         engine* eng = ctx.get_engine();
         const strong_ptr<script_array> array = self.unchecked_get_array_storage();
-        const element_callback callback(args[0], 0, self, eng);
+        const element_callback<Declared> callback(args[0], 0, self, eng, ctx);
         const size_t count = array->size();
         for (size_t i = 0; i < count && i < array->size(); ++i) {
             auto answer = callback.call(array, i, nullptr, eng);
@@ -1242,7 +1594,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             if (!predicate_true(answer.value())) { return ctx.make_value(false); }
         }
         return ctx.make_value(true);
-    }},
+    })},
 
         // concat(other): a new array, this one's elements then other's (copies), with this array's element type
 		{symbolizer->intern("concat"), [](const builtin_method_context& a_context, script_value& a_self, const std::vector<script_value>& a_args) -> checked_result<script_value> {
@@ -1250,12 +1602,12 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 			const auto& other = a_args[0].deref();
 			if (!other.is_array()) { return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), "append/concat() requires an array argument"); }
 			auto* eng = a_context.get_engine();
-			if (!detail::builtin_memory_charge(eng, other.unchecked_get_array_storage()->size(), sizeof(script_value))) [[unlikely]] {
-				return detail::builtin_memory_cap(eng);
-			}
 			script_value result = a_context.copy_array_result ? a_self.clone() : script_value(a_self);
 			const auto target = result.unchecked_get_array_storage();
 			const auto input = other.unchecked_get_array_storage();
+			if (eng && !detail::memory_grow_array(detail::engine_access::execution_limits(*eng), *target, input->size())) [[unlikely]] {
+				return detail::builtin_memory_cap(eng);
+			}
 			detail::work_meter work(eng);
 			if (target->append_same_kind(*input)) {
 				if (work.spend(input->size())) [[unlikely]] { return work.spent(); }
@@ -1277,10 +1629,10 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 					if (!converted) { return converted.error_value(); }
 					value = std::move(converted.value());
 				}
+				if (a_context.unwinding()) { return a_context.make_value(); }
 				values.push_back(std::move(value));
 				if (work.spend(1)) [[unlikely]] { return work.spent(); }
 			}
-			target->reserve(target->size() + values.size());
 			for (auto& value : values) { target->push(std::move(value)); }
 			return a_context.copy_array_result ? result : a_context.make_value();
 		}},
@@ -1293,36 +1645,45 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), "insert() index must be an integer");
         }
         engine* eng = ctx.get_engine();
-        auto& node = *self.unchecked_get_array_storage();
+        const strong_ptr<script_array> storage = self.unchecked_get_array_storage();
+        auto& node = *storage;
         const script_int index = args[0].unchecked_as_int();
-        if (index < 0 || index > static_cast<script_int>(node.size())) {
-            return detail::index_out_of_bounds_error(ctx.get_string_symbolizer(), "Cannot insert at index {0} of an array of size {1}", "Cannot insert outside the array", index, node.size());
-        }
+        const auto outside = [&] { return index < 0 || index > static_cast<script_int>(node.size()); };
+        const auto refuse_outside = [&] { return detail::index_out_of_bounds_error(ctx.get_string_symbolizer(), "Cannot insert at index {0} of an array of size {1}", "Cannot insert outside the array", index, node.size()); };
+        if (outside()) { return refuse_outside(); }
         auto array_type_info = self.get_type_info();
         type_info_ptr element_type = array_type_info ? array_type_info->element_type() : nullptr;
         if (!detail::container_element_compatible(args[1], element_type, eng)) {
             return detail::element_type_error(ctx.get_string_symbolizer(), runtime_error_code::array_element_type_mismatch, "Cannot insert '{0}' into array<{1}>", args[1], element_type);
         }
-        auto converted = detail::convert_owned_element(eng, args[1], element_type);
-        if (!converted) { return converted.error_value(); }
-        if (!detail::engine_access::execution_limits(*eng).memory_charge(sizeof(script_value))) [[unlikely]] {
+        const bool cells = inline_takes_cells(node, args[1]);
+        script_value taken = ctx.make_value();
+        if (!cells) {
+            auto converted = element_of_argument(ctx, args[1], element_type);
+            if (!converted) { return converted.error_value(); }
+            if (ctx.unwinding()) { return ctx.make_value(); }   // its copy constructor threw
+            if (outside()) [[unlikely]] { return refuse_outside(); }   // or shrank the array
+            taken = std::move(converted.value());
+        }
+        if (!detail::memory_grow_array(detail::engine_access::execution_limits(*eng), node, 1)) [[unlikely]] {
             return detail::raise_memory_cap(detail::engine_access::execution_limits(*eng));
         }
         detail::work_meter work(eng);
         if (work.spend(node.size() - static_cast<size_t>(index))) [[unlikely]] { return work.spent(); }
         if (node.live_elem_refs) [[unlikely]] { node.views_inserted_at(static_cast<size_t>(index)); }
         if (!node.is_typed()) {
-            node.values().insert(node.values().begin() + static_cast<std::ptrdiff_t>(index), std::move(converted.value()));
+            if (node.borrows_elements()) [[unlikely]] { node.own_elements(); }
+            node.values().insert(node.values().begin() + static_cast<std::ptrdiff_t>(index), std::move(taken));
             return ctx.make_value();
         }
-        // a typed buffer: push, then rotate the new last element down to index
-        node.push(std::move(converted.value()));
-        for (size_t at = node.size() - 1; at > static_cast<size_t>(index); --at) {
-            script_value below = node.get(at - 1, eng);
-            script_value above = node.get(at, eng);
-            node.set(at, std::move(below));
-            node.set(at - 1, std::move(above));
+        if (node.is_inline()) {
+            // the elements from index on move up with their views (R18: an inline array moves elements by its own operations)
+            if (!node.inline_watched() && node.inline_insert(static_cast<size_t>(index), cells ? args[1] : taken)) { return ctx.make_value(); }
+            node.demote_inline();
         }
+        // a typed buffer: push, then the new last element moves down to index where the buffer keeps its elements
+        node.push(std::move(taken));
+        node.rotate_last_to(static_cast<size_t>(index));
         return ctx.make_value();
     }}
     };
@@ -1369,39 +1730,17 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "contains() takes exactly one argument");
         }
         const auto& map = self.unchecked_as_map();
-        return ctx.make_value(map.find(args[0]) != map.end());
+        const auto it = map.find(args[0]);
+        if (auto refused = map_method_refusal(ctx, self, it != map.end() ? &it->first : nullptr, args[0])) { return *refused; }
+        return ctx.make_value(it != map.end());
     }},
 
         {symbolizer->intern("keys"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
-        if (!args.empty()) {
-            return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "keys() takes no arguments");
-        }
-        const auto& map = self.unchecked_as_map();
-        script_value result = script_value::make_array(nullptr, ctx.get_engine());
-        auto& arrayPtr = result.unchecked_get_array_storage()->values();
-        arrayPtr.reserve(map.size());
-        detail::work_meter work(ctx.get_engine());
-        for (const auto& [key, value] : map) {
-            arrayPtr.push_back(key.clone_element());
-            if (work.spend(1)) [[unlikely]] { return work.spent(); }
-        }
-        return result;
+        return map_column(ctx, self, args, true);
     }},
 
         {symbolizer->intern("values"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
-        if (!args.empty()) {
-            return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "values() takes no arguments");
-        }
-        const auto& map = self.unchecked_as_map();
-        script_value result = script_value::make_array(nullptr, ctx.get_engine());
-        auto& arrayPtr = result.unchecked_get_array_storage()->values();
-        arrayPtr.reserve(map.size());
-        detail::work_meter work(ctx.get_engine());
-        for (const auto& [key, value] : map) {
-            arrayPtr.push_back(value.clone_element());
-            if (work.spend(1)) [[unlikely]] { return work.spent(); }
-        }
-        return result;
+        return map_column(ctx, self, args, false);
     }},
 
         {symbolizer->intern("has"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
@@ -1409,7 +1748,9 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "has() takes exactly one argument");
         }
         const auto& map = self.unchecked_as_map();
-        return ctx.make_value(map.find(args[0]) != map.end());
+        const auto it = map.find(args[0]);
+        if (auto refused = map_method_refusal(ctx, self, it != map.end() ? &it->first : nullptr, args[0])) { return *refused; }
+        return ctx.make_value(it != map.end());
     }},
 
         {symbolizer->intern("get"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
@@ -1418,13 +1759,14 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
         }
         const auto& map = self.unchecked_as_map();
         auto it = map.find(args[0]);
+        if (auto refused = map_method_refusal(ctx, self, it != map.end() ? &it->first : nullptr, args[0])) { return *refused; }
         if (it != map.end()) {
-            if (!stored_result_is_heavy(it->second)) { return it->second; }
+            if (!stored_result_is_heavy(ctx, it->second)) { return it->second; }
             const auto tag = self.get_type_info();
             return script_value::make_map_entry_reference(self.unchecked_get_map_storage(), it->first, &it->second, ctx.get_engine(), tag ? tag->value_type() : nullptr);
         }
         if (args.size() < 2) { return ctx.make_value(); }  // Missing keys never insert
-        if (!stored_result_is_heavy(args[1])) { return args[1]; }
+        if (!stored_result_is_heavy(ctx, args[1])) { return args[1]; }
         return script_value::make_cell_reference(script_value(args[1].deref()), ctx.get_engine());   // the default argument, named
     }},
 
@@ -1441,15 +1783,16 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
         }
         auto& mapPtr = self.unchecked_get_map_storage();
         auto it = mapPtr->find(args[0]);
+        if (auto refused = map_method_refusal(ctx, self, it != mapPtr->end() ? &it->first : nullptr, args[0])) { return *refused; }
         if (it != mapPtr->end()) {
             if (mapPtr->live_entry_refs) [[unlikely]] { script_value::remove_map_views(*mapPtr, &it->first); }
-            mapPtr->erase(it);
+            mapPtr->erase(it->first);   // by key: the iterator form sorts the map to find the entry after it
             return ctx.make_value(true);
         }
         return ctx.make_value(false);
     }},
 
-        {symbolizer->intern("remove_if"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("remove_if"), with_untyped_callback(out.untyped_map_callbacks, symbolizer->intern("remove_if"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.size() != 1) {
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "remove_if() takes exactly one argument");
         }
@@ -1475,25 +1818,24 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             if (work.spend(2)) [[unlikely]] { return work.spent(); }
             auto found = storage->find(key);
             if (found == storage->end()) { continue; }
-            auto call_result = lvalues ? call_map_entry(predicate, lvalues, self, key, ctx.get_engine()) : predicate({key, found->second});
+            auto call_result = lvalues ? call_map_entry(predicate, lvalues, self, key, lvalue_context<Declared>(ctx)) : predicate(key, found->second);
             if (!call_result) {
                 return call_result.error_value();
             }
             if (ctx.unwinding()) { return ctx.make_value(); }
-            const auto& val = call_result.value();
-            if (val.is_bool() && val.unchecked_as_bool()) {
+            if (predicate_true(call_result.value())) {
                 auto current = storage->find(key);
                 if (current != storage->end()) {
                     if (storage->live_entry_refs) [[unlikely]] { script_value::remove_map_views(*storage, &current->first); }
-                    storage->erase(current);
+                    storage->erase(current->first);
                     ++removed_count;
                 }
             }
         }
         return ctx.make_value(removed_count);
-    }},
+    })},
 
-        {symbolizer->intern("filter"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
+        {symbolizer->intern("filter"), with_untyped_callback(out.untyped_map_callbacks, symbolizer->intern("filter"), []<bool Declared = false>(const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.size() != 1) {
             return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "filter() takes exactly one argument");
         }
@@ -1524,13 +1866,12 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             if (work.spend(2)) [[unlikely]] { return work.spent(); }
             auto found = map.find(key);
             if (found == map.end()) { continue; }
-            auto call_result = lvalues ? call_map_entry(predicate, lvalues, receiver, key, ctx.get_engine()) : predicate({key, found->second});
+            auto call_result = lvalues ? call_map_entry(predicate, lvalues, receiver, key, lvalue_context<Declared>(ctx)) : predicate(key, found->second);
             if (!call_result) {
                 return call_result.error_value();
             }
             if (ctx.unwinding()) { return ctx.make_value(); }
-            const auto& val = call_result.value();
-            const bool keep = val.is_bool() && val.unchecked_as_bool();
+            const bool keep = predicate_true(call_result.value());
             if (!ctx.copy_array_result) {
                 if (!keep) { rejected.push_back(key); }
             } else if (keep) {
@@ -1541,11 +1882,11 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
         if (ctx.copy_array_result) { return result; }
         for (const auto& key : rejected) {
             auto it = source->find(key);
-            if (it != source->end()) { source->erase(it); }
+            if (it != source->end()) { source->erase(it->first); }
             if (work.spend(2)) [[unlikely]] { return work.spent(); }
         }
         return ctx.make_value();
-    }},
+    })},
 
         {symbolizer->intern("to_array"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
         if (!args.empty()) {
@@ -1583,9 +1924,8 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 				if (!argument.is_text()) { return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), "append() requires text arguments"); }
 				extra += argument.unchecked_text().size();
 			}
-			if (!detail::builtin_memory_charge(a_context.get_engine(), extra)) [[unlikely]] { return detail::builtin_memory_cap(a_context.get_engine()); }
+			if (!detail::builtin_memory_admits(a_context.get_engine(), extra)) [[unlikely]] { return detail::builtin_memory_cap(a_context.get_engine()); }
 			auto& text = a_self.unchecked_text_ref(a_context.get_engine());
-			text.reserve(text.size() + extra);
 			for (const auto& argument : a_args) { text.append(argument.unchecked_text()); }
 			if (detail::work_meter work(a_context.get_engine()); work.spend_bytes(text.size())) [[unlikely]] { return work.spent(); }
 			return a_context.make_value();
@@ -2006,11 +2346,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
                 return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "to_lower() takes no arguments");
             }
             auto& str = self.unchecked_text_ref(ctx.get_engine());
-            for (auto& c : str) {
-                if (c >= 'A' && c <= 'Z') {
-                    c = c + ('a' - 'A');
-                }
-            }
+            detail::ascii_to_lower(str);
             if (detail::work_meter work(ctx.get_engine()); work.spend_bytes(str.size())) [[unlikely]] { return work.spent(); }
             return ctx.make_value();
         }},
@@ -2020,11 +2356,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
                 return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), "to_upper() takes no arguments");
             }
             auto& str = self.unchecked_text_ref(ctx.get_engine());
-            for (auto& c : str) {
-                if (c >= 'a' && c <= 'z') {
-                    c = c - ('a' - 'A');
-                }
-            }
+            detail::ascii_to_upper(str);
             if (detail::work_meter work(ctx.get_engine()); work.spend_bytes(str.size())) [[unlikely]] { return work.spent(); }
             return ctx.make_value();
         }},
@@ -2183,7 +2515,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             }
             if (work.spend_bytes(str.size())) [[unlikely]] { return work.spent(); }
             if (hits == 0) { return ctx.make_value(); }
-            if (new_str.size() > old_str.size() && !detail::builtin_memory_charge(ctx.get_engine(), hits, new_str.size() - old_str.size())) [[unlikely]] {
+            if (new_str.size() > old_str.size() && !detail::builtin_memory_admits(ctx.get_engine(), hits, new_str.size() - old_str.size())) [[unlikely]] {
                 return detail::builtin_memory_cap(ctx.get_engine());
             }
             std::string out;
@@ -2225,7 +2557,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             // engine::memory_cap chokepoint: deny the growth before it exists
             if (engine* eng = ctx.get_engine()) {
                 auto& limits = detail::engine_access::execution_limits(*eng);
-                if (!limits.memory_charge(text.size())) [[unlikely]] {
+                if (!limits.memory_admits(text.size())) [[unlikely]] {
                     return detail::raise_memory_cap(limits);
                 }
             }
@@ -2331,7 +2663,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
 
             auto& str = self.unchecked_text_ref(ctx.get_engine());
             // engine::memory_cap chokepoint: deny the growth before it exists
-            if (count > 1 && !detail::builtin_memory_charge(ctx.get_engine(), str.size(), detail::saturating_count(count - 1))) [[unlikely]] {
+            if (count > 1 && !detail::builtin_memory_admits(ctx.get_engine(), str.size(), detail::saturating_count(count - 1))) [[unlikely]] {
                 return detail::builtin_memory_cap(ctx.get_engine());
             }
             std::string original = str;
@@ -2391,13 +2723,21 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             auto push_piece = [&](size_t a_at, size_t a_count) {
                 const size_t length = std::min(a_count, str.size() - a_at);
                 if (work.spend(1 + length / detail::k_work_unit_bytes)) [[unlikely]] { spent = true; return false; }
-                if (!limits.memory_charge(sizeof(script_value) + length)) [[unlikely]] { return false; }
-                result.strs().push_back(make_strong<script_string>(str, a_at, length));   // the piece's handle, as push stores a string
+                if (!limits.memory_admits(sizeof(script_value) + length)) [[unlikely]] { return false; }
+                result.strs().push_back(script_value::acquire_string_box(eng, script_string(str, a_at, length)));   // the piece's handle, as push stores a string
                 return true;
             };
 
             if (whitespace) {
                 // runs of whitespace separate the pieces and no piece is empty; past max_splits the rest is the last piece
+                size_t pieces = 0;   // counted first: one sized buffer
+                for (size_t at = 0; at < str.size() && (max_splits < 0 || static_cast<script_int>(pieces) <= max_splits);) {
+                    while (at < str.size() && is_string_whitespace(str[at])) { ++at; }
+                    if (at == str.size()) { break; }
+                    ++pieces;
+                    while (at < str.size() && !is_string_whitespace(str[at])) { ++at; }
+                }
+                result.reserve(pieces);
                 size_t at = 0;
                 script_int splits = 0;
                 while (true) {
@@ -2415,6 +2755,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
                 }
             } else if (delim.empty()) {
                 // Split into individual characters
+                result.reserve(str.size());
                 for (size_t at = 0; at < str.size(); ++at) {
                     if (!push_piece(at, 1)) [[unlikely]] { return spent ? work.spent() : detail::builtin_memory_cap(eng); }
                 }
@@ -2448,35 +2789,7 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
             return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), "lock() can only be called on weak_ptr");
         }
 
-        auto weak_ptr = self.get_weak_ptr();
-        if (auto locked = weak_ptr.lock()) {
-            // Reconstruct a script_value from the locked object_holder
-            // IMPORTANT: Reuse the same std::shared_ptr<object_holder> to maintain reference semantics
-            script_value result(std::monostate{}, ctx.get_engine());
-
-            // Preserve the original type info (including shared_ptr marker if present)
-            // the handle type: a declared weak_ptr<T> names T itself
-            auto weak_type_info = self.get_type_info();
-            if (weak_type_info && weak_type_info->element_type() && weak_type_info->element_type()->base_type == script_value_type::jai_object_type) {
-                result.set_type_info(type_info_ptr{detail::engine_access::get_type_info_shared_ptr(*ctx.get_engine(), weak_type_info->element_type().get())});
-            } else if (weak_type_info && weak_type_info->element_type()) {
-                result.set_type_info(weak_type_info->element_type());
-            } else {
-                // Fallback: use the object type
-                if (auto eng = ctx.get_engine()) {
-                    result.set_type_info(detail::engine_access::get_type_info_object(*eng, locked->type_id()));
-                }
-            }
-
-            // Directly assign the locked shared_ptr
-            // Works for both regular objects and shared_ptr<T> since they use the same storage
-            result.set_object_holder(locked);
-
-            return result;
-        } else {
-            // weak_ptr is expired, return null
-            return ctx.make_value();
-        }
+        return detail::locked_weak_handle(self, ctx.get_engine());
     }},
 
         {symbolizer->intern("expired"), [](const builtin_method_context& ctx, script_value& self, const std::vector<script_value>& args) -> checked_result<script_value> {
@@ -2622,6 +2935,23 @@ void init_builtin_method_registries(string_symbolizer* symbolizer, builtin_metho
     };
     out.utf8_methods = detail::make_utf8_methods(out.string_methods, symbolizer);
     out.utf8_methods.erase(symbolizer->intern("to_utf8"));
+    // engine::memory_cap: a builtin that can grow its receiver's text in place charges the box what it holds once it ran
+    static constexpr std::string_view k_text_growing_methods[] = {"append", "pad_left", "pad_right", "pad_center", "replace_first", "replace_last",
+        "replace", "insert", "repeat"};
+    for (std::string_view name : k_text_growing_methods) {
+        const uint64_t id = symbolizer->intern(name);
+        for (auto* table : {&out.string_methods, &out.utf8_methods}) {
+            auto it = table->find(id);
+            if (it == table->end()) { continue; }
+            it->second = [grow = std::move(it->second)](const builtin_method_context& a_context, script_value& a_self, const std::vector<script_value>& a_args) {
+                checked_result<script_value> result = grow(a_context, a_self, a_args);
+                if (engine* eng = a_context.get_engine(); eng && detail::engine_access::memory_cap_armed(*eng)) [[unlikely]] {
+                    detail::memory_charge_text(detail::engine_access::execution_limits(*eng), a_self);
+                }
+                return result;
+            };
+        }
+    }
     build_index(out.array_methods, out.array_by_index, out.array_index);
     build_index(out.map_methods, out.map_by_index, out.map_index);
     build_index(out.string_methods, out.string_by_index, out.string_index);

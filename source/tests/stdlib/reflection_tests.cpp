@@ -44,6 +44,74 @@ public:
     reflection_tests() : suite("Reflection") {}
 
     void forge_tests() override {
+        test("a_setter_only_property_needs_no_other_mention_of_its_name", [this]() {
+            auto e = make_reflective_engine();
+            e->execute(R"jai(
+                class Slider {
+                    int n = 4;
+                    void _set_readout(int value) { n = value; }
+                }
+                Slider slider;
+            )jai");
+            check_eq(int64_t{7}, e->execute("reflect::set(slider, \"readout\", 7); slider.n;").as_int());
+            check_throws([&]() { e->execute("reflect::get(slider, \"readout\");"); });
+        });
+
+        test("reflection_checks_a_getter_that_writes_its_receiver", [this]() {
+            auto eng = make_reflective_engine();
+            const auto result = eng->execute(R"jai(
+                class Meter {
+                    int n = 4;
+                    int _get_count() { n += 1; return n; }
+                    int _get_seen() { return n; }
+                }
+                const Meter m;
+                int refused = 0;
+                try { reflect::get(m, "count"); } catch(e) { ++refused; }
+                Meter other;
+                format("{} {} {} {}", refused, m.n, reflect::get(m,"seen"), reflect::get(other,"count"));
+            )jai");
+            check_eq(std::string("1 4 4 5"), result.as_string());
+        });
+
+        test("a_reflected_call_cannot_write_its_const_argument", [this]() {
+            auto eng = make_reflective_engine();
+            eng->execute(R"jai(
+                class Point { int x; void step() { ++x; } }
+                void advance(Point& p) { p.step(); }
+                int inspect(Point& p) { return p.x; }
+                int copied(Point p) { return ++p.x; }
+                class Brush {
+                    void move_it(Point& p) { p.step(); }
+                    static void move_by(int n, Point& p) { p.x += n; }
+                    void _set_color(Point& p) { p.step(); }
+                }
+                class Move { Move(Point& p) { p.step(); } }
+                void later(Point& p, int n = 3) { p.x += n; }
+                void either(const Point& p) {}
+                void either(Point& p, int n) { p.x = n; }
+                auto by_lambda = [](Point& p) { p.step(); };
+                Brush brush;
+                const Point pt = Point(5);
+            )jai");
+            for (const std::string call : {"reflect::call(\"advance\",pt)", "reflect::invoke(brush,\"move_it\",pt)",
+                     "reflect::invoke(\"Brush\",\"move_by\",2,pt)", "reflect::set(brush,\"color\",pt)",
+                     "reflect::construct(\"Move\",pt)", "reflect::construct_shared(\"Move\",pt)",
+                     "reflect::call(\"later\",pt)", "reflect::call(\"either\",pt,2)", "reflect::call(\"by_lambda\",pt)",
+                     "reflect::call(\"reflect::set\",pt,\"x\",8)", "reflect::call(\"reflect::invoke\",pt,\"step\")"}) {
+                auto error = declaration_error(*eng, call);
+                check(error.find("const 'pt'") != std::string::npos, call + " " + error);
+                check_eq(int64_t{5}, eng->execute("pt.x;").as_int());
+            }
+            check(declaration_error(*eng, "reflect::call(\"advance\",pt,1)").find("'advance' expects 1 argument, got 2") != std::string::npos, "a wrong count is named first");
+            check_eq(int64_t{5}, eng->execute("reflect::call(\"either\",pt); pt.x;").as_int());
+            check_eq(int64_t{5}, eng->execute("reflect::call(\"inspect\",pt);").as_int());
+            check_eq(int64_t{6}, eng->execute("reflect::call(\"copied\",pt);").as_int());
+            check_eq(int64_t{5}, eng->execute("pt.x;").as_int());
+            check_eq(int64_t{7}, eng->execute("Point p(5); reflect::call(\"advance\",p); reflect::invoke(brush,\"move_it\",p); p.x;").as_int());
+            check_eq(int64_t{6}, eng->execute("const shared_ptr<Point> h = new Point(5); reflect::call(\"advance\",h); h.x;").as_int());
+        });
+
         test("namespace_call_resolves", [this]() {
             // The registration probe: reflect:: members are namespace VARIABLES holding
             // function values, called through ordinary namespace-member syntax.
@@ -81,9 +149,9 @@ public:
         test("reserved_namespace_preserves_host_values", [this]() {
             for (const std::string name : {"jai", "jai::sub", "reflect", "reflect::sub"}) {
                 auto eng = jai::foundry::make_engine();
-                auto& ns = detail::engine_access::script_namespaces(*eng)[detail::engine_access::symbolize(*eng, name)];
-                ns = std::make_shared<script_namespace_data>();
-                ns->variables[detail::engine_access::symbolize(*eng, "host_value")] = script_value(script_int{42}, eng.get());
+                const uint64_t space_id = detail::engine_access::symbolize(*eng, name);
+                detail::engine_access::script_namespaces(*eng)[space_id] = std::make_shared<script_namespace_data>();
+                detail::engine_access::set_namespace_entry(*eng, space_id, detail::engine_access::symbolize(*eng, "host_value"), script_value(script_int{42}, eng.get()));
                 int calls = 0;
                 eng->add_function("touch", [&calls]() -> script_int { ++calls; return 7; });
                 check_eq(eng->execute(name + "::host_value").as_int(), script_int{42});
@@ -157,7 +225,7 @@ public:
             check_eq(std::string("int"), types["count"], "a scalar static");
             check_eq(std::string("map<string,int>"), types["tally"], "a typed map field");
             check_eq(std::string("var"), types["loose"], "var");
-            check_eq(std::string("auto"), types["inferred"], "auto");
+            check_eq(std::string("int"), types["inferred"], "an auto field is its initializer's type");
             check_eq(eng->execute("function f(array<int> a, map<string, bool> b) {} reflect::function_arguments(\"f\")[0][0][\"type\"]").as<std::string>(),
                      "array<int>", "a parameter's declared type");
         });
@@ -363,6 +431,80 @@ public:
             check_eq(eng->execute("sp.x").as_int(), (int64_t)9);
         });
 
+        test("a_static_listed_on_a_derived_class_is_reachable_on_it", [this]() {
+            auto eng = make_reflective_engine();
+            eng->execute(R"(
+                class Base { static int count = 3; static int read() { return count; } }
+                class Derived : Base {}
+                class Own : Base { static int count = 10; }
+            )");
+            check(eng->execute("reflect::has_method(\"Base\", \"read\")").as_bool());
+            check(eng->execute("reflect::has_method(\"Derived\", \"read\")").as_bool());
+            check(eng->execute("reflect::has_field(Derived(), \"count\")").as_bool());
+            check_eq(script_int{3}, eng->execute("reflect::get(\"Derived\", \"count\")").as_int());
+            eng->execute("reflect::set(\"Derived\", \"count\", 8);");
+            check_eq(script_int{8}, eng->execute("reflect::invoke(\"Derived\", \"read\")").as_int());
+            check_eq(script_int{8}, eng->execute("Base::count").as_int());
+            check_eq(script_int{10}, eng->execute("reflect::get(\"Own\", \"count\")").as_int());
+        });
+
+        test("a_reflected_static_store_uses_the_declared_type_and_const", [this]() {
+            auto eng = make_reflective_engine();
+            eng->execute(R"(
+                class Budget { static int n = 5; static float cost; const int MAX = 8; }
+                class Team : Budget {}
+            )");
+            check_eq(std::string("Cannot assign string to static 'n' of Budget (declared int)"), eng->execute(R"(
+                string err = "";
+                try { reflect::set("Budget", "n", "oops"); } catch (e) { err = e; }
+                err;
+            )").to_string());
+            check_eq(script_int{5}, eng->execute("Budget::n").as_int());
+            eng->execute("reflect::set(\"Team\", \"cost\", 7);");
+            check_eq(std::string("float"), eng->execute("reflect::type_of(Budget::cost)").to_string());
+            check_throws([&]() { eng->execute("reflect::set(\"Team\", \"MAX\", 9);"); }, "constant");
+            check_eq(script_int{8}, eng->execute("Budget::MAX").as_int());
+        });
+
+        test("reflective_reads_and_writes_copy_values_and_share_handles", [this]() {
+            auto eng = make_reflective_engine();
+            check_eq(std::string("[1] [1] [1, 2] [1, 3] [1, 4] 6 9"), eng->execute(R"(
+                class Item { int n = 6; }
+                class Cart { array<int> items; static array<int> saved; Item book; shared_ptr<Item> link; }
+                Cart c;
+                auto xs = [1];
+                reflect::set(c, "items", xs);
+                reflect::set("Cart", "saved", xs);
+                xs.push(2);
+                auto a = reflect::get(c, "items"); a.push(3);
+                auto b = reflect::get("Cart", "saved"); b.push(4);
+                auto book = reflect::get(c, "book"); book.n = 8;
+                auto p = new Item();
+                reflect::set(c, "link", p);
+                auto alias = reflect::get(c, "link"); alias.n = 9;
+                format("{} {} {} {} {} {} {}", c.items, Cart::saved, xs, a, b, c.book.n, p.n);
+            )").to_string());
+        });
+
+        test("reflection_respects_a_const_instance_and_allows_a_const_handle", [this]() {
+            auto eng = make_reflective_engine();
+            eng->execute(R"(
+                class Counter { int n = 1; int read() { return n; } void add() { n++; } }
+                const Counter c;
+                const var dynamic = Counter();
+                const shared_ptr<Counter> handle = new Counter();
+                auto change = reflect::set;
+            )");
+            check_eq(script_int{1}, eng->execute("reflect::invoke(c, \"read\");").as_int());
+            for (const char* call : {"reflect::set(c, \"n\", 9)", "change(c, \"n\", 9)", "reflect::set(dynamic, \"n\", 9)",
+                                     "reflect::invoke(c, \"add\")", "reflect::bind(c, \"add\")()"}) {
+                check_throws([&]() { eng->execute(call); }, call);
+            }
+            check_eq(script_int{1}, eng->execute("c.n;").as_int());
+            check_eq(script_int{1}, eng->execute("dynamic.n;").as_int());
+            check_eq(script_int{9}, eng->execute("reflect::set(handle, \"n\", 8); reflect::invoke(handle, \"add\"); handle.n;").as_int());
+        });
+
         test("statics_by_class_name", [this]() {
             auto eng = make_reflective_engine();
             eng->execute(R"(
@@ -392,7 +534,7 @@ public:
 
         test("methods_enumerate_sorted_with_overloads_and_chain", [this]() {
             // Determinism: (name, arity, static) order, never hash order; overloads are
-            // separate entries; auto-accessors and constructors are OTHER surfaces
+            // separate entries; accessors and constructors are OTHER surfaces
             // (fields() / construct()) and stay out.
             auto eng = make_reflective_engine();
             eng->execute(R"(
@@ -465,6 +607,33 @@ public:
             check_eq(eng->execute("reflect::function_arguments(\"print\").size()").as_int(), (int64_t)0);
             check_throws([&]() { eng->execute("reflect::function_arguments(\"nope\");"); },
                 "unknown function raises the family error");
+        });
+
+        // a switch at program scope whose statement keeps its names in scopes holds its subject as a name of a scope it pushes: no name
+        // reflection lists
+        test("reflection_lists_no_name_a_switch_holds_its_subject_in", [this]() {
+            auto eng = make_reflective_engine();
+            check_eq(std::string("2 0"), eng->execute(R"(
+                class Tok { int id = 0; Tok(int i) { id = i; } bool operator==(int v) { return id == v; } }
+                int listed = 0;
+                int odd = 0;
+                {
+                    int q = 1;
+                    auto lf = [&]() { return q; };
+                    switch (Tok(2)) {
+                        case 2: {
+                            for (auto n : reflect::globals()) {
+                                char c = n[0];
+                                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')) { odd += 1; }
+                                if (n == "listed" || n == "odd") { listed += 1; }
+                            }
+                            for (auto f : reflect::functions()) { char c = f[0]; if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')) { odd += 1; } }
+                            odd += lf() - 1;
+                        }
+                    }
+                }
+                to_string(listed) + " " + to_string(odd)
+            )").as<std::string>());
         });
 
         test("sandbox_engine_reflects_nothing_it_did_not_register", [this]() {

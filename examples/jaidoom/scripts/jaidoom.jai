@@ -320,7 +320,7 @@ string DEMO_LAST_NAME = "demo.json"; // record target + play prefill: zero-typin
 bool DEMO_MENU_ARMED = false; // skill-pick esc disarms a DEMOS-armed tape
 
 function cfg_save() -> void {
-	file::write(data_path(NET_CFG), to_json({"addr": NP_LAST_ADDR, "demo": DEMO_LAST_NAME, "pix": PIX_SETTING, "gamma": GAMMA,
+	auto _ = file::write(data_path(NET_CFG), to_json({"addr": NP_LAST_ADDR, "demo": DEMO_LAST_NAME, "pix": PIX_SETTING, "gamma": GAMMA,
 		"smooth": SMOOTH}));
 }
 
@@ -1509,7 +1509,7 @@ function flowtest() -> int {
 	float fov_live = FOV;
 	FOV = 123.0;
 	string tune_src = file::read(game_root() + "/scripts/tune.jai");
-	file::write(game_root() + "/scripts/tune.jai", tune_src);   // the same text, saved again: the next frame reloads it
+	auto _ = file::write(game_root() + "/scripts/tune.jai", tune_src);   // the same text, saved again: the next frame reloads it
 	float recheck = import_recheck_interval();
 	import_recheck_interval(0.0);                    // imports look at their files every 200 ms; now, for the test
 	tune_poll();

@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html" class="active" aria-current="page">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html" class="active" aria-current="page">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -41,7 +41,7 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Embedding<span class="sidebar-current">Host API in Depth</span></summary><ol class="chapter-list"><li><a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a></li><li><a href="../embedding/02-dynamic-binder.html">dynamic_binder: Binding C++ Classes</a></li><li><a href="../embedding/03-backends.html">Backends: Interpreter vs VM</a></li><li><a href="../embedding/04-jaibite.html">jaibite: Parse Once, Ship Precompiled</a></li><li><a href="../embedding/05-safety-rails.html">Safety Rails</a></li><li><a href="../embedding/06-static-checking.html">Static Checking</a></li><li><a href="../embedding/07-hot-reload.html">Hot Reload</a></li><li><a href="../embedding/08-serialization.html">Serialization</a></li><li><a href="../embedding/09-coroutine-hosting.html">Coroutine Hosting</a></li><li><a href="../embedding/10-signals-properties.html">Signals &amp; Observable Properties</a></li><li><a href="../embedding/11-performance.html">Performance Notes</a></li><li><a href="../embedding/12-debugging.html">Debugging</a></li><li><a href="../embedding/13-script-extensible.html">Script-Extensible Objects: extend</a></li><li><a href="../embedding/14-language-server.html">Editor Support: the Language Server</a></li><li><a href="../embedding/15-math-adapters.html">Math Adapters: Host Vector Types</a></li><li><a href="../embedding/16-thread-pool.html">Thread Pool for Host Work</a></li><li class="current"><a href="../embedding/17-host-api.html" aria-current="page">Host API in Depth</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../embedding/18-build-integration.html">Building JaiScript into a Host</a></li><li><a href="../embedding/19-jai-spider.html">jai_spider: a Web Application Host</a></li><li><a href="../embedding/20-foundry.html">Foundry: Testing a Host</a></li><li><a href="../embedding/21-visual-studio.html">Visual Studio, Step by Step</a></li></ol></details></aside>
+<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Embedding<span class="sidebar-current">Host API in Depth</span></summary><ol class="chapter-list"><li><a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a></li><li><a href="../embedding/02-dynamic-binder.html">dynamic_binder: Binding C++ Classes</a></li><li><a href="../embedding/03-backends.html">Backends: Interpreter vs VM</a></li><li><a href="../embedding/04-jaibite.html">jaibite: Parse Once, Ship Precompiled</a></li><li><a href="../embedding/05-safety-rails.html">Safety Rails</a></li><li><a href="../embedding/06-static-checking.html">Static Checking</a></li><li><a href="../embedding/07-hot-reload.html">Hot Reload</a></li><li><a href="../embedding/08-serialization.html">Serialization</a></li><li><a href="../embedding/09-coroutine-hosting.html">Coroutine Hosting</a></li><li><a href="../embedding/10-signals-properties.html">Signals &amp; Observable Properties</a></li><li><a href="../embedding/11-performance.html">Performance for Hosts</a></li><li><a href="../embedding/12-debugging.html">Debugging</a></li><li><a href="../embedding/13-script-extensible.html">Script-Extensible Objects: extend</a></li><li><a href="../embedding/14-language-server.html">Editor Support: the Language Server</a></li><li><a href="../embedding/15-math-adapters.html">Math Adapters: Host Vector Types</a></li><li><a href="../embedding/16-thread-pool.html">Thread Pool for Host Work</a></li><li class="current"><a href="../embedding/17-host-api.html" aria-current="page">Host API in Depth</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../embedding/18-build-integration.html">Building JaiScript into a Host</a></li><li><a href="../embedding/19-jai-spider.html">jai_spider: a Web Application Host</a></li><li><a href="../embedding/20-foundry.html">Foundry: Testing a Host</a></li><li><a href="../embedding/21-visual-studio.html">Visual Studio, Step by Step</a></li><li><a href="../embedding/22-profiler.html">The Script Profiler</a></li><li><a href="../embedding/23-snapshot-and-clone.html">Snapshots &amp; Engine Cloning</a></li></ol></details></aside>
 <script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
 var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
 <main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span><a href="index.html">Embedding</a><span class="sep" aria-hidden="true">/</span>17</nav>
@@ -128,7 +128,9 @@ std::cout &lt;&lt; &quot;script sees: &quot; &lt;&lt; eng-&gt;execute(&quot;hp&q
 script sees: 1</code></pre></div>
 <p><code>add_global_ref</code> on a primitive (<code>int8</code> to <code>int64</code>, the unsigned widths,
 <code>float</code>, <code>double</code>, <code>bool</code>, <code>char</code>, <code>std::string</code>) binds the C++
-variable itself. For any other type it holds a non-owning pointer. Either way the variable must outlive the engine.</p>
+variable itself. For any other type it holds a non-owning pointer. Either way the variable must outlive the engine.
+<code>add_global</code> copies an object of your class in and moves a temporary, so the script has its own. A class that can be neither
+copied nor moved does not compile there: bind it with <code>add_global_ref</code> or give a <code>std::shared_ptr</code> to it.</p>
 <div class="tablewrap" id="what-write-through-covers"><table><thead><tr><th>Script does</th><th>The C++ variable</th></tr></thead><tbody>
 <tr><td>reads the name</td><td>is read live, every time</td></tr>
 <tr><td><code>hp = 5</code>, <code>hp += 7</code>, <code>++hp</code>, <code>hp--</code>, string <code>+=</code></td><td>is written, at every width. <code>boundInt += 2.5</code> truncates and still writes through. A bound <code>char</code> is a one-byte int and reads as its code.</td></tr>
@@ -239,11 +241,19 @@ jai::checked_result&lt;jai::script_value&gt; r = fn.as_function()({eng-&gt;make_
 if (!r) { throw std::runtime_error(eng-&gt;format_error(r)); }   // &quot;Division by zero&quot;, ...
 int64_t dmg = r.value().as_int();                                  // 12</code></pre></div>
 <ul>
+<li><strong>Keep the handle of a function called every frame</strong> and pass the frame's values as arguments. A text that
+differs each frame is parsed and checked each time; declare variables and functions once, not in the per-frame text.</li>
 <li><strong>The result carries every failure,</strong> so a result check is all a frame loop needs.
 <code>eng-&gt;format_error(r)</code> is the text and <code>eng-&gt;format_stack_trace()</code> the script stack.</li>
 <li><strong>A typed wrapper throws instead.</strong> <code>jai::convert_script_function&lt;int64_t(int64_t)&gt;(fn)</code>
 gives a <code>std::function</code> whose failures leave as <code>jai::runtime_error</code>. A null value converts to an
 empty <code>std::function</code> (test it with <code>if (cb)</code>); any other non-function makes the conversion throw.</li>
+<li><strong>A script <code>throw</code> keeps its value through the host.</strong> The exception a typed wrapper raises for
+a throw its script did not catch (a <code>jai::script_exception</code>, the thrown value's text as <code>what()</code>)
+carries the thrown value. Let it leave the host function, or rethrow it with <code>throw;</code>, and the script that called
+the host function catches the value by its type (<code>catch (Short s)</code>), as if the call ran the callback itself. Catch
+it without rethrowing and the throw ends there: the script goes on after the call. A run-time error inside the callback comes
+back as the host call's run-time error, with its text.</li>
 <li><strong>A call made while no script runs is a host entry</strong> and gets a fresh execution budget, like
 <code>execute()</code> (<a href="05-safety-rails.html">Safety Rails</a>).</li>
 <li><strong>A call made while a script runs</strong> (from a host function the script called, or a signal it emitted)
@@ -386,7 +396,8 @@ eng-&gt;add_function("run_sql", [raw](const std::string&amp; sql, const jai::scr
     }
     return execute_with_parameter(sql, value);      // the text is the program's, the value only binds
 });
-eng-&gt;constant_argument("run_sql", 0, "SQL text must be a constant; pass values as parameters (?)");   // before any script loads</code></pre></div>
+// before any script loads
+eng-&gt;constant_argument("run_sql", 0, "SQL text must be a constant; pass values as parameters (?)");</code></pre></div>
 <div class="codeblock cb-jai" data-host="run_sql"><span class="cb-label">jaiscript (with the host above)</span><pre><code class="lang-jai">const string FIND = "SELECT * FROM posts WHERE id = ?";
 run_sql(FIND, id);                                            // a const
 run_sql(newest ? "SELECT * FROM posts ORDER BY id DESC" : "SELECT * FROM posts", 0);
@@ -446,7 +457,9 @@ eng-&gt;add_function("load", [raw](const jai::script_type&amp; type, const std::
     .property("width", &amp;Texture::width)
     .build();</code></pre></div>
 <div class="codeblock cb-jai" data-host="Texture"><span class="cb-label">jaiscript (with the host above)</span><pre><code class="lang-jai">class Tiled { Texture texture; int tiles = 4; }   // loads: a field of the final class
-class Glowing : Texture { }                       // Class 'Glowing' cannot derive from 'Texture': 'Texture' is final; give 'Glowing' a field of type 'Texture' instead</code></pre></div>
+// Class 'Glowing' cannot derive from 'Texture': 'Texture' is final;
+// give 'Glowing' a field of type 'Texture' instead
+class Glowing : Texture { }</code></pre></div>
 <ul>
 <li><strong>Every class declaration.</strong> A namespace's class reads <code>'art::Glowing'</code>, and a generic class is checked as each of its instances is, so <code>class Glowing&lt;T&gt; : Texture</code> fails where <code>Glowing&lt;int&gt;</code> is asked for. The derivation is the class's one error: its methods' <code>override</code> markers are not checked beside it.</li>
 <li><strong>Not with <code>jai::script_extensible</code>.</strong> A class that derives <code>jai::script_extensible</code> itself exists for script classes to extend (<a href="13-script-extensible.html">Script-extensible objects</a>), so <code>.final()</code> on it does not compile: <code>a class that derives jai::script_extensible is made for script classes to derive from it, so it cannot be final</code>. A <code>property_owner</code> carries that slot for every class and may be final.</li>
@@ -468,6 +481,8 @@ class Glowing : Texture { }                       // Class 'Glowing' cannot deri
 <li><code>load: text for 'array&lt;string&gt;' is not JSON: ...</code>: a text field value that does not parse.</li>
 <li><code>record_fields: a record is an object of a script class or a map, not int</code>.</li>
 </ul>
+<h2 id="profiling">Profiling<a class="hlink" href="#profiling" aria-label="link">&#8203;</a></h2>
+<p><code>eng-&gt;profile(true)</code> starts the VM&#x27;s sampling profiler and clears the last profile, <code>eng-&gt;profile(false)</code> stops it, <code>eng-&gt;profile()</code> reads the switch back, and <code>eng-&gt;profile_report()</code> returns the profile as a <code>jai::profile_report</code> value with its rows, its <code>text()</code> tables and a <code>speedscope()</code> document. Every host function and builtin the script calls while profiling is a row of its own with its exact calls. Off, it costs nothing measurable: <a href="22-profiler.html">The Script Profiler</a>.</p>
 <h2 id="the-time-source">The time source<a class="hlink" href="#the-time-source" aria-label="link">&#8203;</a></h2>
 <p>Every <code>time::</code> call a script makes (<a href="../guide/14-time.html">Time</a>) reads an engine-owned clock
 the host can replace. It lives on <code>eng-&gt;time()</code>, in <code>&lt;jaiscript/core/engine_time.hpp&gt;</code>.</p>
@@ -499,7 +514,7 @@ system clock; on a host monotonic provider it is the provider's reading.</li>
 <li><strong>The host reads the same clock</strong> through <code>eng-&gt;time().monotonic_now()</code>,
 <code>wall_now()</code>, <code>sleep_for(duration)</code>, <code>eng-&gt;engine_elapsed()</code> and
 <code>execute_elapsed()</code>. <code>eng-&gt;time().source({}, {}, {})</code> restores the system clocks.</li>
-<li><strong>Providers run on the engine's thread only:</strong> a parallel body cannot call <code>time::</code>.</li>
+<li><strong>Providers run on the engine's thread only:</strong> a parallel body cannot read the clock (its calendar dates run on the workers).</li>
 </ul>
 <h2 id="suspendable-runs">Suspendable runs<a class="hlink" href="#suspendable-runs" aria-label="link">&#8203;</a></h2>
 <p><code>execute()</code> runs a program to its end. A program that waits (a cutscene, an AI routine, a level's waves)
@@ -544,6 +559,8 @@ its engine stays done.</li>
 over a <code>sleep</code> ends at the run's next statement once it resumes.</li>
 </ul>
 <p>Resuming on another thread, from inside the run, or through a moved-from <code>script_run</code> throws <code>jai::runtime_error</code>: <a href="../reference/host.html#hostapi-script-run-misuse"><code>script_run</code> misuse</a>.</p>
+<h2 id="strict-parallel-engine">An engine of marked parallel calls<a class="hlink" href="#strict-parallel-engine" aria-label="link">&#8203;</a></h2>
+<p><code>jai::engine::make()</code> lets a parallel body call every host binding that is not marked <code>jai::serial</code>. <code>jai::engine::make(jai::strict_parallel)</code> lets it call only those marked <code>jai::parallel</code>, so a registration nobody thought about is refused with <a href="../reference/errors.html#err-parallel-unmarked-function">its name and the missing mark</a>. The choice is the engine&#x27;s for its life, and its clones have it. What each kind of binding asks: <a href="02-dynamic-binder.html#strict-parallel">only what is marked</a>.</p>
 <h2 id="parallel-worker-count">Parallel worker count<a class="hlink" href="#parallel-worker-count" aria-label="link">&#8203;</a></h2>
 <p>A parallel region (<a href="../guide/16-parallel.html">Parallel Loops</a>) runs on at most
 <code>eng-&gt;parallel_thread_count()</code> threads, the calling thread among them.
@@ -551,6 +568,21 @@ over a <code>sleep</code> ends at the run's next statement once it resumes.</li>
 The default is <code>jai::thread_pool::performance_core_count()</code>, capped at
 <code>std::thread::hardware_concurrency() - 1</code> and at least 1: a region waits for its slowest chunk, so it stays
 off the slow cores.</p>
+<p>Between regions a pool worker spins before it parks on the kernel: a parked worker starts its share only after the
+system wakes it, a spinning one keeps a core busy meanwhile. Two budgets, in microseconds, set how long; each has a getter
+of the same name, and results never depend on either.</p>
+<ul>
+<li><code>eng-&gt;parallel_spindown_us(us)</code>: after a region, a worker spins this long for the next one, while regions
+arrive at least that densely. Default 1000; 0 parks at once.</li>
+<li><code>eng-&gt;parallel_spinup_us(us)</code>: the window <code>eng-&gt;parallel_spinup()</code> opens, in which no worker
+parks: after each region in it a worker spins until the window ends or its spindown does, whichever is later. Default 17000
+(a 60&nbsp;fps frame); 0 makes the call do nothing.</li>
+</ul>
+<p><code>eng-&gt;parallel_spinup()</code>, also the script builtin <code>parallel_spinup()</code>, opens that window from now
+(a later call extends it) and wakes the parked workers, so every region of the frame finds them awake: a host calls it at the
+start of each frame. With no worker parked it takes no lock; with one thread, before the first region has built the pool, or
+inside a parallel body it does nothing. A spinning worker hands its core to the system after a short burst of pause hints, so
+on a busy machine it does not keep a ready thread off the core.</p>
 <p><code>performance_core_count()</code> counts the physical cores of the fastest class the platform reports, once: the highest efficiency class on Windows, <code>hw.perflevel0.physicalcpu</code> on Apple platforms, the CPUs an Intel hybrid chip lists in <code>/sys/devices/cpu_core/cpus</code> on Linux (every online CPU on other Linux machines), and <code>std::thread::hardware_concurrency()</code> anywhere else or when the query fails.</p>
 <p>The engine builds its pool with <code>jai::thread_pool pool{count, jai::thread_pool::fast_threads}</code>: each worker
 asks the system never to throttle it to save power (EcoQoS on Windows, user-initiated QoS on Apple platforms).</p>
@@ -585,11 +617,48 @@ below do.</li>
 <p>The runner and jai_spider make one transport per process: WinHTTP on Windows (the system's TLS and certificate
 store), sockets with <code>openssl_tls</code> on Linux and macOS when the build found OpenSSL, and plain sockets
 otherwise, where an https URL raises the plain-HTTP error. <code>JAISCRIPT_HTTP_TRANSPORT=socket</code> in the
-environment makes them use the socket transport on Windows too (plain HTTP only there).</p><nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../embedding/16-thread-pool.html"><span>&larr; previous</span>Thread Pool for Host Work</a><a class="next" rel="next" href="../embedding/18-build-integration.html"><span>next &rarr;</span>Building JaiScript into a Host</a></nav></article>
+environment makes them use the socket transport on Windows too (plain HTTP only there).</p>
+<h2 id="smtp-transport">The SMTP transport<a class="hlink" href="#smtp-transport" aria-label="link">&#8203;</a></h2>
+<p>The <a href="19-jai-spider.html#mail"><code>mail::</code> client</a> (<code>mail::smtp(options)</code> and its
+<code>send(message)</code>) is opt-in the same way, and the host hands it the transport it sends through:</p>
+<div class="codeblock cb-cpp"><span class="cb-label">C++</span><pre><code class="lang-cpp">#include &lt;jaiscript/stdlib/mail.hpp&gt;
+#include &lt;jaiscript/net/smtp_socket_transport.hpp&gt;   // or your own jai::smtp_transport
+#include &lt;jaiscript/net/openssl_tls.hpp&gt;             // where OpenSSL is linked
+
+jai::stdlib::register_mail(*eng,
+    std::make_shared&lt;jai::net::smtp_socket_transport&gt;(std::make_shared&lt;jai::net::openssl_tls&gt;()));
+eng-&gt;enable(jai::permissions::network);              // send needs it, as spider:: does</code></pre></div>
+<p>Without a transport <code>send</code> raises <code>mail::smtp.send: no SMTP transport installed: the host passes one to
+jai::stdlib::register_mail</code>; without the permission, <code>Insufficient permission: network.</code></p>
+<p>A transport implements one function of <code>jai::smtp_transport</code>
+(<code>&lt;jaiscript/stdlib/mail.hpp&gt;</code>): <code>smtp_reply send(const smtp_request&amp;)</code>.</p>
+<ul>
+<li><strong>The request</strong> carries the relay&#x27;s host and port, its <code>jai::smtp_security</code> (<code>starttls</code>,
+<code>tls</code> or <code>none</code>), the login (none when <code>username</code> is empty), the EHLO name (the sender&#x27;s domain),
+the envelope (the sender and every recipient, bcc included), the message the library composed and the seconds left.</li>
+<li><strong>The reply</strong> is the server&#x27;s answer to the message (<code>250 2.0.0 queued as 4F3B2</code>), which
+<code>send</code> returns, or an <code>error</code> text, raised as <code>mail::smtp.send: HOST:PORT: error</code>;
+<code>"timed out"</code> reads <code>timed out after N s</code>. An exception out of <code>send</code> is reported like an error
+text. An error text never holds the login.</li>
+<li><strong>The library composes the message</strong>: the fields checked, the MIME parts, the encoded words, <code>Date</code> and
+<code>Message-ID</code>. A transport carries it as it is.</li>
+<li><strong><code>send</code> runs on the script&#x27;s thread</strong> and blocks it until the server takes the message or the
+time runs out. <code>smtp_socket_transport</code> keeps each conversation on its caller&#x27;s stack, so one serves every engine on
+every thread.</li>
+</ul>
+<p><code>&lt;jaiscript/net/smtp_socket_transport.hpp&gt;</code> provides <code>jai::net::smtp_socket_transport</code>, SMTP over the sockets of <code>http_socket_transport.hpp</code>, with TLS through the <code>jai::net::tls_layer</code> its constructor takes. Its conversation and its security rules: <a href="../reference/host.html#hostapi-smtp-headers">SMTP transport header</a>.</p>
+<p>The runner and jai_spider make one SMTP transport per process, and what it reaches depends on the build:</p>
+<div class="tablewrap"><table><thead><tr><th>Build</th><th>What sends</th></tr></thead><tbody>
+<tr><td>Linux and macOS, OpenSSL found</td><td>Every <code>security</code>: <code>starttls</code> and <code>tls</code> to a provider, <code>none</code> to a relay on the same machine.</td></tr>
+<tr><td>Windows, and any build without OpenSSL</td><td>Only <code>"security": "none"</code> to a relay on the same machine; <code>starttls</code> and <code>tls</code> raise <code>... needs TLS, and this transport has none ...</code>. WinHTTP, the tools&#x27; HTTPS on Windows, has no SMTP side, and the tools look for OpenSSL only on Linux and macOS.</td></tr>
+</tbody></table></div>
+<p>A relay on the same machine (Postfix, OpenSMTPD) is the usual shape for a web host anyway: it takes the message at once, keeps
+the provider&#x27;s password out of the app and retries when the provider is slow. On Windows, run one that listens on
+127.0.0.1, or build a host that links OpenSSL and passes <code>openssl_tls</code>.</p><nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../embedding/16-thread-pool.html"><span>&larr; previous</span>Thread Pool for Host Work</a><a class="next" rel="next" href="../embedding/18-build-integration.html"><span>next &rarr;</span>Building JaiScript into a Host</a></nav></article>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

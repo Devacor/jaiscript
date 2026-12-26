@@ -20,6 +20,7 @@
 #include <jaiscript/core/jaibite.hpp>
 #include <jaiscript/detail/string_symbolizer.hpp>
 #include <jaiscript/thread_pool.hpp>
+#include <jaiscript/detail/thread_pool_access.hpp>
 #include <algorithm>
 #include <cstring>
 #include <sstream>
@@ -434,10 +435,10 @@ public:
 				return "no-error";
 				)", {"parallel_transform: body writes enclosing state 'g'", " at "}},
 				{R"(
-				int f(int x) { print(x); return x; }
+				int f(int x) { sleep(0.0); return x; }
 				try { parallel_transform([1, 2, 3], f); } catch (e) { return e; }
 				return "no-error";
-				)", {"host function 'print' is marked jai::serial and cannot be called in a parallel body"}},
+				)", {"host function 'sleep' is marked jai::serial and cannot be called in a parallel body"}},
 				// a coroutine's minted value is not a plain script function payload
 				{R"(
 				coroutine int f(int x) { yield x; return x; }
@@ -476,6 +477,37 @@ public:
 				try { parallel_transform([1, 2], 7); } catch (e) { return e; }
 				return "no-error";
 				)", {"fn must be a script-defined function"}},
+				// of an overload set the members the call's argument count admits are held to the rules, whichever its types select; an
+				// overloaded function with a coroutine among them and a class's static field that holds a function are refused by name
+				{R"(
+				int total = 0;
+				int tally(int x) { return x; }
+				int tally(int x, float by) { return x; }
+				int tally(int x, int by) { total += by; return x; }
+				int f(int x) { return tally(x, 1.5); }
+				try { parallel_transform([1, 2, 3], f); } catch (e) { return e; }
+				return "no-error";
+				)", {"parallel_transform: body writes enclosing state 'total' at 5:"}},
+				{R"(
+				int total = 0;
+				int raise(int& x) { x += 1; return x; }
+				int raise(string s) { return s.size(); }
+				int f(int x) { return raise(total); }
+				try { parallel_transform([1, 2, 3], f); } catch (e) { return e; }
+				return "no-error";
+				)", {"parallel_transform: ", "'total'", " at 5:"}},
+				{R"(
+				namespace ns { int each(int x) { return x; } coroutine int each(string s) { yield 1; } }
+				int f(int x) { return ns::each(x); }
+				try { parallel_transform([1, 2, 3], f); } catch (e) { return e; }
+				return "no-error";
+				)", {"parallel_transform: call target 'ns::each' is not a plain function at 3:"}},
+				{R"(
+				class C { static function<int(int)> twice = [](int x) { return x * 2; }; }
+				int f(int x) { return C::twice(x); }
+				try { parallel_transform([1, 2, 3], f); } catch (e) { return e; }
+				return "no-error";
+				)", {"parallel_transform: call target 'C::twice' is not a function known at admission time at 3:"}},
 			};
 			check_each(cases, [](const verdict_case& c) {
 				auto e = make_engine();
@@ -635,9 +667,137 @@ public:
 			}
 		});
 
+		test("a_worker_reading_more_table_cells_than_its_cache_holds_reads_them_all", [this]() {
+			// A worker keeps copies of up to 8192 borrowed cells and starts over past that: a region reading 20000 distinct cells, some
+			// twice and some published, reads every one right, and so does the next region over the same table after a rebuild of half
+			for (size_t workers : {size_t(2), size_t(8)}) {
+				auto e = make_engine();
+				jai::stdlib::register_all(*e);
+				e->parallel_thread_count(workers);
+				auto r = e->execute(R"(
+					array<string> cells = [];
+					for (int i = 0; i < 20000; i++) { cells.push("c" + to_string(i)); }
+					var a = [];
+					for (int i = 0; i < 64; i++) { a.push(i); }
+					string row(int x) {
+						int n = 0;
+						string last = "";
+						for (int k = x; k < 20000; k += 64) {
+							string s = cells[k];
+							string t = cells[k];
+							n += s.size() + t.size();
+							last = s;
+						}
+						return last + ":" + to_string(n);
+					}
+					var first = parallel_transform(a, row);
+					for (int i = 0; i < 20000; i += 2) { cells[i] = "d" + to_string(i); }
+					var second = parallel_transform(a, row);
+					var serial1 = [];
+					var serial2 = [];
+					for (int i = 0; i < 20000; i++) { cells[i] = "c" + to_string(i); }
+					for (auto x : a) { serial1.push(row(x)); }
+					for (int i = 0; i < 20000; i += 2) { cells[i] = "d" + to_string(i); }
+					for (auto x : a) { serial2.push(row(x)); }
+					return [first == serial1, second == serial2, first[0], second[1]];
+				)");
+				const auto& out = r.as_array();
+				check_true(out[0].as<bool>(), "first region");
+				check_true(out[1].as<bool>(), "second region");
+				check_eq(std::string("c19968:"), out[2].as_string().substr(0, 7));
+				check_eq(std::string("c19969:"), out[3].as_string().substr(0, 7));
+			}
+		});
+
+		test("kept_worker_strings_published_by_a_later_region_are_released", [this]() {
+			// A worker keeps its copy of a table cell across regions while no holder outlives the chunk; a later region that hands the same
+			// copy out into the parent's output releases it at that chunk's end, and a region after it that only reads the cell again
+			// never sees the published node. Values pinned here; the XTHREAD canary build pins the counts
+			for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+				auto e = make_engine();
+				jai::stdlib::register_all(*e);
+				e->parallel_thread_count(workers);
+				auto r = e->execute(R"(
+					array<string> pal = ["p0", "p1", "p2", "p3"];
+					var a = [];
+					for (var i = 0; i < 64; i++) { a.push(i); }
+					int len(int x) { string s = pal[x % 4]; return s.size() + x; }
+					string cell(int x) { return pal[x % 4]; }
+					var sizes = parallel_transform(a, len);
+					var cells = parallel_transform(a, cell);
+					var sizes2 = parallel_transform(a, len);
+					cells[1] += "!";
+					cells[2] += "?";
+					var cells2 = parallel_transform(a, cell);
+					var sizes3 = parallel_transform(a, len);
+					return [sizes[5], cells[1], cells[2], cells[5], sizes2[6], cells2[1], cells2[2], sizes3[7], pal[1], pal[2]];
+				)");
+				const auto& out = r.as_array();
+				check_eq((int64_t)7, out[0].as_int());
+				check_eq(std::string("p1!"), out[1].as_string());
+				check_eq(std::string("p2?"), out[2].as_string());
+				check_eq(std::string("p1"), out[3].as_string());
+				check_eq((int64_t)8, out[4].as_int());
+				check_eq(std::string("p1"), out[5].as_string());
+				check_eq(std::string("p2"), out[6].as_string());
+				check_eq((int64_t)9, out[7].as_int());
+				check_eq(std::string("p1"), out[8].as_string());
+				check_eq(std::string("p2"), out[9].as_string());
+			}
+		});
+
+		test("a_pool_worker_that_never_starts_holds_no_region", [this]() {
+			// The region's one pool worker is busy with a host task until the region has returned: the calling thread claims every
+			// block itself, the join revokes the task that never started, and the task that runs once the worker is free touches
+			// nothing. The watchdog only frees the worker if the region waited for it (it would wait forever otherwise)
+			auto e = make_engine();
+			e->parallel_thread_count(2);
+			auto warm = e->execute(R"(
+				var w = [];
+				for (int i = 0; i < 64; i++) { w.push(i); }
+				var ws = parallel_transform(w, [](int x) { return x + 1; });
+				return ws[63];
+			)");
+			check_eq((int64_t)64, warm.as_int());
+			jai::thread_pool* pool = detail::engine_access::parallel_state(*e).pool.get();
+			check_true(pool != nullptr);
+			std::atomic<bool> worker_busy{false}, release{false}, released_by_watchdog{false};
+			pool->submit_to(0, [&worker_busy, &release] {
+				worker_busy.store(true);
+				while (!release.load()) { std::this_thread::yield(); }
+			});
+			while (!worker_busy.load()) { std::this_thread::yield(); }
+			std::thread watchdog([&release, &released_by_watchdog] {
+				for (int i = 0; i < 1000 && !release.load(); ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+				if (!release.exchange(true)) { released_by_watchdog.store(true); }
+			});
+			auto r = e->execute(R"(
+				var a = [];
+				for (int i = 0; i < 64; i++) { a.push(i); }
+				var out = parallel_transform(a, [](int x) { return x * 3; });
+				int sum = 0;
+				for (auto v : out) { sum += v; }
+				return sum;
+			)");
+			const std::vector<size_t> bounds = detail::engine_access::last_parallel_chunk_bounds(*e);
+			release.store(true);
+			watchdog.join();
+			check_false(released_by_watchdog.load());
+			check_eq((int64_t)(3 * 63 * 64 / 2), r.as_int());
+			check_eq((size_t)3, bounds.size());
+			check_eq((size_t)64, bounds[1]);   // the calling thread ran every element
+			auto again = e->execute(R"(
+				var b = [];
+				for (int i = 0; i < 64; i++) { b.push(i); }
+				var o = parallel_transform(b, [](int x) { return x - 1; });
+				return o[0] + o[63];
+			)");
+			check_eq((int64_t)61, again.as_int());
+		});
+
 		test("typed_decls_read_borrowed_tables_like_the_kernel", [this]() {
-			// A worker reads a captured table through the borrow; `T x = tbl[i]` lands through
-			// the decl lanes (op_t_load, the fused decl's lane) on a raw scalar slot exactly as the
+			// A worker reads a captured table through the borrow; `T x = tbl[i]` lands
+			// on a raw scalar slot exactly as the
 			// borrow kernel would mint it, strings stay the kernel's (bytes, never the main
 			// thread's handle), and every miss (out of range, a mismatched kind) keeps the
 			// kernel's text. The same body serial against the live arrays is the oracle.
@@ -781,7 +941,87 @@ public:
 			}
 		});
 
-		test("spin_wait_budget_changes_no_result", [this]() {
+		test("a_spinup_window_keeps_every_region_in_it_finding_the_workers_awake", [this]() {
+			// Counts, never times. With a zero spindown a worker parks right after its region; a spinup window wakes each parked worker
+			// once, a call while every worker is awake wakes none, every region inside the window finds none parked, and once a short
+			// window closes they park again (the loops below wait for that, bounded only by the suite's own deadline). Settled is an idle pool
+			// too: a chunk the join revoked stays queued, and its worker counts as parked until it wakes to drop it
+			const std::string region = R"(
+				var a = [];
+				for (int i = 0; i < 64; i++) { a.push(i); }
+				var o = parallel_transform(a, [](int x) { return x * 2; });
+				return o[63];
+			)";
+			const auto pool_of = [&](jai::engine& e) {
+				check_eq((int64_t)126, e.execute(region).as_int());
+				return detail::engine_access::parallel_state(e).pool.get();
+			};
+			const auto settled = [](jai::thread_pool& pool, size_t parked) {
+				for (auto counts = detail::thread_pool_access::wakes(pool); counts.parked != parked || counts.outstanding != 0; counts = detail::thread_pool_access::wakes(pool)) {
+					std::this_thread::yield();
+				}
+			};
+			{
+				auto e = make_engine();
+				e->parallel_thread_count(4);
+				e->parallel_spindown_us(0);
+				jai::thread_pool* pool = pool_of(*e);
+				check_true(pool != nullptr);
+				const size_t workers = pool->worker_count();
+				settled(*pool, workers);
+				e->parallel_spinup_us(60u * 1000u * 1000u);
+				const auto before = detail::thread_pool_access::wakes(*pool);
+				e->parallel_spinup();
+				check_eq(before.spinup_wakes + workers, detail::thread_pool_access::wakes(*pool).spinup_wakes, "each parked worker woken once");
+				settled(*pool, 0);
+				e->parallel_spinup();
+				check_eq(before.spinup_wakes + workers, detail::thread_pool_access::wakes(*pool).spinup_wakes, "with every worker awake the call wakes none");
+				const uint64_t submit_wakes = detail::thread_pool_access::wakes(*pool).submit_wakes;
+				for (int k = 0; k < 4; ++k) {
+					check_eq((int64_t)126, e->execute(region).as_int());
+					check_eq(submit_wakes, detail::thread_pool_access::wakes(*pool).submit_wakes, "a region inside the window finds every worker awake");
+				}
+			}
+			{
+				auto e = make_engine();
+				e->parallel_thread_count(4);
+				e->parallel_spindown_us(0);
+				jai::thread_pool* pool = pool_of(*e);
+				const size_t workers = pool->worker_count();
+				settled(*pool, workers);
+				e->parallel_spinup_us(1000);
+				const uint64_t woken = detail::thread_pool_access::wakes(*pool).spinup_wakes;
+				e->parallel_spinup();
+				check_eq(woken + workers, detail::thread_pool_access::wakes(*pool).spinup_wakes);
+				settled(*pool, workers);   // no region came: the window closed and each parked again
+				e->parallel_spinup_us(0);
+				e->parallel_spinup();
+				check_eq(woken + workers, detail::thread_pool_access::wakes(*pool).spinup_wakes, "a zero window makes the call do nothing");
+			}
+		});
+
+		test("parallel_spinup_never_changes_a_result", [this]() {
+			// The builtin from a script, before any pool exists, between regions and inside a body (where it does nothing): the
+			// results are the serial loop's on both backends
+			for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+				auto e = make_engine();
+				e->parallel_thread_count(workers);
+				auto r = e->execute(R"(
+					parallel_spinup();
+					var a = [];
+					for (int i = 0; i < 200; i++) { a.push(i); }
+					var o = parallel_transform(a, [](int x) { parallel_spinup(); return x * 3 + 1; });
+					parallel_spinup();
+					parallel_for (auto& v : a) { parallel_spinup(); v = v + 1; }
+					int sum = 0;
+					for (int i = 0; i < 200; i++) { sum += o[i] - a[i]; }
+					return sum;
+				)");
+				check_eq((int64_t)(2 * 199 * 200 / 2), r.as_int());
+			}
+		});
+
+		test("spindown_budget_changes_no_result", [this]() {
 			// The pool's spin-before-park budget is a wake-latency knob: dense regions with the
 			// default budget, the same regions with every wake through the kernel (0), and a
 			// budget flipped between regions all produce the serial loop's results at 8 workers
@@ -803,11 +1043,11 @@ public:
 				auto e = make_engine();
 				jai::stdlib::register_all(*e);
 				e->parallel_thread_count(8);
-				check_eq((size_t)1000, detail::engine_access::parallel_spin_wait_us(*e), "default budget");
-				detail::engine_access::parallel_spin_wait_us(*e, budget);
-				check_eq(budget, detail::engine_access::parallel_spin_wait_us(*e));
+				check_eq((size_t)1000, e->parallel_spindown_us(), "default budget");
+				e->parallel_spindown_us(budget);
+				check_eq(budget, e->parallel_spindown_us());
 				outs.push_back(e->execute(src).as_string());
-				if (budget == 50) { detail::engine_access::parallel_spin_wait_us(*e, 1000); check_eq(outs.back(), e->execute(src).as_string(), "budget flipped on a live pool"); }
+				if (budget == 50) { e->parallel_spindown_us(1000); check_eq(outs.back(), e->execute(src).as_string(), "budget flipped on a live pool"); }
 			}
 			auto s = make_engine();
 			jai::stdlib::register_all(*s);
@@ -1237,7 +1477,7 @@ public:
 				auto got = e->execute(std::string("class V { int a = 1; } V g1; V& pick() { return g1; } int ga = 0; array<int> idx = [0, 1]; try { parallel_for (int i : idx) { ") + body + " } } catch (e) { return e; } return \"no-error\";");
 				return got.as<std::string>();
 			};
-			check_true(refused("pick().a = 9;").rfind("parallel_for: member store must root at a local variable in a parallel body", 0) == 0, refused("pick().a = 9;"));
+			check_true(refused("pick().a = 9;").rfind("parallel_for: body writes enclosing state 'g1'", 0) == 0, refused("pick().a = 9;"));
 			check_true(refused("int b = 0; (i > 0 ? ga : b) = 5;").rfind("parallel_for: body writes enclosing state 'ga'", 0) == 0, refused("int b = 0; (i > 0 ? ga : b) = 5;"));
 			check_true(refused("int b = 0; auto& r = i > 0 ? ga : b; r = 7;").rfind("parallel_for: reference declaration would alias enclosing state 'ga'", 0) == 0,
 			           refused("int b = 0; auto& r = i > 0 ? ga : b; r = 7;"));
@@ -1377,8 +1617,8 @@ public:
 		});
 
 		test("worker_copied_instances_register_at_the_join", [this]() {
-			// An instance a worker copies (a by-value store into a fresh array: a field holding an instance copy-assigns) parks in the worker's
-			// pending list and joins the class registry after the region: a later hot reload must
+			// An instance a worker copies (a by-value store into a fresh array: a field holding an instance copy-assigns) stands in the
+			// worker's list and joins the class registry after the region: a later hot reload must
 			// still migrate it (the registry is how migration finds live instances)
 			auto e = make_engine();
 			e->parallel_thread_count(4);
@@ -1398,6 +1638,318 @@ public:
 			check_eq((int64_t)7, v[1].as_int());
 			check_eq((int64_t)7, v[2].as_int());
 			check_eq((int64_t)7, v[3].as_int());
+		});
+
+		test("what_a_body_makes_and_leaves_is_the_programs", [this]() {
+			for (size_t workers : { size_t(1), size_t(4), size_t(8) }) {
+				auto e = make_engine();
+				e->parallel_thread_count(workers);
+				const std::string at = std::to_string(workers) + " workers: ";
+				// a field, a handle, a var's object, an array's element, a transform's result, and two objects that hold each other
+				const std::string sum = R"(
+					int sum = 0;
+					for (Node& n : nodes) { sum += n.whole.id + n.spare.id + n.row[0].id; }
+					for (var h : handles) { sum += h.id; }
+					for (Leaf& p : made) { sum += p.id; }
+					sum;
+				)";
+				const script_value first = e->execute(R"(
+					class Leaf { public: int id = 0; Leaf(int i) : id(i) {} ~Leaf() { id = -1; } }
+					class Ring { public: int id = 0; shared_ptr<Ring> other; }
+					class Node { public: int id = 0; Leaf whole = Leaf(0); Leaf spare = Leaf(0); array<Leaf> row = []; Node(int i) : id(i) {} }
+					array<Node> nodes = [];
+					array<shared_ptr<Leaf>> handles = [];
+					for (int i = 0; i < 24; ++i) { nodes.push(Node(i)); handles.push(make_shared<Leaf>(0)); }
+					parallel_for (Node& n, shared_ptr<Leaf>& h : nodes, handles) {
+						for (int i = 0; i < 20; ++i) { Leaf gone = Leaf(i); shared_ptr<Leaf> also = make_shared<Leaf>(i); also.id = gone.id; }
+						shared_ptr<Ring> a = make_shared<Ring>();
+						shared_ptr<Ring> b = make_shared<Ring>();
+						a.other = b;
+						b.other = a;
+						n.whole = Leaf(n.id + 1000);
+						h = make_shared<Leaf>(n.id + 2000);
+						var any = Leaf(n.id + 3000);
+						n.spare = any;
+						n.row.push(Leaf(n.id + 4000));
+					}
+					array<int> ids = [];
+					for (int i = 0; i < 24; ++i) { ids.push(i); }
+					function make(int i) -> Leaf { Leaf gone = Leaf(1); return Leaf(i + 5000); }
+					var made = parallel_transform(ids, make);
+				)" + sum);
+				check_eq(script_int(361380), first.as_int(), at + "every object that outlives the region is whole");
+				auto leaf = detail::engine_access::get_class_registry(*e).find_script_class("Leaf");
+				auto ring = detail::engine_access::get_class_registry(*e).find_script_class("Ring");
+				check_eq(size_t(48), ring->live_instances().size(), at + "two objects that hold each other stay registered");
+				// a reload finds each survivor, wherever the element that made it ran
+				const script_value extra = e->execute(R"(
+					class Leaf { public: int id = 0; int extra = 7; Leaf(int i) : id(i) {} ~Leaf() { id = -1; } }
+					int more = 0;
+					for (Node& n : nodes) { more += n.whole.extra + n.spare.extra + n.row[0].extra; }
+					for (var h : handles) { more += h.extra; }
+					for (Leaf& p : made) { more += p.extra; }
+					more;
+				)");
+				check_eq(script_int(24 * 5 * 7), extra.as_int(), at + "a reload migrates each of them");
+				check_eq(script_int(361380), e->execute(sum).as_int(), at + "and keeps what they hold");
+				e->execute("nodes.clear(); handles.clear(); made.clear(); 0;");
+				check_eq(size_t(0), leaf->live_instances().size(), at + "none is left once the program lets go");
+			}
+		});
+
+		test("a_reload_between_regions_carries_every_object_a_body_left", [this]() {
+			const std::string held = R"(
+				function held() -> int {
+					int ids = 0;
+					for (Node& n : nodes) { ids += n.whole.id; for (Leaf& l : n.row) { ids += l.id; } }
+					for (var h : handles) { ids += h.id; }
+					for (var h : sometimes) { ids += h.id; }
+					return ids;
+				}
+			)";
+			// the sum of an int each object holds, read by `what`
+			const auto each = [](const std::string& what) {
+				return "int sum = 0; for (Node& n : nodes) { { Leaf& l = n.whole; sum += " + what + "; } for (Leaf& l : n.row) { sum += " + what + "; } } for (var l : handles) { sum += " + what +
+				       "; } for (var l : sometimes) { sum += " + what + "; } sum;";
+			};
+			for (const std::string destructor : { "", "~Leaf() { id = -1; }" }) {
+				for (size_t workers : { size_t(1), size_t(8) }) {
+					auto e = make_engine();
+					e->parallel_thread_count(workers);
+					const std::string at = std::to_string(workers) + " workers" + (destructor.empty() ? ": " : ", a destructor: ");
+					// the standalone objects and those an array keeps inline, which are on its class's list of arrays and counted where they lie
+					const auto live = [&]() {
+						const auto& leaf = detail::engine_access::get_class_registry(*e).find_script_class("Leaf");
+						size_t result = leaf->live_instances().size();
+						for (const script_array::class_record* r = leaf->element_arrays().head; r; r = script_array::next_record(r)) {
+							if (script_array::record_node(r).is_inline()) { result += script_array::record_node(r).size(); }
+						}
+						return result;
+					};
+					e->execute("class Leaf { public: int id = 0; int gone = 9; int kept = 1; Leaf(int i) : id(i) {} " + destructor + " }" + R"(
+						class Node { public: int id = 0; Leaf whole = Leaf(0); array<Leaf> row = []; Node(int i) : id(i) {} }
+						array<Node> nodes = [];
+						array<shared_ptr<Leaf>> handles = [];
+						array<shared_ptr<Leaf>> sometimes = [];   // every other element makes its object anew: the rest are of earlier rounds
+						for (int i = 0; i < 24; ++i) { nodes.push(Node(i)); handles.push(make_shared<Leaf>(0)); sometimes.push(make_shared<Leaf>(0)); }
+						function round(int base) -> void {
+							parallel_for (Node& n, shared_ptr<Leaf>& h, shared_ptr<Leaf>& s : nodes, handles, sometimes) {
+								for (int i = 0; i < 20; ++i) { Leaf dead = Leaf(i); shared_ptr<Leaf> also = make_shared<Leaf>(dead.id); }
+								n.whole = Leaf(n.id + base);
+								h = make_shared<Leaf>(n.id + base * 2);
+								n.row.push(Leaf(n.id + base * 3));
+								if (n.id % 2 == 0) { s = make_shared<Leaf>(n.id + base * 4); }
+							}
+						}
+					)" + held + "round(1000); handles[0].kept = 77; 0;");
+					check_eq(size_t(96), live(), at + "the first region's, and none that died in a body");
+
+					// a field gained, one lost and one with another default, right after the region
+					e->execute("class Leaf { public: int id = 0; int kept = 5; int extra = 7; Leaf(int i) : id(i) {} " + destructor + " } 0;");
+					check_eq(std::string("192960"), e->execute("held();").to_string(), at + "each keeps its id");
+					check_eq(std::to_string(96 * 7), e->execute(each("l.extra")).to_string(), at + "each has the new field");
+					check_eq(std::to_string(95 + 77), e->execute(each("l.kept")).to_string(), at + "none takes the changed default");
+					check_throws([&]() { e->execute("handles[0].gone;"); }, at + "the field is lost");
+					check_eq(size_t(96), live(), at + "as many after the reload");
+
+					// a region lets objects go that an earlier one made
+					e->execute("round(5000);");
+					check_eq(size_t(120), live(), at + "the second region's");
+					e->execute("class Leaf { public: int id = 0; int extra = 8; string name = \"leaf\"; Leaf(int i) : id(i) {} " + destructor + " } 0;");
+					check_eq(std::string("1033236"), e->execute("held();").to_string(), at + "each keeps its id through both");
+					check_eq(std::to_string(120 * 4), e->execute(each("l.name.size()")).to_string(), at + "each has the newest field");
+					check_eq(std::to_string(120 * 7), e->execute(each("l.extra")).to_string(), at + "and the one before, as it was");
+					e->execute("round(7000); nodes.clear(); handles.clear(); sometimes.clear(); 0;");
+					check_eq(size_t(0), live(), at + "none is left once the program lets go");
+				}
+			}
+		});
+
+		// The class's list of arrays, which reflect::instances and a reload walk: a region's arrays stand in it as the loop's do
+		static const std::string region_list_program = R"(
+			class Box { array<Hit> hits; int id = 0; }
+			array<array<Hit>> rows; rows.resize(256); array<array<Hit>> more; more.resize(256); array<Box> boxes; boxes.resize(256); array<array<Box>> trees; trees.resize(256);
+			for (int i = 0; i < 256; ++i) { boxes[i].id = i; }
+			int spin(int n) { int x = n; for (int k = 0; k < 200; ++k) { x = (x * 31 + k) % 1000003; } return x; }
+			array<Hit> made(int i) { array<Hit> r; r.push(Hit(i)); return r; }
+			string listed() {
+				string seen = "";
+				for (auto h : reflect::instances("Hit")) { seen += `${h.score} `; }
+				seen += "| ";
+				for (auto b : reflect::instances("Box")) { seen += `${b.id}:${b.hits.size()} `; }
+				return seen;
+			}
+		)";
+		static const std::string plain_hit = "class Hit { int score = 0; Hit(int s) { score = s; } }";
+		static const std::string destructor_hit = "class Hit { int score = 0; Hit(int s) { score = s; } ~Hit() { score = -1; } }";
+		const auto reflecting = [](size_t workers) {
+			auto result = make_engine();
+			stdlib::register_reflection_functions(*result);
+			result->parallel_thread_count(workers);
+			return result;
+		};
+		const auto lists_of = [](engine& e, const std::string& cls) {
+			size_t result = 0;
+			const auto& def = detail::engine_access::get_class_registry(e).find_script_class(cls);
+			for (const script_array::class_record* r = def->element_arrays().head; r; r = script_array::next_record(r)) { ++result; }
+			return result;
+		};
+
+		test("the_lists_a_region_leaves_stand_in_the_loops_order_at_every_worker_count", [this, reflecting, lists_of]() {
+			struct shape { const char* name; const char* head; const char* body; };
+			static const char* const counted = "(int i = 0; i < 256; ++i)";
+			static const char* const walked = "(Box& box : boxes)";
+			static const shape shapes[] = {
+				{ "stored by index", counted, "array<Hit> r; r.push(Hit(i)); if (spin(i) >= 0) { rows[i] = r; }" },
+				{ "returned", counted, "spin(i); rows[i] = made(i);" },
+				{ "two, the second kept first", counted, "array<Hit> a; a.push(Hit(i)); array<Hit> b; b.push(Hit(i + 1000)); spin(i); more[i] = b; rows[i] = a;" },
+				{ "all dead in their turn", counted, "array<Hit> r; r.push(Hit(i)); int n = spin(i) + r[0].score;" },
+				{ "some dead in their turn", counted, "array<Hit> r; r.push(Hit(i)); if (spin(i) >= 0 && i % 3 == 0) { rows[i] = r; }" },
+				{ "overwritten in their turn", counted, "rows[i] = made(i); spin(i); rows[i] = made(i + 1000);" },
+				{ "a list in an object in a list", counted, "array<Box> t; Box b; b.id = i; b.hits.push(Hit(i)); b.hits.push(Hit(i + 1000)); t.push(b); spin(i); t.push(b); trees[i] = t;" },
+				{ "stored into the element", walked, "array<Hit> r; r.push(Hit(box.id)); spin(box.id); box.hits = r;" },
+				{ "the element's own, emptied and filled", walked, "box.hits = []; spin(box.id); box.hits.push(Hit(box.id));" },
+			};
+			// a worker's own copies of what the body reads: none of them stands in the list
+			static const shape reading[] = {
+				{ "a captured list copied", counted, "array<Hit> r = base; r.push(Hit(i)); spin(i); rows[i] = r;" },
+				{ "a captured object copied", counted, "Box b = one; b.id = i; spin(i); array<Box> t; t.push(b); trees[i] = t;" },
+				{ "a captured list read", walked, "box.id = base[box.id % 2].score + 0 * spin(box.id);" },
+			};
+			const auto left_by = [&](const std::string& statement, const std::string& before, size_t workers) {
+				auto e = reflecting(workers);
+				e->execute(before);
+				e->execute(statement);
+				return e->execute("listed();").to_string() + "| " + std::to_string(lists_of(*e, "Hit")) + " and " + std::to_string(lists_of(*e, "Box")) + " lists";
+			};
+			const auto as_the_loop = [&](const std::string& name, const std::string& loop, const std::string& region, const std::string& before) {
+				const std::string wanted = left_by(loop, before, 1);
+				for (size_t workers : { size_t(1), size_t(2), size_t(8) }) { check_eq(wanted, left_by(region, before, workers), name + ", " + std::to_string(workers) + " workers"); }
+			};
+			const auto same = [&](const shape& s, const std::string& hit, const std::string& before) {
+				const std::string rest = std::string(s.head) + " { " + s.body + " }";
+				as_the_loop(s.name, "for " + rest, "parallel_for " + rest, hit + region_list_program + before);
+			};
+			for (const shape& s : shapes) {
+				for (const std::string& hit : { plain_hit, destructor_hit }) { same(s, hit, ""); }
+			}
+			for (const shape& s : reading) { same(s, plain_hit, "array<Hit> base; base.push(Hit(9001)); base.push(Hit(9002)); Box one; one.hits.push(Hit(7001));"); }
+			as_the_loop("transformed", "array<array<Hit>> out; for (int i = 0; i < 256; ++i) { out.push(slowly(i)); }", "array<array<Hit>> out = parallel_transform(ids, slowly);",
+			            plain_hit + region_list_program + "array<Hit> slowly(int i) { array<Hit> r; r.push(Hit(i)); if (spin(i) < 0) { r.push(Hit(0)); } return r; } array<int> ids; for (int i = 0; i < 256; ++i) { ids.push(i); }");
+		});
+
+		test("a_reload_after_a_region_takes_its_lists_in_the_loops_order", [this, reflecting]() {
+			for (const char* statement : { "for ", "parallel_for " }) {
+				for (size_t workers : { size_t(1), size_t(8) }) {
+					auto e = reflecting(workers);
+					e->execute("int stamps = 0; int stamp() { stamps += 1; return stamps; }" + destructor_hit + region_list_program);
+					e->execute(std::string(statement) + "(int i = 0; i < 256; ++i) { array<Hit> r; r.push(Hit(i)); r.push(Hit(i + 1000)); spin(i); rows[i] = r; }");
+					e->execute("class Hit { int score = 0; int seen = stamp(); Hit(int s) { score = s; } ~Hit() { score = -1; } }");
+					check_eq(int64_t(0), e->execute("int late = 0; for (int i = 0; i < 256; ++i) { if (rows[i][0].seen != 2 * i + 1 || rows[i][1].seen != 2 * i + 2) { ++late; } } late;").as_int(),
+					         statement + std::to_string(workers) + " workers");
+				}
+			}
+		});
+
+		test("a_region_that_ends_early_leaves_its_lists_in_element_order", [this, reflecting, lists_of]() {
+			const std::string in_order = R"(
+				string ragged() {
+					int last = -1; int lists = 0;
+					for (auto h : reflect::instances("Hit")) { if (h.score <= last) { return `${h.score} after ${last}`; } last = h.score; ++lists; }
+					int kept = 0;
+					for (int i = 0; i < 256; ++i) { kept += rows[i].size(); }
+					return lists == kept ? "in order" : `${lists} listed, ${kept} kept`;
+				}
+			)";
+			struct ending { const char* name; const char* at_100; double budget; const char* text; };
+			for (const ending& end : { ending{ "raised", "throw \"stop\";", 0.0, "stop" }, ending{ "out of budget", "while (true) { }", 0.05, "budget" } }) {
+				for (const std::string& hit : { plain_hit, destructor_hit }) {
+					for (size_t workers : { size_t(1), size_t(8) }) {
+						const std::string at = std::string(end.name) + ", " + std::to_string(workers) + " workers";
+						auto e = reflecting(workers);
+						e->execute(hit + region_list_program + in_order);
+						const size_t standing = lists_of(*e, "Hit");
+						e->execution_budget(end.budget);
+						std::string raised;
+						try {
+							e->execute(std::string("parallel_for (int i = 0; i < 256; ++i) { array<Hit> r; r.push(Hit(i)); spin(i); rows[i] = r; array<Hit> scratch; scratch.push(Hit(i)); if (i == 100) { ") + end.at_100 + " } }");
+						} catch (const std::exception& error) { raised = error.what(); }
+						e->execution_budget(0.0);
+						check_true(raised.find(end.text) != std::string::npos, at + " (" + raised + ")");
+						check_eq(std::string("in order"), e->execute("ragged();").to_string(), at);
+						check_true(e->execute("int first = 0; for (int i = 0; i <= 100; ++i) { first += rows[i].size(); } first;").as_int() == 101 || end.budget != 0.0, at + ": every element up to the failing one");
+						// the next region takes the lists over
+						e->execute("parallel_for (int i = 0; i < 256; ++i) { rows[i] = made(i); }");
+						check_eq(std::string("in order"), e->execute("ragged();").to_string(), at + ", the next region");
+						e->execute("rows.clear(); rows.resize(256);");
+						check_eq(standing, lists_of(*e, "Hit"), at + ": none left over");
+					}
+				}
+			}
+		});
+
+		test("an_object_that_dies_in_a_body_leaves_its_chunks_list", [this]() {
+			for (size_t workers : { size_t(1), size_t(4) }) {
+				auto e = make_engine();
+				e->parallel_thread_count(workers);
+				e->add_function("made_here", [host = e.get()](const script_value&) {
+					const auto* chunk = detail::engine_access::parallel_state(*host).active_region->find_entry(std::this_thread::get_id());
+					return static_cast<int64_t>(chunk->births->instances.size());
+				});
+				e->add_function("lists_here", [host = e.get()]() {
+					return static_cast<int64_t>(detail::engine_access::parallel_state(*host).active_region->find_entry(std::this_thread::get_id())->births->arrays.size());
+				});
+				check_eq(std::string("[1, 1, 1, 1, 1, 1, 1, 1]"), e->execute(R"(
+					class Leaf { public: int id = 0; Leaf(int i) : id(i) {} }
+					array<int> xs = [0, 0, 0, 0, 0, 0, 0, 0];
+					parallel_for (int& x : xs) {
+						Leaf kept = Leaf(1);
+						for (int i = 0; i < 100; ++i) { Leaf gone = Leaf(i); shared_ptr<Leaf> also = make_shared<Leaf>(gone.id); }
+						x = made_here(kept);
+					}
+					`${xs}`;
+				)").as<std::string>(), std::to_string(workers) + " workers: a hundred dead objects and the one still held");
+				check_eq(std::string("[1, 1, 1, 1, 1, 1, 1, 1]"), e->execute(R"(
+					parallel_for (int& x : xs) {
+						array<Leaf> kept = []; kept.push(Leaf(1));
+						for (int i = 0; i < 100; ++i) { array<Leaf> gone = []; gone.push(Leaf(i)); array<Leaf> also = gone; }
+						x = lists_here();
+					}
+					`${xs}`;
+				)").as<std::string>(), std::to_string(workers) + " workers: two hundred dead lists and the one still held");
+			}
+		});
+
+		// No body a program may write makes a node keep the elements it borrows: a host function does it here
+		test("a_node_that_keeps_what_it_borrowed_in_a_body_enters_its_chunks_list_once", [this]() {
+			for (size_t workers : { size_t(1), size_t(4) }) {
+				auto e = make_engine();
+				e->parallel_thread_count(workers);
+				e->execute("class Leaf { public: int id = 0; Leaf(int i) : id(i) {} } array<Leaf> base = [];");
+				const script_value base = e->get_variable("base");
+				e->add_function("lists_kept", [host = e.get(), source = base.deref().unchecked_array_node()]() {
+					const auto& lists = detail::engine_access::parallel_state(*host).active_region->find_entry(std::this_thread::get_id())->births->arrays;
+					const size_t before = lists.size();
+					std::string result;
+					{
+						const script_value own = script_value::make_array(type_info_ptr(nullptr), host, 0);
+						script_array& node = *own.unchecked_get_array_storage();
+						node.borrow_elements(*source);
+						result += std::to_string(lists.size() - before) + " borrowed, ";
+						node.own_elements();
+						node.own_elements();
+						result += std::to_string(lists.size() - before) + " kept, ";
+					}
+					return result + std::to_string(lists.size() - before) + " gone";
+				});
+				check_eq(std::string("0 borrowed, 1 kept, 0 gone"), e->execute(R"(
+					array<string> seen = ["", "", "", "", "", "", "", ""];
+					parallel_for (string& s : seen) { s = lists_kept(); }
+					string odd = seen[0];
+					for (const string& s : seen) { if (s != seen[0]) { odd = s; } }
+					odd;
+				)").as_string(), std::to_string(workers) + " workers");
+			}
 		});
 
 		test("transform_returns_struct_copies_and_typed_zip_out", [this]() {
@@ -1713,6 +2265,47 @@ public:
 
 		// === Weight hint (the builtin's third argument IS the hint - no new syntax) ===
 
+		test("a_weighted_share_runs_however_late_its_worker_starts", [this]() {
+			// A weight hint gives each thread a fixed share, so the join waits for a pool worker that has not started yet (where shared
+			// blocks let the calling thread take its work and revoke it): its share is in the result
+			auto e = make_engine();
+			e->parallel_thread_count(2);
+			auto warm = e->execute(R"(
+				var w = [];
+				for (int i = 0; i < 64; i++) { w.push(i); }
+				var ws = parallel_transform(w, [](int x) { return x + 1; });
+				return ws[63];
+			)");
+			check_eq((int64_t)64, warm.as_int());
+			jai::thread_pool* pool = detail::engine_access::parallel_state(*e).pool.get();
+			check_true(pool != nullptr);
+			std::atomic<bool> worker_busy{false}, release{false};
+			pool->submit_to(0, [&worker_busy, &release] {
+				worker_busy.store(true);
+				while (!release.load()) { std::this_thread::yield(); }
+			});
+			while (!worker_busy.load()) { std::this_thread::yield(); }
+			std::thread releaser([&release] {
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				release.store(true);
+			});
+			auto r = e->execute(R"(
+				int f(int x) { return x * 2; }
+				float w(int x) { return x < 32 ? 1.0 : 3.0; }
+				var a = [];
+				for (var i = 0; i < 64; i++) { a.push(i); }
+				return parallel_transform(a, f, w);
+			)");
+			releaser.join();
+			const auto& out = r.as_array();
+			check_eq((size_t)64, out.size());
+			bool complete = true;
+			for (size_t i = 0; i < out.size(); ++i) { complete = complete && !out[i].is_null() && out[i].as_int() == (int64_t)(2 * i); }
+			check_true(complete, "every share ran");
+			const std::vector<size_t> bounds = detail::engine_access::last_parallel_chunk_bounds(*e);
+			check_true(bounds.size() == 3 && bounds[1] > 0 && bounds[1] < 64, "two shares");
+		});
+
 		test("weight_hint_shifts_chunk_bounds_output_identical", [this]() {
 			auto e = make_engine();
 			e->parallel_thread_count(4);
@@ -1734,7 +2327,7 @@ public:
 			const auto without_measured_cost = [&] {
 				auto& state = detail::engine_access::parallel_state(*e);
 				state.worker_overhead_ns = 0.0;
-				for (auto& pool : state.region_pools) { pool.ns_per_element = 0.0; }
+				for (auto& [body, statement] : state.statements) { statement->ns_per_element = 0.0; }
 			};
 			without_measured_cost();
 			auto flat = e->execute(flat_src);
@@ -1969,7 +2562,333 @@ public:
 		return result;
 	}
 
+	// The measured cost caps a cheap region's workers: without it every region takes them all, so what is built is the same on every machine
+	static detail::parallel_engine_state& every_worker(engine& eng) {
+		auto& state = detail::engine_access::parallel_state(eng);
+		state.worker_overhead_ns = 0.0;
+		for (auto& [body, statement] : state.statements) { statement->ns_per_element = 0.0; }
+		return state;
+	}
+	static std::vector<const void*> worker_contexts(const detail::parallel_engine_state& state) {
+		std::vector<const void*> result;
+		for (const auto& worker : state.workers) { result.push_back(worker.get()); }
+		return result;
+	}
+
+	static constexpr int k_rotated = 24;
+	static constexpr int k_rotated_elements = 64;
+	// k_rotated parallel statements by turns: over ints, over class elements (a method, an operator), a transform through a named
+	// function and one through a closure, a reduction. Each has a constant of its own; what each prints joins `rotate()`'s text
+	static std::string rotated_statements(int bias) {
+		std::string source = R"(
+			class Cell {
+				int v = 0;
+				Cell(int a) { v = a; }
+				void gain(int k) { v += k; }
+				int operator+(int k) { return v + k; }
+			}
+			array<int> xs = [];
+			array<Cell> cells = [];
+			int join(int a, int b) { return a + b; }
+			void fill() {
+				xs = []; cells = [];
+				for (int i = 0; i < )" + std::to_string(k_rotated_elements) + R"(; i++) { xs.push(i); cells.push(Cell(i)); }
+			}
+		)";
+		std::string rotate = "string rotate() { fill(); string out = \"\";\n";
+		for (int s = 0; s < k_rotated; ++s) {
+			const std::string n = std::to_string(s), k = std::to_string(s + bias);
+			switch (s % 6) {
+			case 0: source += "string turn" + n + "() { parallel_for (auto& x : xs) { x = x + " + k + "; } return `${xs[5]} `; }\n"; break;
+			case 1: source += "string turn" + n + "() { parallel_for (auto& c : cells) { c.gain(" + k + "); } return `${cells[5].v} `; }\n"; break;
+			case 2: source += "int step" + n + "(int x) { return x * " + k + "; }\nstring turn" + n + "() { return `${parallel_transform(xs, step" + n + ")[5]} `; }\n"; break;
+			case 3: source += "string turn" + n + "() { int k = " + k + "; return `${parallel_transform(xs, [k](int x) { return x - k; })[5]} `; }\n"; break;
+			case 4: source += "int fold" + n + "(int a, int x) { return a + x * " + k + "; }\nstring turn" + n + "() { return `${parallel_reduce(xs, 0, fold" + n + ", join)} `; }\n"; break;
+			default: source += "string turn" + n + "() { parallel_for (Cell& c, int& x : cells, xs) { x = c + " + k + "; } return `${xs[5]} `; }\n"; break;
+			}
+			rotate += "out += turn" + n + "();\n";
+		}
+		return source + rotate + "return out; }\n";
+	}
+	static std::string rotated_expectation(int bias) {
+		std::vector<int64_t> xs(k_rotated_elements), cells(k_rotated_elements);
+		for (int i = 0; i < k_rotated_elements; ++i) { xs[i] = cells[i] = i; }
+		std::string result;
+		for (int s = 0; s < k_rotated; ++s) {
+			const int64_t k = s + bias;
+			int64_t shown = 0;
+			switch (s % 6) {
+			case 0: for (auto& x : xs) { x += k; } shown = xs[5]; break;
+			case 1: for (auto& c : cells) { c += k; } shown = cells[5]; break;
+			case 2: shown = xs[5] * k; break;
+			case 3: shown = xs[5] - k; break;
+			case 4: for (const int64_t x : xs) { shown += x * k; } break;
+			default: for (size_t i = 0; i < xs.size(); ++i) { xs[i] = cells[i] + k; } shown = xs[5]; break;
+			}
+			result += std::to_string(shown) + " ";
+		}
+		return result;
+	}
+
 	void forge_tests() override {
+		test("every_statement_runs_in_the_one_worker_set_and_is_bound_once", [this]() {
+			for (const size_t workers : { size_t(1), size_t(4) }) {
+				const std::string tag = " (" + std::to_string(workers) + " workers)";
+				auto e = make_engine();
+				e->execution_budget(0);
+				e->parallel_thread_count(workers);
+				e->execute(rotated_statements(3));
+				check_eq(rotated_expectation(3), e->execute("rotate();").to_string(), "the first turn" + tag);
+				auto& state = every_worker(*e);
+				check_eq(rotated_expectation(3), e->execute("rotate();").to_string(), "the second turn" + tag);
+				check_eq((size_t)k_rotated, state.statements.size(), "a record per statement" + tag);
+				check_eq(workers, state.workers.size(), "a context per worker" + tag);
+				const uint64_t built = state.bindings_built;
+				const std::vector<const void*> contexts = worker_contexts(state);
+				check(built <= uint64_t(k_rotated) * workers, "a statement is bound to a worker at most once" + tag);
+				for (int turn = 0; turn < 3; ++turn) {
+					every_worker(*e);
+					check_eq(rotated_expectation(3), e->execute("rotate();").to_string(), "a later turn" + tag);
+				}
+				check_eq(built, state.bindings_built, "later turns bind nothing" + tag);
+				check(contexts == worker_contexts(state), "later turns run in the same contexts" + tag);
+			}
+		});
+
+		test("two_statements_calling_one_function_keep_the_names_each_reads", [this]() {
+			// shadowed's body has a scale of its own while apply reads the program's: its functions resolve apart from the body's names,
+			// plain's do not, and the two alternate in the same contexts. own_only names nothing of the program itself
+			auto e = make_engine();
+			e->execution_budget(0);
+			e->parallel_thread_count(4);
+			e->execute(R"(
+				int scale = 10;
+				int apply(int x) { return x * scale; }
+				array<int> xs = [];
+				void fill() { xs = []; for (int i = 0; i < 64; i++) { xs.push(i); } }
+				void plain() { parallel_for (auto& x : xs) { x = apply(x) + scale; } }
+				void shadowed() { int scale = 3; parallel_for (auto& x : xs) { x = apply(x) + scale; } }
+				void own_only() { int k = 1; parallel_for (auto& x : xs) { x = apply(x) + k; } }
+				string alternate() {
+					string out = "";
+					for (int turn = 0; turn < 3; turn++) {
+						fill(); plain(); out += `${xs[7]} `;
+						fill(); shadowed(); out += `${xs[7]} `;
+						fill(); own_only(); out += `${xs[7]} `;
+						scale += 1;
+					}
+					scale = 10;
+					return out;
+				}
+			)");
+			const std::string expected = "80 73 71 88 80 78 96 87 85 ";
+			check_eq(expected, e->execute("alternate();").to_string());
+			auto& state = every_worker(*e);
+			check_eq(expected, e->execute("alternate();").to_string());
+			const uint64_t built = state.bindings_built;
+			check_eq(expected, e->execute("alternate();").to_string());
+			check_eq(built, state.bindings_built, "alternating statements keep their bindings");
+		});
+
+		// one statement runs over objects of many classes in turn: a class new to it after the reader, one whose record made room for others'
+		// and one held in a field capture what their own code reads
+		test("a_receivers_class_captures_what_its_own_code_reads", [this]() {
+			for (const size_t workers : { size_t(1), size_t(4) }) {
+				auto e = make_engine();
+				e->execution_budget(0);
+				e->parallel_thread_count(workers);
+				constexpr int k_others = 17;   // one more than the records a statement keeps
+				std::string source = R"(
+					class Page { int number = 1; }
+					class Book { array<Page> pages = [Page(), Page()]; }
+					Book BOOK;
+					class Strip { float light = 0.0; }
+					class Layer { void paint(Strip& s) {} }
+					class Reader : Layer { void paint(Strip& s) override { s.light += BOOK.pages.size(); } }
+					class Early : Layer { void paint(Strip& s) override { s.light += 1.0; } }
+					class Late : Layer { void paint(Strip& s) override { s.light += 3.0; } }
+					array<Strip> strips; strips.resize(8);
+					void paint(const Layer& layer) { parallel_for (Strip& s : strips) { layer.paint(s); } }
+					class Holder { shared_ptr<Layer> layer; void paint() { parallel_for (Strip& s : strips) { layer.paint(s); } } }
+					Holder holder; Reader reader; Early early; Late late;
+				)";
+				std::string others;
+				for (int k = 0; k < k_others; ++k) {
+					const std::string name = "Other" + std::to_string(k);
+					source += "class " + name + " : Layer { void paint(Strip& s) override { s.light += 0.5; } } " + name + " other" + std::to_string(k) + ";\n";
+					others += "paint(other" + std::to_string(k) + "); ";
+				}
+				e->execute(source);
+				const uint64_t book = detail::engine_access::symbolize(*e, "BOOK");
+				const auto reads = [&](const std::string& call, bool expected) {
+					e->execute(call);
+					const auto& captures = detail::engine_access::last_parallel_captures(*e);
+					check_eq(expected, std::any_of(captures.begin(), captures.end(), [&](const auto& seen) { return seen.first == book; }), call + " (" + std::to_string(workers) + " workers)");
+				};
+				reads("paint(early);", false);
+				reads("paint(reader);", true);
+				reads("paint(late);", false);
+				reads(others, false);
+				reads("paint(early);", false);
+				reads("paint(reader);", true);
+				reads("holder.layer = make_shared<Reader>(); holder.paint();", true);
+				reads("holder.layer = make_shared<Early>(); holder.paint();", false);
+				reads("holder.layer = make_shared<Late>(); holder.paint();", false);
+				check_eq(23.5, e->execute("strips[5].light;").as_float());
+				// a record stands until a text declares something: each of these does, so each builds its records once
+				const auto built_by = [&](int turns) {
+					const uint64_t before = detail::engine_access::parallel_state(*e).records_built;
+					e->execute("int measured = 0; for (int turn = 0; turn < " + std::to_string(turns) + "; ++turn) { paint(early); paint(reader); }");
+					return detail::engine_access::parallel_state(*e).records_built - before;
+				};
+				check_eq(built_by(1), built_by(20), "classes in turn keep their records");
+			}
+		});
+
+		// what class code constructs stands with the record, in a method, an operator, and one tried for a member's name a library type has too
+		test("a_statement_is_admitted_once_whatever_its_class_code_makes", [this]() {
+			for (const std::string statement : { "parallel_for (int& one : ones) { if (one < 0) { one = tile.width; } }",
+			                                     "parallel_for (int& one : ones) { if (one < 0) { one = tile.parts.size(); } }",
+			                                     "parallel_for (Strip& s : strips) { s.makes(); }",
+			                                     "parallel_for (Strip& s : strips) { s.light += (s.own + s.own).x; }",
+			                                     "parallel_for (Strip& s : strips) { Amount made = s.own + s.own; s.light += made.x; }" }) {
+				auto e = make_engine();
+				e->execution_budget(0);
+				e->parallel_thread_count(4);
+				e->execute("class Amount { float x = 1.0; Amount operator+(const Amount& o) { Amount r; r.x = x + o.x; return r; } }\n"
+				           "class Tile { int width = 0; array<int> parts; } class Strip { float light = 0.0; Amount own; void makes() { Amount r; light += r.x; } }\n"
+				           "array<int> ones; ones.resize(8); array<Strip> strips; strips.resize(8); Tile tile; void step() { " + statement + " }");
+				const auto built_by = [&](int steps) {   // by one text that declares something, which ends the records before it
+					const uint64_t before = detail::engine_access::parallel_state(*e).records_built;
+					e->execute("int measured = 0; for (int k = 0; k < " + std::to_string(steps) + "; ++k) { step(); }");
+					return detail::engine_access::parallel_state(*e).records_built - before;
+				};
+				check_eq(built_by(1), built_by(200), statement);
+			}
+			// a class declared again is what the next region constructs
+			auto e = make_engine();
+			e->parallel_thread_count(4);
+			e->execute("class Amount { float x = 1.0; } class Strip { float light = 0.0; void makes() { Amount r; light += r.x; } } array<Strip> strips; strips.resize(8);"
+			           "void step() { parallel_for (Strip& s : strips) { s.makes(); } } step(); step();");
+			e->execute("class Amount { float x = 5.0; }");
+			check_eq(7.0, e->execute("step(); strips[5].light;").as_float());
+		});
+
+		test("a_body_calls_overloaded_functions_as_the_serial_loop_does", [this]() {
+			const std::string source = R"(
+				float high(int x, int y) { return x + y * 1.0; }
+				float high(float x, float y, float per) { return (x + y) * per; }
+				string high(string s) { return s + "!"; }
+				string high(int n) { return n <= 0 ? high("end") : high(n - 1); }
+				int raise(int& x) { x += 1; return x; }
+				int raise(string s) { return s.size(); }
+				int scale = 10;
+				int scaled(int x) { return x * scale; }
+				int scaled(int x, int more) { return scaled(x) + more; }
+				namespace ns {
+					int twice(int x) { return x * 2; }
+					float twice(float x) { return x * 2.5; }
+					float twice(float x, float y) { return x * y; }
+					float four(float x) { return twice(twice(x)); }
+				}
+				class Cell {
+					float v = 0.0;
+					Cell(float a) { v = a; }
+					void lift() { v = high(v, 1.0, 2.0) + ns::twice(v) + scaled(1); }
+				}
+				array<float> floats = []; array<int> ints = []; array<string> texts = []; array<Cell> cells = [];
+				void fill() {
+					floats = []; ints = []; texts = []; cells = [];
+					for (int i = 0; i < 40; i++) { floats.push(i * 0.5); ints.push(i); texts.push(`t${i}`); cells.push(Cell(i * 1.0)); }
+				}
+				string shown() {
+					array<float> held = [];
+					for (auto& c : cells) { held.push(c.v); }
+					return to_json(floats) + to_json(ints) + to_json(texts) + to_json(held);
+				}
+				string in_parallel() {
+					fill();
+					int scale = 3;   // the body's own: scaled reads the program's
+					parallel_for (auto& c : floats) { c = high(c, 1.0, 2.0) + high(3, 4) + ns::four(c); }
+					parallel_for (auto& x : ints) { raise(x); x = ns::twice(x) + scaled(x, 1) + scale; }
+					parallel_for (auto& t : texts) { t = high(t) + high(2); }
+					parallel_for (auto& c : cells) { c.lift(); c.v = ns::twice(c.v, 3.0) + high(3, 4) + scaled(2, 1) + scale; }   // other argument counts than the method's
+					return shown();
+				}
+				string in_series() {
+					fill();
+					int scale = 3;
+					for (auto& c : floats) { c = high(c, 1.0, 2.0) + high(3, 4) + ns::four(c); }
+					for (auto& x : ints) { raise(x); x = ns::twice(x) + scaled(x, 1) + scale; }
+					for (auto& t : texts) { t = high(t) + high(2); }
+					for (auto& c : cells) { c.lift(); c.v = ns::twice(c.v, 3.0) + high(3, 4) + scaled(2, 1) + scale; }
+					return shown();
+				}
+			)";
+			for (const size_t workers : { size_t(1), size_t(4) }) {
+				const std::string tag = " (" + std::to_string(workers) + " workers)";
+				auto e = make_engine();
+				jai::stdlib::register_all(e);
+				e->execution_budget(0);
+				e->parallel_thread_count(workers);
+				e->execute(source);
+				const std::string before = e->execute("in_series();").to_string();
+				check_eq(before, e->execute("in_parallel();").to_string(), "each call selects the serial loop's member" + tag);
+				e->execute("float high(float x, float y, float per) { return x - y - per; }");
+				const std::string replaced = e->execute("in_series();").to_string();
+				check(before != replaced, "the redefinition shows" + tag);
+				every_worker(*e);
+				check_eq(replaced, e->execute("in_parallel();").to_string(), "a member redefined between two regions" + tag);
+				e->execute("float high(float x, int y, float per) { return 100.0; } int raise(float x) { return 0; }");
+				every_worker(*e);
+				check_eq(e->execute("in_series();").to_string(), e->execute("in_parallel();").to_string(), "a member joining the set between two regions" + tag);
+			}
+		});
+
+		test("a_reloaded_statement_among_many_runs_its_new_body_and_the_dropped_ones_go", [this]() {
+			const char* const path = "D:/virtual/one_worker_set/turns.jai";
+			auto e = make_engine();
+			e->execution_budget(0);
+			e->parallel_thread_count(2);
+			auto& state = detail::engine_access::parallel_state(*e);
+			size_t most = 0;
+			for (int reload = 0; reload < 60; ++reload) {
+				const int bias = 3 + reload % 7;
+				e->execute_file_source(path, rotated_statements(bias));
+				check_eq(rotated_expectation(bias), e->execute("rotate();").to_string(), "after reload " + std::to_string(reload));
+				most = std::max(most, state.statements.size());
+			}
+			check(most < size_t(60 * k_rotated) / 2, "records of dropped bodies stay bounded, " + std::to_string(most) + " at most");
+			check_eq((size_t)2, state.workers.size());
+		});
+
+		test("the_worker_count_may_change_between_statements", [this]() {
+			auto e = make_engine();
+			e->execution_budget(0);
+			e->execute(rotated_statements(5));
+			auto& state = detail::engine_access::parallel_state(*e);
+			size_t most = 0;
+			std::vector<const void*> contexts;
+			for (const size_t workers : { size_t(4), size_t(2), size_t(8), size_t(1), size_t(8), size_t(3) }) {
+				const std::string tag = std::to_string(workers) + " workers";
+				e->parallel_thread_count(workers);
+				e->execute("fill();");
+				for (int s = 0; s < k_rotated; ++s) {   // another count for every second statement
+					every_worker(*e);
+					e->parallel_thread_count(s % 2 ? workers : 1);
+					e->execute("turn" + std::to_string(s) + "();");
+				}
+				every_worker(*e);
+				e->parallel_thread_count(workers);
+				check_eq(rotated_expectation(5), e->execute("rotate();").to_string(), tag);
+				most = std::max(most, workers);
+				check_eq(most, state.workers.size(), tag + ": a context per worker ever used");
+				const std::vector<const void*> now = worker_contexts(state);
+				check(std::equal(contexts.begin(), contexts.end(), now.begin()), tag + ": the contexts there were stay");
+				contexts = now;
+			}
+		});
+
 		test("const_ref_parameters_take_captured_state_as_a_captured_read", [this]() {
 			// Enclosing state passed to a const T& parameter is read in place: a callee that only subscripts it (directly, through
 			// another const T& parameter, recursively, or with the count builtins) keeps the borrow tier, so no worker copies it
@@ -2035,9 +2954,9 @@ public:
 			e->parallel_thread_count(4);
 			const std::string prelude = "array<int> idx = [0, 1, 2, 3]; array<int> out = [0, 0, 0, 0]; int r(const array<int>& g, int i) { return g[i]; }\n";
 			const std::string written = error_of(e, prelude + "parallel_for (int i : idx) { out[i] = r(out, i); }");
-			check_true(written.rfind("parallel_for: body touches 'out' beyond the slot it writes, out[i] at 2:", 0) == 0, written);
+			check_true(written.rfind("parallel_for: array 'out' is written at 2:30 and read at 2:41 (a body touches only the slot it writes, out[i])", 0) == 0, written);
 			const std::string range = error_of(e, prelude + "parallel_for (auto& x : idx) { x = r(idx, 0); }");
-			check_true(range.rfind("parallel_for: captured name 'idx' is the container being mutated (reads through it would race the element writes)", 0) == 0, range);
+			check_true(range.rfind("parallel_for: array 'idx' is walked by 'x', which may write it, and read at 2:38 (a body reads only its own element of an array it writes: walk it by const T& where it writes none)", 0) == 0, range);
 		});
 
 		test("non_const_ref_parameters_refuse_captured_state_and_name_the_fix", [this]() {
@@ -2130,6 +3049,38 @@ public:
 			                                                          " parallel_for (int i : idx) { out[i] = sum_below(i); } return to_json(out);").as<std::string>());
 		});
 
+		test("a_part_of_a_conditional_is_a_part_of_the_arm_it_picks", [this]() {
+			const std::string prelude = R"(
+				class A { string s = "q"; string t = "q"; int k = 1; array<int> xs = [1]; void go() { k += 10; } int get() { return k; } }
+				class M { A a; A b; int n = 1; } class B { int z = 0; void go() { } } class D : B { void go() override { z += 1; } }
+				void add(string& t) { t += "x"; } void inc(int& k) { k += 5; } int seen(const int& k) { return k; } int copied(int k) { return k; }
+				array<M> ms; array<int> idx; array<int> out; for (int i = 0; i < 64; ++i) { ms.push(M()); idx.push(i); out.push(0); }
+				array<M> os = [M(), M()]; M m1; M m2; B b0; D d0; array<int> a1 = [1]; array<int> a2 = [2]; string word = "w";
+			)";
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			e->parallel_thread_count(4);
+			// captured state a writing reference parameter, a reference or a writing method reaches through an arm refuses, whichever arm
+			for (const char* body : { "add((x.n == 1 ? m1 : m2).a.s);", "add((x.n == 1 ? x : m2).a.s);", "inc((x.n == 1 ? os[0] : os[1]).a.k);", "string& r = (x.n == 1 ? os[0] : m1).a.s;",
+			                          "(x.n == 1 ? m1 : m2).a.s.append(\"x\");", "(x.n == 1 ? x.a.s : m1.a.s).append(\"x\");", "(x.n == 1 ? m1 : m2).a.go();", "(x.n == 1 ? m1.a : x.a).go();", "(x.n == 1 ? x.a : m1.a).go();",
+			                          "(x.n == 1 ? b0 : d0).go();", "(x.n == 1 ? a1 : a2).push(3);", "(x.n == 1 ? x.a.xs : a2).push(3);", "(x.n == 1 ? m1 : m2).a.xs.push(3);" }) {
+				for (const char* loop : { "parallel_for (auto& x : ms) { ", "parallel_for (M x : ms) { " }) {
+					check_true(error_of(e, prelude + loop + body + " }").rfind("parallel_for: ", 0) == 0, std::string(loop) + body);
+				}
+			}
+			// reads through one run, and so do writes to the body's own
+			check_eq(std::string("21,21"), e->execute(prelude + "parallel_for (auto& x, int i : ms, idx) { int got = seen((x.n == 1 ? m1 : x).a.k) + copied((x.n == 1 ? os[0] : m1).a.k) + (x.n == 1 ? m1.a : os[1].a).get() + (x.n == 1 ? a1 : a2).size();"
+			                                         " const string& r = (x.n == 1 ? m1 : x).a.s; got += r.size(); string t = x.n == 1 ? word : \"cd\"; t.append(\"x\"); got += t.size();"
+			                                         " M p; M q; add((x.n == 1 ? p : q).a.s); string& own = (x.n == 1 ? p : q).a.s; own += \"yz\"; (x.n == 1 ? p : q).a.s.append(\"!\"); (x.n == 1 ? p.a : q.a).go(); out[i] = got + p.a.s.size() + p.a.k - q.a.k - 1; } string(out[0]) + \",\" + string(out[63])").to_string());
+			// a by-reference element is written; a by-value one is the iteration's copy, never the array's slot
+			const std::string writes = "add((x.n == 1 ? x.a : x.b).s); (x.n == 1 ? x.a.t : x.b.t).append(\"y\"); (x.n == 1 ? x.a : x.b).t.to_upper(); (x.n == 1 ? x.a.xs : x.b.xs).push(2); (x.n == 1 ? x.a : x.b).go(); inc((x.n == 1 ? x.b : x.a).k); } "
+			                           "int same = 0; for (const auto& m : ms) { if (m.a.s == ms[0].a.s && m.a.t == ms[0].a.t && m.a.xs == ms[0].a.xs && m.a.k == ms[0].a.k) { ++same; } } "
+			                           "string(same) + ms[0].a.s + ms[0].a.t + to_json(ms[0].a.xs) + string(ms[0].a.k) + ms[0].b.s + ms[0].b.t + string(ms[0].b.k)";
+			check_eq(std::string("64qxQY[1,2]11qq6"), e->execute(prelude + "parallel_for (auto& x : ms) { " + writes).to_string());
+			check_eq(std::string("64qq[1]1qq1"), e->execute(prelude + "parallel_for (M x : ms) { " + writes).to_string());
+			check_eq(std::string("64qq[1]1qq1"), e->execute(prelude + "parallel_for (M x : ms) { (x.n == 1 ? x.a.s : x.b.s).append(\"y\"); } parallel_for (M x : ms) { (x.n == 1 ? x.a.t : x.b.t).to_upper(); } parallel_for (M x : ms) { add((x.n == 1 ? x.a : x.b).s); " + writes.substr(writes.find("} "))).to_string());
+		});
+
 		test("counted_parallel_for_matches_the_serial_loop", [this]() {
 			// parallel_for (int i = a; i < b; i++) visits the values the serial loop gives i: forward, backward, strided, <=, >=,
 			// a step read from a variable, and none when the serial loop runs zero times
@@ -2206,6 +3157,12 @@ public:
 				{ "parallel_for (int i = 9223372036854775800; i <= 9223372036854775807; i++) { }", "Integer overflow in '++'" },
 				{ "parallel_for (int i = -9223372036854775807; i >= -9223372036854775807; i -= 5) { }", "Integer overflow in '-='" },
 				{ "parallel_for (int i = 0; i < 4; i++) { int x = i; i += 1; x = i; }", "parallel_for: the body writes the counted loop's variable 'i' (the loop steps it; copy it into a local to change it) at 1:" },
+				// a method of a captured object, of its base, of an element of a captured array, and one a sibling hands the variable on to
+				{ "class Up { int k = 1; void bump(int& v) { v += 1; } void deep(int& v) { bump(v); } } class Upper : Up { int z = 2; } Up up; parallel_for (int i = 0; i < 4; i++) { up.bump(i); }", "the body writes the counted loop's variable 'i' (the loop steps it; copy it into a local to change it) at 1:" },
+				{ "Up up; parallel_for (int i = 0; i < 4; i++) { up.deep(i); }", "the body writes the counted loop's variable 'i'" },
+				{ "Upper upper; parallel_for (int i = 0; i < 4; i++) { upper.bump(i); }", "the body writes the counted loop's variable 'i'" },
+				{ "array<Up> ups = [Up()]; parallel_for (int i = 0; i < 4; i++) { ups[0].bump(i); }", "the body writes the counted loop's variable 'i'" },
+				{ "Up up; array<int> at = [0, 1, 2]; array<int> to = [0, 0, 0]; array<int> xs = [5, 6, 7]; parallel_for (int& x, int i : xs, at) { up.bump(i); to[i] = x; }", "body writes enclosing state 'to' at an index the body changes" },
 				{ "float b = 3.5; parallel_for (int i = 0; i < b; i++) { }", "parallel_for: a counted loop's bound is float, not int" },
 				{ "var b = 3.5; parallel_for (int i = 0; i < b; i++) { }", "parallel_for: a counted loop's bound is float, not int" },
 			};
@@ -2213,6 +3170,9 @@ public:
 				const std::string got = error_of(e, r.source);
 				check_true(got.find(r.text) != std::string::npos, std::string(r.source) + ": expected '" + r.text + "', got '" + got + "'");
 			}
+			// by value, by const T&, by a T& it only reads, and a copy the body made
+			check_eq(std::string("[1, 6, 11, 16]"), e->execute("class Reads { int k = 1; int own(int v) { v += 1; return v; } int fixed(const int& v) { return v + k; } int peek(int& v) { return v; } void bump(int& v) { v += 1; } } Reads reads; array<int> got = [0, 0, 0, 0];"
+			                                                   "parallel_for (int i = 0; i < 4; i++) { int j = i; reads.bump(j); got[i] = reads.own(i) + reads.fixed(i) + reads.peek(i) + j + i - 2; } return `${got}`;").as<std::string>());
 		});
 
 		test("captured_value_objects_read_through_fields_and_read_only_methods", [this]() {
@@ -2258,7 +3218,7 @@ public:
 			jai::stdlib::register_all(*e);
 			e->parallel_thread_count(4);
 			const std::string prelude = R"(
-				class C { int n = 0; array<int> seen = []; int bump() { n++; return n; } int peek() { return n; } void grow() { seen.push(n); } }
+				class C { int n = 0; array<int> seen = []; int bump() { n++; return n; } int peek() { return n; } void grow() { seen.push(n); } int by_default(int again = bump()) { return again == 9 ? by_default() : n; } }
 				class Holder { C inner; int touch() { inner.bump(); return 0; } }
 				class Bad { shared_ptr<C> link; }
 				C c; Holder holder; Bad bad; bad.link = new C();
@@ -2269,13 +3229,14 @@ public:
 			struct refusal { const char* body; const char* text; };
 			const refusal refusals[] = {
 				{ "parallel_for (int i : idx) { out[i] = c.bump(); }", "parallel_for: method 'bump' of 'C' writes its object, and captured 'c' is read-only (write a local copy, or the element) at 9:" },
+				{ "parallel_for (int i : idx) { out[i] = c.by_default(9); }", "parallel_for: method 'by_default' of 'C' writes its object, and captured 'c' is read-only" },
 				{ "parallel_for (int i : idx) { c.grow(); }", "parallel_for: method 'grow' of 'C' writes its object, and captured 'c' is read-only" },
 				{ "parallel_for (int i : idx) { out[i] = holder.touch(); }", "parallel_for: method 'touch' of 'Holder' writes its object, and captured 'holder' is read-only" },
 				{ "parallel_for (int i : idx) { out[i] = holder.inner.bump(); }", "parallel_for: method 'bump' of 'C' writes its object, and captured 'holder' is read-only" },
 				{ "parallel_for (int i : idx) { c.n = i; }", "parallel_for: member store reaches captured state 'c' (captured reads are read-only) at 9:" },
 				{ "parallel_for (int i : idx) { c.seen.push(i); }", "parallel_for: method 'push' may mutate captured state 'c' at 9:" },
 				{ "parallel_for (int i : idx) { for (auto& v : c.seen) { v += 1; } }", "parallel_for: cannot iterate captured state 'c' by reference in a parallel body (captured reads are read-only) at 9:" },
-				{ "parallel_for (int i : idx) { auto& r = c.n; out[i] = r; }", "parallel_for: reference declaration would alias enclosing state 'c' (captured reads are read-only) at 9:" },
+				{ "parallel_for (int i : idx) { auto& r = c.n; out[i] = r; }", "parallel_for: reference declaration would alias enclosing state 'c' (captured reads are read-only: a const reference reads it, and a loop that walks an array by reference writes its elements) at 9:" },
 				{ "parallel_for (int i : idx) { out[i] = bad.link.n; }", "parallel_for: captured name 'bad' is not value-semantic (an object holding a handle, a function, a var field or a C++ object)" },
 				{ "parallel_for (int i : idx) { shared_ptr<C> mine = h; out[i] = mine.n; }", "parallel_for: captured handle 'h' is read through its members and methods only (a worker reads its own view of the object) at 9:" },
 				{ "parallel_for (auto& e : hs) { e.n = h.peek() + 1; }", "parallel_for: element 1 reaches the object captured as 'h' (a captured object is read-only, and an element's lane may write it)" },
@@ -2285,6 +3246,429 @@ public:
 				check_true(got.rfind(r.text, 0) == 0, std::string(r.body) + ": expected '" + r.text + "', got '" + got + "'");
 			}
 			check_eq(std::string("[1,1,1,1]"), e->execute(prelude + "parallel_for (int i : idx) { out[i] = h.peek() + c.peek() + holder.inner.peek() + 1; } return to_json(out);").as<std::string>());
+		});
+
+		// A reduction's x takes its input's elements as a loop variable does: out[x] is one element's alone, the input is no target, and no captured name
+		// reaches an element's object; a transform's element likewise
+		test("a_reduction_writes_out_x_for_one_element_alone_and_reads_no_element_by_a_captured_name", [this]() {
+			const std::string prelude = R"(
+				class C { int n = 1; string s = "a text longer than the small buffer"; } class E { C c; }
+				array<int> once; array<int> four; array<int> out; array<int> few = [0, 0, 0]; array<C> cs; array<E> es; array<shared_ptr<E>> hs; map<int, int> m; int number = 0; array<int> joins; array<array<int>> rows;
+				for (int i = 0; i < 600; ++i) { once.push(i * 7 % 600); four.push(i % 4); out.push(0); cs.push(C()); es.push(E()); hs.push(new E()); } rows.push(four); rows.push(once);
+				var plain = []; var loose = []; for (int i = 0; i < 600; ++i) { plain.push(E()); loose.push(hs[i]); } E& first = plain[3];   // of any type
+				array<int>& again = once; array<int>& row = rows[1]; shared_ptr<E> q = hs[3]; C& part = hs[3].c; int& num = hs[3].c.n; shared_ptr<E> far = new E(); C& inside = es[3].c;
+				string shown() { string s = `${out} ${once} ${few} ${m} ${number} ${row}`; for (const C& c : cs) { s += ` ${c.n} ${c.s.size()}`; } for (auto& h : hs) { s += ` ${h.c.n}`; } for (const E& e : es) { s += ` ${e.c.n}`; } for (const E& e : plain) { s += ` ${e.c.n}`; } return s; }
+				int join(int a, int b) { return a + b; }
+				int plain_fold(array<int>& from, array<int>& to) { int a = 0; for (int x : from) { to[x] += x; a += x; } return a; }
+				int fold(array<int>& from, array<int>& to) { return parallel_reduce(from, 0, (int a, int x) => { to[x] += x; return a + x; }, join); }
+			)";
+			struct row { const char* input; const char* type; const char* step; const char* text = ""; };   // text: the refusal, none where the plain loop's result is right
+			const row reduces[] = {
+				{"once", "int", "out[x] = x + 1; return a + x;"}, {"once", "int", "out[x] += x; return a + out[x];"}, {"once", "int", "C made = C(); made.n = x; cs[x] = made; return a + 1;"},
+				{"once", "int", "auto p = make_shared<E>(); p.c.n = x; hs[x] = p; return a + 1;"}, {"once", "int", "return a + once[x] + once.size() + again[0];"}, {"once", "int", "few[x] = 1; return a;"},
+				{"rows[1]", "int", "out[x] = row[0]; return a + 1;"}, {"hs", "shared_ptr<E>", "x.c.n += 5; return a + x.c.n + far.c.n;"}, {"es", "E", "x.c.n += 5; return a + x.c.n + inside.n;"}, {"plain", "E", "x.c.n += 5; return a + x.c.n + first.c.n;"},
+				{"four", "int", "out[x] += 1; return a + 1;", "elements 0 and 4 write 'out' at the same index 0"}, {"four", "int", "cs[x] = C(); return a + 1;", "elements 0 and 4 write 'cs' at the same index 0"},
+				{"once", "int", "once[x] = 5; return a + 1;", "array 'once' is walked by 'x' and written at "}, {"once", "int", "again[x] = 5; return a + 1;", "array 'again' is walked by 'x' and written at "},
+				{"again", "int", "once[x] = 5; return a + 1;", "array 'once' is walked by 'x' and written at "}, {"rows[1]", "int", "row[x] = 5; return a + 1;", "array 'row' is walked by 'x' and written at "},
+				{"once", "int", "out[a] = x; return a + 1;", "body writes enclosing state 'out' at an index the body changes at "}, {"once", "int", "x = 0; out[x] = 1; return a;", "body writes enclosing state 'out' at an index the body changes at "},
+				{"once", "int", "out[x + 1] = 1; return a;", "body writes enclosing state 'out' at "}, {"once", "int", "out[x % 2] = 1; return a;", "body writes enclosing state 'out' at "},
+				{"once", "int", "int y = x; out[y] = 1; return a;", "body writes enclosing state 'out' at "}, {"once", "int", "number += 1; return a;", "body writes enclosing state 'number' at "},
+				{"once", "int", "m[x] = 1; return a;", "captured name 'm' is written at an index but is not an array"}, {"hs", "shared_ptr<E>", "x.c.n += 5; return a + q.c.n;", "input element 3 reaches the object captured as 'q'"},
+				{"hs", "shared_ptr<E>", "x.c.n += 5; return a + part.n;", "input element 3 reaches the object captured as 'part'"}, {"hs", "shared_ptr<E>", "x.c.n += 5; return a + num;", "input element 3 holds what 'num' names at "},
+				{"hs", "shared_ptr<E>", "return a + x.c.n + q.c.n;", "input element 3 reaches the object captured as 'q'"}, {"loose", "shared_ptr<E>", "x.c.n += 5; return a + q.c.n;", "input element 3 reaches the object captured as 'q'"},
+			};
+			const row transforms[] = {
+				{"hs", "shared_ptr<E>", "x.c.n += 5; return x.c.n + far.c.n;"}, {"es", "E", "x.c.n += 5; return x.c.n + inside.n;"}, {"once", "int", "return once[x] + again[0];"}, {"plain", "E", "x.c.n += 5; return x.c.n + first.c.n;"},
+				{"loose", "shared_ptr<E>", "x.c.n += 5; return q.c.n;", "element 3 reaches the object captured as 'q'"},
+				{"hs", "shared_ptr<E>", "x.c.n += 5; return q.c.n;", "element 3 reaches the object captured as 'q'"}, {"hs", "shared_ptr<E>", "x.c.n += 5; return part.n;", "element 3 reaches the object captured as 'part'"},
+				{"hs", "shared_ptr<E>", "return x.c.n + q.c.n;", "element 3 reaches the object captured as 'q'"}, {"once", "int", "out[x] = 1; return x;", "body writes enclosing state 'out' at "},
+			};
+			std::string wrong;   // every row that fails, not the first
+			const auto same = [&wrong](const std::string& expected, const std::string& got, const std::string& row) { if (expected != got) { wrong += "\n" + row + ": expected " + expected.substr(0, 160) + ", got " + got.substr(0, 160); } };
+			for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+				const auto ran = [&](const std::string& code) {   // the result, or the error, with all the program holds after it
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					e->execute(prelude);
+					return e->execute("{ string got = \"\"; try { " + code + " } catch (err) { got = `${err}`; } return got + \"|\" + shown(); }").to_string();
+				};
+				const std::string untouched = ran("");
+				const auto told = [&](const std::string& prefix, const row& r, const std::string& plain, const std::string& region) {
+					const std::string got = ran(region), name = std::to_string(workers) + " workers: " + prefix + r.input + ": " + r.step;
+					if (!*r.text) { same(ran(plain), got, name); return; }
+					const std::string expected = prefix + ": " + r.text;
+					same(expected, got.substr(0, expected.size()), name);
+					same(untouched, got.substr(std::min(got.find('|'), got.size())), name + ", what the program holds");
+				};
+				for (const row& r : reduces) {
+					const std::string step = std::string("(int a, ") + r.type + " x) => { " + r.step + " }";
+					told("parallel_reduce", r, "auto step = " + step + "; int a = 0; for (auto& x : " + r.input + ") { a = step(a, x); } got = `${a}`;", std::string("got = `${parallel_reduce(") + r.input + ", 0, " + step + ", join)}`;");
+				}
+				for (const row& r : transforms) {
+					const std::string fn = std::string("(") + r.type + " x) => { " + r.step + " }";
+					told("parallel_transform", r, "auto fn = " + fn + "; array<int> all; for (auto& x : " + r.input + ") { all.push(fn(x)); } got = `${all}`;", std::string("got = `${parallel_transform(") + r.input + ", " + fn + ")}`;");
+				}
+				same(ran("for (int i : once) { E x = plain[i]; x.c.n += 5; out[i] = x.c.n + first.c.n; }"), ran("parallel_for (E x, int i : plain, once) { x.c.n += 5; out[i] = x.c.n + first.c.n; }"), "a loop by value over an array of any type");
+				same(ran("got = `${plain_fold(once, out)}`;"), ran("got = `${fold(once, out)}`;"), "a reduction in a function");
+				const std::string twice = ran("got = `${fold(four, out)}`;"), one = ran("got = `${fold(once, once)}`;");
+				const std::string at_one = "parallel_reduce: elements 0 and 4 write 'to' at the same index 0", its_input = "parallel_reduce: array 'to' is walked by 'x' and written at ";
+				same(at_one, twice.substr(0, at_one.size()), "a repeated index in a function");
+				same(its_input, one.substr(0, its_input.size()), "the input in a function");
+				// combine runs on the calling thread, chunk by chunk, and may write
+				same("179700 7 true", ran("int all = parallel_reduce(once, 0, (int a, int x) => a + x, (int a, int b) => { joins.push(a); out[0] = 7; return a + b; }); got = `${all} ${out[0]} ${joins.size() > 0}`;").substr(0, 13), "combine writes");
+			}
+			check_eq(std::string(), wrong);
+		});
+
+		// A weak handle leads a lane to its object as a shared one does, so no captured name may reach it either, whatever the body does with it
+		test("an_object_a_weak_handle_element_names_is_not_read_through_a_captured_name", [this]() {
+			const std::string prelude = R"(
+				class K { int a = 1; } class C { K k; int n = 0; }
+				array<shared_ptr<C>> hs; array<weak_ptr<C>> ws; array<weak_ptr<C>> taken; array<int> idx; array<int> out; map<K, int> by;
+				for (int i = 0; i < 8; ++i) { hs.push(new C()); hs[i].k.a = i; ws.push(hs[i]); taken.push(hs[i]); idx.push(i); out.push(0); by[hs[i].k] = i; }
+				K& r = hs[3].k; int& a = hs[3].k.a; shared_ptr<C> q = hs[3]; shared_ptr<C> far = new C(); K& apart = far.k;
+				string shown() { string s = `${out}`; for (auto& h : hs) { s += ` ${h.k.a} ${h.n}`; } for (auto& w : taken) { s += w.lock() == null ? " gone" : " there"; } return s; }
+			)";
+			const std::string whole = "parallel_for: element 3 reaches the object captured as '", part = "parallel_for: element 3 holds what 'a' names at ", key = "Read of an array the parallel loop writes (a body reads only its own element of it)";
+			const std::vector<std::pair<std::string, std::string>> refused {
+				{"p.k.a += 100; out[i] = r.a;", whole + "r'"}, {"p.k.a += 100; out[i] = q.k.a;", whole + "q'"}, {"p.k.a += 100; out[i] = a;", part}, {"out[i] = p.n + r.a;", whole + "r'"}, {"out[i] = p.n + q.n;", whole + "q'"},
+				{"p.k.a += 100; for (const auto& [k, v] : by) { out[i] += k.a; }", key},
+			};
+			const std::vector<std::string> runs { "p.k.a += 100; out[i] = far.k.a + apart.a;", "p.k.a += 100; out[i] = by[p.k] + by.size();", "p.n = i; out[i] = p.k.a;" };
+			std::string wrong;   // every row that fails, not the first
+			const auto same = [&wrong](const std::string& expected, const std::string& got, const std::string& row) { if (expected != got) { wrong += "\n" + row + ": expected " + expected.substr(0, 160) + ", got " + got.substr(0, 160); } };
+			for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+				const auto ran = [&](const std::string& code) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					e->execute(prelude);
+					std::string result;
+					try { e->execute(code); } catch (const std::exception& ex) { result = std::string(ex.what()) + "|"; }
+					return result + e->execute("shown()").to_string();
+				};
+				const std::string untouched = ran("");
+				for (const char* head : {"weak_ptr<C>& w, int i : ws, idx) { auto p = w.lock(); ", "const weak_ptr<C>& w, int i : ws, idx) { auto p = w.lock(); ", "shared_ptr<C>& p, int i : hs, idx) { "}) {
+					for (const auto& [body, text] : refused) {
+						const std::string got = ran("parallel_for (" + std::string(head) + body + " }");
+						same(text, got.substr(0, text.size()), head + body);
+						if (text != key) { same(untouched, got.substr(got.rfind('|') + 1), head + body + ", what the program holds"); }
+					}
+					for (const std::string& body : runs) { same(ran("for (int i : idx) { shared_ptr<C> p = hs[i]; " + body + " }"), ran("parallel_for (" + std::string(head) + body + " }"), std::to_string(workers) + " workers: " + head + body); }
+				}
+				// a store out[i] = p replaces the weak handle and leaves the object it named
+				const std::string stores = "shared_ptr<C> made = new C(); taken[i] = made; out[i] = r.a; }";
+				same(ran("for (int i : idx) { " + stores), ran("parallel_for (int i : idx) { " + stores), std::to_string(workers) + " workers: a weak handle replaced");
+				for (const auto& [text, call] : {std::pair{"parallel_reduce: input element 3 reaches the object captured as 'q'", "auto all = parallel_reduce(ws, 0, (int t, weak_ptr<C> w) => { auto p = w.lock(); p.n += 5; return t + q.n; }, (int t, int u) => t + u);"},
+				                                 std::pair{"parallel_transform: element 3 reaches the object captured as 'q'", "auto all = parallel_transform(ws, (weak_ptr<C> w) => { auto p = w.lock(); p.n += 5; return q.n; });"},
+				                                 std::pair{"parallel_transform: element 3 reaches the object captured as 'q'", "auto all = parallel_transform(hs, (shared_ptr<C> p) => { p.n += 5; return q.n; });"}}) {
+					same(text, ran(call).substr(0, std::string(text).size()), call);
+				}
+			}
+			check_eq(std::string(), wrong);
+		});
+
+		// An array a captured object holds, at any depth, is only read: every way to write one is refused and leaves it as it was, and every way to read one
+		// reads what a plain loop does. A Debug build also compares what the lanes only read at the fork and at the join
+		test("no_write_reaches_an_array_inside_a_captured_object_and_every_read_does", [this]() {
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			e->parallel_thread_count(4);
+			e->execute(R"(
+class Cell { float h = 1.0; float kept = 0.0; Cell() {} Cell(float a) { h = a; } void grow() { h += 1.0; } void deep() { grow(); } float cached() { if (kept == 0.0) { kept = h * 3.0; } return kept; } Cell& self() { return this; } }
+class Row { array<Cell> cells; array<float> bits; Row() { for (int i = 0; i < 6; ++i) { cells.push(Cell(i)); bits.push(i); } }
+	Cell& at(int i) { return cells[i]; } float& bit(int i) { return bits[i]; } void reset() { cells[0].h = 9.0; } void more() { bits.push(1.0); } }
+class Field { array<Row> rows; Row own; Field() { for (int i = 0; i < 4; ++i) { rows.push(Row()); } } void reset() { rows[1].cells[0].h = 9.0; } }
+class Tree { float x = 1.0; string name = "a name longer than the small buffer"; float height() { return x; } float outer() { return height() * 2.0; } }
+class Pine : Tree { float height() override { x += 1.0; return x; } }
+class Wood { array<Tree> trees; Wood() { trees.push(Tree()); trees.push(Pine()); } }
+void write_it(Cell& c) { c.h = 5.0; } void write_number(float& f) { f = 5.0; } void write_all(array<Cell>& cs) { cs[0].h = 5.0; }
+float total(const array<Cell>& cs) { float t = 0.0; for (const Cell& c : cs) { t += c.h; } return t; }
+float one(const Cell& c) { return c.h * 2.0; }
+float sum(const array<float>& fs) { float t = 0.0; for (float f : fs) { t += f; } return t; }
+float tall(const Tree& t) { return t.height(); }
+array<Cell> top = Row().cells; array<float> nums = [1.0, 2.0, 3.0]; Row row; array<Row> rows; Field field; array<Field> fields; map<string, Row> named; shared_ptr<Field> held = make_shared<Field>(); Wood wood; array<Wood> woods;
+for (int i = 0; i < 4; ++i) { rows.push(Row()); fields.push(Field()); woods.push(Wood()); }
+named["a"] = Row();
+array<float> out; array<int> idx; for (int i = 0; i < 32; ++i) { out.push(0.0); idx.push(i); }
+string all() { return `${to_json(top)}${to_json(nums)}${to_json(row)}${to_json(rows)}${to_json(field)}${to_json(fields)}${to_json(named)}${to_json(held->rows)}${to_json(wood)}${to_json(woods)}`; }
+)");
+			const std::vector<std::string> objects = { "top", "row.cells", "rows[2].cells", "field.rows[2].cells", "field.own.cells", "fields[1].rows[2].cells", "named[\"a\"].cells", "held->rows[1].cells" };
+			const std::vector<std::string> numbers = { "nums", "row.bits", "rows[2].bits", "field.rows[2].bits", "field.own.bits", "fields[1].rows[2].bits", "named[\"a\"].bits", "held->rows[1].bits" };
+			const std::vector<std::string> object_writes = {
+				"@[3].h = 2.0;", "@[3].h += 1.0;", "@[3].h++;", "@[3].grow();", "@[3].deep();", "o = @[3].cached();", "write_it(@[3]);", "Cell& c = @[3]; c.h = 2.0;", "@[3] = Cell(2.0);",
+				"@[3].self().h = 2.0;", "@[3].self().grow();", "@.push(Cell(2.0));", "@.pop();", "@.clear();", "@.erase(0);", "@.reverse();", "@.insert(0, Cell(1.0));", "@.first().h = 2.0;",
+				"@.last().grow();", "for (Cell& c : @) { c.h = 2.0; }", "write_all(@);", "array<Cell>& cs = @; cs[0].h = 2.0;", "@ = [Cell()];", "float& f = @[3].h; f = 2.0;", "write_number(@[3].h);"
+			};
+			const std::vector<std::string> number_writes = {
+				"@[0] = 2.0;", "@[0] += 2.0;", "@[0]++;", "float& f = @[0]; f = 2.0;", "write_number(@[0]);", "@.push(1.0);", "@.clear();", "@.pop();", "@.reverse();", "@.sort();",
+				"for (float& f : @) { f = 2.0; }", "array<float>& fs = @; fs[0] = 2.0;", "@.erase(0);", "@.resize(2);"
+			};
+			const std::vector<std::string> object_reads = {
+				"o = @[3].h;", "o = @[i % 6].kept + @.size();", "const Cell& c = @[3]; o = c.h;", "Cell c = @[3]; c.grow(); o = c.h;", "for (const Cell& c : @) { o += c.h; }",
+				"array<Cell> own = @; own.push(Cell(7.0)); own[0].h = 3.0; o = own[0].h + own.size();", "o = @.first().h + @.last().h;", "o = total(@);", "o = one(@[2]);"
+			};
+			const std::vector<std::string> number_reads = {
+				"o = @[1];", "o += @[i % 3] + @.size();", "for (float f : @) { o += f; }", "array<float> own = @; own.push(7.0); own[0] = 3.0; o = own[0] + own.size();", "const float& f = @[1]; o = f;",
+				"o = @.first() + @.last();", "o = sum(@);"
+			};
+			std::vector<std::string> writes = {
+				"row.at(1).h = 2.0;", "row.bit(1) = 2.0;", "rows[1].at(1).grow();", "rows[1].reset();", "row.more();", "field.reset();", "fields[1].reset();", "field.rows[1].reset();", "held->reset();",
+				"o = wood.trees[1].height();", "o = woods[2].trees[1].height();", "o = wood.trees[1].outer();", "o = tall(woods[2].trees[1]);", "for (const Tree& t : wood.trees) { o += t.height(); }"
+			};
+			std::vector<std::string> reads = {
+				"o = row.at(1).h;", "o = rows[1].bit(2);", "Row r = rows[2]; r.more(); r.reset(); o = r.bits.size() + r.cells[0].h;", "Field f = fields[1]; f.reset(); o = f.rows[1].cells[0].h;",
+				"Field f = field; f.rows[0].cells.clear(); o = f.rows[0].cells.size();", "o = woods[1].trees[0].x + wood.trees[1].x;"
+			};
+			const auto spell = [](std::vector<std::string>& bodies, const std::vector<std::string>& arrays, const std::vector<std::string>& forms) {
+				for (const std::string& array : arrays) {
+					for (std::string form : forms) {
+						for (size_t at = form.find('@'); at != std::string::npos; at = form.find('@', at + array.size())) { form.replace(at, 1, array); }
+						bodies.push_back(std::move(form));
+					}
+				}
+			};
+			spell(writes, objects, object_writes);
+			spell(writes, numbers, number_writes);
+			spell(reads, objects, object_reads);
+			spell(reads, numbers, number_reads);
+			const std::string before = e->execute("all()").as_string();
+			const std::string lanes = "parallel_for (float& o, int i : out, idx) { ";
+			for (const std::string& body : writes) {
+				const std::string got = error_of(e, lanes + body + " }");
+				check_true(got.rfind("parallel_for: ", 0) == 0 && (got.find("read-only") != std::string::npos || got.find("may mutate captured state") != std::string::npos ||
+				                                                    got.find("writes enclosing state") != std::string::npos), body + ": '" + got + "'");
+			}
+			check_eq(before, e->execute("all()").as_string(), "after the refused writes");
+			for (const std::string& body : reads) {
+				e->execute("for (int i = 0; i < 32; ++i) { out[i] = 0.0; } for (int i = 0; i < 32; ++i) { float& o = out[i]; " + body + " }");
+				const std::string plain = e->execute("to_json(out)").as_string();
+				e->execute("for (int i = 0; i < 32; ++i) { out[i] = 0.0; } " + lanes + body + " }");
+				check_eq(plain, e->execute("to_json(out)").as_string(), body);
+			}
+			check_eq(before, e->execute("all()").as_string(), "after the reads");
+		});
+
+		// A captured object's arrays of numbers and of inline elements are the program's own while a region runs. What a body keeps of them is a copy, the next
+		// region reads what the program changed since, and a region that ends by an error leaves the arrays the program's again
+		test("what_a_region_reads_of_a_captured_objects_arrays_outlives_no_region", [this]() {
+			const std::string program = R"JAI(using math::vec3;
+class Cell { float h = 1.0; int n = 0; Cell() {} Cell(float a) { h = a; n = int(a) * 3; } }
+class Strip {
+	array<float> bits; array<int> marks; array<bool> flags; array<Cell> cells; array<vec3> points; array<string> names; string name = "a name longer than the small buffer";
+	Strip() {}
+	Strip(int count) { for (int i = 0; i < count; ++i) { bits.push(i * 0.5); marks.push(i); flags.push(i % 2 == 0); cells.push(Cell(i)); points.push(vec3(i, 1.0, 2.0)); names.push(`strip number ${i} of them all`); } }
+	float sum() { float t = 0.0; for (float b : bits) { t += b; } for (int m : marks) { t += m; } for (bool f : flags) { t += f ? 1.0 : 0.0; } for (const Cell& c : cells) { t += c.h + c.n; } for (const vec3& p : points) { t += p.x + p.y; } return t; }
+	Cell& at(int i) { return cells[i]; }
+	void grow() { bits.push(7.0); marks.push(7); cells.push(Cell(7.0)); points.push(vec3(7.0, 7.0, 7.0)); bits[0] += 1.0; cells[0].h += 1.0; points[0].x += 1.0; }
+}
+class Field {
+	array<Strip> strips; map<string, Strip> named; array<array<int>> deep = [[1, 2], [3, 4, 5]]; Strip own = Strip(3); array<Cell> row = [Cell(4.0), Cell(5.0)];
+	Field() { for (int i = 0; i < 4; ++i) { strips.push(Strip(i + 3)); } named["a"] = Strip(5); }
+	float sum() { float t = own.sum() + named["a"].sum(); for (const Strip& s : strips) { t += s.sum(); } for (const auto& d : deep) { for (int v : d) { t += v; } } for (const Cell& c : row) { t += c.h; } return t; }
+	Strip& strip(int i) { return strips[i % strips.size()]; }
+}
+class Kept { int id = 0; float got = 0.0; Strip strip; Field whole; array<Cell> cells; array<float> bits; Kept() {} Kept(int i) { id = i; } }
+Field field; array<Field> fields = [Field(), Field()]; array<Kept> kept;
+void reset() { kept.clear(); for (int i = 0; i < 12; ++i) { kept.push(Kept(i)); } }
+void change(int round) {
+	if (round == 0) { field.strips[1].bits.push(9.0); field.strips[1].points[0].y = 6.0; field.row[1].h = 40.0; }
+	if (round == 1) { field.strips[0].cells[2].h = 50.0; field.deep[1].clear(); field.strips.push(Strip(3)); fields[1].own.marks[0] = 12; }
+	if (round == 2) { field.strips[2] = Strip(4); field.own.cells.clear(); field.named["a"].cells.push(Cell(8.0)); }
+	if (round == 3) { for (int i = 0; i < 200; ++i) { field.own.bits.push(i); field.own.cells.push(Cell(i)); } fields[1] = field; }
+}
+class Last { static Strip strip = Strip(2); static array<Cell> cells = []; }
+string held() { return to_json(field) + to_json(fields) + to_json(Last::strip) + to_json(Last::cells); }
+)JAI";
+			static const char* const bodies[] = {
+				"k.got = field.sum();",
+				"k.strip = field.strips[k.id % 4];",
+				"k.strip = field.strips[k.id % 4]; k.strip.grow(); k.got = k.strip.sum();",
+				"k.whole = field; k.whole.strips[1].grow(); k.got = k.whole.sum();",
+				"k.whole = fields[1]; k.whole.own.bits.clear(); k.whole.own.cells.push(Cell(3.0)); k.got = k.whole.sum();",
+				"k.cells = field.strips[1].cells; k.cells[0].h = 99.0; k.cells.push(Cell(2.0)); k.got = k.cells.size();",
+				"k.bits = field.named[\"a\"].bits; k.bits[0] = 99.0; k.bits.push(1.0); k.got = k.bits.size();",
+				"k.bits = field.own.bits; k.bits.sort(); k.got = k.bits.size() > 0 ? k.bits.first() : 0.0;",
+				"k.strip.points = field.strips[1].points; k.strip.points[0].x = 9.0; k.strip.points.push(vec3(1.0, 1.0, 1.0)); k.got = k.strip.points.size();",
+				"vec3 p = field.strips[1].points[0]; p.z += 1.0; const vec3& q = field.strips[k.id % 3].points[1]; k.got = p.z + q.x;",
+				"var any = field.strips[2].marks; k.got = field.strip(k.id).sum() + any.size();",
+				"Field own = field; own.strips[0].bits.clear(); own.strips[0].cells[1].h = 3.0; k.got = own.sum();",
+				"Strip own = fields[1].strips[0]; own.grow(); k.strip = own;",
+				"array<Cell> own = field.row; own.reverse(); k.got = own[0].h; k.cells = own;",
+				"const Strip& s = field.strips[k.id % 3]; k.got = s.sum() + s.bits.size() + s.cells.last().h;",
+				"for (const Strip& s : field.strips) { k.got += s.sum(); if (s.flags[0]) { k.got += 1.0; } }",
+				"for (const auto& [name, s] : field.named) { k.got += s.sum() + name.size(); }",
+				"for (Cell c : field.row) { c.h += 1.0; k.got += c.h; k.cells.push(c); }",
+				"k.got = field.strips[1].cells == fields[0].strips[1].cells ? 1.0 : 2.0;",
+				"k.got = field.strips[1].bits.index_of(1.0) + field.own.marks.size();",
+				"Cell c = field.strips[1].at(1); c.h += 5.0; k.got = c.h; k.cells.push(field.strips[1].cells[1]);",
+				"var any = field.row[0]; any.h += 1.0; k.got = any.h;",
+				"var v = field.strips[1].bits; v.push(3.0); k.got = v.size();",
+				"k.got = `${field.strips[1].bits.join(\",\")}${field.strips[1].marks.join(\",\")}`.size();"
+			};
+			static const std::pair<const char*, const char*> ends[] = {   // a body, and how what the region ends with begins
+				{ "Last::strip = field.strips[0];", "parallel_for: body writes enclosing state 'Last::strip'" },
+				{ "Last::cells = field.strips[0].cells;", "parallel_for: body writes enclosing state 'Last::cells'" },
+				{ "if (k.id == 5) { throw field.strips[1]; } k.strip = field.strips[2];", "Strip{" },
+				{ "if (k.id == 0) { throw field.strips[1].cells; }", "[Cell{" },
+				{ "if (k.id == 0) { throw \"stop\"; } for (int i = 0; i < 200; ++i) { k.got += field.sum(); k.strip = field.strips[i % 4]; }", "stop" },
+				{ "k.got = field.strips[1].bits[k.id * 10];", "Array index 10 out of bounds" },
+				{ "try { throw field.strips[1]; } catch (e) { k.strip = field.strips[0]; k.got = k.strip.sum(); }", "ran" }
+			};
+			for (const size_t workers : { size_t{1}, size_t{4} }) {
+				auto e = make_engine();
+				jai::stdlib::register_all(*e);
+				e->parallel_thread_count(workers);
+				e->execute(program);
+				const std::string at = " (" + std::to_string(workers) + " workers)";
+				for (const std::string body : bodies) {
+					check_eq(std::string(), e->execute("using math::vec3; field = Field(); fields = [Field(), Field()]; string wrong = \"\"; for (int round = 0; round < 5; ++round) { reset(); for (Kept& k : kept) { " + body +
+					         " } string plain = to_json(kept); string before = held(); reset(); parallel_for (Kept& k : kept) { " + body +
+					         " } if (plain != to_json(kept)) { wrong += `round ${round} differs;`; } if (before != held()) { wrong += `round ${round} changed the program;`; } change(round); } wrong").as_string(), body + at);
+				}
+				for (const auto& [body, begins] : ends) {
+					const std::string said = e->execute("reset(); string before = held(); string said = \"ran\"; try { parallel_for (Kept& k : kept) { " + std::string(body) +
+					                                    " } } catch (e) { said = `${e}`; } before == held() ? said : \"changed the program\"").as_string();
+					check_true(said.rfind(begins, 0) == 0, std::string(body) + at + ": '" + said + "'");
+					check_true(e->execute("field.strips[1].cells[0].h += 1.0; field.strips[1].bits.push(1.0); field.row.push(Cell(3.0)); float plain = field.sum(); bool same = true;"
+					                      "reset(); parallel_for (Kept& k : kept) { k.got = field.sum(); } for (const Kept& k : kept) { same = same && k.got == plain; } same").as_bool(), std::string("after ") + body + at);
+				}
+			}
+		});
+
+		test("a_captured_container_answers_alike_empty_and_filled", [this]() {
+			// What stands where a method is called decides, so a body runs on however often its containers empty and its handles are reset:
+			// where nothing stands nothing runs, as in the serial loop
+			const std::string prelude = R"(
+				class Gate { float open = 1.0; array<int> ids = [4]; float meet(float x) { return x + open; } }
+				class Hoop : Gate { float meet(float x) override { return x * 2.0; } }
+				class Yard {
+					array<Gate> gates; array<array<Gate>> rows; map<string, Gate> named;
+					float each(float x) { for (const auto& g : gates) { x = g.meet(x); } return x; }
+				}
+				array<Gate> A; array<array<Gate>> N; map<int, Gate> M; array<var> V; Yard Y;
+				shared_ptr<Gate> H; shared_ptr<Yard> HY;
+				void drain() { A = []; N = []; M.clear(); V = []; Y = Yard(); H = null; HY = null; }
+				void fill() {
+					drain();
+					A = [Gate(), Hoop()]; N = [[Gate()], [], [Hoop()]]; M[0] = Gate(); M[7] = Hoop(); V = [Gate(), Hoop()];
+					Y.gates = [Gate(), Hoop()]; Y.rows = [[Hoop()], [Gate()]]; Y.named["a"] = Gate();
+					H = make_shared<Gate>(); HY = make_shared<Yard>(); HY.gates = [Gate(), Hoop()];
+				}
+				float each(const array<Gate>& gs, float x) { for (const Gate& g : gs) { x = g.meet(x); } return x; }
+				float any(const auto& gs, float x) { for (int k = 0; k < gs.size(); ++k) { x = gs[k].meet(x) + gs[k].open; } return x; }
+				array<float> out; array<string> got; array<string> want;
+				void both(var region, var serial) {
+					for (int round = 0; round < 5; ++round) {
+						if (round == 1) { N = [[]]; Y.rows = [[]]; HY = make_shared<Yard>(); } else if (round % 2 == 0) { drain(); } else { fill(); }
+						out = [1.0, 2.0, 3.0]; region(); got.push(to_json(out));
+						out = [1.0, 2.0, 3.0]; serial(); want.push(to_json(out));
+					}
+				}
+			)";
+			const char* const bodies[] = {
+				"for (int k = 0; k < A.size(); ++k) { o = A[k].meet(o) + A[k].open + A[k].ids[0] + A[k].ids.size(); }",
+				"for (const Gate& g : A) { o = g.meet(o) + g.open; }",
+				"o = each(A, o);",
+				"o = any(A, o);",
+				"for (int i = 0; i < N.size(); ++i) { for (int k = 0; k < N[i].size(); ++k) { o = N[i][k].meet(o) + N[i][k].open; } }",
+				"for (const auto& row : N) { for (const auto& g : row) { o = g.meet(o); } }",
+				"if (M.contains(7)) { o = M[7].meet(o) + M[7].open; }",
+				"for (const auto& it : M) { o = it.second.meet(o); }",
+				"for (int k = 0; k < V.size(); ++k) { o = V[k].meet(o) + V[k].open; }",
+				"for (int k = 0; k < Y.gates.size(); ++k) { o = Y.gates[k].meet(o) + Y.gates[k].open; }",
+				"for (const auto& row : Y.rows) { for (const auto& g : row) { o = g.meet(o); } }",
+				"if (Y.named.contains(\"a\")) { o = Y.named[\"a\"].meet(o); }",
+				"o = Y.each(o);",
+				"if (H != null) { o = H.meet(o) + H.open; }",
+				"if (null != HY) { for (int k = 0; k < HY.gates.size(); ++k) { o = HY.gates[k].meet(o); } o = HY.each(o); }",
+			};
+			for (const char* body : bodies) {
+				auto e = make_engine();
+				jai::stdlib::register_all(*e);
+				const std::string b = body;
+				check_matches_serial_at(e, prelude + "both([]() { parallel_for (auto& o : out) { " + b + " } }, []() { for (auto& o : out) { " + b + " } });\n"
+				                           "return [to_json(got), to_json(want)];", {1, 4});
+			}
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			check_matches_serial_at(e, prelude + R"(
+				float through(float o) { for (int k = 0; k < A.size(); ++k) { o = A[k].meet(o) + A[k].open; } return o; }
+				both([]() { out = parallel_transform(out, [](float o) { for (int k = 0; k < A.size(); ++k) { o = A[k].meet(o) + A[k].open; } return o; }); },
+				     []() { for (auto& o : out) { o = through(o); } });
+				both([]() { out[0] = parallel_reduce(out, 0.0, [](float a, float o) { for (const Gate& g : A) { o = g.meet(o) + g.open; } return a + o; }, [](float a, float b) { return a + b; }); },
+				     []() { float sum = 0.0; for (const auto& o : out) { sum += through(o); } out[0] = sum; });
+				return [to_json(got), to_json(want)];
+			)", {1, 4});
+		});
+
+		test("captured_methods_are_judged_by_the_objects_that_stand_there", [this]() {
+			// One rule for a named container, a field's and a field's object: the refusal comes with the first object whose method writes it,
+			// and a container's own writing builtin is refused at any size, though a class in it has a method of that name
+			const std::string prelude = R"(
+				class Gate { float open = 1.0; float tick(float x) { return x + open; } void clear() { } }
+				class Hoop : Gate { float tick(float x) override { open += 1.0; return x + open; } }
+				class Frame { Gate door; Gate spare; array<Gate> gates; float pass(float x) { return door.tick(x); }
+				              float all(float x) { for (int k = 0; k < gates.size(); ++k) { x = gates[k].tick(x); } return x; } }
+				class Base { float own(float x) { return x; } float sum(float x) { return own(x); } }
+				class Count : Base { int n = 0; float own(float x) override { n += 1; return x + n; } }
+				class Holder : Base { Base inner; float own(float x) override { return inner.sum(x); } }
+				array<Gate> A; array<array<Gate>> N; map<int, Gate> M; Frame F; Holder W;
+				array<float> out = [1.0, 2.0, 3.0, 4.0];
+				string go(var region) { try { region(); return "ran"; } catch (e) { return "" + e; } }
+			)";
+			struct judged { const char* body; const char* gates; const char* writer; const char* captured; };
+			const std::string tick = "parallel_for: method 'tick' of 'Hoop' writes its object, and captured '";
+			const judged rows[] = {
+				{ "for (int k = 0; k < A.size(); ++k) { o = A[k].tick(o); }", "A.push(Gate());", "A.push(Hoop());", "A" },
+				{ "for (const auto& g : A) { o = g.tick(o); }", "A.push(Gate());", "A.push(Hoop());", "A" },
+				{ "for (const auto& row : N) { for (const auto& g : row) { o = g.tick(o); } }", "N.push([Gate()]);", "N[0].push(Hoop());", "N" },
+				{ "for (const auto& it : M) { o = it.second.tick(o); }", "M[0] = Gate();", "M[1] = Hoop();", "M" },
+				{ "for (int k = 0; k < F.gates.size(); ++k) { o = F.gates[k].tick(o); }", "F.gates.push(Gate());", "F.gates.push(Hoop());", "F" },
+				{ "o = F.door.tick(o);", "F.spare = Hoop();", "F.door = Hoop();", "F" },
+			};
+			for (const judged& row : rows) {
+				for (const size_t workers : {size_t(1), size_t(4)}) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					const std::string got = e->execute(prelude + "void region() { parallel_for (auto& o : out) { " + row.body + " } }\n"
+					                                   "string empty = go(region); " + row.gates + " string filled = go(region); " + row.writer + " string refused = go(region);\n"
+					                                   "A = []; N = []; M.clear(); F = Frame(); return empty + \"|\" + filled + \"|\" + go(region) + \"|\" + refused;").as<std::string>();
+					check_true(got.rfind("ran|ran|ran|" + tick + row.captured + "' is read-only", 0) == 0, std::string(row.body) + ": " + got);
+				}
+			}
+			struct refusal { const char* setup; const char* body; const char* text; };
+			const refusal refusals[] = {
+				{ "F.door = Hoop();", "o = F.pass(o);", "parallel_for: method 'pass' of 'Frame' writes its object, and captured 'F' is read-only" },
+				{ "F.gates = [Gate(), Hoop()];", "o = F.all(o);", "parallel_for: method 'all' of 'Frame' writes its object, and captured 'F' is read-only" },
+				{ "W.inner = Count();", "o = W.sum(o);", "parallel_for: method 'sum' of 'Holder' writes its object, and captured 'W' is read-only" },
+				{ "", "A.clear();", "parallel_for: method 'clear' may mutate captured state 'A'" },
+				{ "A = [Gate()];", "A.clear();", "parallel_for: method 'clear' may mutate captured state 'A'" },
+				{ "", "N[0].clear();", "parallel_for: method 'clear' may mutate captured state 'N'" },
+				{ "N = [[Gate()]];", "N[0].clear();", "parallel_for: method 'clear' may mutate captured state 'N'" },
+				{ "M[0] = Gate();", "M.clear();", "parallel_for: method 'clear' may mutate captured state 'M'" },
+				{ "", "F.gates.clear();", "parallel_for: method 'clear' may mutate captured state 'F'" },
+				{ "F.gates = [Gate()];", "F.gates.clear();", "parallel_for: method 'clear' may mutate captured state 'F'" },
+				{ "var T = [\"ab\"];", "T[0].append(\"c\");", "parallel_for: method 'append' may mutate captured state 'T'" },
+				{ "var L = [[1]];", "L[0].push(2);", "parallel_for: method 'push' may mutate captured state 'L'" },
+			};
+			for (const refusal& r : refusals) {
+				auto e = make_engine();
+				jai::stdlib::register_all(*e);
+				e->parallel_thread_count(4);
+				const std::string got = error_of(e, prelude + r.setup + " parallel_for (auto& o : out) { " + r.body + " }");
+				check_true(got.rfind(r.text, 0) == 0, std::string(r.setup) + r.body + ": expected '" + r.text + "', got '" + got + "'");
+			}
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			check_matches_serial_at(e, prelude + R"(
+				F.gates = [Gate(), Gate()]; A = [Gate()]; array<float> serial = [1.0, 2.0, 3.0, 4.0];
+				parallel_for (auto& o : out) { o = F.pass(o) + F.all(o) + W.sum(o); A[0].clear(); }
+				for (auto& o : serial) { o = F.pass(o) + F.all(o) + W.sum(o); A[0].clear(); }
+				return [to_json(out), to_json(serial)];
+			)", {1, 4});
 		});
 
 		test("captured_cpp_objects_run_their_parallel_methods", [this]() {
@@ -2616,14 +4000,14 @@ public:
 				for (var i = 0; i < 64; i++) { a.push(i); }
 				try { parallel_for (auto& x : a) { x = a[0] + x; } } catch (err) { return err; }
 				return "no-error";
-				)", {"container being mutated"}},
+				)", {"array 'a' is walked by 'x', which may write it, and read at"}},
 				{R"(
 				class Node { var payload = 0; }
 				var a = [];
 				for (var i = 0; i < 32; i++) { a.push(Node()); }
 				try { parallel_for (auto& x : a) { x.payload = 1; } } catch (err) { return err; }
 				return "no-error";
-				)", {"cannot be proven exclusive"}},
+				)", {"element 0 (Node) cannot be proven exclusive: field 'payload' holds var (only value-semantic shapes are"}},
 				{R"(
 				var total = 0;
 				class Cell { int v = 0; void sink() { total = total + v; } }
@@ -2660,7 +4044,7 @@ public:
 				for (int i = 0; i < 32; i++) { a.push(Node()); }
 				try { parallel_for (auto& x : a) { x.payload = 1; } } catch (err) { return err; }
 				return "no-error";
-				)", {"cannot be proven exclusive"}},
+				)", {"element 0 (Node) cannot be proven exclusive: field 'payload' holds var (only value-semantic shapes are"}},
 			};
 			check_each(cases, [](const verdict_case& c) {
 				auto e = make_engine();
@@ -2716,8 +4100,18 @@ public:
 				{"parallel_for (auto& h, auto& w : hs, ws) { h.x = h.x + 1; } return total();", "64"},
 				{"array<shared_ptr<C>> other = hs; other[3] = hs[1]; try { parallel_for (auto& h, auto& o : hs, other) { h.x = 1; } } catch (err) { return err; } return \"ran\";",
 				 "parallel_for: elements 1 and 3 hold the same object (an object a body reaches through a handle element belongs to one element)"},
+				// the repeat first in element order, whichever array the walk meets it in and whatever a larger region left
+				{"hs[40] = hs[7]; hs[9] = hs[7]; try { parallel_for (auto& h : hs) { h.x = 1; } } catch (err) { return err; } return \"ran\";",
+				 "parallel_for: elements 7 and 9 hold the same object (an object a body reaches through a handle element belongs to one element)"},
+				{"hs[60] = hs[1]; hs[20] = hs[19]; try { parallel_for (auto& h : hs) { h.x = 1; } } catch (err) { return err; } return \"ran\";",
+				 "parallel_for: elements 19 and 20 hold the same object (an object a body reaches through a handle element belongs to one element)"},
+				{"array<shared_ptr<C>> other = hs; other[2] = hs[50]; try { parallel_for (auto& h, auto& o : hs, other) { h.x = 1; } } catch (err) { return err; } return \"ran\";",
+				 "parallel_for: elements 2 and 50 hold the same object (an object a body reaches through a handle element belongs to one element)"},
+				{"array<shared_ptr<C>> many = []; for (int i = 0; i < 3000; i++) { many.push(new C()); } parallel_for (auto& h : many) { h.x = 1; } parallel_for (auto& h : hs) { h.x = h.x + 3; } "
+				 "many[2999] = many[0]; try { parallel_for (auto& h : many) { h.x = 2; } } catch (err) { return `${total()} ${many[5].x} ${err}`; } return \"ran\";",
+				 "192 1 parallel_for: elements 0 and 2999 hold the same object (an object a body reaches through a handle element belongs to one element)"},
 				{"var rows = []; for (int i = 0; i < 64; i++) { rows.push([registry[i]]); } try { parallel_for (auto& r : rows) { r[0].x = 1; } } catch (err) { return err; } return \"ran\";",
-				 "parallel_for: element 0 cannot be proven exclusive (only value-semantic shapes are: primitives, strings, math vectors, value containers, flat value-class instances and distinct handles to them)"},
+				 "parallel_for: element 0 (array) cannot be proven exclusive (only value-semantic shapes are: primitives, strings, math vectors, value containers, flat value-class instances and distinct handles to them)"},
 				{"int bump(shared_ptr<C> h) { return h.x + 5; } var out = parallel_transform(hs, bump); return out[63];", "5"},
 			};
 			for (const auto& [body, expected] : cases) {
@@ -2730,9 +4124,553 @@ public:
 			}
 		});
 
-		// out[i] with i a loop variable writes disjoint slots: each worker writes a private copy and the join copies every element's
-		// slot back in element order, up to the first failing element (the serial loop's stores); anything else writing or reading
-		// the written array elsewhere raises, and so do two elements carrying one index
+		// A map finds an array, a map or an object of a class without an order by its identity, so it holds the program's own
+		// object: the barrier walks such a key where it stands, and what found it before the region finds it after
+		test("a_key_found_by_identity_stays_the_object_it_was", [this]() {
+			const std::string prelude = R"(
+				class K { int a = 1; int b = 2; }
+				class T { string s = "t"; int a = 4; }
+				class V { string s = "v"; int a = 1; bool operator<(const V& o) { return a < o.a; } }
+				class ByList { map<array<int>, int> am; int z = 4; }
+				class ByMap { map<map<int, int>, int> am; }
+				class ByObject { map<K, int> am; }
+				class Texts { map<array<string>, int> am; array<string> ak = ["7"]; int out = 0; }
+				class Numbers { map<array<int>, string> am; array<int> ak = [7]; int out = 0; }
+				class Named { map<T, int> am; T at; int out = 0; }
+				class Ordered { map<V, int> am; int out = 0; }
+				array<int> ns = [0, 0, 0, 0, 0, 0, 0, 0];
+				array<int> prog = [3];
+				string all(const array<int>& xs) { string s; for (int x : xs) { s += to_string(x); } return s; }
+			)";
+			const std::vector<std::pair<std::string, std::string>> cases {
+				// in a captured object: each worker's view has its own keys
+				{"ByList one; one.am[prog] = 8; parallel_for (int& n : ns) { n = one.am.size(); } return `${all(ns)} ${one.am.has(prog)}`;", "11111111 true"},
+				{"ByList one; one.am[prog] = 8; parallel_for (int& n : ns) { n = one.z; } return `${all(ns)} ${one.am.has(prog)}`;", "44444444 true"},
+				{"ByList one; one.am[prog] = 2; parallel_for (int& n : ns) { for (const auto& [k, v] : one.am) { n += k[0] * v; } } return `${all(ns)} ${one.am.has(prog)}`;", "66666666 true"},
+				{"ByMap one; map<int, int> at = {1: 2}; one.am[at] = 8; parallel_for (int& n : ns) { n = one.am.size(); } return `${all(ns)} ${one.am.has(at)}`;", "11111111 true"},
+				{"ByObject one; K at; one.am[at] = 3; parallel_for (int& n : ns) { for (const auto& [k, v] : one.am) { n += k.b * v; } } return `${all(ns)} ${one.am.has(at)}`;", "66666666 true"},
+				// in an element: its own key, the program's, and one a map outside the loop holds
+				{"array<Texts> es; for (int i = 0; i < 8; ++i) { es.push(Texts()); es[i].am[es[i].ak] = i; } parallel_for (Texts& e : es) { if (e.am.has(e.ak)) { e.out = e.am[e.ak]; } } return `${es[7].out} ${es[7].am.has(es[7].ak)}`;", "7 true"},
+				{"array<Numbers> es; for (int i = 0; i < 8; ++i) { es.push(Numbers()); es[i].am[es[i].ak] = `n${i}`; } parallel_for (Numbers& e : es) { e.out = e.am[e.ak].size(); e.am[e.ak] += \"x\"; } return `${es[7].out} ${es[7].am[es[7].ak]}`;", "2 n7x"},
+				{"array<Texts> es; array<array<string>> keys; for (int i = 0; i < 8; ++i) { es.push(Texts()); keys.push([\"k\"]); es[i].am[keys[i]] = i; } parallel_for (Texts& e : es) { e.out = e.am.size(); } return `${es[7].out} ${es[7].am.has(keys[7])}`;", "1 true"},
+				{"array<Named> es; for (int i = 0; i < 8; ++i) { es.push(Named()); es[i].am[es[i].at] = i; } parallel_for (Named& e : es) { for (const auto& [k, v] : e.am) { e.out += k.a * v; } e.at.s += \"!\"; } return `${es[7].out} ${es[7].am.has(es[7].at)} ${es[7].at.s}`;", "28 true t!"},
+				{"array<Texts> es; map<array<string>, int> index; for (int i = 0; i < 8; ++i) { es.push(Texts()); index[es[i].ak] = i; } parallel_for (Texts& e : es) { e.ak.push(\"8\"); e.out = e.ak.size(); } return `${es[7].out} ${index.has(es[7].ak)}`;", "2 true"},
+				{"array<map<array<string>, string>> es = [{}, {}]; array<string> at = [\"3\"]; es[1][at] = \"s\"; parallel_for (auto& e : es) { e[[\"4\"]] = \"q\"; } return `${es[0].size()} ${es[1].size()} ${es[1].has(at)}`;", "1 2 true"},
+				// one key object in several elements' maps, where the body never comes to them, and a class found by its value
+				{"array<Texts> es; array<string> at = [\"3\"]; for (int i = 0; i < 8; ++i) { es.push(Texts()); es[i].am[at] = i; } parallel_for (Texts& e : es) { e.out = e.ak.size(); } return `${es[7].out} ${es[7].am.has(at)}`;", "1 true"},
+				{"array<Ordered> es; V at; for (int i = 0; i < 8; ++i) { es.push(Ordered()); es[i].am[at] = i; } parallel_for (Ordered& e : es) { for (const auto& [k, v] : e.am) { e.out += k.a * v; } } return `${es[7].out} ${es[7].am.has(at)}`;", "7 true"},
+			};
+			for (const auto& [body, expected] : cases) {
+				for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					check_eq(expected, e->execute(prelude + body).to_string(), std::to_string(workers) + " workers: " + body);
+				}
+			}
+			// the holders of a key the program shares with one element's map, before and after its lanes walked, copied and dropped it
+			for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+				auto e = make_engine();
+				jai::stdlib::register_all(*e);
+				e->parallel_thread_count(workers);
+				e->execute(prelude + R"(
+					array<ByList> es; array<array<int>> keys; int gone = 0;
+					for (int i = 0; i < 64; ++i) { es.push(ByList()); keys.push([i]); }
+					array<int> kept = [5]; array<int> dropped = [6];
+					es[40].am[kept] = 1; es[41].am[dropped] = 1;
+				)");
+				const auto holders = [&](const char* name) { const script_value held = e->get_variable(name); return held.deref().get_storage().get<strong_ptr<script_array>>().use_count(); };
+				const auto kept = holders("kept"), dropped = holders("dropped");
+				e->execute(R"(parallel_for (ByList& e : es) {
+					for (int r = 0; r < 50; ++r) { for (const auto& [k, v] : e.am) { e.z += k.size(); } auto ks = e.am.keys(); map<array<int>, int> m = e.am; }
+					if (e.am.size() == 1 && e.am.keys()[0][0] == 6) { e.am.clear(); }
+				})");
+				check_eq(kept, holders("kept"), "a key an element's map keeps, at " + std::to_string(workers) + " workers");
+				check_eq(dropped - 1, holders("dropped"), "a key an element's map let go of, at " + std::to_string(workers) + " workers");
+				check_true(detail::engine_access::parallel_state(*e).element_shared_parts.size() == 2, "each shared key is met once");
+			}
+		});
+
+		// One key object in the maps of several elements: each lane puts its own copy into the places of the elements it runs, the maps hold the program's object
+		// again after the loop, and its holders are those of the plain loop, a body that raised among them
+		test("a_key_the_elements_share_is_found_read_and_dropped_as_in_a_plain_loop", [this]() {
+			const std::string prelude = R"(
+				class K { int a = 1; array<int> in = [4]; }
+				class E { map<K, int> km; map<K, int> other; map<array<int>, int> am; int o = 0; int read() { int s = 0; for (const auto& [k, w] : km) { s += k.a * w; } return s; } }
+				K gk; K gl; array<int> home = [1, 2]; array<E> es; array<shared_ptr<E>> hs; array<int> idx; array<int> out;
+				void fill(auto& e) { e.km[gk] = 3; e.km[gl] = 4; e.other[gk] = 5; e.am[home] = 6; }
+				for (int i = 0; i < 40; ++i) { es.push(E()); fill(es[i]); hs.push(make_shared<E>()); fill(hs[i]); idx.push(i); out.push(0); }
+				string one(const E& e) { int n = 0; for (const auto& [k, w] : e.km) { n += k.a * 10 + w; } for (const auto& [k, w] : e.other) { n += k.a * 1000 + w; } for (const auto& [k, w] : e.am) { n += k.size() * 100000 + w; }
+					return `${e.o} ${n} ${e.km.has(gk)} ${e.km.has(gl)} ${e.other.has(gk)} ${e.am.has(home)};`; }
+				string shown() { gk.a = 7; gl.a = 8; home.push(3); string s = ""; for (const E& e : es) { s += one(e); } for (auto& h : hs) { s += one(h); } return s + `${out}`; }
+				class H { int id = 1; int hash() { return id; } } class ByHash { map<H, int> hm; int o = 0; }
+			)";
+			struct form { std::string name, plain, parallel; };
+			const std::vector<form> forms {
+				{"PFOR", "for", "parallel_for"},
+				{"ZIP {", "for (int i : idx) { int& n = out[i]; E& e = es[i];", "parallel_for (int& n, E& e, int i : out, es, idx) {"},
+				{"TRANSFORM;", "for (int i : idx) { E e = es[i]; out[i] = e.km.size() + (e.km.has(gk) ? 10 : 0); }", "auto got = parallel_transform(es, (E e) => e.km.size() + (e.km.has(gk) ? 10 : 0)); for (int i : idx) { out[i] = got[i]; }"},
+				{"LOOP {", "for (int i : idx) { E& e = es[i];", "parallel_for (E& e, int i : es, idx) {"},
+				{"CONST {", "for (int i : idx) { const E& e = es[i];", "parallel_for (const E& e, int i : es, idx) {"},
+				{"VALUE {", "for (int i : idx) { E e = es[i];", "parallel_for (E e, int i : es, idx) {"},
+				{"HANDLE {", "for (int i : idx) { auto& e = hs[i];", "parallel_for (auto& e, int i : hs, idx) {"},
+			};
+			const std::vector<std::string> programs {
+				"LOOP { e.o = e.km.size() + e.am.size(); }",
+				"LOOP { e.o = (e.km.has(gk) ? 1 : 0) + (e.km.has(gl) ? 2 : 0) + (e.other.has(gk) ? 4 : 0) + (e.am.has(home) ? 8 : 0); }",
+				"LOOP { for (const auto& [k, w] : e.km) { e.o += k.a * w + k.in[0]; } for (const auto& [k, w] : e.am) { e.o += k.size() * w; } }",
+				"LOOP { for (auto& [k, w] : e.km) { w += i; } for (auto [k, w] : e.am) { e.o += w + k[1]; } }",
+				"LOOP { e.o = e.read(); }",
+				"LOOP { e.km[gk] = 9; e.other[gl] = 1; e.am[home] += i; }",
+				"LOOP { e.km.erase(gk); e.other.erase(gk); if (i % 2 == 0) { e.am.clear(); } }",
+				"LOOP { map<K, int> was = e.km; e.o = was.size() + (was.has(gk) ? 10 : 0); e.km = e.other; e.other = was; }",
+				"LOOP { map<K, int> l; l[gl] = i; e.km = l; e.o = l.size(); }",
+				"LOOP { E c = e; c.km.clear(); e.o = c.am.size() + c.other.size(); }",
+				"LOOP { for (const auto& [k, w] : e.km) { K own = k; own.a += 1; e.o += own.a; } }",
+				"LOOP { for (const auto& [k, w] : e.km) { e.other[k] = w + 1; } }",
+				"LOOP { if (i % 7 == 0) { int n = 0; for (int j = 0; j < 4000; ++j) { n += j % 3; } e.o = n; } e.km[gl] += 1; }",
+				"CONST { out[i] = (e.km.has(gk) ? 1 : 0) + e.am.size(); }",
+				"CONST { int n = 0; for (const auto& [k, w] : e.km) { n += k.a * w; } out[i] = n; }",
+				"CONST { int n = 0; for (const auto& [k, w] : es[(i + 1) % es.size()].km) { n += k.a * w; } out[i] = n + e.km.size(); }",
+				"VALUE { e.km.clear(); e.other[gl] = 2; out[i] = e.am.size() + e.other.size(); }",
+				"HANDLE { e.o = e.km.size() + (e.am.has(home) ? 10 : 0); e.km.erase(gk); }",
+				"for (int lap = 0; lap < 2; ++lap) { LOOP { e.km[gk] += 1; e.o += e.km.size(); if (i == 3) { e.am.clear(); } } }",
+				"void step(int lap) { LOOP { e.km[gk] += lap; e.o += e.km.size(); } } for (int lap = 0; lap < 3; ++lap) { step(lap); es[0].km.erase(gl); }",
+				"LOOP { e.o = e.km.size(); } es.pop(); es.pop(); idx.pop(); idx.pop(); LOOP { e.o += e.other.size(); }",
+				"LOOP { e.o = e.km.size(); } es.clear();",
+				"ZIP { n = e.km.size() + e.am.size(); e.am.erase(home); }",
+				"TRANSFORM;",
+				"array<map<array<int>, int>> ms = [{}, {}, {}]; for (auto& m : ms) { m[home] = 1; } PFOR (auto& m : ms) { if (m.has(home)) { m.clear(); m[[4]] = 2; } } for (int i = 0; i < 3; ++i) { out[i] = ms[i].size() + (ms[i].has(home) ? 10 : 0); }",
+				"array<ByHash> bs = [ByHash(), ByHash(), ByHash()]; H hk; for (ByHash& b : bs) { b.hm[hk] = 1; } PFOR (ByHash& b : bs) { b.o = b.hm.size() + (b.hm.has(hk) ? 10 : 0); b.hm[hk] += 1; } for (int i = 0; i < 3; ++i) { out[i] = bs[i].o * 100 + bs[i].hm[hk]; }",
+				"try { LOOP { e.km.erase(gl); e.am[home] += 1; if (i == 0) { throw \"stop\"; } e.o = 1; } } catch (x) { } int bad = 0; for (E& e : es) { if (!e.km.has(gk) || !e.am.has(home) || e.other.size() != 1) { ++bad; } e.o = bad; e.km[gl] = 4; e.am[home] = 6; } LOOP { for (const auto& [k, w] : e.km) { e.o += k.a * w; } e.km[gk] += 1; }",
+				"try { LOOP { e.km.erase(gl); e.am[home] += 1; if (i == 17) { throw \"stop\"; } e.o = 1; } } catch (x) { } int bad = 0; for (E& e : es) { if (!e.km.has(gk) || !e.am.has(home) || e.other.size() != 1) { ++bad; } e.o = bad; e.km[gl] = 4; e.am[home] = 6; } LOOP { for (const auto& [k, w] : e.km) { e.o += k.a * w; } e.km[gk] += 1; }",
+				"try { LOOP { e.km.erase(gl); e.am[home] += 1; if (i == 39) { throw \"stop\"; } e.o = 1; } } catch (x) { } int bad = 0; for (E& e : es) { if (!e.km.has(gk) || !e.am.has(home) || e.other.size() != 1) { ++bad; } e.o = bad; e.km[gl] = 4; e.am[home] = 6; } LOOP { for (const auto& [k, w] : e.km) { e.o += k.a * w; } e.km[gk] += 1; }",
+			};
+			for (const std::string& program : programs) {
+				const auto ran = [&](bool parallel, size_t workers) {
+					std::string text = program;
+					for (const form& f : forms) {
+						const std::string& head = parallel ? f.parallel : f.plain;
+						for (size_t at = text.find(f.name); at != std::string::npos; at = text.find(f.name, at + head.size())) { text.replace(at, f.name.size(), head); }
+					}
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					try { e->execute(prelude + text); } catch (const std::exception& ex) { return std::string(ex.what()); }
+					std::string held;
+					for (const char* name : {"gk", "gl"}) { held += " " + std::to_string(e->get_variable(name).deref().get_object_holder().use_count()); }
+					{ const script_value home = e->get_variable("home"); held += " " + std::to_string(home.deref().get_storage().get<strong_ptr<script_array>>().use_count()); }
+					return e->execute("shown()").to_string() + held;
+				};
+				const std::string expected = ran(false, 1);
+				for (size_t workers : {size_t(1), size_t(2), size_t(8)}) { check_eq(expected, ran(true, workers), std::to_string(workers) + " workers: " + program); }
+			}
+		});
+
+		// While one lane puts its copies of shared keys into its block's maps, another may read them through another name: each such name is a copy made before
+		// the lanes start. Blocks of one element, so that the lanes interleave
+		test("no_lane_reads_a_map_while_another_puts_a_key_into_it", [this]() {
+			const std::string prelude = R"(
+				class K { int a = 1; array<int> in = [4]; }
+				class E { map<K, int> km; map<array<int>, int> am; int o = 0; }
+				class Holder { array<E> held; }
+				class Reg { static array<E> all; }
+				namespace store { array<E> all; }
+				K gk; K gl; array<int> home = [1, 2]; array<E> es; array<shared_ptr<E>> hs; array<int> idx; array<int> out;
+				void fill(auto& e, int i) { e.km[gk] = 3 + i; e.km[gl] = 4; e.am[home] = 6; }
+				array<E> filled() { array<E> r; for (int i = 0; i < 24; ++i) { r.push(E()); fill(r[i], i); } return r; }
+				es = filled(); Reg::all = filled(); store::all = filled(); Holder hold; hold.held = filled(); shared_ptr<Holder> hh = make_shared<Holder>(); hh.held = filled(); array<array<E>> grid = [filled(), filled()];
+				array<map<array<int>, int>> ms;
+				for (int i = 0; i < 24; ++i) { hs.push(make_shared<E>()); fill(hs[i], i); idx.push(i); out.push(0); ms.push({}); ms[i][home] = i; }
+				void again(array<E>& a) { for (int i = 0; i < 24; ++i) { a[i].km.clear(); a[i].am.clear(); fill(a[i], i); } }
+				again(es); again(Reg::all); again(store::all); again(hold.held); again(hh.held); again(grid[0]); again(grid[1]);
+				int read(const E& e) { int n = 0; for (int j = 0; j < 40; ++j) { n += j % 3; } for (const auto& [k, w] : e.km) { n += k.a * w + k.in[0]; } for (const auto& [k, w] : e.am) { n += k.size() * w; } return n + (e.km.has(gk) ? 100 : 0) + (e.am.has(home) ? 1000 : 0); }
+				int read_map(const map<K, int>& m) { int n = 0; for (int j = 0; j < 40; ++j) { n += j % 3; } for (const auto& [k, w] : m) { n += k.a * w + k.in[0]; } return n + (m.has(gk) ? 100 : 0); }
+				int neighbour(int i) { return read(es[(i + 1) % 24]); }
+				string shown() { gk.a = 7; home.push(3); string s = `${out}`; for (const E& e : es) { s += ` ${e.o} ${read(e)}`; } for (auto& h : hs) { s += ` ${h.o} ${read(h)}`; } for (const E& e : hh.held) { s += ` ${read(e)}`; } for (const E& e : store::all) { s += ` ${read(e)}`; } for (const auto& m : ms) { s += ` ${m.has(home)}`; } return s; }
+			)";
+			struct row { const char* before; const char* variable; const char* walked; const char* code; };
+			const row rows[] = {
+				{"", "const E& e", "es", "out[i] += read(e);"},
+				{"", "const E& e", "es", "out[i] += read(e) + read(es[(i + 1) % 24]);"},
+				{"", "const E& e", "es", "out[i] += read(e) + neighbour(i);"},
+				{"", "const E& e", "es", "for (const E& other : es) { out[i] += read(other); }"},
+				{"", "const E& e", "hold.held", "out[i] += read(e) + read(hold.held[(i + 1) % 24]);"},
+				{"", "const E& e", "hh.held", "out[i] += read(e) + read(hh.held[(i + 1) % 24]);"},
+				{"", "const E& e", "store::all", "out[i] += read(e) + read(store::all[(i + 1) % 24]);"},
+				{"", "const E& e", "Reg::all", "out[i] += read(e) + read(Reg::all[(i + 1) % 24]);"},
+				{"", "const E& e", "grid[1]", "out[i] += read(e) + read(grid[1][(i + 1) % 24]);"},
+				{"", "const auto& m", "ms", "out[i] += (m.has(home) ? 1 : 0) + ms[(i + 1) % 24].size(); for (const auto& [k, w] : ms[(i + 5) % 24]) { out[i] += k.size() * w; }"},
+				{"E& r = es[3];", "const E& e", "es", "out[i] += read(e) + read(r);"},
+				{"map<K, int>& r = es[3].km;", "const E& e", "es", "out[i] += read(e) + read_map(r);"},
+				{"const auto& r = es[3].km;", "const E& e", "es", "out[i] += read(e) + read_map(r);"},
+				{"", "const E& e", "es", "array<E> own = es; out[i] += read(own[(i + 1) % 24]);"},
+				{"", "E e", "es", "e.km.clear(); out[i] += e.am.size() + read(es[(i + 1) % 24]);"},
+				{"", "E& e", "es", "e.km[gk] += 1; e.am[home] += i; e.o = read(e); out[i] += e.o;"},
+				{"", "const auto& h", "hs", "out[i] += read(h);"},
+			};
+			check_each(rows, [&](const row& r) {
+				const auto ran = [&](bool parallel, size_t workers) {
+					const std::string named = std::string(r.variable), walked = r.walked;
+					const std::string loop = parallel ? "parallel_for (" + named + ", int i : " + walked + ", idx) {" : "for (int i : idx) { " + named + " = " + walked + "[i];";
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					try {
+						return e->execute(prelude + r.before + " for (int lap = 0; lap < 25; ++lap) { " + loop + r.code + " } } return shown();").to_string();
+					} catch (const std::exception& ex) { return std::string(ex.what()); }
+				};
+				const std::string expected = ran(false, 1);
+				check_true(expected.rfind("[", 0) == 0, std::string(r.code) + ": " + expected);
+				for (size_t workers : {size_t(1), size_t(2), size_t(8)}) { check_eq(expected, ran(true, workers), std::to_string(workers) + " workers: " + r.variable + " : " + r.walked + " " + r.code); }
+			});
+		});
+
+		// A key that is also a part of another element, or one whose copy would run a destructor: refused before the loop, and nothing in the program changed
+		test("a_key_two_elements_hold_that_no_lane_can_copy_is_refused", [this]() {
+			const std::string prelude = R"(
+				class K { int a = 1; }
+				class E { map<array<int>, int> am; int out = 0; }
+				class O { map<K, int> om; K at; int out = 0; }
+				class L { map<array<int>, int> links; array<int> at = [1]; int out = 0; }
+				class P { array<int> at = [1]; }
+				class D { int a = 1; ~D() { a = 0; } }
+				class W { map<D, int> dm; int out = 0; }
+				array<int> key = [3];
+				array<E> es = [E(), E(), E()];
+				array<O> os = [O(), O()];
+				array<L> ls = [L(), L(), L()];
+				array<P> ps = [P(), P(), P()];
+				array<W> ws = [W(), W()];
+			)";
+			const std::string why = " (a map finds such a key by its identity, so it holds the object itself: key by a text, or by a class with operator< or with hash() and operator==)";
+			const std::string list = "elements 0 and 1 share one 'array<int>', a key of the map<array<int>,int> in field 'am'" + why;
+			const std::vector<std::pair<std::string, std::string>> cases {
+				{"for (E& e : es) { e.am[key] = 1; } auto out = parallel_reduce(es, 0, (s, e) => s + e.am.size(), (a, b) => a + b);", "parallel_reduce: input " + list},
+				{"D one; for (W& w : ws) { w.dm[one] = 1; } parallel_for (W& w : ws) { w.out = w.dm.size(); }", "parallel_for: elements 0 and 1 share one 'D', a key of the map<D,int> in field 'dm'" + why},
+				// the key is a field of another element, one no proof had to visit, or of a zipped array's
+				{"os[0].om[os[1].at] = 1; parallel_for (O& o : os) { for (const auto& [k, v] : o.om) { o.out += k.a; } o.at.a += 1; }", "parallel_for: elements 0 and 1 share one 'K', a key of the map<K,int> in field 'om'" + why},
+				{"ls[2].links[ls[1].at] = 1; parallel_for (L& l : ls) { l.out = l.links.size() + l.at.size(); }", "parallel_for: elements 1 and 2 share one 'array<int>', a key of the map<array<int>,int> in field 'links'" + why},
+				{"class E2 { map<string, K> vals; map<K, int> km; int out = 0; } array<E2> xs = [E2(), E2()]; for (E2& x : xs) { x.vals[\"a\"] = K(); } xs[0].km[xs[1].vals[\"a\"]] = 1; parallel_for (E2& x : xs) { x.out = x.km.size() + x.vals[\"a\"].a; }",
+				 "parallel_for: elements 0 and 1 share one 'K', a key of the map<K,int> in field 'km'" + why},
+				{"ls[2].links[ls[1].at] = 1; parallel_for (L& l : ls) { l.out = l.links.size(); }", ""},
+				{"ls[2].links[ls[2].at] = 1; parallel_for (L& l : ls) { l.out = l.links.size() + l.at.size(); }", ""},
+				{"ls[2].links[ps[0].at] = 1; parallel_for (L& l, P& p : ls, ps) { l.out = l.links.size() + p.at.size(); }", "parallel_for: elements 0 and 2 share one 'array<int>', a key of the map<array<int>,int> in field 'links'" + why},
+				{"ls[2].links[ps[2].at] = 1; parallel_for (L& l, P& p : ls, ps) { l.out = l.links.size() + p.at.size(); }", ""},
+			};
+			for (const auto& [body, expected] : cases) {
+				for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+					auto e = make_engine();
+					e->parallel_thread_count(workers);
+					e->execute(prelude);
+					const auto holders = [&]() { const script_value held = e->get_variable("key"); return held.deref().get_storage().get<strong_ptr<script_array>>().use_count(); };
+					std::string got;
+					try { e->execute(body); } catch (const std::exception& ex) { got = ex.what(); }
+					if (expected.empty()) { check_eq(expected, got, body); continue; }
+					check_true(got.rfind(expected, 0) == 0, body + ": expected '" + expected + "', got '" + got + "'");
+					const auto before = holders();
+					try { e->execute(body.substr(body.find("parallel_"))); } catch (const std::exception&) {}
+					check_eq(before, holders(), body);
+				}
+			}
+		});
+
+		// A worker reads a copy of what the body captures: a map asked for such a key by its identity finds what a plain loop finds, whichever side is captured
+		test("a_captured_key_asked_by_its_identity_is_found", [this]() {
+			const std::string prelude = R"(
+				class K { int a = 1; }
+				class V { int a = 1; bool operator<(const V& o) { return a < o.a; } }
+				class HashEq { int a = 1; int hash() { return a; } bool operator==(const HashEq& o) { return a == o.a; } }
+				class HashOnly { int a = 1; int hash() { return a; } }
+				array<int> prog = [3]; K gk; V gv; HashEq ge; HashOnly gh; string gs = "s";
+				map<array<int>, int> ga; ga[prog] = 4; map<array<int>, int> none; map<V, int> gvm; gvm[gv] = 2; map<string, int> named = {"s": 1}; map<var, int> gany; gany[prog] = 1; gany[5] = 2;
+				class One { array<int> ak = [1, 2]; map<array<int>, int> am; int z = 4;
+					int find(const array<int>& k) { return am.has(k) ? 1 : 2; }
+					int own() { return am.has(ak) ? 1 : 2; }
+					int own_again() { return own() + 1; }
+					int walked() { int n = 0; for (const auto& [k, v] : am) { n += am.has(k) ? 1 : 10; } return n; }
+					int literal() { return am.has([1, 2]) ? 1 : z; }
+					int asks(const map<array<int>, int>& m, const array<int>& k) { return m.has(k) ? 1 : 2; }
+					int operator[](const array<int>& k) { return find(k); }
+				}
+				class Look { int v = 0; Look(const map<array<int>, int>& m, const array<int>& k) { v = m.has(k) ? 1 : 2; } }
+				class Through { int v = 0; Through() { } Through(const array<int>& k, const One& o) { v = o.find(k); }
+					int own(const One& o) { return o.own_again(); }
+					int by(const array<int>& k, const One& o) { return o[k]; }
+					int any(const array<int>& k, const var& o) { return o.find(k); }
+					int each(const array<int>& k, const array<One>& os) { int n = 0; for (const One& o : os) { n = n * 10 + o.find(k); } return n; }
+					int on(const array<int>& k, const One& o) { return by(k, o); }
+					int asks(const array<int>& k, const One& o) { return asks_one(o, k); }
+					int size(const One& o) { return o.am.size() + o.literal(); }
+					int operator+(const One& o) { return o.own(); }
+				}
+				class Group { map<array<int>, int> am; Group(const array<int>& k) { add(k); } void add(const array<int>& k) { am[k] = 1; } }
+				One one; one.am[one.ak] = 8; one.am[prog] = 9; array<One> many = [One(), One()]; many[1].am[prog] = 7;
+				class Item {
+					map<array<int>, int> am; map<K, int> km; map<V, int> vm; map<HashEq, int> em; map<HashOnly, int> hm; map<string, int> sm; map<array<int>, V> av;
+					array<int> ak = [7]; K at; int n = 5; int out = 0;
+					int find(const array<int>& k) { return am.has(k) ? 1 : 2; }
+					int by_name() { return am.has(prog) ? 1 : 2; }
+					int twice(const array<int>& k) { return find(k) + find(k); }
+					int find_ga(const array<int>& k) { return ga.has(k) ? 1 : 2; }
+					int own() { return am.has(ak) ? 1 : 2; }
+					int operator[](const array<int>& k) { return am.has(k) ? 1 : 2; }
+					int by_other(const array<int>& k, const Item& o, bool on) { return on ? o.by_other(k, o, false) : am.has(k) ? 1 : 2; }
+					int either_own(const array<int>& k, bool on) { Item l; const Item& c = on ? l : this; return c.am.has(k) ? 1 : 2; }
+					int either_field(const array<int>& k, bool on) { map<array<int>, int> l; const auto& c = on ? l : am; return c.has(k) ? 1 : 2; }
+					int either_of(const array<int>& k, const Item& a, const Item& b, bool on) { const Item& c = on ? a : b; return c.am.has(k) ? 1 : 2; }
+					int either_ga(const array<int>& k, const Item& a, bool on) { const auto& c = on ? a.am : ga; return c.has(k) ? 1 : 2; }
+					map<array<int>, int>& part() { return am; }
+					int by_part(const array<int>& k) { return part().has(k) ? 1 : 2; }
+				}
+				int asks(const map<array<int>, int>& m, const array<int>& k) { return m.has(k) ? 1 : 2; }
+				int asks_one(const One& o, const array<int>& k) { return o.find(k); }
+				int asks_ga(const array<int>& k) { return ga.has(k) ? 1 : 2; }
+				int walked(const map<array<int>, int>& m) { int n = 0; for (const auto& [k, v] : m) { n += m.has(k) ? 1 : 10; } return n; }
+				array<Item> xs = [Item(), Item()];
+				for (Item& x : xs) { x.am[x.ak] = 1; x.sm[gs] = 1; x.vm[gv] = 1; x.em[ge] = 1; x.km[x.at] = 1; }
+				xs[1].am[prog] = 2; xs[1].km[gk] = 1; xs[1].hm[gh] = 1; xs[1].av[prog] = gv; ga[xs[1].ak] = 5; one.am[xs[1].ak] = 6;
+			)";
+			const std::vector<std::string> bodies {
+				"x.out = x.am.has(prog) ? 1 : 2;", "x.out = x.am.contains(prog) ? 1 : 2;", "x.out = x.am.get(prog, 3);", "x.out = x.am.has(prog) ? x.am[prog] : 3;",
+				"x.am[prog] = 5;", "if (x.am.has(prog)) { x.am[prog] += 5; }", "x.am.remove(prog);", "x.am.erase(prog);", "if (x.av.has(prog)) { x.out = x.av[prog].a; }",
+				"x.out = x.km.has(gk) ? 1 : 2;", "x.out = x.hm.has(gh) ? 1 : 2;",
+				"x.out = ga.has(prog) ? 1 : 2;", "x.out = ga[prog];", "x.out = gany.has(prog) ? 1 : 2;",
+				"x.out = one.am.has(prog) ? 1 : 2;", "x.out = many[1].am.has(prog) ? 1 : 2;", "x.out = one.am.has(one.ak) ? 1 : 2;",
+				"x.out = ga.has(x.ak) ? 1 : 2;", "x.out = one.am.has(x.ak) ? 1 : 2;", "x.out = x.am.has(one.ak) ? 1 : 2;",
+				// through a name, a parameter and a method
+				"const auto& p = prog; x.out = x.am.has(p) ? 1 : 2;", "auto& m = x.am; x.out = m.has(prog) ? 1 : 2;", "const auto& m = x.am; x.out = m.has(prog) ? m[prog] : 3;",
+				"const auto& o = one; x.out = o.am.has(x.ak) ? 1 : 2;", "x.out = x.find(prog);", "x.out = x.by_name();", "x.out = asks(x.am, prog);",
+				"const auto& f = prog; x.out = x.find(f);", "x.out = x.twice(prog);", "x.out = x.find_ga(x.ak);",
+				"One l; x.out = l.asks(x.am, prog);", "One l; x.out = l.asks(ga, x.ak);", "Item l; l.am[prog] = 1; x.out = l.by_other(prog, x, true);",
+				// by an operator and by a constructor
+				"x.out = x[prog];", "x.out = one[x.ak];", "x.out = Look(x.am, prog).v;", "x.out = Look(ga, x.ak).v;",
+				// by a method of the captured object, which asks its own map
+				"x.out = one.find(x.ak);", "x.out = one.find(prog);", "x.out = one.own();", "x.out = one.own_again();", "x.out = many[1].find(x.ak);", "x.out = asks_one(one, x.ak);",
+				"x.out = asks_ga(x.ak);", "x.out = asks_ga(prog);", "x.out = asks(ga, x.ak);",
+				// by a name that stands for either of two places, and by the object a bare method call runs on
+				"x.out = x.either_own(prog, false);", "x.out = x.either_field(prog, false);", "Item l; x.out = l.either_of(prog, l, x, false);", "Item l; x.out = l.either_ga(x.ak, l, false);", "x.out = x.by_part(prog);",
+				"x.out = (false ? x.am : ga).has(x.ak) ? 1 : 2;", "Item l; const auto& c = false ? l.am : ga; x.out = c.has(x.ak) ? 1 : 2;",
+				// by what a method, an operator or a constructor runs on the captured object it is handed
+				"x.out = Through(x.ak, one).v;", "x.out = Through(x.ak, many[1]).v;", "Through t; x.out = t.own(one);", "Through t; x.out = t.by(x.ak, one);", "Through t; x.out = t.any(x.ak, one);",
+				"Through t; x.out = t.each(x.ak, many);", "Through t; x.out = t.on(x.ak, one);", "Through t; x.out = t.asks(x.ak, one);", "Through t; x.out = t + one;",
+				// a key of one map asked of another
+				"for (const auto& [k, v] : ga) { x.out += x.am.has(k) ? 1 : 10; }", "for (const auto& [k, v] : x.am) { x.out += ga.has(k) ? 1 : 10; }",
+				// each side the element's or the body's own
+				"x.out = x.am.has(x.ak) ? 1 : 2;", "x.out = x.own();", "x.out = asks(x.am, x.ak);", "x.out = x.km[x.at];", "auto& m = x.am; auto& k = x.ak; x.out = m[k];",
+				"x.out = x.vm.has(gv) ? 1 : 2;", "x.out = x.em.has(ge) ? 1 : 2;", "x.out = x.sm.has(gs) ? 1 : 2;", "x.out = gvm.has(gv) ? 1 : 2;", "x.out = named[gs];", "x.out = gany.has(5) ? 1 : 2;", "x.out = gany.has(x.n) ? 1 : 2;",
+				"x.out = none.has(x.ak) ? 1 : 2;", "x.out = ga.size() + one.am.size();", "x.out = ga.has([3]) ? 1 : 2;",
+				// a copy the body makes is a key of its own, in a plain loop too
+				"array<int> own = prog; x.out = x.am.has(own) ? 1 : 2;", "auto own = x.ak; x.out = ga.has(own) ? 1 : 2;", "map<array<int>, int> l = ga; x.out = l.has([3]) ? 1 : 2;",
+				"map<array<int>, int> l; l[prog] = 1; x.out = l.has(prog) ? 1 : 2;", "map<array<int>, int> l; l[prog] = 1; auto& m = l; x.out = m.has(prog) ? 1 : 2;", "map<array<int>, int> l; l[prog] = 1; x.out = asks(l, prog);",
+				"map<K, int> l; l[gk] = 1; x.out = l.has(gk) ? 1 : 2;", "map<array<int>, int> l; l[x.ak] = 1; x.out = l.has(x.ak) ? 1 : 2;",
+				"Through t; x.out = t.size(one);", "One l; l.am[x.ak] = 1; x.out = Through(x.ak, l).v;", "One l; l.am[l.ak] = 1; Through t; x.out = t.own(l);", "One l; l.am[l.ak] = 1; Through t; x.out = t + l;",
+				"x.out = x.either_own(x.ak, false);", "x.out = x.either_field(x.ak, false);", "Item l; l.am[prog] = 1; Item o; x.out = l.either_of(prog, o, l, false);", "Item l; l.am[prog] = 1; x.out = l.either_own(prog, false);", "Item l; l.am[prog] = 1; x.out = l.by_part(prog);",
+				// a loop over a map is at that map's own keys
+				"for (const auto& [k, v] : ga) { x.out += ga.has(k) ? 1 : 10; }", "for (const auto& [k, v] : ga) { const auto& q = k; x.out += ga[q]; }", "for (const auto& entry : ga) { x.out += ga.has(entry.first) ? 1 : 10; }",
+				"for (auto [k, v] : ga) { x.out += ga.has(k) ? 1 : 10; }", "for (const auto& [k, v] : one.am) { x.out += one.am.has(k) ? 1 : 10; }", "x.out = walked(ga);", "x.out = walked(x.am);", "x.out = one.walked();", "x.out = one.literal();", "x.out = x.find(x.ak);", "x.out = x.twice(x.ak);",
+				"One l; l.am[prog] = 1; x.out = l.find(prog);", "One l; l.am[l.ak] = 1; x.out = l.own();", "One l; map<array<int>, int> m; m[prog] = 1; x.out = l.asks(m, prog);",
+				"One l; l.am[prog] = 1; x.out = one.asks(l.am, prog);", "Item l; l.am[prog] = 1; Item o; o.am[prog] = 1; x.out = l.by_other(prog, o, true);",
+				"One l; l.am[prog] = 1; x.out = l[prog];", "map<array<int>, int> l; l[prog] = 1; x.out = Look(l, prog).v;", "Group g = Group(prog); x.out = g.am.has(prog) ? 1 : 2;", "Item l; l.am[prog] = 1; x.out = l.twice(prog);",
+				"for (const auto& [k, v] : x.am) { x.out += x.am.has(k) ? 1 : 10; }", "const auto& m = ga; for (const auto& [k, v] : m) { x.out += m.has(k) ? 1 : 10; }",
+			};
+			const std::string shown = " return `${xs[0].out} ${xs[1].out} ${xs[1].am.size()} ${xs[1].am.has(prog)}`;";
+			for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+				const auto ran = [&](const std::string& body) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					return e->execute(prelude + body + shown).to_string();
+				};
+				for (const std::string& body : bodies) {
+					check_eq(ran("for (Item& x : xs) { " + body + " }"), ran("parallel_for (Item& x : xs) { " + body + " }"), std::to_string(workers) + " workers: " + body);
+				}
+			}
+		});
+
+		// A worker's copy of a captured array, map or object is, as a map's key, the program's own: found, stored and ordered as in a plain loop
+		test("a_workers_copy_is_the_programs_key", [this]() {
+			const std::string prelude = R"(
+				class K { int a = 1; int b = 2; } class T { string s = "t"; }
+				class Root { map<array<int>, int> rm; map<T, int> rt; int asks(const array<int>& q) { return rm.has(q) ? rm[q] : -1; } }
+				class Holder { map<array<int>, int> am; array<int> xs = [9]; }
+				class E { map<array<int>, int> am; map<K, int> km; array<int> own; int o = 0; string t = ""; }
+				class At { K at; int n = 0; } class In { K at; array<int> ak = [5]; }
+				array<int> home = [1, 2]; array<array<int>> deep = [[1], [2], [3]]; K gk; array<K> gks = [K(), K(), K()]; array<T> gts = [T(), T()];
+				map<array<int>, int> ga; ga[home] = 4; ga[deep[1]] = 5; for (int i = 0; i < 9; ++i) { ga[[i]] = 10 + i; } map<K, int> gkm; gkm[gk] = 7; gkm[gks[1]] = 8; map<T, int> gtm; gtm[gts[1]] = 2; gtm[gts[0]] = 3;
+				map<string, map<array<int>, int>> by; by["a"] = {}; by["a"][home] = 3; Holder hold; hold.am[home] = 3; hold.am[hold.xs] = 2; map<array<int>, int> none;
+				array<E> es; array<int> idx; array<shared_ptr<Root>> rs; array<K> vs; array<int> out;
+				array<array<int>> rows; array<At> ats; array<In> ins; array<array<K>> grid;
+				for (int i = 0; i < 6; ++i) { es.push(E()); es[i].own = [i]; idx.push(i); rs.push(make_shared<Root>()); vs.push(K()); out.push(0); rows.push([i]); ats.push(At()); ins.push(In()); grid.push([K(), K()]); }
+				map<array<int>, int> gout; gout[out] = 3; gout[home] = 4; es[1].am[home] = 5; rs[1].rm[home] = 5; rs[3].rt[gts[1]] = 7;
+				string order(const auto& m) { string s = ""; for (const auto& [k, v] : m) { s += `${v} `; } return s; }
+				string orders = order(ga) + order(gkm) + order(gtm);
+			)";
+			const std::string shown = R"( string s = ""; gk.a = 7; vs[2].b = 8; home.push(3);
+				for (const E& e : es) { s += `|${e.o} ${e.t == orders} ${e.am.has(home)} ${e.am.size()} ${e.km.has(gk)} ${e.km.has(gks[1])} ${e.km.size()}`; for (int j : idx) {
+						s += ` ${e.km.has(vs[j]) ? 1 : 0}${e.am.has(rows[j]) ? 1 : 0}${e.km.has(ats[j].at) ? 1 : 0}${e.km.has(ins[j].at) ? 1 : 0}${e.am.has(ins[j].ak) ? 1 : 0}${e.km.has(grid[j][1]) ? 1 : 0}`; } }
+				int n = 0; for (const E& e : es) { for (const auto& [k, v] : e.am) { n += k.size(); } for (const auto& [k, v] : e.km) { n += k.a * 100 + k.b * 1000; } } return s + ` ${n} ` + to_json(out);)";
+			const std::vector<std::pair<std::string, std::string>> loops {
+				{"for (int i : idx) { E& e = es[i]; ", "parallel_for (E& e, int i : es, idx) { "}, {"for (int i : idx) { const auto& r = rs[i]; ", "parallel_for (const auto& r, int i : rs, idx) { "},
+				{"for (int i : idx) { K& v = vs[i]; E& e = es[i]; ", "parallel_for (K& v, E& e, int i : vs, es, idx) { "}, {"for (int i : idx) { array<int>& q = rows[i]; E& e = es[i]; ", "parallel_for (array<int>& q, E& e, int i : rows, es, idx) { "},
+				{"for (int i : idx) { At& w = ats[i]; E& e = es[i]; ", "parallel_for (At& w, E& e, int i : ats, es, idx) { "}, {"for (int i : idx) { In& w = ins[i]; E& e = es[i]; ", "parallel_for (In& w, E& e, int i : ins, es, idx) { "},
+				{"for (int lap = 0; lap < 2; ++lap) { for (int i : idx) { K& v = vs[i]; E& e = es[i]; ", "for (int lap = 0; lap < 2; ++lap) { parallel_for (K& v, E& e, int i : vs, es, idx) { "},
+			};
+			const std::vector<std::pair<size_t, std::string>> bodies {
+				{0, "e.o = by.get(\"a\", none).has(home) ? 1 : 0;"}, {0, "const auto& c = hold; const auto& d = c.am; e.o = d.has(home) ? 1 : 0;"}, {0, "Holder l; e.o = (i > 2 ? l : hold).am.has(home) ? 1 : 0;"},
+				{0, "e.t = order(ga) + order(gkm) + order(gtm);"}, {0, "map<array<int>, int> l; for (const auto& [k, v] : ga) { l[k] = v; } e.o = (l.has(home) ? 1 : 0) + (l.has(deep[1]) ? 2 : 0) + l.size() * 10;"},
+				{0, "map<K, int> l; for (const auto& [k, v] : gkm) { l[k] = v; } e.o = (l.has(gk) ? 1 : 0) + (l.has(gks[1]) ? 2 : 0);"}, {0, "map<K, int> l; for (const K& k : gks) { l[k] = 1; } e.o = l.size() * 10 + (l.has(gks[2]) ? 1 : 0);"},
+				{0, "map<array<int>, int> l; l[home] = 1; e.o = (l.has(home) ? 1 : 0) + (l.has(deep[0]) ? 2 : 0);"}, {0, "map<array<int>, int> l = ga; e.o = (l.has(home) ? 1 : 0) + l.size() * 10;"}, {0, "auto own = home; e.o = ga.has([1, 2]) || e.am.has(own) ? 1 : 0;"},
+				{1, "auto s = r; out[i] = s->rm.has(home) ? s->rm[home] : -1;"}, {1, "shared_ptr<Root> s = r; out[i] = s->rm.has(home) ? 1 : 0;"}, {1, "auto s = r; out[i] = s->asks(home);"}, {1, "auto s = r; out[i] = s->rt.has(gts[1]) ? 1 : 0;"},
+				{3, "e.am[q] = 1; e.o = e.am.has(q) ? 1 : 0; q.push(4);"}, {4, "e.km[w.at] = 1; e.o = e.km.has(w.at) ? 1 : 0; w.at.a = 9;"}, {5, "e.km[w.at] = 1; e.am[w.ak] = 1; e.o = e.km.has(w.at) && e.am.has(w.ak) ? 1 : 0; w.ak.push(4);"},
+				{2, "e.km[v] = 1; e.o = e.km.has(v) ? 1 : 0;"}, {6, "e.km[v] = e.km.has(v) ? e.km[v] + 1 : 1; e.o = e.km[v]; }"}, {2, "e.km[v] = 1; v.a = 50 + i;"}, {2, "e.km[v] = 1; v = K(); v.a = 9;"}, {2, "map<K, int> l; l[v] = 1; e.o = l.has(v) ? 1 : 0;"},
+			};
+			for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+				for (const auto& [loop, body] : bodies) {
+					const auto ran = [&](const std::string& head) {
+						auto e = make_engine();
+						jai::stdlib::register_all(*e);
+						e->parallel_thread_count(workers);
+						try { return e->execute(prelude + head + body + " }" + shown).to_string(); } catch (const std::exception& ex) { return std::string(ex.what()); }
+					};
+					check_eq(ran(loops[loop].first), ran(loops[loop].second), std::to_string(workers) + " workers: " + body);
+				}
+			}
+		});
+
+		// The generator a worker draws from is the program's as a map's key; the draws themselves are the region's, so only what the maps answer is compared
+		test("a_captured_random_is_the_programs_key", [this]() {
+			const std::string prelude = R"(
+				class E { map<random, int> rm; int found = 0; int made = 0; bool drew = false; }
+				random rng(42); random other(1); array<E> es; for (int i = 0; i < 16; ++i) { es.push(E()); } es[0].rm[rng] = 77; es[3].rm[other] = 5;
+				string shown() { string s = ""; for (const E& e : es) { s += `|${e.found} ${e.made} ${e.drew} ${e.rm.size()} ${e.rm.get(rng, -1)} ${e.rm.get(other, -1)}`; } return s; }
+			)";
+			const std::string body = "e.found = e.rm.has(rng) ? e.rm[rng] : e.rm.get(other, 0); e.rm[rng] = 99; map<random, int> own; own[rng] = 1; own[other] = 2; own[rng] += 1; e.made = own.size() * 10 + own[rng]; e.drew = rng.next_int(3, 4) >= 3; }";
+			for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+				const auto ran = [&](const std::string& head) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					try { return e->execute(prelude + head + body + " es[5].rm.erase(rng); return shown();").to_string(); } catch (const std::exception& ex) { return std::string(ex.what()); }
+				};
+				check_eq(ran("for (E& e : es) { "), ran("parallel_for (E& e : es) { "), std::to_string(workers) + " workers");
+			}
+		});
+
+		// A captured map's key an element holds too is the lanes' to write: the map finds it and its values are walked, what it holds is not read
+		test("a_captured_key_an_element_holds_is_found_and_not_read", [this]() {
+			const std::string prelude = R"(
+				class K { int a = 1; int twice() { return a * 2; } } class E { array<int> own; K k; int o = 0; }
+				array<E> es; array<K> ks; map<array<int>, int> ga; map<K, int> gk; map<K, int> gz; map<var, int> gv; array<int> idx; array<int> out;
+				for (int i = 0; i < 4; ++i) { es.push(E()); es[i].own = [i]; es[i].k.a = i + 1; ks.push(K()); ks[i].a = i + 1; idx.push(i); out.push(0); }
+				for (int i = 0; i < 4; ++i) { ga[es[i].own] = i + 1; gk[es[i].k] = i + 1; gz[ks[i]] = i + 1; gv[es[i].own] = i + 1; gv[es[i].k] = 10 * i; }
+				string shown() { string s = ""; for (const E& e : es) { s += `${e.own} ${e.k.a} ${e.o};`; } for (const K& q : ks) { s += `${q.a} `; } return s + `${out}`; }
+			)";
+			const std::vector<std::pair<std::string, std::string>> loops {
+				{"for (int i : idx) { E& e = es[i]; ", "parallel_for (E& e, int i : es, idx) { "}, {"for (int i : idx) { K& q = ks[i]; E& e = es[i]; ", "parallel_for (K& q, E& e, int i : ks, es, idx) { "},
+				{"for (int i : idx) { const E& e = es[i]; ", "parallel_for (const E& e, int i : es, idx) { "},
+			};
+			const std::vector<std::pair<size_t, std::string>> same {
+				{0, "e.own.push(9); int n = 0; for (const auto& [k, w] : ga) { n += w; } e.o = n;"}, {0, "e.own.push(9); e.o = ga.size() + (ga.has(e.own) ? 10 : 0) + ga[e.own] * 100;"},
+				{0, "e.k.a = 50; int n = 0; for (const auto& en : gk) { n += en.second; } e.o = n + gk[e.k] * 100;"},
+				{0, "e.k.a = 50; int n = 0; for (const auto& [k, w] : gk) { if (gk.has(e.k)) { n += w; } } e.o = n + gk.get(e.k, -1) * 100;"},
+				{0, "e.k.a = 50; e.own.push(9); int n = 0; for (const auto& [k, w] : gv) { n += w; } e.o = n + (gv.has(e.own) ? 100 : 0) + (gv.has(e.k) ? 200 : 0) + gv[e.own] * 1000;"},
+				{1, "q.a = 70; int n = 0; for (const auto& [k, w] : gz) { n += w; } e.o = n + (gz.has(q) ? 100 : 0) + gz[q] * 1000;"},
+				{2, "int n = 0; for (const auto& [k, w] : gk) { n += k.a + k.twice(); } for (const auto& [k, w] : ga) { n += k.size() * 100; } out[i] = n + e.k.a;"},
+				{0, "for (const auto& [k, w] : ga) { e.o += k.size(); }"},   // the body names no array of its element
+			};
+			const std::vector<std::pair<size_t, std::string>> raise {
+				{0, "e.own.push(9); for (const auto& [k, w] : ga) { e.o += k.size(); }"}, {0, "e.own.push(9); for (const auto& [k, w] : ga) { e.o += k[0]; }"}, {0, "e.k.a = 50; for (const auto& [k, w] : gk) { e.o += k.a; }"},
+				{0, "e.k.a = 50; for (const auto& [k, w] : gk) { e.o += k.twice(); }"}, {0, "e.k.a = 50; for (const auto& [k, w] : gk) { K copy = k; e.o += copy.a; }"},
+				{0, "e.k.a = 50; for (const auto& en : gk) { e.o += en.first.a; }"}, {1, "q.a = 70; for (const auto& [k, w] : gz) { e.o += k.a; }"},
+			};
+			for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+				const auto ran = [&](const std::string& head, const std::string& body) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					try { return e->execute(prelude + head + body + " }\nshown()").to_string(); } catch (const std::exception& ex) { return std::string(ex.what()); }
+				};
+				for (const auto& [loop, body] : same) { check_eq(ran(loops[loop].first, body), ran(loops[loop].second, body), std::to_string(workers) + " workers: " + body); }
+				for (const auto& [loop, body] : raise) {
+					const std::string got = ran(loops[loop].second, body);
+					check_true(got.find("Read of an array the parallel loop writes (a body reads only its own element of it)") != std::string::npos, std::to_string(workers) + " workers: " + body + " -> " + got);
+				}
+			}
+		});
+
+		// An element whose handles lead back to it is refused beside a captured part, not walked without end
+		test("handles_that_form_a_ring_are_refused_beside_a_captured_part", [this]() {
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			const std::string got = e->execute(R"(
+				class K { int a = 1; } class N { K at; shared_ptr<N> next; int o = 0; } class H { K k; }
+				string go() {
+					array<shared_ptr<N>> ns = [make_shared<N>(), make_shared<N>()]; ns[0]->next = ns[1]; ns[1]->next = ns[0];
+					H h; K& r = h.k; string s = "ran";
+					try { parallel_for (shared_ptr<N>& e : ns) { e->o = e->next->o + r.a; } } catch (ex) { s = `${ex}`; }
+					ns[0]->next = null;
+					return s;
+				}
+				go())").to_string();
+			check_true(got.find("parallel_for: element 0 (N) cannot be proven exclusive: field 'next' holds shared_ptr<N>") != std::string::npos, got);
+		});
+
+		// An array the loop writes that a map in an element holds as a key would be written by one lane while another reads the key
+		test("a_written_array_that_is_a_key_is_refused", [this]() {
+			const std::string prelude = R"(
+				class E { map<array<int>, int> am; int got = 0; }
+				array<E> es = [E(), E(), E(), E()]; array<int> out = [0, 0, 0, 0]; array<int> read = [1, 2, 3, 4]; array<int> ids = [0, 1, 2, 3];
+			)";
+			const std::string why = ", a key of the map<array<int>,int> in field 'am', and the loop writes it (a map finds such a key by its identity, so it holds the array itself: "
+				"key by a value of the element, or write to an array that is no key)";
+			const std::string walk = "for (const auto& [k, v] : e.am) { e.got = k[0] + k[3]; }";
+			const std::vector<std::pair<std::string, std::string>> cases {
+				{"es[1].am[out] = 1; parallel_for (E& e, int& o, int i : es, out, ids) { o = i + 5; " + walk + " }", "parallel_for: element 1 holds the array 'o' walks" + why},
+				{"es[2].am[out] = 1; parallel_for (E& e, int i : es, ids) { out[i] = i + 5; " + walk + " }", "parallel_for: element 2 holds array 'out'" + why},
+				{"es[2].am[out] = 1; parallel_for (int i, E& e : ids, es) { out[i] = i + 5; e.got = e.am.size(); }", "parallel_for: element 2 holds array 'out'" + why},
+				{"es[1].am[read] = 1; parallel_for (E& e, int i : es, ids) { out[i] = read[i]; " + walk + " } return `${es[1].got} ${out}`;", "5 [1, 2, 3, 4]"},
+				{"es[1].am[out] = 1; parallel_for (E& e, int i : es, ids) { out[i] = i + 5; e.got = 2; } return `${es[1].got} ${out}`;", "2 [5, 6, 7, 8]"},
+				{"es[1].am[out] = 1; parallel_for (E& e, const int& o : es, out) { e.got = o; " + walk + " } return `${es[1].got} ${out}`;", "0 [0, 0, 0, 0]"},
+			};
+			for (const auto& [body, expected] : cases) {
+				for (size_t workers : {size_t(1), size_t(2), size_t(8)}) {
+					auto e = make_engine();
+					e->parallel_thread_count(workers);
+					std::string got;
+					try { got = e->execute(prelude + body).to_string(); } catch (const std::exception& ex) { got = ex.what(); }
+					check_true(got.rfind(expected, 0) == 0, std::to_string(workers) + " workers: " + body + ": expected '" + expected + "', got '" + got + "'");
+				}
+			}
+		});
+
+		// The look at a map's keys is decided by the declared types: a class without a map keyed by identity is proven as before
+		test("only_a_map_keyed_by_identity_asks_for_the_walk", [this]() {
+			auto e = make_engine();
+			e->parallel_thread_count(2);
+			e->execute(R"(
+				class K { int a = 1; }
+				class V { int a = 1; bool operator<(const V& o) { return a < o.a; } }
+				class C { int a = 1; int hash() { return a; } bool operator==(const C& o) { return a == o.a; } }
+				class D : V { int b = 1; }
+				class Plain { map<int, float> a; map<V, int> b; map<C, int> c; array<int> d; map<D, float> f; int out = 0; }
+				class Lists { map<int, float> a; map<array<int>, int> b; int out = 0; }
+				class Objects { map<K, int> b; int out = 0; }
+				class Inside { array<Lists> rows; int out = 0; }
+				array<Plain> ps = [Plain(), Plain()]; V v; ps[0].b[v] = 1; ps[1].b[v] = 1;
+				parallel_for (Plain& p : ps) { for (const auto& [k, n] : p.b) { p.out += k.a; } }
+			)");
+			const auto slots = [&](const char* name) { return detail::engine_access::get_class_registry(*e).find_script_class(name)->string_reachable_slots().size(); };
+			check_eq(size_t(0), slots("Plain"));
+			check_eq(size_t(1), slots("Lists"));
+			check_eq(size_t(1), slots("Objects"));
+			check_eq(size_t(1), slots("Inside"));
+			check_true(detail::engine_access::parallel_state(*e).element_shared_parts.empty(), "nothing noted");
+			check_eq((int64_t)1, e->execute("ps[1].out").as_int());
+		});
+
+		// out[i] with i a loop variable writes disjoint slots, each where it stands: the ones before a failing element hold the serial loop's stores;
+		// anything else writing or reading the written array elsewhere raises, and so do two elements carrying one index
 		test("index_writes_land_on_disjoint_slots", [this]() {
 			const std::string prelude = R"(
 				array<int> order = [];
@@ -2746,22 +4684,22 @@ public:
 				{"parallel_for (int k : order) { out[k] += k; out[k]++; } return sum();", "5625216"},
 				{"array<int> ks = order; parallel_for (auto& o, int k : order, ks) { out[k] = o + 1; } return sum();", "5625216"},
 				{"int run() { array<int> local = [0, 0, 0, 0]; parallel_for (int k : [3, 1, 0, 2]) { local[k] = k + 10; } return local[0] * 1000 + local[3]; } return run();", "10013"},
-				{"try { parallel_for (int k : order) { if (k == 100) { throw \"stop\"; } out[k] = 1; } } catch (err) { } int before = 0; for (int p = 0; p < 256; p++) { if (order[p] == 100) { break; } before += out[order[p]]; } int all = 0; for (int i = 0; i < 256; i++) { all += out[i]; } return before == all ? \"serial\" : `diverged ${before} ${all}`;", "serial"},
+				{"try { parallel_for (int k : order) { if (k == 100) { throw \"stop\"; } out[k] = 1; } } catch (err) { } int p = 0; while (order[p] != 100) { if (out[order[p]] != 1) { return `lost ${p}`; } p++; } return out[100] == 0 ? \"serial\" : \"ran past\";", "serial"},
 				{"array<int> dup = [0, 1, 1, 2]; try { parallel_for (int k : dup) { out[k] = 1; } } catch (err) { return err; } return \"ran\";",
 				 "parallel_for: elements 1 and 2 write 'out' at the same index 1"},
 				{"try { parallel_for (int k : order) { out[k] = out[0] + 1; } } catch (err) { return err; } return \"ran\";",
-				 "parallel_for: body touches 'out' beyond the slot it writes, out[k]"},
+				 "parallel_for: array 'out' is written at "},
 				{"try { parallel_for (int k : order) { k = k + 1; out[k] = 1; } } catch (err) { return err; } return \"ran\";",
 				 "parallel_for: body writes enclosing state 'out' at an index the body changes"},
 				{"map<int, int> m = {0: 0}; try { parallel_for (int k : order) { m[k] = 1; } } catch (err) { return err; } return \"ran\";",
 				 "parallel_for: captured name 'm' is written at an index but is not an array"},
 				{"try { parallel_for (int k : order) { order[k] = 1; } } catch (err) { return err; } return \"ran\";",
-				 "parallel_for: captured name 'order' is the container being mutated"},
+				 "parallel_for: array 'order' is walked by 'k' and written at "},
 				{"try { parallel_for (int k : order) { int j = k; out[j] = 1; } } catch (err) { return err; } return \"ran\";",
 				 "parallel_for: body writes enclosing state 'out'"},
 				// an index past the array raises the serial loop's text, and the slots before the failing element land
-				{"array<int> past = [0, 1, 300, 2]; array<int> small = [0, 0, 0]; try { parallel_for (int k : past) { small[k] = 7; } } catch (err) { return `${err}|${(small[0] * 100 + small[1] * 10 + small[2])}`; } return \"ran\";",
-				 "Array index 300 out of bounds for array of size 3|770"},
+				{"array<int> past = [0, 1, 300, 2]; array<int> small = [0, 0, 0]; try { parallel_for (int k : past) { small[k] = 7; } } catch (err) { return `${err}|${small[0] * 10 + small[1]}`; } return \"ran\";",
+				 "Array index 300 out of bounds for array of size 3|77"},
 				{"array<int> small = [0, 0, 0]; try { parallel_for (int k = 0; k < 4; k++) { small[k] = 7; } } catch (err) { return `${err}|${(small[0] * 100 + small[1] * 10 + small[2])}`; } return \"ran\";",
 				 "Array index 3 out of bounds for array of size 3|777"},
 			};
@@ -2778,8 +4716,389 @@ public:
 			}
 		});
 
+		// What a plain loop stores in out[i], a region's lanes store, whatever the array keeps, with a second region over the first one's stores, and a
+		// reference the program holds to an element or into one follows it as it does under the plain loop
+		test("lanes_store_in_an_array_what_a_plain_loop_stores", [this]() {
+			const std::string prelude = R"(
+				class Grain { float x = 0.0; int n = 0; bool lit = false; Grain() {} Grain(int i) { x = i * 0.5; n = i; lit = i % 3 == 0; } }
+				class Leaf { string name = ""; array<int> veins = []; Leaf() {} Leaf(int i) { name = `leaf${i}`; veins.push(i); } }
+				array<float> fs = []; array<int> ns = []; array<bool> bs = []; array<char> cs = []; array<string> ts = []; var vs = []; array<Grain> gs = [];
+				array<Leaf> ls = []; array<math::vec3> ps = []; array<array<int>> rows = []; array<shared_ptr<Leaf>> hs = [];
+				for (int i = 0; i < 64; ++i) {
+					fs.push(i * 0.25); ns.push(i); bs.push(false); cs.push('z'); ts.push("same"); vs.push(null); gs.push(Grain(i)); ls.push(Leaf(i));
+					ps.push(math::vec3(i, 0.0, 1.0)); rows.push([i]); hs.push(null);
+				}
+				array<float>& again = fs; string& held = ts[3]; Grain& grain = gs[3]; Leaf& leaf = ls[3]; float& x = gs[3].x; string& name = ls[3].name;
+				string told() {
+					string s = `${fs} ${ns} ${bs} ${cs} ${ts} ${vs} ${ps} ${rows}`;
+					for (const Grain& g : gs) { s += ` ${g.x} ${g.n} ${g.lit}`; } for (const Leaf& l : ls) { s += ` ${l.name} ${l.veins}`; }
+					for (const shared_ptr<Leaf>& h : hs) { s += h ? h.name : " -"; }
+					return s + ` ${held} ${grain.x} ${leaf.name} ${x} ${name}`;
+				}
+			)";
+			const char* const bodies[] = {
+				"fs[i] = i * 0.5 + ns[(i * 7) % 64];",
+				"ns[i] += i; ns[i]++; bs[i] = i % 3 == 0; if (i % 2 == 0) { cs[i] = 'a'; }",
+				"ts[i] = `t${i}`; ts[i] += \"!\";",
+				"ts[i] = \"one text\"; if (i % 2 == 0) { vs[i] = i; } else { vs[i] = \"another text\"; }",
+				"gs[i] = Grain(gs[i].n + i);",
+				"ls[i] = Leaf(ls[i].veins.size() + i);",
+				"ps[i] = math::vec3(i, 1.0, 2.0); ps[i] *= 2.0; rows[i] = [i, i + 1];",
+				"hs[i] = make_shared<Leaf>(i); fs[i] = again[i] + 1.0; gs[i] = Grain(i); ts[i] = `${i}`;",
+			};
+			for (const char* const body : bodies) {
+				const auto twice = [&](const char* loop) {
+					const std::string line = std::string(loop) + " (int i = 0; i < 64; ++i) { " + body + " } ";
+					return prelude + line + line + "told()";
+				};
+				for (const bool vm : { false, true }) {
+					const auto told = [&](const char* loop, size_t workers) {
+						auto e = make_engine();
+						e->set_backend(vm ? jai::backend_type::vm : jai::backend_type::interpreter);
+						jai::stdlib::register_all(*e);
+						e->parallel_thread_count(workers);
+						return e->execute(twice(loop)).to_string();
+					};
+					const std::string expected = told("for", 1);
+					for (const size_t workers : { size_t(1), size_t(4), size_t(8) }) {
+						check_eq(expected, told("parallel_for", workers), std::string(vm ? "vm " : "interp ") + std::to_string(workers) + ": " + body);
+					}
+				}
+			}
+		});
+
+		// No lane copies an array it writes slot by slot or an input it folds: under a cap the arrays themselves nearly fill, eight lanes run
+		test("lanes_copy_no_array_they_write", [this]() {
+			for (const bool vm : { false, true }) {
+				auto e = make_engine();
+				e->set_backend(vm ? jai::backend_type::vm : jai::backend_type::interpreter);
+				e->parallel_thread_count(8);
+				e->memory_cap(1024 * 1024);
+				check_eq(std::string("20000 19999.0"), e->execute(R"(
+					array<float> out = []; for (int i = 0; i < 20000; ++i) { out.push(0.0); }
+					parallel_for (int i = 0; i < 20000; ++i) { out[i] = i; }
+					`${out.size()} ${out[19999]}`
+				)").to_string(), vm ? "vm" : "interp");
+			}
+		});
+
+		// References the program holds into the elements own none of them: the region works on the elements themselves, and each reference reads what it left
+		test("references_the_program_holds_follow_the_elements_a_region_writes", [this]() {
+			struct reference_case { const char* held; const char* shown; const char* code; };
+			const reference_case cases[] = {
+				{"float& r = ts[1].x; Tree& q = ts[1]; q.x += 0.5;", "r", "(Tree& t : ts) { t.x += 1.0; }"},
+				{"float& r = ts[1].x; Tree& q = ts[1]; q.x += 0.5;", "r", "(Tree& t : ts) { t = Tree(t.x + 5.0); }"},
+				{"Tree& q = ts[1]; Tree& r = ts[1]; q.x += 0.5; r.x += 0.5;", "r.x + q.x", "(Tree& t : ts) { t.n = \"seen\"; t.x += 1.0; }"},
+				{"float& r = ns[1].x; Num& q = ns[1]; q.x += 0.5;", "r", "(Num& t : ns) { t = Num(t.x + 5.0); }"},
+				{"float& r = ts[1].x; Tree& q = ts[1]; q.x += 0.5;", "r", "(int i = 0; i < 4; ++i) { ts[i] = Tree(i + 5.0); }"},
+				{"float& r = ns[1].x; Num& q = ns[1]; q.x += 0.5;", "r", "(int i = 0; i < 4; ++i) { ns[i] = Num(i + 5.0); }"},
+				{"string& r = ss[1]; string& q = ss[1]; r += \"r\"; q += \"q\";", "r + q", "(int i = 0; i < 4; ++i) { ss[i] = `${i}`; }"},
+			};
+			check_each(cases, [&](const reference_case& c) {
+				for (const bool vm : { false, true }) {
+					const auto told = [&](const char* loop, size_t workers) {
+						auto e = make_engine();
+						e->set_backend(vm ? jai::backend_type::vm : jai::backend_type::interpreter);
+						jai::stdlib::register_all(*e);
+						e->parallel_thread_count(workers);
+						return e->execute(std::string(R"(
+							class Tree { float x = 0.0; string n = ""; Tree() {} Tree(float v) { x = v; } }
+							class Num { float x = 0.0; Num() {} Num(float v) { x = v; } }
+							array<Tree> ts = []; array<Num> ns = []; array<string> ss = [];
+							for (int i = 0; i < 4; ++i) { ts.push(Tree(i)); ns.push(Num(i)); ss.push("same"); }
+						)") + c.held + " " + loop + " " + c.code + " " + c.shown).to_string();
+					};
+					const std::string expected = told("for", 1);
+					for (const size_t workers : { size_t(1), size_t(4) }) {
+						check_eq(expected, told("parallel_for", workers), std::string(vm ? "vm " : "interp ") + std::to_string(workers) + ": " + c.held);
+					}
+				}
+			});
+		});
+
+		// Nor do references into an array or a map an element holds: the element keeps its own, and a reference follows its entry through what a worker
+		// inserts or erases beside it
+		test("references_into_what_an_element_holds_are_no_owners_of_it", [this]() {
+			const std::string text = "class Tree { float x = 0.0; string n = \"\"; } ", number = "class Tree { float x = 0.0; } ";
+			const std::string yards = "class Yard { array<Tree> trees = [Tree(), Tree(), Tree(), Tree()]; array<string> names = [\"a\", \"b\", \"c\"]; map<string, float> sizes; map<string, Tree> named; } "
+			                          "array<Yard> yards = [Yard(), Yard(), Yard(), Yard()]; for (Yard& y : yards) { y.sizes[\"a\"] = 1.0; y.sizes[\"b\"] = 2.0; y.named[\"a\"] = Tree(); } ";
+			const std::string rows = "array<array<Tree>> rows = [[Tree(), Tree()], [Tree(), Tree()], [Tree(), Tree()]]; ";
+			struct reference_case { std::string made; const char* held; const char* shown; const char* code; };
+			const reference_case cases[] = {
+				{text + yards, "Tree& r = yards[0].trees[3];", "r.x + yards[0].trees[3].x", "(Yard& y : yards) { y.trees[3].x += 1.0; }"},
+				{text + yards, "", "yards[0].trees[3].x", "(Yard& y : yards) { y.trees[3].x += 1.0; }"},
+				{number + yards, "Tree& r = yards[0].trees[3];", "r.x + yards[0].trees[3].x", "(Yard& y : yards) { y.trees[3].x += 1.0; }"},
+				{text + rows, "Tree& r = rows[1][1];", "r.x + rows[1][1].x", "(array<Tree>& row : rows) { row[1].x += 1.0; }"},
+				{text + yards, "Tree& r = yards[0].trees[2]; float& f = yards[0].trees[2].x; r.x += 0.5;", "r.x + f", "(Yard& y : yards) { y.trees.erase(0); y.trees[1].x += 5.0; }"},
+				{text + yards, "string& r = yards[0].names[2]; r += \"!\";", "r + yards[0].names[1]", "(Yard& y : yards) { y.names.erase(0); y.names[1] += \"?\"; }"},
+				{text + yards, "float& r = yards[0].sizes[\"b\"]; r += 0.5;", "r + yards[0].sizes[\"b\"]", "(Yard& y : yards) { y.sizes.erase(\"a\"); y.sizes[\"b\"] += 5.0; }"},
+				{text + yards, "Tree& r = yards[0].named[\"a\"]; r.x += 0.5;", "r.x + yards[0].named[\"a\"].x", "(Yard& y : yards) { y.named[\"a\"].x += 1.0; }"},
+			};
+			for (const reference_case& c : cases) {
+				for (const bool in_function : { false, true }) {
+					for (const bool vm : { false, true }) {
+						const auto told = [&](const char* loop, size_t workers) {
+							auto e = make_engine();
+							e->set_backend(vm ? jai::backend_type::vm : jai::backend_type::interpreter);
+							jai::stdlib::register_all(*e);
+							e->parallel_thread_count(workers);
+							const std::string body = std::string(c.held) + " " + loop + " " + c.code;
+							return e->execute(c.made + (in_function ? "var f() { " + body + " return " + c.shown + "; } f()" : body + " " + c.shown)).to_string();
+						};
+						const std::string expected = told("for", 1);
+						for (const size_t workers : { size_t(1), size_t(8) }) {
+							check_eq(expected, told("parallel_for", workers), std::string(vm ? "vm " : "interp ") + std::to_string(workers) + ": " + c.held + " " + c.code);
+						}
+					}
+				}
+			}
+		});
+
+		// A lane touches only its own element of an array a lane writes, whatever name reaches it: a second name of the array, a method, a
+		// constructor, a destructor or an operator that reads the program's name, a reference made before the loop to an element or into one.
+		// An array no lane writes is read anywhere
+		test("a_written_array_is_read_at_the_lanes_own_slot_alone", [this]() {
+			const std::string prelude = R"(
+				class Part { float w = 1.0; }
+				class Tile {
+					float x = 1.0;
+					Part part;
+					math::vec3 at = math::vec3(1.0, 1.0, 1.0);
+					array<float> heat = [0.0, 0.0];
+					string name = "t";
+					float speed() { return x * 2.0; }
+					void grow() { x += 1.0; }
+					void spread(array<Tile>& all) { parallel_for (Tile& t : all) { t.heat[0] = heat[0] + 1.0; } }
+					void level(array<Tile>& all) { parallel_for (Tile& t : all) { t.x = x + 1.0; } }
+				}
+				array<float> out;
+				array<float> xs;
+				array<var> anys;
+				array<string> names;
+				array<Tile> tiles;
+				array<array<float>> rows;
+				array<map<string, float>> maps;
+				array<math::vec3> points;
+				array<int> idx;
+				for (int i = 0; i < 64; i++) {
+					out.push(0.0); xs.push(1.0); anys.push(1.0); names.push("n"); tiles.push(Tile()); rows.push([0.0, 0.0]); idx.push(i); points.push(math::vec3(1.0, 1.0, 1.0));
+					map<string, float> m = {"k": 1.0};
+					maps.push(m);
+				}
+				float total(const array<float>& a) { float s = 0.0; for (const float& v : a) { s += v; } return s; }
+				float total() { float s = 0.0; for (const Tile& t : tiles) { s += t.x; } return s; }
+				float peek(int i) { return out[i]; }
+				float deep(int i) { return peek(i); }
+				class Reader { float look() { return out[3]; } }
+				class Maker { float v = 0.0; Maker() { v = out[3]; } }
+				class Init { float v = out[3]; }
+				class Ender { float v = 0.0; ~Ender() { if (out[3] > 0.0) { v = 1.0; } } }
+				class Op { float k = 0.0; float operator+(float a) { return a + out[3]; } }
+			)";
+			struct verdict_case { const char* code; std::vector<const char*> verdict; };
+			const verdict_case refused[] = {
+				// a second name
+				{"void f(const array<float>& from, array<float>& to) { parallel_for (int i = 0; i < 64; i++) { to[i] = from[0] + 1.0; } } f(xs, xs);",
+				 {"array 'to' is written at ", " and read as 'from' at ", "(a body touches only the slot it writes, to[i])"}},
+				{"void f(const array<Tile>& from, array<Tile>& to) { parallel_for (int i = 1; i < 64; i++) { Tile t; t.x = from[i - 1].x; to[i] = t; } } f(tiles, tiles);",
+				 {"array 'to' is written at ", " and read as 'from' at "}},
+				{"void f(const array<float>& from, array<float>& to) { parallel_for (float& t : to) { t = from[0]; } } f(xs, xs);",
+				 {"array 'from' is walked by 't', which may write it, and read at "}},
+				{"void f(array<float>& a, array<float>& b) { array<int> other = idx; parallel_for (int i, int j : idx, other) { a[i] = 1.0; b[j] = 2.0; } } f(xs, xs);",
+				 {"array 'b' is written at ", " and written as 'a' at "}},
+				{"parallel_for (const float& x, int i : xs, idx) { xs[i] = x; }", {"array 'xs' is walked by 'x' and written at "}},
+				// what the body calls
+				{"parallel_for (int i = 0; i < 64; i++) { out[i] = deep(3); }", {"array 'out' is written at ", " and read at "}},
+				{"parallel_for (int i = 0; i < 64; i++) { out[i] = deep(i); }", {"array 'out' is written at ", " and read at "}},
+				{"parallel_for (int i = 0; i < 64; i++) { Reader r; out[i] = r.look(); }", {"array 'out' is written at ", " and read at "}},
+				{"parallel_for (int i = 0; i < 64; i++) { Maker m; out[i] = m.v; }", {"array 'out' is written at ", " and read at "}},
+				{"parallel_for (int i = 0; i < 64; i++) { Init m; out[i] = m.v; }", {"array 'out' is written at ", " and read at "}},
+				{"parallel_for (int i = 0; i < 64; i++) { Ender e; out[i] = 1.0; }", {"array 'out' is written at ", " and read at "}},
+				{"parallel_for (int i = 0; i < 64; i++) { Op o; out[i] = o + 1.0; }", {"array 'out' is written at ", " and read at "}},
+				{"parallel_for (float& o : out) { Reader r; o = r.look(); }", {"array 'out' is walked by 'o', which may write it, and read at "}},
+				// a reference made before the loop, into an array the body writes at an index
+				{"float& r = xs[3]; parallel_for (int i = 0; i < 64; i++) { xs[i] = r + 1.0; }", {"array 'xs' is written at ", " and its element 3 holds what 'r' names at "}},
+				{"const float& r = xs[3]; parallel_for (int i = 0; i < 64; i++) { xs[i] = r + 1.0; }", {"array 'xs' is written at ", " and its element 3 holds what 'r' names at "}},
+				{"var& r = anys[3]; parallel_for (int i = 0; i < 64; i++) { float v = r; anys[i] = v + 1.0; }", {"array 'anys' is written at ", " and its element 3 holds what 'r' names at "}},
+				{"const string& r = names[3]; parallel_for (int i = 0; i < 64; i++) { names[i] = r + \"x\"; }", {"array 'names' is written at ", " and its element 3 holds what 'r' names at "}},
+				{"Tile& r = tiles[3]; parallel_for (int i = 0; i < 64; i++) { Tile t; t.x = r.x + 1.0; tiles[i] = t; }", {"array 'tiles' is written at ", " and its element 3 reaches the object captured as 'r'"}},
+				{"float& r = tiles[3].x; parallel_for (int i = 0; i < 64; i++) { Tile t; t.x = r + 1.0; tiles[i] = t; }", {"array 'tiles' is written at ", " and its element 3 holds what 'r' names at "}},
+				{"Part& r = tiles[3].part; parallel_for (int i = 0; i < 64; i++) { Tile t; t.part.w = r.w + 1.0; tiles[i] = t; }", {"array 'tiles' is written at ", " and its element 3 reaches the object captured as 'r'"}},
+				{"array<float>& r = rows[3]; parallel_for (int i = 0; i < 64; i++) { rows[i][0] = r[0] + 1.0; }", {"array 'rows' is written at ", " and its element 3 holds what 'r' names at "}},
+				// and into one it walks
+				{"float& r = xs[3]; parallel_for (float& v : xs) { v = r + 1.0; }", {"element 3 holds what 'r' names at "}},
+				{"void f(const float& r, array<float>& a) { parallel_for (float& v : a) { v = r + 1.0; } } f(xs[3], xs);", {"element 3 holds what 'r' names at "}},
+				{"for (const float& r : xs) { parallel_for (float& v : xs) { v = r + 1.0; } }", {"element 0 holds what 'r' names at "}},
+				{"Tile& r = tiles[3]; parallel_for (Tile& t : tiles) { t.x = r.x + 1.0; }", {"element 3 reaches the object captured as 'r'"}},
+				{"float& r = tiles[3].x; parallel_for (Tile& t : tiles) { t.x = r + 1.0; }", {"element 3 holds what 'r' names at "}},
+				{"float& r = tiles[3].at.x; parallel_for (Tile& t : tiles) { t.at.x = r + 1.0; }", {"element 3 holds what 'r' names at "}},
+				{"float& r = points[3].x; parallel_for (math::vec3& p : points) { p.x = r + 1.0; }", {"element 3 holds what 'r' names at "}},
+				{"float& r = maps[3][\"k\"]; parallel_for (map<string, float>& m : maps) { m[\"k\"] = r + 1.0; }", {"element 3 holds what 'r' names at "}},
+				{"Part& r = tiles[3].part; parallel_for (Tile& t : tiles) { t.part.w = r.w + 1.0; }", {"element 3 reaches the object captured as 'r'"}},
+				{"void f(const array<float>& first, array<array<float>>& all) { parallel_for (array<float>& row : all) { row[0] = first[0]; } } f(rows[3], rows);", {"element 3 holds what 'first' names at "}},
+				{"Tile& t3 = tiles[3]; const array<float>& h = t3.heat; parallel_for (Tile& t : tiles) { t.heat[0] = h[0]; }", {"element 3 holds what 'h' names at "}},
+				{"array<array<array<float>>> g; for (int y = 0; y < 8; y++) { g.push([[0.0], [0.0]]); } array<array<float>>& plane = g[5]; const array<float>& h = plane[1]; parallel_for (array<array<float>>& p : g) { p[1][0] = h[0]; }",
+				 {"element 5 holds what 'h' names at "}},
+				{"float& r = xs[3]; float held() { return r; } parallel_for (float& v : xs) { v = held() + 1.0; }", {"element 3 holds what 'r' names at "}},
+				// a field of the object the statement's method runs on, an element of the array
+				{"tiles[3].spread(tiles);", {"element 3 holds what 'heat' names at "}},
+				{"tiles[3].level(tiles);", {"element 3 holds what 'x' names at "}},
+				{"float& r = xs[3]; parallel_for (float& o, int i : out, 5) { xs[i] = r; }", {"zipped array 2 is not an array"}},
+				// the forms of the lane's own slot that write it in place
+				{"parallel_for (int i = 0; i < 64; i++) { Tile& t = tiles[i]; t.x = 2.0; }", {"reference declaration would alias enclosing state 'tiles' (captured reads are read-only: a const reference reads it, and a loop that walks"}},
+				{"parallel_for (int i = 0; i < 64; i++) { Tile t; tiles[i] = t; tiles[i].grow(); }", {"method 'grow' of 'Tile' writes its object, and captured 'tiles' is read-only"}},
+			};
+			check_each(refused, [&](const verdict_case& c) {
+				for (size_t workers : {size_t(1), size_t(8)}) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					const std::string got = error_of(e, prelude + c.code);
+					check_true(got.rfind("parallel_for: ", 0) == 0, std::string(c.code) + " -> " + got);
+					for (const char* part : c.verdict) { check_true(got.find(part) != std::string::npos, std::string(c.code) + " -> " + got); }
+				}
+			});
+			struct running_case { const char* code; double result; };
+			const running_case runs[] = {
+				// the lane's own slot, by either name
+				{"void f(const array<float>& from, array<float>& to) { parallel_for (int i = 0; i < 64; i++) { to[i] = from[i] * 2.0; to[i] = from[i] + 1.0; } } f(xs, xs); return total(xs);", 192.0},
+				{"void f(array<float>& a, array<float>& b) { parallel_for (int i = 0; i < 64; i++) { a[i] = 3.0; b[i] = b[i] + 5.0; } } f(xs, xs); return total(xs);", 512.0},
+				{"void f(const array<Tile>& from, array<Tile>& to) { parallel_for (int i = 0; i < 64; i++) { Tile t; t.x = from[i].speed() + from[i].x; to[i] = t; } } f(tiles, tiles); return total();", 192.0},
+				{"parallel_for (int i = 0; i < 64; i++) { Tile t; t.x = tiles[i].x + tiles[i].speed(); tiles[i] = t; } return total();", 192.0},
+				// an array walked by a loop variable that writes none
+				{"parallel_for (float& o, const float& v : out, xs) { o = v + xs[0]; } return total(out);", 128.0},
+				{"parallel_for (float v, int i : xs, idx) { out[i] = v + xs[63 - i]; } return total(out);", 128.0},
+				{"parallel_for (const Tile& t, int i : tiles, idx) { out[i] = t.x + tiles[63 - i].speed(); } return total(out);", 192.0},
+				{"const array<float>& first = rows[0]; parallel_for (const array<float>& row, float& o : rows, out) { o = row[1] + first[0] + 1.0; } return total(out);", 64.0},
+				// a reference into an array, or an element, no lane writes
+				{"float& r = xs[3]; parallel_for (int i = 0; i < 64; i++) { out[i] = xs[i] + r; } return total(out);", 128.0},
+				{"Tile& r = tiles[3]; parallel_for (int i = 0; i < 64; i++) { out[i] = tiles[i].x + r.x; } return total(out);", 128.0},
+				{"const Tile& first = tiles[0]; parallel_for (int i = 1; i < 64; i++) { Tile t; t.x = first.x + 1.0; tiles[i] = t; } return total();", 127.0},
+				{"class Field { array<Tile> held; float wind = 2.0; array<float> gusts = [1.0, 3.0]; void step() { parallel_for (Tile& t : held) { t.x += wind + gusts[1]; } } } Field f; f.held = tiles; f.step(); return f.held[9].x;", 6.0},
+			};
+			check_each(runs, [&](const running_case& c) {
+				for (size_t workers : {size_t(1), size_t(4), size_t(8)}) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					check_eq(c.result, e->execute(prelude + c.code).as_float(), std::to_string(workers) + ": " + c.code);
+				}
+			});
+		});
+
+		test("an_array_the_loop_writes_is_not_read_through_what_holds_it", [this]() {
+			const std::string prelude = R"(
+				class Tree {
+					array<float> bits;
+					array<string> names;
+					float x = 1.0;
+					float first() { return bits[0]; }
+				}
+				class Yard {
+					array<float> mine;
+					array<Tree> trees;
+					array<float> tags = [5.0, 6.0];
+					float gravity = 2.0;
+					float first() { return mine[0]; }
+					float pull() { return gravity; }
+					int count() { return trees.size(); }
+				}
+				array<float> z;
+				array<string> words;
+				array<int> idx;
+				for (int i = 0; i < 16; ++i) { z.push(1.0); words.push("w"); idx.push(i); }
+				array<float> out = z;
+				array<array<float>> rows;
+				array<Tree> trees;
+				array<array<Tree>> groups;
+				map<string, array<float>> named = {"a": z, "b": z};
+				Yard yard;
+				yard.mine = z;
+				for (int i = 0; i < 16; ++i) { Tree t; t.bits = z; t.names = words; trees.push(t); rows.push(z); }
+				yard.trees = trees;
+				groups = [trees, trees];
+				float total(const array<float>& a) { float s = 0.0; for (float v : a) { s += v; } return s; }
+				float top(const array<float>& a) { return a[0]; }
+			)";
+			const char* const raised[] = {
+				"parallel_for (float& v : rows[2]) { v = rows[2][0] + 1.0; }",
+				"parallel_for (float& v : rows[2]) { v = cast<float>(rows[2].size()); }",
+				"parallel_for (float& v : rows[2]) { const array<float>& row = rows[2]; v = row[0]; }",
+				"parallel_for (float& v : rows[2]) { for (float f : rows[2]) { v += f; } }",
+				"parallel_for (float& v : rows[2]) { for (const array<float>& row : rows) { v += row[0]; } }",
+				"parallel_for (float& v : rows[2]) { v = top(rows[2]); }",
+				"parallel_for (float& v : rows[2]) { v = rows[2] == z ? 1.0 : 2.0; }",
+				"parallel_for (float& v : rows[2]) { array<array<float>> copy = rows; v = copy[1][0]; }",
+				"const array<array<float>>& all = rows; parallel_for (float& v : rows[2]) { v = all[2][0]; }",
+				"array<float>& row = rows[2]; parallel_for (int i = 0; i < 16; i++) { row[i] = rows[2][0] + 1.0; }",
+				"parallel_for (float& v : yard.mine) { v = yard.mine[0] + 1.0; }",
+				"parallel_for (float& v : yard.mine) { v = yard.first() + 1.0; }",
+				"parallel_for (float& v : yard.mine) { Yard copy = yard; v = copy.gravity; }",
+				"parallel_for (float& v : trees[2].bits) { v = trees[2].bits[0] + 1.0; }",
+				"parallel_for (float& v : trees[2].bits) { v = trees[2].first() + 1.0; }",
+				"Tree& t = trees[2]; parallel_for (float& v : trees[2].bits) { v = t.first() + 1.0; }",
+				"parallel_for (float& v : yard.trees[2].bits) { v = yard.trees[2].bits[0] + 1.0; }",
+				"parallel_for (Tree& t : yard.trees) { t.x = yard.trees[0].x + 1.0; }",
+				"parallel_for (Tree& t : yard.trees) { t.x = cast<float>(yard.count()); }",
+				"parallel_for (float& v : named[\"a\"]) { v = named[\"a\"][0] + 1.0; }",
+			};
+			check_each(raised, [&](const char* code) {
+				for (size_t workers : {size_t(1), size_t(8)}) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					const std::string got = error_of(e, prelude + code);
+					check_true(got.find("Read of an array the parallel loop writes (a body reads only its own element of it)") != std::string::npos, std::string(code) + " -> " + got);
+				}
+			});
+			struct verdict_case { const char* code; const char* verdict; };
+			const verdict_case parts[] = {
+				{"parallel_for (const Tree& t, string& s : trees, trees[2].names) { s = `${t.x}`; }", "element 2 of the array 't' walks holds the array 's' walks (where a loop writes one of its arrays, no other may be a part of it)"},
+				{"parallel_for (Tree& t, float& s : trees, trees[2].bits) { s = t.x; }", "element 2 of the array 't' walks holds the array 's' walks"},
+				{"parallel_for (Tree& t, const float& s : trees, trees[2].bits) { t.x = s; }", "element 2 of the array 't' walks holds the array 's' walks"},
+				{"parallel_for (float& v, int i : rows[2], idx) { v = 3.0; rows[i] = [1.0]; }", "element 2 of array 'rows' holds the array 'v' walks"},
+				{"array<float>& row = rows[2]; parallel_for (const float& v, int i : row, idx) { rows[i] = [v]; }", "element 2 of array 'rows' holds the array 'v' walks"},
+				{"array<string>& names = trees[2].names; parallel_for (const Tree& t, int i : trees, idx) { names[i] = `${t.x}`; }", "element 2 of the array 't' walks holds array 'names'"},
+			};
+			check_each(parts, [&](const verdict_case& c) {
+				for (size_t workers : {size_t(1), size_t(8)}) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					const std::string got = error_of(e, prelude + c.code);
+					check_true(got.find(c.verdict) != std::string::npos, std::string(c.code) + " -> " + got);
+				}
+			});
+			struct running_case { const char* code; double result; };
+			const running_case runs[] = {
+				{"array<float>& row = rows[2]; parallel_for (int i = 0; i < 16; i++) { row[i] = rows[1][i] + 1.0; } return total(rows[2]);", 32.0},
+				{"parallel_for (float& v : rows[2]) { v = rows[1][0] + cast<float>(rows.size()); } return total(rows[2]);", 272.0},
+				// each region withholds another row of the statement's one copy
+				{"for (int r = 1; r < 16; ++r) { parallel_for (float& v, int i : rows[r], idx) { v = rows[r - 1][i] + 1.0; } } return rows[15][3] + total(rows[0]);", 32.0},
+				{"parallel_for (float& v : yard.mine) { v += yard.gravity + yard.pull() + yard.tags[1] + yard.trees[3].first(); } return total(yard.mine);", 192.0},
+				{"parallel_for (Tree& t : yard.trees) { t.x += yard.gravity + yard.first() + t.first(); } return yard.trees[9].x;", 5.0},
+				{"parallel_for (float& v : trees[2].bits) { v = trees[3].first() + trees[2].x; } return total(trees[2].bits) + total(trees[3].bits);", 48.0},
+				{"parallel_for (float& v : yard.trees[2].bits) { v = yard.trees[3].first() + yard.trees[2].x; } return total(yard.trees[2].bits) + total(yard.trees[3].bits);", 48.0},
+				{"parallel_for (float& v : groups[0][2].bits) { v = groups[0][3].first() + groups[0][2].x + groups[1][2].first(); } return total(groups[0][2].bits);", 48.0},
+				{"parallel_for (float& v : named[\"a\"]) { v = named[\"b\"][0] + cast<float>(named.size()); } return total(named[\"a\"]);", 48.0},
+				{"parallel_for (Tree& t : groups[0]) { t.x = groups[1][0].x + 1.0; } return groups[0][5].x;", 2.0},
+				{"parallel_for (Tree& t, float& o : trees, out) { t.bits[1] = 3.0; o = t.bits[1] + t.x; } return total(out);", 64.0},
+				{"parallel_for (const Tree& t, const float& v, int i : trees, trees[2].bits, idx) { out[i] = t.x + v; } return total(out);", 32.0},
+				// the program's container has its array back, after a region that raised too
+				{"try { parallel_for (float& v : rows[2]) { v = rows[2][0]; } } catch (e) { } rows[2].push(4.0); yard.mine = rows[2]; return total(yard.mine) + cast<float>(rows[2].size());", 37.0},
+			};
+			check_each(runs, [&](const running_case& c) {
+				for (size_t workers : {size_t(1), size_t(4), size_t(8)}) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->parallel_thread_count(workers);
+					check_eq(c.result, e->execute(prelude + c.code).as_float(), std::to_string(workers) + ": " + c.code);
+				}
+			});
+		});
+
 		test("admitted_self_method_call", [this]() {
-			// parallel-method-admission ruling: a single-overload public method touching
+			// parallel-method-admission ruling: a single-overload method touching
 			// only element state is admitted in SAFE mode and dispatches via pinned
 			// worker-private state (no wall error)
 			auto e = make_engine();
@@ -2926,7 +5245,7 @@ public:
 				check_eq((int64_t)54, e->execute(src).as_int(), vm ? "vm" : "interp");
 				std::string text;
 				try { e->execute(aliased); } catch (const std::exception& ex) { text = ex.what(); }
-				check_true(text.find("captured name 'xs' is the container being mutated") != std::string::npos,
+				check_true(text.find("array 'xs' is walked by 'x', which may write it, and read at") != std::string::npos,
 				           std::string(vm ? "vm" : "interp") + ": aliasing the range through a local is rejected, got '" + text + "'");
 			}
 		});
@@ -2986,6 +5305,44 @@ public:
 			}
 		});
 
+		// a field beside its class's own accessor: the accessor answers where the body admits it (it calls it by name too), else the access is
+		// refused as one with no field is; the raw field is never what `c.w` reads or stores
+		test("a_field_beside_an_accessor_is_the_accessors_or_refused", [this]() {
+			const std::string classes = "class G { int w = 1; int k = 2; int _get_w() { return 50 + k; } int bare() { return w; } int calc() { return this.w; } }"
+			                            "class S { int w = 1; void _set_w(int v) { w = v * 2; } int bare() { return w; } void put(int v) { this.w = v; } } class D : G { int z = 1; }"
+			                            "class B { int w = 1; int _get_w() { return w + 100; } void _set_w(int v) { w = v * 2; } int bare() { return w; } }"
+			                            "array<G> gs = [G(), G(), G()]; array<S> ss = [S(), S(), S()]; array<B> bs = [B(), B(), B()]; array<D> ds = [D(), D(), D()]; array<int> out = [0, 0, 0]; G g;"
+			                            "string t(function<string()> f) { try { return f(); } catch (e) { return `${e}`; } }";
+			const std::string read = "only direct field access on class instances is allowed in a parallel body", store = "only direct field stores on class instances are allowed in a parallel body";
+			const std::vector<std::pair<std::string, std::string>> cases = {
+				{"parallel_for (int i = 0; i < 3; ++i) { out[i] = g.w; } return `${out}`;", read},
+				{"parallel_for (int i = 0; i < 3; ++i) { out[i] = gs[i].w; } return `${out}`;", read},
+				{"parallel_for (int i = 0; i < 3; ++i) { out[i] = ds[i].w; } return `${out}`;", read},
+				{"parallel_for (int i = 0; i < 3; ++i) { G m; out[i] = m.w; } return `${out}`;", read},
+				{"parallel_for (int i = 0; i < 3; ++i) { out[i] = gs[i].calc(); } return `${out}`;", read},
+				{"parallel_for (auto& c : gs) { auto& r = c.w; c.k = r; } return `${gs[0].k}`;", read},
+				{"parallel_for (auto& c : bs) { c.w += 1; } return `${bs[0].bare()}`;", read},
+				{"parallel_for (auto& c : bs) { ++c.w; } return `${bs[0].bare()}`;", read},
+				{"parallel_for (auto& c : ss) { c.w = 5; } return `${ss[0].bare()}`;", store},
+				{"parallel_for (auto& c : ss) { c.put(5); } return `${ss[0].bare()}`;", store},
+				{"parallel_for (auto& c : ss) { c.w += 5; } return `${ss[0].bare()}`;", store},
+				{"parallel_for (int i = 0; i < 3; ++i) { out[i] = g._get_w() + g.w; } return `${out}`;", "[104, 104, 104]"},
+				{"parallel_for (auto& c : gs) { auto& r = c.w; c.k = c._get_w() + r; } return `${gs[0].k}`;", std::string(detail::non_lvalue_reference_text)},
+				{"parallel_for (auto& c : ss) { c._set_w(3); c.w = 6; } return `${ss[0].bare()}`;", "12"},
+				{"parallel_for (int i = 0; i < 3; ++i) { out[i] = g.bare() + ss[i].w; } return `${out}`;", "[2, 2, 2]"},
+				{"parallel_for (auto& c : gs) { c.w = 5; } return `${gs[0].bare()}`;", "5"},
+			};
+			for (const auto& [body, expected] : cases) {
+				for (bool vm : {false, true}) {
+					auto e = make_engine();
+					e->set_backend(vm ? jai::backend_type::vm : jai::backend_type::interpreter);
+					e->parallel_thread_count(8);
+					e->execution_budget(0);
+					check_eq(expected, e->execute(classes + " t([&]() { " + body + " })").as_string(), (vm ? "vm: " : "interp: ") + body);
+				}
+			}
+		});
+
 		test("method_bodies_keep_the_runtime_walls", [this]() {
 			// At 8 workers a sibling call spelled this.inner(), a field's method leaf.read() and an accessor this.x once asserted a
 			// getter-id miss on the frozen interner, and a bare sibling call died on a dead strong_ptr block. The walk warms and pins,
@@ -2998,6 +5355,8 @@ public:
 				{ "nested_field_method", "class Leaf { int n = 1; int read() { return n; } } class Cell { int v = 0; Leaf leaf = Leaf(); Cell(int n) { v = n; } int calc() { return v + leaf.read(); } }" },
 				{ "chained_field_method", "class Leaf { int n = 1; int read() { return n; } } class Cell { int v = 0; Leaf leaf = Leaf(); Cell(int n) { v = n; } int calc() { return v + this.leaf.read(); } }" },
 				{ "getter", "class Cell { int v = 0; Cell(int n) { v = n; } int _get_x() { return v; } int calc() { return this.x + 1; } }" },
+				{ "getter_beside_its_field", "class Cell { int v = 0; Cell(int n) { v = n; } int _get_v() { return v; } int calc() { return this.v + 1; } }" },
+				{ "setter_beside_its_field", "class Cell { int v = 0; Cell(int n) { v = n; } void _set_v(int n) { v = n; } int calc() { return this.v + 1; } }" },
 				{ "literal_string", "class Cell { int v = 0; Cell(int n) { v = n; } int calc() { string text = \"x\"; return v + text.size(); } }" },
 				{ "captured_string_table", "array<string> palette = [\"x\"]; class Cell { int v = 0; Cell(int n) { v = n; } int calc() { return v + palette[0].size(); } }" },
 				{ "skipped_subtree", "array<int> steps = [1, 2]; class Cell { int v = 0; Cell(int n) { v = n; } int twice() { return v * 2; } int calc() { int s = v; for (auto p : steps) { s = s + this.twice(); } return s; } }" },
@@ -3007,9 +5366,11 @@ public:
 				{ "own_method", "value 2208" },
 				{ "nested_own_method", "value 2208" },
 				{ "explicit_sibling_method", "value 2208" },
-				{ "nested_field_method", "error method 'read' was not admitted in this parallel body (admitted: single-overload public methods of the element's class or its bases touching only element, local, or captured-read state)" },
-				{ "chained_field_method", "error method 'read' was not admitted in this parallel body (admitted: single-overload public methods of the element's class or its bases touching only element, local, or captured-read state)" },
+				{ "nested_field_method", "value 2208" },
+				{ "chained_field_method", "value 2208" },
 				{ "getter", "error only direct field access on class instances is allowed in a parallel body" },
+				{ "getter_beside_its_field", "error only direct field access on class instances is allowed in a parallel body" },
+				{ "setter_beside_its_field", "error only direct field stores on class instances are allowed in a parallel body" },
 				{ "literal_string", "value 2208" },
 				{ "captured_string_table", "value 2208" },
 				{ "skipped_subtree", "value 252000" },
@@ -3228,7 +5589,7 @@ public:
 				{ "captured table store", "array<Num> caps = [Num(5)]; parallel_for (int x : xs) { caps[0].v = x; }",
 				  "parallel_for: member store reaches captured state 'caps' (captured reads are read-only)" },
 				{ "var field", "class Holder { var f = 0; } array<Holder> hs; for (int i = 0; i < 8; ++i) { Holder h; h.f = Num(i); hs.push(h); } parallel_for (auto& h : hs) { int k = h.f; h.f = k; }",
-				  "parallel_for: element 0 cannot be proven exclusive" },
+				  "parallel_for: element 0 (Holder) cannot be proven exclusive: field 'f' holds var" },
 			};
 			for (const refusal& r : refusals) {
 				for (bool vm : {false, true}) {
@@ -3267,6 +5628,90 @@ public:
 			for (bool vm : {false, true}) {
 				const std::string got = parallel_error(decls + "parallel_for (auto& o : outs) { gravity.x = o; }", vm);
 				check_eq(std::string("parallel_for: member store reaches captured state 'gravity' (captured reads are read-only) at 13:44"), got, vm ? "vm" : "interp");
+			}
+		});
+
+		test("enum_values_are_values_to_the_element_and_capture_proofs", [this, parallel_matches_serial]() {
+			// An enum's value is a value: a class whose fields hold one (itself, in a nested class, in an array or a map) is a flat
+			// value class to every proof that asks, the range's in place and by value, a zipped array's, the transform's, a reduce
+			// input's and a captured object's or container's
+			const std::string decls = R"(
+				enum Verdict { fail, pass }
+				class WithEnum { float m = 0.0; Verdict v = Verdict::fail; }
+				class Outer { WithEnum e; int k = 2; }
+				class Holds { array<Verdict> vs = [Verdict::pass]; map<Verdict, int> counts = {Verdict::pass: 1}; int k = 0; }
+				array<WithEnum> es; array<Outer> os; array<Holds> hs; var boxed = []; array<int> ks; array<float> outs;
+				for (int i = 0; i < 200; ++i) {
+					WithEnum w; w.m = i; if (i % 3 == 0) { w.v = Verdict::pass; }
+					es.push(w); os.push(Outer()); hs.push(Holds()); boxed.push(w); ks.push(i); outs.push(0.0);
+				}
+				WithEnum proto;
+				array<WithEnum> table = [WithEnum(), WithEnum()];
+			)";
+			parallel_matches_serial(decls + R"(
+				parallel_for (auto& x : es) { x.m += 1.0; if (x.v == Verdict::pass) { x.v = Verdict::fail; } else { x.v = Verdict::pass; } }
+				parallel_for (auto& o : os) { o.e.m += o.k; o.e.v = Verdict::pass; }
+				parallel_for (auto& h : hs) { h.vs.push(Verdict::fail); h.counts[Verdict::fail] = h.vs.size(); h.k += 1; }
+				parallel_for (auto& b : boxed) { b.m += 2.0; }
+				parallel_for (WithEnum x : es) { x.m += 1.0; }
+				parallel_for (int i = 0; i < 200; ++i) { outs[i] = es[i].m + table[1].m + (proto.v == Verdict::fail ? 1.0 : 0.0); }
+				array<float> ms = parallel_transform(es, [](WithEnum x) -> float { return x.v == Verdict::pass ? x.m : -x.m; });
+				float total = parallel_reduce(es, 0.0, [](float a, WithEnum x) -> float { return a + x.m; }, [](float a, float b) -> float { return a + b; });
+				int passes = 0;
+				for (auto& x : es) { if (x.v == Verdict::pass) { passes += 1; } }
+				to_string(passes) + " " + to_string(os[7].e.m) + " " + to_string(hs[3].counts[Verdict::fail]) + " " + to_string(boxed[5].m) + " " +
+					to_string(outs[9]) + " " + to_string(ms[4]) + " " + to_string(total);
+			)", "enum fields");
+			for (bool vm : {false, true}) {
+				for (size_t workers : {size_t(1), size_t(8)}) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->set_backend(vm ? jai::backend_type::vm : jai::backend_type::interpreter);
+					e->parallel_thread_count(workers);
+					check_eq(std::string("39800.0"), e->execute(decls + R"(
+						parallel_for (auto& k, auto& x : ks, es) { x.m += k; }
+						float sum = 0.0;
+						for (auto& x : es) { sum += x.m; }
+						to_string(sum);
+					)").to_string(), std::string("zipped ") + (vm ? "vm " : "interp ") + std::to_string(workers));
+				}
+			}
+		});
+
+		test("unproven_elements_name_their_class_field_and_shape", [this, parallel_error]() {
+			// An element the proof cannot make exclusive is named by the class of the object it holds and the first field, through a
+			// nested class, that keeps that class from holding values only, with the field's declared type; the range, a zipped
+			// array and a reduce input alike
+			const std::string classes = R"(
+				class Node { var payload = 0; }
+				class Link { shared_ptr<Node> next; int k = 0; }
+				class Inner { int depth = 1; weak_ptr<Node> back; }
+				class Wrap { Inner in; int k = 0; }
+				class Calls { int k = 0; function<int(int)> f; }
+				class Derived : Link { int extra = 0; }
+				array<int> ks = [1, 2];
+			)";
+			const std::string tail = " (only value-semantic shapes are: primitives, strings, math vectors, value containers, flat value-class instances and distinct handles to them)";
+			const std::pair<const char*, std::string> cases[] = {
+				{ "array<Node> xs = [Node(), Node()]; parallel_for (auto& x : xs) { x.payload = 1; }",
+				  "parallel_for: element 0 (Node) cannot be proven exclusive: field 'payload' holds var" + tail },
+				{ "array<Link> xs = [Link(), Link()]; parallel_for (auto& x : xs) { x.k = 1; }",
+				  "parallel_for: element 0 (Link) cannot be proven exclusive: field 'next' holds shared_ptr<Node>" + tail },
+				{ "array<Wrap> xs = [Wrap(), Wrap()]; parallel_for (auto& x : xs) { x.k = 1; }",
+				  "parallel_for: element 0 (Wrap) cannot be proven exclusive: field 'in.back' holds weak_ptr<Node>" + tail },
+				{ "array<Calls> xs = [Calls(), Calls()]; parallel_for (auto& x : xs) { x.k = 1; }",
+				  "parallel_for: element 0 (Calls) cannot be proven exclusive: field 'f' holds function<int(int)>" + tail },
+				{ "var xs = [Derived(), Derived()]; parallel_for (auto& x : xs) { x.extra = 1; }",
+				  "parallel_for: element 0 (Derived) cannot be proven exclusive: field 'next' holds shared_ptr<Node>" + tail },
+				{ "array<Link> xs = [Link(), Link()]; parallel_for (auto& k, auto& x : ks, xs) { x.k = k; }",
+				  "parallel_for: zipped array 2 element 0 (Link) cannot be proven exclusive: field 'next' holds shared_ptr<Node>" },
+				{ "array<Link> xs = [Link(), Link()]; int t = parallel_reduce(xs, 0, [](int a, Link x) -> int { return a + x.k; }, [](int a, int b) -> int { return a + b; });",
+				  "parallel_reduce: input element 0 (Link) cannot be proven exclusive: field 'next' holds shared_ptr<Node>" },
+			};
+			for (const auto& [source, expected] : cases) {
+				for (bool vm : {false, true}) {
+					check_eq(expected, parallel_error(classes + source, vm), std::string(vm ? "vm: " : "interp: ") + source);
+				}
 			}
 		});
 
@@ -3356,8 +5801,8 @@ public:
 				  "parallel_for: body writes enclosing state 'deaths' in the destructor of 'H' at 1:" },
 				{ "written array destructor", "int deaths = 0; class Res { int v = 0; ~Res() { deaths++; } } array<int> xs = [0, 1]; var loose = [Res(), Res()]; parallel_for (int x : xs) { loose[x] = 5; }",
 				  "parallel_for: body writes enclosing state 'deaths' in the destructor of 'Res' at 1:" },
-				{ "unprovable call", "class T { int v = 0; T(int a) { print(a); v = a; } } array<int> xs = [1, 2]; parallel_for (auto& x : xs) { T t(x); x = t.v; }",
-				  "parallel_for: host function 'print' is marked jai::serial and cannot be called in a parallel body in the constructor of 'T' at 1:" },
+				{ "unprovable call", "class T { int v = 0; T(int a) { sleep(0.0); v = a; } } array<int> xs = [1, 2]; parallel_for (auto& x : xs) { T t(x); x = t.v; }",
+				  "parallel_for: host function 'sleep' is marked jai::serial and cannot be called in a parallel body in the constructor of 'T' at 1:" },
 				{ "reduce step", "int calls = 0; class Acc { int n = 0; Acc() {} Acc(int a) { calls++; n = a; } } array<int> xs = [1, 2]; parallel_reduce(xs, Acc(), [](Acc a, int x) -> Acc { return Acc(a.n + x); }, [](Acc a, Acc b) -> Acc { return a; });",
 				  "parallel_reduce: body writes enclosing state 'calls' in the constructor of 'Acc' at 1:" },
 			};
@@ -3472,9 +5917,9 @@ public:
 		});
 
 		test("a_serial_only_object_dying_on_a_chunk_is_released_by_the_join", [this]() {
-			// No admitted body reaches such an object (construction is refused, and elements and captures hold no host object), so
-			// the region is stood up by hand: on a chunk thread the C++ object waits for the join, which releases every chunk's
-			// deferred objects on the calling thread in element order, then in the order they died
+			// The order alone, over a region stood up by hand (Strict Parallel has the bodies that drop such objects): on a chunk
+			// thread the C++ object waits for the join, which releases every chunk's deferred objects on the calling thread in
+			// element order, then in the order they died
 			struct serial_host {
 				int64_t id = 0;
 				~serial_host() { if (id) { parallel_serial_deaths.push_back(id); } }
@@ -3656,6 +6101,7 @@ public:
 			jai::stdlib::register_all(*e);
 			jai::stdlib::register_web(*e);
 			jai::stdlib::register_spider(*e);
+			jai::stdlib::register_mail(*e, nullptr);
 			std::set<std::string> names;
 			for (const std::string& name : detail::engine_access::host_function_names(*e)) { names.insert(name); }
 			auto* sym = detail::engine_access::get_symbolizer(*e);
@@ -3668,31 +6114,29 @@ public:
 				}
 			}
 			const std::set<std::string> serial = {
-				"__jai_parallel_range",
-				"app_cache_dir", "app_data_dir", "array::filter", "array::map", "array::sort", "crypto::sha256_file", "debug::locals",
-				"debug::stack", "extend",
-				"file::data", "from_binary", "from_json", "import_recheck_interval", "map::filter", "parallel_reduce",
-				"parallel_transform", "print", "reflect::bases", "reflect::bind", "reflect::call", "reflect::classes",
-				"reflect::construct", "reflect::construct_shared", "reflect::fields", "reflect::function_arguments",
-				"reflect::functions", "reflect::generation", "reflect::get", "reflect::globals", "reflect::has_field",
-				"reflect::has_method", "reflect::instances", "reflect::invoke", "reflect::is_cpp_bound", "reflect::is_instance_of",
-				"reflect::method_arguments", "reflect::methods", "reflect::untrusted_template_dirs",
-				"reflect::untrusted_template_output_limit", "reflect::set", "reflect::template_output_limit", "reflect::type_name",
-				"resolve_path", "sleep", "spider::catch", "spider::get", "spider::post", "spider::response", "spider::sling",
+				"__jai_parallel_range", "extend",
+				"from_binary", "from_json", "import_recheck_interval", "mail::smtp", "parallel_reduce",
+				"parallel_transform", "reflect::bind", "reflect::call", "template#text", "web::attr",
+				"reflect::construct", "reflect::construct_shared", "reflect::get", "reflect::instances", "reflect::invoke", "reflect::set",
+				"sleep", "spider::catch", "spider::get", "spider::post", "spider::sling",
 				"template#dynamic", "template#html", "template#raw", "template#untrusted", "template#untrusted_file", "template#splice",
-				"time::date", "time::date_from_unix", "time::date_now", "time::engine_elapsed", "time::execute_elapsed",
-				"time::local_date", "time::local_now", "time::stopwatch", "time::unix_ms", "time::unix_time",
-				"time::utc_date", "time::utc_now", "to_binary", "to_json"
+				"time::date_now", "time::engine_elapsed", "time::execute_elapsed", "time::local_now", "time::unix_ms", "time::unix_time", "time::utc_now",
+				"to_binary", "to_json"
 			};
 			const std::set<std::string> parallel = {
-				"array::append", "array::concat", "array::fill", "array::resize", "array::reverse", "array::slice", "base64_decode",
+				"app_cache_dir", "app_data_dir", "array::append", "array::concat", "array::fill", "array::filter", "array::map", "array::resize", "array::reverse",
+				"array::slice", "array::sort", "base64_decode",
 				"base64_encode", "bin_dir", "binary::bytes", "binary::layout", "binary::reader", "binary::text", "binary::width",
 				"binary::writer", "catch_takes#", "catch_value#", "crypto::constant_time_equals", "crypto::hmac_sha256", "crypto::hmac_sha256_bytes", "crypto::hmac_sha512",
 				"crypto::hmac_sha512_bytes", "crypto::md5", "crypto::md5_bytes", "crypto::password_hash", "crypto::password_verify",
 				"crypto::random_bytes", "crypto::random_hex", "crypto::random_int", "crypto::sha1", "crypto::sha1_bytes",
-				"crypto::sha256", "crypto::sha256_bytes", "crypto::sha512", "crypto::sha512_bytes", "current_script_dir",
-				"current_script_path", "executable_dir", "executable_path", "file_name", "format", "format_value",
-				"reflect::is_registered_type", "jai::permissions::is_enabled", "map::merge", "math::abs", "math::acos", "math::angle", "math::angle_between", "math::asin", "math::atan", "math::atan2",
+				"crypto::sha256", "crypto::sha256_bytes", "crypto::sha256_file", "crypto::sha512", "crypto::sha512_bytes", "current_script_dir",
+				"current_script_path", "debug::locals", "debug::stack", "executable_dir", "executable_path", "file::data", "file_name", "format", "format#splice", "format_value",
+				"reflect::bases", "reflect::classes", "reflect::fields", "reflect::function_arguments", "reflect::functions", "reflect::generation",
+				"reflect::globals", "reflect::has_field", "reflect::has_method", "reflect::is_cpp_bound", "reflect::is_instance_of",
+				"reflect::method_arguments", "reflect::methods", "reflect::template_output_limit", "reflect::type_name",
+				"reflect::untrusted_template_dirs", "reflect::untrusted_template_output_limit", "reflect::untrusted_template_step_limit", "spider::response",
+				"reflect::is_registered_type", "jai::permissions::is_enabled", "map::filter", "map::merge", "math::abs", "math::acos", "math::angle", "math::angle_between", "math::asin", "math::atan", "math::atan2",
 				"math::cbrt", "math::ceil", "math::clamp", "math::color", "math::cos", "math::cosh", "math::cross", "math::degrees",
 				"math::degrees_to_radians", "math::distance", "math::distance_squared", "math::dot", "math::exp", "math::exp2",
 				"math::floor", "math::fmod", "math::from_angle", "math::hypot", "math::ifloor", "math::is_inf", "math::is_nan", "math::itrunc",
@@ -3703,17 +6147,17 @@ public:
 				"math::round", "math::saturate", "math::sign", "math::sin", "math::sinh", "math::sqrt", "math::tan", "math::tanh",
 				"math::trunc", "math::unmix", "math::unmix_in", "math::unmix_in_out", "math::unmix_out", "math::unmix_out_in",
 				"math::vec2", "math::vec3", "math::vec4", "math::wrap", "math::wrap_add", "math::wrap_mul", "math::wrap_sub",
-				"pair", "parent_dir", "random", "regex", "regex::match", "root_script_dir", "root_script_path", "same_object",
+				"pair", "parallel_spinup", "parent_dir", "print", "profile::count", "profile::scoped", "profile::section", "random", "regex", "resolve_path", "regex::match", "root_script_dir", "root_script_path", "same_object",
 				"skip_flush_t", "skip_newline_t", "string::append", "string::from_bytes", "string::from_code", "string::is_valid_utf8",
 				"string::join", "string::pad_left", "string::pad_right", "string::repeat", "string::replace", "string::to_lower",
-				"string::to_upper", "string::trim", "thread_count", "to_char", "to_string", "reflect::type_of", "utf8_string", "vformat",
-				"web::build_query", "web::form_decode", "web::form_encode", "web::html", "web::html_escape", "web::html_unescape",
+				"string::to_upper", "string::trim", "thread_count", "time::date", "time::date_from_unix", "time::local_date", "time::stopwatch", "time::utc_date", "to_char", "to_string", "reflect::type_of", "utf8_string", "vformat",
+				"web::build_query", "web::classes", "web::form_decode", "web::form_encode", "web::html", "web::html_escape", "web::html_unescape",
 				"web::parse_query", "web::parse_query_all", "web::parse_url", "web::url", "web::url_decode", "web::url_encode",
 				"working_dir"
 			};
 			std::string table;
 			for (const std::string& name : names) {
-				const bool is_serial = detail::engine_access::host_function_serial(*e, name);
+				const bool is_serial = detail::engine_access::host_function_mark(*e, name) == parallel_mark::serial;
 				const bool listed = is_serial ? serial.count(name) != 0 : parallel.count(name) != 0;
 				if (!listed) { table += std::string(is_serial ? "serial   " : "parallel ") + name + "\n"; }
 			}
@@ -3749,6 +6193,56 @@ public:
 					to_json(out) + cells[2].label;
 				)").as<std::string>();
 				check_eq(std::string(R"(["0-0<0>=7","1-2<1>=8","2-4<2>=9"]c2)"), formatted, "format in a parallel body, workers " + std::to_string(workers));
+			}
+		});
+
+		test("namespace_copy_forms_run_in_a_body_as_their_method_forms_do", [this, parallel_matches_serial, parallel_error]() {
+			// array::sort(xs) is `auto c = xs; c.sort();` on the chunk's backend: an element class's operator< runs there under the
+			// same admission (a write to enclosing state refused), from a captured array, the element and one the body builds; a
+			// callback any copying form takes is refused as its method form's is
+			const std::string decls = R"(
+				class Score { int v = 0; Score() {} Score(int a) { v = a; } bool operator<(const Score& o) { return v < o.v; } }
+				int calls = 0;
+				class Counted { int v = 0; Counted() {} Counted(int a) { v = a; } bool operator<(const Counted& o) { calls = calls + 1; return v < o.v; } }
+				bool desc(int a, int b) { return a > b; }
+				array<array<int>> rows; array<array<Score>> teams; array<map<string, int>> tallies; array<string> out;
+				for (int i = 0; i < 120; ++i) {
+					rows.push([(i * 7) % 11, (i * 3) % 5, i % 13, 4]);
+					teams.push([Score(i % 7), Score(i % 3), Score(5)]);
+					tallies.push({"a": i % 4, "b": i % 9});
+					out.push("");
+				}
+			)";
+			parallel_matches_serial(decls + R"(
+				parallel_for (int i = 0; i < 120; ++i) {
+					array<int> up = array::sort(rows[i]);
+					array<Score> best = array::sort(teams[i]);
+					array<Score> built = array::sort([Score(i % 5), Score(3), Score(i % 2)]);
+					out[i] = to_string(up) + to_string(array::reverse(up)) + to_string(best[0].v) + to_string(built[0].v) + to_string(rows[i]) +
+						to_string(map::merge(tallies[i], {"c": i}));
+				}
+				parallel_for (auto& t : teams) { array<Score> sorted = array::sort(t); t[0].v = sorted[2].v; }
+				out[0] + out[57] + out[119] + to_string(teams[3][0].v) + to_string(teams[100][0].v);
+			)", "namespace copy forms");
+			struct refusal { const char* source; const char* text; };
+			const refusal refusals[] = {
+				{ "array<array<Counted>> cs = [[Counted(2), Counted(1)]]; parallel_for (auto& c : cs) { auto s = array::sort(c); }",
+				  "body writes enclosing state 'calls' in operator '<' of 'Counted' at 4:106" },
+				{ "parallel_for (int i = 0; i < 120; ++i) { out[i] = to_string(array::sort(rows[i], desc)); }",
+				  "parallel_for: captured name 'desc' is a function value (only direct calls to statically-known functions are allowed in a parallel body)" },
+				{ "parallel_for (int i = 0; i < 120; ++i) { auto c = rows[i]; c.sort(desc); out[i] = to_string(c); }",
+				  "parallel_for: captured name 'desc' is a function value (only direct calls to statically-known functions are allowed in a parallel body)" },
+				{ "parallel_for (int i = 0; i < 120; ++i) { out[i] = to_string(array::map(rows[i], [](int x) -> int { return x * 2; })); }",
+				  "parallel_for: lambdas are not allowed in a parallel body at 13:84" },
+				{ "parallel_for (int i = 0; i < 120; ++i) { out[i] = to_string(array::filter(rows[i], [](int x) -> bool { return x > 1; })); }",
+				  "parallel_for: lambdas are not allowed in a parallel body at 13:87" },
+				{ "parallel_for (int i = 0; i < 120; ++i) { out[i] = to_string(map::filter(tallies[i], [](string k, int v) -> bool { return v > 1; })); }",
+				  "parallel_for: lambdas are not allowed in a parallel body at 13:88" },
+			};
+			for (const refusal& r : refusals) {
+				for (bool vm : {false, true}) {
+					check_eq(std::string(r.text), parallel_error(decls + r.source, vm), std::string(vm ? "vm: " : "interp: ") + r.source);
+				}
 			}
 		});
 
@@ -3816,8 +6310,8 @@ public:
 				  "parallel_for: host function 'try_log' is marked jai::serial and cannot be called in a parallel body at 1:" },
 				{ "serial variadic function", "array<int> xs = [1, 2]; parallel_for (int x : xs) { log_all(x, x); }",
 				  "parallel_for: host function 'log_all' is marked jai::serial and cannot be called in a parallel body at 1:" },
-				{ "library builtin", "array<int> xs = [1, 2]; parallel_for (int x : xs) { print(x); }",
-				  "parallel_for: host function 'print' is marked jai::serial and cannot be called in a parallel body at 1:" },
+				{ "library builtin", "array<int> xs = [1, 2]; parallel_for (int x : xs) { import_recheck_interval(1.0); }",
+				  "parallel_for: host function 'import_recheck_interval' is marked jai::serial and cannot be called in a parallel body at 1:" },
 				{ "serial static method", "array<int> xs = [1, 2]; parallel_for (auto& x : xs) { x = Counter::halve(x); }",
 				  "parallel_for: C++ static method 'Counter::halve' is marked jai::serial and cannot be called in a parallel body at 1:" },
 				{ "writeback argument", "int g = 0; array<int> xs = [1, 2]; parallel_for (int x : xs) { fill(g); }",
@@ -3894,7 +6388,7 @@ public:
 		test("draws_from_a_captured_random_are_the_same_at_every_worker_count_and_advance_it_once_per_region", [this]() {
 			// A draw from a captured random is keyed by one draw of it, the element and the element's own count: the body, a function
 			// it calls, an element's method, a reduce step and a transform give one result at 1 to 6 workers, and the generator moves
-			// one draw for each statement that captures it
+			// one draw for each statement that captures it, whichever of them draw in it
 			const std::string src = R"(
 				random R(2026);
 				class Die { int face = 0; void roll() { face = R.next_int(1, 6) * 100 + R.next_int(0, 99); } }
@@ -3912,10 +6406,11 @@ public:
 				parallel_for (auto& d : dice) { d.roll(); }
 				int total = parallel_reduce(xs, 0, step, sum);
 				array<int> jittered = parallel_transform(ids, jitter);
+				parallel_for (auto& d : dice) { d.roll(); d.face += R.next_int(0, 9) * 1000 + noise(0) * 0; }
 				parallel_for (auto& x : xs) { x = x + 1; }
 				int after = R.next_int(0, 1000000000);
 				random replay(2026);
-				for (int k = 0; k < 6; ++k) { replay.next_int(0, 1); }
+				for (int k = 0; k < 7; ++k) { replay.next_int(0, 1); }
 				bool advanced = replay.next_int(0, 1000000000) == after;
 				int faces = 0;
 				for (int i = 1; i < 300; ++i) { if (dice[i].face != dice[0].face) { faces++; } }
@@ -4384,6 +6879,339 @@ public:
 			check_eq(std::string("lit5"), vals[3].as<std::string>());
 		});
 
+		// An index beside the elements, used whole at every out[i], says nothing of what the body reaches in them
+		test("strings_a_body_never_names_stay_shared_beside_an_index", [this]() {
+			auto e = make_engine();
+			e->parallel_thread_count(4);
+			e->execute(R"(
+				class S { int i = 0; string s = "lit"; }
+				array<S> ss; array<int> ids; for (int k = 0; k < 64; ++k) { ss.push(S()); ids.push(k); }
+				array<int> out; out.resize(64);
+			)");
+			const uint32_t slot = detail::engine_access::get_class_registry(*e).find_script_class("S")->field_slot(detail::engine_access::symbolize(*e, "s"));
+			const auto shared = [&]() {
+				const script_value ss = e->get_variable("ss");
+				auto* inst = static_cast<class_instance*>(ss.deref().unchecked_array_node()->objs()[5].handle->object());
+				return const_cast<script_value*>(inst->field_slot_value(slot))->unchecked_get_string_storage().use_count() > 1;
+			};
+			check_true(shared(), "the elements hold one literal");
+			e->execute("parallel_for (S& x, int i : ss, ids) { out[i] = i + 1; x.i = i + 2; }");
+			check_true(shared(), "no worker reaches the string: it is no copy of its own");
+			check_eq((int64_t)607, e->execute("out[5] * 100 + ss[5].i").as_int());
+			e->execute("parallel_for (S& x, int i : ss, ids) { string own = x.s; out[i] = own.size(); }");
+			check_true(!shared(), "a string the body copies is each element's own");
+			check_eq((int64_t)3, e->execute("out[5]").as_int());
+		});
+
+		// A worker's view is copied level by level, and on a list of steps past the depth that copies inline: an object, its strings and its containers
+		// come out the same on either side of it
+		test("a_workers_view_of_a_captured_value_copies_at_any_depth", [this]() {
+			const std::string classes = R"(
+				class Leaf { float x = 1.5; string n = "ab"; array<int> l = [1, 2]; map<string, int> m = {"k": 4}; }
+				class Twig { Leaf leaf; string t = "tw"; array<Leaf> leaves = [Leaf(), Leaf()]; map<string, Leaf> named = {"q": Leaf()}; }
+			)";
+			for (const size_t workers : { 1, 2, 8 }) {
+				auto e = make_engine();
+				jai::stdlib::register_all(*e);
+				e->parallel_thread_count(workers);
+				e->execute(classes);
+				for (const int depth : { 1, 31, 32, 33, 34, 80 }) {
+					std::string at = "deep", keyed = "keyed";
+					for (int i = 0; i < depth; ++i) { at += "[0]"; keyed += "[\"a\"]"; }
+					const std::string text = e->execute("array<var> deep = [Twig(), \"s\"]; map<string, var> keyed = {\"a\": Twig()};\n"
+						"for (int i = 1; i < " + std::to_string(depth) + "; ++i) { deep = [deep, i]; map<string, var> up; up[\"a\"] = keyed; keyed = up; }\n"
+						"array<string> texts; texts.resize(8);\n"
+						"parallel_for (string& t : texts) { t = `${" + at + ".leaf.n} ${" + at + ".leaves[1].m[\"k\"]} ${" + at + ".leaves[1].l[1]} ${" + at + ".named[\"q\"].l.size()} ${" + at + ".t} ${" + keyed + ".leaf.n}`; }\n"
+						"texts[0] == texts[7] ? texts[7] : \"apart\";").to_string();
+					check_eq(std::string("ab 4 2 2 tw ab"), text, std::to_string(depth) + " deep on " + std::to_string(workers));
+				}
+			}
+		});
+
+		// The loop copies no captured object, so one no program may copy is read as any other.
+		// A function among a container's objects is a handle no worker may count, refused by name as an array of functions is
+		test("a_view_is_no_copy_of_the_programs_and_holds_no_handle", [this]() {
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			e->parallel_thread_count(4);
+			e->execute(R"(
+				nocopy class Once { int n = 3; string s = "abc"; array<int> l = [1, 2]; int get(int i) { return n + l[i % 2]; } }
+				class Tree { float x = 1.5; string n = "a literal"; }
+				Once one; Tree tree; array<int> xs = [1, 2, 3, 4]; array<var> mixed = [Tree(), () => 1];
+			)");
+			check_eq(std::string("[9, 9, 11, 11]"), e->execute("parallel_for (int& x : xs) { x += one.n + one.get(x) - 1 + one.s.size() - 2; } to_string(xs);").to_string());
+			const std::string mixed = error_of(e, "parallel_for (int& x : xs) { x = mixed[0].n.size(); }");
+			check_true(mixed.rfind("parallel_for: captured name 'mixed': value is not value-semantic (function)", 0) == 0, mixed);
+			const uint32_t slot = detail::engine_access::get_class_registry(*e).find_script_class("Tree")->field_slot(detail::engine_access::symbolize(*e, "n"));
+			const auto holders = [&]() {
+				const script_value tree = e->get_variable("tree");
+				return const_cast<class_instance*>(tree.deref().unchecked_object_handle()->unchecked_instance())->field_slot_value(slot)->unchecked_get_string_storage().use_count();
+			};
+			const auto before = holders();
+			e->execute("parallel_for (int& x : xs) { string own = tree.n; x = own.size(); }");
+			check_eq(before, holders(), "the program's string has the holders it had");
+		});
+
+		// An element of a captured array that holds a text, an object or a container is copied when a worker first reads it, and no other element is.
+		// copied: elements copied for 64 the lanes read, an array's in an element among them; 0 for an array the barrier copies whole
+		test("a_captured_array_of_objects_copies_the_elements_read", [this]() {
+			struct element_case { const char* code; size_t copied; };
+			const element_case cases[] = {
+				{"const Named& a = named[i]; const Named& b = named[i]; o = a.cloud + b.name.size() + (same_object(a, b) ? 0.5 : 0.0);", 64},
+				{"o = inners[i].ground.a + inners[i].both();", 64},
+				{"o = listed[i].l[2] + listed[i].m[\"k\"] + listed[i].l.size();", 64},
+				{"o = foes[i].worth() + foes[i].tag.size();", 64},
+				{"o = yard.posts[i].cloud + yard.posts[i].name.size();", 64},
+				{"o = (bodies[i].pos + Vec(1.5)).x;", 64},
+				{"Named own = named[i]; own.cloud += 1.0; o = own.cloud + own.name.size();", 64},
+				{"var v = named[i]; o = v.cloud;", 64},
+				{"o = named[i].name == `name ${i}` ? 1.0 : 0.0;", 64},
+				{"o = bodies[i].pos.x + named[i].cloud + named[named.size() - 1 - i].cloud;", 192},
+				{"o = rows[i].cells[1].cloud + rows[i].cells[0].name.size();", 192},
+				{"o = rows[i].cells.last().cloud;", 128},
+				{"for (const Named& c : rows[i].cells) { o += c.cloud; }", 192},
+				{"Row r = rows[i]; r.cells.push(Named()); o = r.cells.size() + r.cells[1].cloud;", 192},
+				{"auto cells = rows[i].cells; cells.reverse(); o = cells[0].cloud;", 192},
+				{"o = keyed[i].at.size() + keyed[i].s.size();", 0},
+				{"o = holders[i].foe.worth();", 0},
+			};
+			const char* const program = R"(
+				class Named { float cloud = 1.0; string name = "n"; }
+				class Plain { float a = 1.0; float b = 2.0; }
+				class Inner { Plain ground; float open = 0.25; float both() { return ground.a + open; } }
+				class Listed { array<int> l = [1, 2]; map<string, int> m = {"k": 4}; }
+				class Row { array<Named> cells = [Named(), Named()]; }
+				class Foe { float hp = 5.0; string tag = "foe"; float worth() { return hp; } }
+				class Boss : Foe { string title = "boss"; float worth() override { return hp * 2.0 + title.size(); } }
+				class Holder { Foe foe; string s = "h"; }
+				class Point { int x = 0; bool operator<(const Point& o) { return x < o.x; } }
+				class Keyed { map<Point, int> at; string s = "k"; }
+				class Yard { array<Named> posts; }
+				class Vec { float x = 1.0; string unit = "m"; Vec() {} Vec(float v) { x = v; } Vec operator+(const Vec& o) { return Vec(x + o.x); } }
+				class Body { Vec pos; string id = "b"; }
+				array<Named> named; array<Inner> inners; array<Listed> listed; array<Row> rows; array<Foe> foes; array<Holder> holders; array<Keyed> keyed; array<Body> bodies; Yard yard;
+				for (int k = 0; k < 1000; ++k) {
+					Named n; n.cloud = k; n.name = `name ${k}`; named.push(n); yard.posts.push(n);
+					Inner q; q.ground.a = k; inners.push(q);
+					Listed s; s.l.push(k); s.m["k"] = k; listed.push(s);
+					Row r; r.cells[1].cloud = k; r.cells[0].name = `cell ${k}`; rows.push(r);
+					Holder h;
+					if (k % 3 == 0) { Boss b; b.hp = k; foes.push(b); h.foe = b; } else { Foe f; f.hp = k; foes.push(f); h.foe = f; }
+					holders.push(h);
+					Keyed d; Point p; p.x = k; d.at[p] = k; keyed.push(d);
+					Body w; w.pos.x = k; bodies.push(w);
+				}
+				array<float> out; out.resize(64); array<int> ids; for (int k = 0; k < 64; ++k) { ids.push(k * 13 % 1000); }
+			)";
+			for (const size_t workers : { 1, 2, 8 }) {
+				auto e = make_engine();
+				jai::stdlib::register_all(*e);
+				e->execution_budget(0);
+				e->parallel_thread_count(workers);
+				e->execute(program);
+				check_each(cases, [&](const element_case& c) {
+					const std::string body = std::string(" { o = 0.0; ") + c.code + " }";
+					const std::string expected = e->execute("for (int j = 0; j < 64; ++j) { float& o = out[j]; int i = ids[j];" + body + " } to_string(out);").to_string();
+					e->execute("for (float& o : out) { o = -1.0; }");
+					e->execute("parallel_for (float& o, int i : out, ids)" + body);
+					const size_t copied = detail::engine_access::parallel_state(*e).last_objects_copied;
+					check_eq(expected, e->execute("to_string(out);").to_string(), std::to_string(workers) + " workers");
+					if (c.copied) { check_eq(c.copied, copied, std::to_string(workers) + " workers' copies"); } else { check_true(copied >= 1000, std::to_string(copied) + " copies"); }
+					check_eq(size_t(0), detail::engine_access::parallel_state(*e).last_objects_left, std::to_string(workers) + " workers drop what they copied themselves");
+				});
+			}
+		});
+
+		// A lane's copies of captured elements die as its chunk ends, in a region that fails midway too: what it put into an output is a value of its own
+		test("what_a_lane_hands_out_of_an_element_it_copied_outlives_the_copy", [this]() {
+			struct handed { const char* type; const char* code; const char* shown; };
+			const handed cases[] = {
+				{"Named", "o = named[i];", "${out[3].name} ${out[60].cloud}"},
+				{"Named", "o = named[i]; o.cloud += 1.0;", "${out[3].name} ${out[60].cloud}"},
+				{"Named", "o = rows[i].cells[1];", "${out[3].name} ${out[60].cloud}"},
+				{"Named", "const Named& a = named[i]; o = a;", "${out[3].name} ${out[60].cloud}"},
+				{"array<Named>", "o = rows[i].cells;", "${out[3].size()} ${out[3][1].cloud} ${out[60][0].name}"},
+				{"array<Named>", "o = []; o.push(named[i]); o.push(rows[i].cells[0]);", "${out[3].size()} ${out[60][0].cloud} ${out[60][1].name}"},
+				{"Row", "o = rows[i];", "${out[3].label} ${out[60].cells[1].cloud}"},
+				{"Row", "o = rows[i]; o.cells[0].name = `cell ${i}`; o.cells.push(named[i]);", "${out[3].cells[0].name} ${out[60].cells[2].name} ${rows[4].cells.size()}"},
+				{"var", "o = named[i];", "${out[3].name} ${out[60].cloud}"},
+				{"string", "o = named[i].name;", "${out[3]} ${out[60]}"},
+				{"Named", "if (i == 38) { const Row& r = rows[i]; throw r.label; } o = named[i];", "${named[38].name} ${rows[38].cells[1].cloud}"},
+			};
+			const char* const program = R"(
+				class Named { float cloud = 1.0; string name = "a name longer than the small buffer"; }
+				class Row { array<Named> cells = [Named(), Named()]; string label = "a row's label, longer than the small buffer"; }
+				array<Named> named; array<Row> rows; array<int> ids;
+				for (int k = 0; k < 40; ++k) { Named n; n.cloud = k; n.name = `a name longer than the small buffer ${k}`; named.push(n); Row r; r.cells[1].cloud = k; rows.push(r); }
+				for (int k = 0; k < 64; ++k) { ids.push(k * 13 % 40); }
+			)";
+			for (const size_t workers : { 1, 2, 8 }) {
+				check_each(cases, [&](const handed& c) {
+					auto e = make_engine();
+					jai::stdlib::register_all(*e);
+					e->execution_budget(0);
+					e->parallel_thread_count(workers);
+					e->execute(std::string(program) + "array<" + c.type + "> out; out.resize(64);");
+					const auto answer = [&](const std::string& loop) {
+						std::string raised;
+						for (int round = 0; round < 20; ++round) {   // the blocks of one round's copies are the next one's
+							try { e->execute(loop); } catch (const std::exception& refused) { raised = refused.what(); }
+						}
+						raised = raised.substr(0, raised.find('\n'));
+						return (raised.empty() ? "" : "raised: ") + raised.substr(0, raised.find(" at ")) + e->execute("`" + std::string(c.shown) + "`").to_string();
+					};
+					const std::string body = std::string(" { ") + c.code + " }";
+					const std::string expected = answer("for (int j = 0; j < 64; ++j) { auto& o = out[j]; int i = ids[j];" + body + " }");
+					e->execute("out.clear(); out.resize(64);");
+					check_eq(expected, answer("parallel_for (auto& o, int i : out, ids)" + body), std::to_string(workers) + " workers");
+					check_eq(size_t(0), detail::engine_access::parallel_state(*e).last_objects_left, std::to_string(workers) + " workers drop what they copied themselves");
+				});
+			}
+		});
+
+		test("an_object_whose_class_runs_a_destructor_is_no_capture", [this]() {
+			auto e = make_engine();
+			e->execute("class Ended { int v = 1; string s = \"x\"; ~Ended() { v = 0; } } class Holds { Ended e; } array<Ended> ended = [Ended(), Ended()]; Holds holds; array<int> out = [0, 0];");
+			for (const std::string body : { "ended[i].v", "holds.e.v" }) {
+				std::string message;
+				try { e->execute("parallel_for (int i, int& o : [0, 1], out) { o = " + body + "; }"); } catch (const std::exception& refused) { message = refused.what(); }
+				check_true(message.find("is not value-semantic (an object whose class runs a destructor)") != std::string::npos, body + ": " + message);
+			}
+		});
+
+		// Every lane reads the one element first, so all of them copy it at once: the walk may count nothing in it and build nothing
+		test("lanes_that_read_one_element_first_change_nothing_in_it", [this]() {
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			e->parallel_thread_count(8);
+			check_eq(std::string("0 10 11 12 13 14 15 16 17 18 19 20 9 "), e->execute(R"JAI(
+				class Leaf { int n = 1; string label = "a leaf's label, longer than the small buffer"; }
+				class Base { string kind = "the base's text, longer than the small buffer"; }
+				class Tree : Base {
+					string name = "a tree's name, longer than the small buffer"; map<string, int> counts; map<string, Leaf> held;
+					array<Leaf> leaves = [Leaf(), Leaf()]; array<string> notes = ["one note longer than the small buffer", "two"];
+				}
+				array<int> out; out.resize(64);
+				int wrong = 0; string order = "";
+				for (int round = 0; round < 100; ++round) {
+					array<Tree> trees = [Tree(), Tree()];
+					for (int k = 20; k > 8; --k) { trees[0].counts[to_string(k)] = k; trees[0].held[`leaf ${k}`] = Leaf(); }
+					parallel_for (int& o : out) {
+						const Tree& t = trees[0];
+						o = t.name.size() + t.kind.size() + t.counts.size() + t.held["leaf 9"].label.size() + t.leaves[1].label.size() + t.notes[1].size();
+					}
+					const Tree& t = trees[0];
+					int expected = t.name.size() + t.kind.size() + t.counts.size() + t.held["leaf 9"].label.size() + t.leaves[1].label.size() + t.notes[1].size();
+					for (int o : out) { if (o != expected) { ++wrong; } }
+					if (round == 0) { for (const auto& [k, n] : t.counts) { order += k + " "; } }
+				}
+				`${wrong} ${order}`;
+			)JAI").to_string());
+		});
+
+		// What a captured object can hold is read off its class, what it does hold decides: a method or an operator that writes refuses nothing where the
+		// container is empty
+		test("a_class_only_an_empty_container_could_hold_refuses_nothing", [this]() {
+			const char* const bodies[] = {
+				"for (const Cell& c : box.cells) { o += c.look(); }",
+				"for (const Cell& c : boxes[1].cells) { o += c.look(); }",
+				"if (box.cells.size() > 0) { o = box.cells[0].bump(); }",
+				"if (boxes[1].cells.size() > 0) { o = boxes[1].cells[0].bump(); }",
+				"if (box.cells.size() > 1) { o = box.cells[0] == box.cells[1] ? 1 : 0; }",
+				"if (boxes[1].cells.size() > 1) { o = boxes[1].cells[0] == boxes[1].cells[1] ? 1 : 0; }",
+				"o = box.kept.size() + boxes[1].kept.size();",
+			};
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			e->parallel_thread_count(2);
+			e->execute(R"(
+				class Cell { int n = 1; string s = "c"; int bump() { n += 1; return n; } int look() { return n; } bool operator==(const Cell& o) { n += 1; return n == o.n; } }
+				class Box { map<string, Cell> kept; array<Cell> cells; string id = "b"; }
+				Box box; array<Box> boxes = [Box(), Box()]; array<int> out = [0, 0, 0, 0];
+			)");
+			check_each(bodies, [&](const char* body) { check_eq(std::string("[0, 0, 0, 0]"), e->execute(std::string("parallel_for (int& o : out) { ") + body + " } to_string(out);").to_string()); });
+			e->execute("box.cells.push(Cell()); boxes[1].cells.push(Cell());");
+			for (const char* body : { bodies[2], bodies[3] }) {
+				const std::string told = error_of(e, std::string("parallel_for (int& o : out) { ") + body + " }");
+				check_true(told.find("method 'bump' of 'Cell' writes its object") != std::string::npos, told);
+			}
+		});
+
+		// A lane allocates the objects in the element it copies: a class one of them has is ready for that when it was declared again since the last region
+		test("a_class_declared_again_is_ready_before_a_lane_copies_an_element_that_holds_one", [this]() {
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			e->parallel_thread_count(8);
+			check_eq((int64_t)15, execute_units(*e, R"(
+				class Named { float cloud = 1.0; string name = "n"; }
+				@@
+				class Shelf { map<string, Named> kept; string id = "s"; }
+				array<Shelf> shelves; array<int> ids; array<int> out;
+				for (int k = 0; k < 64; ++k) { Shelf s; s.kept["a"] = Named(); shelves.push(s); ids.push(k); out.push(0); }
+				parallel_for (int& o, int i : out, ids) { o = shelves[i].id.size(); }
+				@@
+				class Named { float cloud = 1.0; string name = "n"; int extra = 7; int twice() { return extra * 2; } }
+				@@
+				parallel_for (int& o, int i : out, ids) { o = shelves[i].id.size(); }
+				parallel_for (int& o, int i : out, ids) { o = shelves[i].kept["a"].twice() + shelves[i].kept["a"].name.size(); }
+				out[63];
+			)").as_int());
+		});
+
+		// The copies count against the memory cap, which raises in the lane that made them: the region ends as any that raised, and the program's array is as it was
+		test("the_copy_of_an_element_that_passes_the_memory_cap_raises_in_its_lane", [this]() {
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			e->execution_budget(0);
+			e->parallel_thread_count(2);
+			e->execute(R"(
+				class Named { float cloud = 1.0; string name = "n"; }
+				string filler = "x"; for (int k = 0; k < 8; ++k) { filler = filler + filler; }
+				array<Named> named; array<int> ids; array<int> out;
+				for (int k = 0; k < 1000; ++k) { Named n; n.cloud = k; n.name = `${filler}${k}`; named.push(n); ids.push(k); out.push(0); }
+				string told = "none";
+			)");
+			e->memory_cap(96 * 1024);
+			const std::string told = e->execute("try { parallel_for (int& o, int i : out, ids) { o = named[i].name.size(); } } catch (e) { told = `${e}`; } told;").to_string();
+			e->memory_cap(0);
+			check_true(told.find("memory cap") != std::string::npos, told);
+			const int64_t written = e->execute("int written = 0; for (int o : out) { if (o != 0) { ++written; } } written;").as_int();
+			check_true(written > 0 && written < 1000, std::to_string(written) + " elements were written before the raise");
+			check_eq((int64_t)0, e->execute("int wrong = 0; for (int k = 0; k < 1000; ++k) { if (named[k].name != `${filler}${k}` || named[k].cloud != k) { ++wrong; } } wrong + named.size() - 1000;").as_int());
+			e->execute("parallel_for (int& o, int i : out, ids) { o = named[i].name.size(); }");
+			check_eq((int64_t)259, e->execute("out[999]").as_int());
+		});
+
+		// Every lane reads the one element first, so all of them copy it at once: the walk may count nothing in it and build nothing
+		test("lanes_that_read_one_element_first_change_nothing_in_it", [this]() {
+			auto e = make_engine();
+			jai::stdlib::register_all(*e);
+			e->parallel_thread_count(8);
+			check_eq(std::string("0 10 11 12 13 14 15 16 17 18 19 20 9 "), e->execute(R"JAI(
+				class Leaf { int n = 1; string label = "a leaf's label, longer than the small buffer"; }
+				class Base { string kind = "the base's text, longer than the small buffer"; }
+				class Tree : Base {
+					string name = "a tree's name, longer than the small buffer"; map<string, int> counts; map<string, Leaf> held;
+					array<Leaf> leaves = [Leaf(), Leaf()]; array<string> notes = ["one note longer than the small buffer", "two"];
+				}
+				array<int> out; out.resize(64);
+				int wrong = 0; string order = "";
+				for (int round = 0; round < 100; ++round) {
+					array<Tree> trees = [Tree(), Tree()];
+					for (int k = 20; k > 8; --k) { trees[0].counts[to_string(k)] = k; trees[0].held[`leaf ${k}`] = Leaf(); }
+					parallel_for (int& o : out) {
+						const Tree& t = trees[0];
+						o = t.name.size() + t.kind.size() + t.counts.size() + t.held["leaf 9"].label.size() + t.leaves[1].label.size() + t.notes[1].size();
+					}
+					const Tree& t = trees[0];
+					int expected = t.name.size() + t.kind.size() + t.counts.size() + t.held["leaf 9"].label.size() + t.leaves[1].label.size() + t.notes[1].size();
+					for (int o : out) { if (o != expected) { ++wrong; } }
+					if (round == 0) { for (const auto& [k, n] : t.counts) { order += k + " "; } }
+				}
+				`${wrong} ${order}`;
+			)JAI").to_string());
+		});
+
 		test("typed_object_whole_read_of_nested_object_detaches_its_strings", [this]() {
 			// Copying a nested object by value copies every handle below it: the reach filter
 			// must open the whole subtree (a shared literal string would race otherwise)
@@ -4545,6 +7373,70 @@ public:
 			}
 		});
 
+		test("prewarm_member_seed_follows_classes_registered_redefined_and_widened_between_regions", [this]() {
+			// one statement's regions keep the classes an untyped source's members reach while no class is registered or redefined and no
+			// class's shape moves: a class registered between two regions is warmed for the second (a worker meeting a shape the barrier did
+			// not warm raises), and a class redefined or given a field so that it now declares a member the body names joins the seed
+			const std::string classes = R"(
+class Leaf { int v = 0; }
+class Node { array<Leaf> extras = [Leaf()]; }
+class Bare { int w = 0; }
+class Plain { int w = 0; }
+)";
+			const std::string classes_redefined = R"(
+class Leaf { int v = 0; }
+class Node { array<Leaf> extras = [Leaf()]; }
+class Bare { array<Leaf> extras = [Leaf()]; }
+class Plain { int w = 0; }
+)";
+			const std::string first = R"(
+var nodes = [];
+for (int i = 0; i < 64; i++) { nodes.push(Node()); }
+function run() -> int { parallel_for (auto& n : nodes) { n.extras[0].v = n.extras[0].v + 1; } int s = 0; for (var n : nodes) { s = s + n.extras[0].v; } return s; }
+run();
+)";
+			const std::string registered = R"(
+class Leaf2 { int v = 10; }
+class Node2 { array<Leaf2> extras = [Leaf2()]; }
+nodes = [];
+for (int i = 0; i < 64; i++) { nodes.push(Node2()); }
+run();
+)";
+			const std::string redefined = "nodes = []; for (int i = 0; i < 64; i++) { nodes.push(Bare()); } run();";
+			auto seeded = [](engine& a_engine, const char* a_class) {
+				auto cd = detail::engine_access::get_class_registry(a_engine).find_script_class(a_class);
+				if (!cd) return false;
+				for (const auto& [body, statement] : detail::engine_access::parallel_state(a_engine).statements) {
+					if (std::find(statement->member_seed.begin(), statement->member_seed.end(), cd->get_type_info().get()) != statement->member_seed.end()) return true;
+				}
+				return false;
+			};
+			for (const backend_type which : { backend_type::interpreter, backend_type::vm }) {
+				for (const size_t workers : { size_t(1), size_t(4) }) {
+					const std::string tag = std::string(which == backend_type::vm ? " (vm, " : " (interpreter, ") + std::to_string(workers) + " workers)";
+					auto e = jai::foundry::make_default_engine();
+					e->set_backend(which);
+					e->execution_budget(0);
+					e->parallel_thread_count(workers);
+					auto step = [&](const std::string& a_source, const char* a_path) {
+						try { return (a_path ? e->execute_file_source(a_path, a_source) : e->execute(a_source)).to_string(); }
+						catch (const std::exception& ex) { return std::string("throw:") + ex.what(); }
+					};
+					step(classes, "D:/virtual/member_seed/classes.jai");
+					check_eq(std::string("64"), step(first, nullptr), "the first region" + tag);
+					check(seeded(*e, "Node") && !seeded(*e, "Bare") && !seeded(*e, "Plain"), "the first region's seed: the classes declaring extras or v" + tag);
+					check_eq(std::string("704"), step(registered, nullptr), "a class registered between two regions" + tag);
+					check(seeded(*e, "Node2"), "the registered class joins the seed" + tag);
+					step(classes_redefined, "D:/virtual/member_seed/classes.jai");
+					check_eq(std::string("64"), step(redefined, nullptr), "a class redefined to declare the member" + tag);
+					check(seeded(*e, "Bare"), "the redefined class joins the seed" + tag);
+					detail::engine_access::get_class_registry(*e).find_script_class("Plain")->add_field("extras");
+					check_eq(std::string("128"), step("run();", nullptr), "a field added between two regions" + tag);
+					check(seeded(*e, "Plain"), "the class given the field joins the seed" + tag);
+				}
+			}
+		});
+
 		test("prewarm_covers_var_and_auto_copies_of_handles_and_typed_containers", [this]() {
 			// a var copy of a handle takes its rebindable twin, of a typed container its dynamic twin, auto takes the plain
 			// spelling back and lock() a shared_ptr: every shape is interned at the barrier, never by a worker
@@ -4684,7 +7576,7 @@ public:
 		// measured cost from this test so fresh/warm ordinal traces use four slots.
 		auto& state = detail::engine_access::parallel_state(*result.eng);
 		state.worker_overhead_ns = 0.0;
-		for (auto& pool : state.region_pools) { pool.ns_per_element = 0.0; }
+		for (auto& [body, statement] : state.statements) { statement->ns_per_element = 0.0; }
 		return result;
 	}
 
@@ -4746,6 +7638,57 @@ public:
 			check_true(unfrozen, "allocation failure left the symbolizer frozen");
 			check_true(stopped, "allocation failure left the reentrancy flag set");
 			check_recovered(fixture, "task storage");
+		});
+
+		test("a_failed_statement_leaves_the_others_their_bindings_and_is_bound_again", [this]() {
+			for (const char* point : { "region.worker_slot", "region.worker_arguments", "region.capture_publish", "region.method_function", "region.prewarm", "region.tasks_reserve" }) {
+				auto eng = make_engine();
+				eng->execution_budget(0);
+				eng->parallel_thread_count(4);
+				eng->execute(R"(
+					int twice(int x) { return x * 2; }
+					class Cell { int v = 0; Cell(int a) { v = a; } void gain(int k) { v += twice(k); } }
+					array<Cell> cells = [];
+					for (int i = 0; i < 32; i++) { cells.push(Cell(i)); }
+					void first(int k) { parallel_for (auto& c : cells) { c.gain(k); } }
+					void second(int k) { parallel_for (auto& c : cells) { c.gain(k * 10); } }
+					void third(int k) { parallel_for (auto& c : cells) { c.v = twice(c.v) - k; } }
+				)");
+				const auto shown = [&] { return eng->execute("cells[31].v;").as_int(); };
+				const auto every_worker = [&]() -> detail::parallel_engine_state& {
+					auto& state = detail::engine_access::parallel_state(*eng);
+					state.worker_overhead_ns = 0.0;
+					for (auto& [body, statement] : state.statements) { statement->ns_per_element = 0.0; }
+					return state;
+				};
+				eng->execute("first(1);");
+				every_worker();
+				eng->execute("second(1); third(60);");
+				check_eq(script_int(46), shown(), point);   // (31 + 2 + 20) * 2 - 60
+				auto& state = every_worker();
+				const uint64_t built = state.bindings_built;
+				fault_trace trace;
+				trace.fail_point = point;
+				bool failed = false;
+				arm(*eng, trace);
+				try { eng->execute("second(1);"); }
+				catch (const std::exception&) { failed = true; }
+				disarm(*eng);
+				check_eq(trace.fired, failed, std::string(point) + ": the failure reaches the caller");
+				check_eq(failed ? script_int(46) : script_int(66), shown(), std::string(point) + ": no element ran");
+				if (!failed) { continue; }   // a kept binding does not pass region.method_function again
+				every_worker();
+				eng->execute("third(1); first(1);");
+				check_eq(script_int(93), shown(), point);
+				check_eq(built, state.bindings_built, std::string(point) + ": the others keep theirs");
+				every_worker();
+				eng->execute("second(2);");
+				check_eq(script_int(133), shown(), point);
+				every_worker();
+				eng->execute("first(1); second(1); third(100);");
+				check_eq(script_int(210), shown(), point);
+				check(state.bindings_built <= built + 4, std::string(point) + ": the failed one is bound again once");
+			}
 		});
 
 		test("building_the_worker_pool_is_not_charged_to_the_budget", [this]() {
@@ -4906,35 +7849,37 @@ public:
 			}
 		});
 
-		test("a_type_shape_missed_by_the_barrier_fails_before_it_interns", [this]() {
-			// A worker building a type the barrier did not pre-warm must fail before it inserts its name: the insert would move the
-			// symbol tables the other workers read
+		test("a_type_shape_missed_by_the_barrier_interns_into_the_region", [this]() {
+			// A worker building a type the barrier did not pre-warm takes the id the table gives next into the region's store: the
+			// tables the other workers read stay as they were until the region closes and takes the names
 			auto e = make_engine();
 			type_info* nested = detail::engine_access::get_type_info_int(*e);
 			for (int depth = 0; depth < 4; ++depth) { nested = detail::engine_access::get_type_info_array(*e, nested); }
 			auto* symbols = detail::engine_access::get_symbolizer(*e);
 			const size_t interned = symbols->size();
 			symbols->set_frozen(true);
-			std::vector<std::string> errors;
-			const auto attempt = [&](const auto& build) {
-				try { build(); errors.push_back("no error"); } catch (const std::exception& ex) { errors.push_back(ex.what()); }
-			};
-			attempt([&]() { (void)detail::engine_access::get_type_info_array(*e, nested); });
-			attempt([&]() { (void)detail::engine_access::get_type_info_map(*e, nested, nested); });
-			attempt([&]() { (void)detail::engine_access::get_type_info_weak_ptr(*e, nested); });
-			attempt([&]() { (void)detail::engine_access::get_type_info_function(*e, nested, {nested, nested}); });
-			const size_t after = symbols->size();
-			symbols->set_frozen(false);
-			for (const std::string& error : errors) {
-				check_eq(std::string("parallel_transform: type shape was not pre-warmed at the region barrier (internal) - please report this body shape"), error);
+			std::vector<type_info*> made;
+			made.push_back(detail::engine_access::get_type_info_array(*e, nested));
+			made.push_back(detail::engine_access::get_type_info_map(*e, nested, nested));
+			made.push_back(detail::engine_access::get_type_info_weak_ptr(*e, nested));
+			made.push_back(detail::engine_access::get_type_info_function(*e, nested, {nested, nested}));
+			check_eq(interned, symbols->size(), "the table does not move while frozen");
+			for (size_t i = 0; i < made.size(); ++i) {
+				check_eq(static_cast<uint64_t>(interned + i), made[i]->id, "the ids the table gives next, in the order the names came");
+				check_eq(made[i]->id, symbols->intern(symbols->get_string(made[i]->id)), "the region reads each name back");
 			}
-			check_eq(interned, after, "nothing was interned while frozen");
-			check_true(detail::engine_access::get_type_info_array(*e, nested) != nullptr, "the shape interns once the region is over");
+			check_true(made[0] == detail::engine_access::get_type_info_array(*e, nested), "a shape interns once");
+			symbols->set_frozen(false);
+			check_eq(interned + made.size(), symbols->size(), "the table takes the names when the region closes");
+			for (type_info* t : made) {
+				check_eq(t->id, symbols->intern(symbols->get_string(t->id)), "under the ids the region gave them");
+			}
 		});
 
 		test("a_name_missed_by_the_barrier_throws_instead_of_interning", [this]() {
 			// A frozen symbolizer only answers: a miss throws in every build (an insert would move the tables the other workers
-			// read), and the accessor caches are read, never filled, while frozen
+			// read), but for an accessor's name, which no class declares where nobody interned it; the accessor caches are read,
+			// never filled, while frozen
 			auto e = make_engine();
 			auto* symbols = detail::engine_access::get_symbolizer(*e);
 			const uint64_t member = symbols->intern("frozen_probe_member");
@@ -4947,14 +7892,15 @@ public:
 			};
 			attempt([&]() { (void)symbols->intern("frozen_probe_never_seen"); });
 			attempt([&]() { (void)symbols->intern_with_view("frozen_probe_never_seen"); });
-			attempt([&]() { (void)symbols->get_setter_id_with_view(member); });
+			const auto setter = symbols->get_setter_id_with_view(member);
 			const auto getter = symbols->get_getter_id_with_view(member);
 			const size_t after = symbols->size();
 			symbols->set_frozen(false);
 			const std::string missed = "parallel_transform: name 'frozen_probe_never_seen' was not pre-warmed at the region barrier (internal) - please report this body shape";
 			check_eq(missed, errors[0]);
 			check_eq(missed, errors[1]);
-			check_eq(std::string("parallel_transform: name '_set_frozen_probe_member' was not pre-warmed at the region barrier (internal) - please report this body shape"), errors[2]);
+			check_eq(UINT64_MAX, setter.first, "an accessor's name nobody interned has the id of none");
+			check_true(symbols->get_setter_id_with_view(member).first != setter.first, "and an id of its own once thawed");
 			check_eq(std::string("_get_frozen_probe_member"), std::string(getter.second), "an interned accessor name answers while frozen");
 			check_eq(interned, after, "nothing was interned while frozen");
 			check_eq(getter.first, symbols->get_getter_id_with_view(member).first, "and caches once thawed");
@@ -4991,6 +7937,7 @@ public:
 		auto eng = make_engine();
 		eng->execution_budget(0);
 		eng->parallel_thread_count(4);
+		detail::engine_access::inline_elements(*eng, false);   // the leaves in arrays are registered instances (the boxed layout's registry is the subject)
 		eng->execute(R"(
 			class PendingLeaf {
 				int v = 0;
@@ -5018,10 +7965,16 @@ public:
 		check_eq(script_int(256), eng->execute(call).as_int());
 		auto& state = detail::engine_access::parallel_state(*eng);
 		state.worker_overhead_ns = 0.0;
-		for (auto& pool : state.region_pools) { pool.ns_per_element = 0.0; }
+		for (auto& [body, statement] : state.statements) { statement->ns_per_element = 0.0; }
 		auto def = detail::engine_access::get_class_registry(*eng).find_script_class("PendingLeaf");
 		check_not_null(def);
 		const size_t expected_live = def->live_instances().size();
+		const auto lists = [&def]() {
+			size_t result = 0;
+			for (const script_array::class_record* r = def->element_arrays().head; r; r = script_array::next_record(r)) { ++result; }
+			return result;
+		};
+		const size_t expected_lists = lists();
 		const script_array* input = eng->get_variable("pending_nodes").unchecked_array_node();
 		eng->execute("pending_copy_enabled = true;");
 
@@ -5096,6 +8049,7 @@ public:
 			for (const auto& instance : live) { unique.insert(instance.get()); }
 			check_eq(live.size(), unique.size(), "reload retry duplicated an already-consumed instance");
 			check_eq(expected_live, live.size(), "reload retry lost surviving pending instances");
+			check_eq(expected_lists, lists(), "each surviving array is listed once");
 			check_eq(uint32_t(0), input->live_elem_refs);
 			return;
 		}
@@ -5116,13 +8070,14 @@ public:
 				return 1;
 			)").as_int(), "immediate hot reload missed surviving worker copies");
 			check_eq(expected_live, def->live_instances().size(), "immediate hot reload left survivors unregistered");
+			check_eq(expected_lists, lists(), "immediate hot reload lists each surviving array once");
 		}
 
 		// Do not overwrite the survivors on retry: that would hide both replayed
 		// registrations and entries incorrectly discarded on the exceptional exit.
 		eng->execute("pending_copy_enabled = false;");
 		state.worker_overhead_ns = 0.0;
-		for (auto& pool : state.region_pools) { pool.ns_per_element = 0.0; }
+		for (auto& [body, statement] : state.statements) { statement->ns_per_element = 0.0; }
 		if (different_region) {
 			// Recovery must precede pool selection, not depend on reusing the failed
 			// statement's contexts; an unrelated region uses a different cache key.
@@ -5198,6 +8153,7 @@ public:
 			auto eng = make_engine();
 			eng->execution_budget(0);
 			eng->parallel_thread_count(6);
+			detail::engine_access::inline_elements(*eng, false);   // the leaves in arrays are registered instances (the boxed layout's registry is the subject)
 			eng->execute(R"(
 				class RegistryLeaf { int v = 0; RegistryLeaf() {} RegistryLeaf(int n) { v = n; } }
 				class RegistryNode {
@@ -5225,7 +8181,7 @@ public:
 			check_not_null(def);
 			for (int round = 0; round < 40; ++round) {
 				state.worker_overhead_ns = 0.0;
-				for (auto& pool : state.region_pools) { pool.ns_per_element = 0.0; }
+				for (auto& [body, statement] : state.statements) { statement->ns_per_element = 0.0; }
 				check_eq(script_int(0), eng->execute(region).as_int(), "a leaf copied into one node is shared by another");
 				check_eq(size_t(512), def->live_instances().size(), "the leaf registry lost or duplicated a live instance");
 			}
@@ -5248,7 +8204,7 @@ public:
 			trace.fail_point = "registry.instance_append";
 			detail::fault_injection faults{ &trace, &parallel_region_fault_tests::fault_trace::visit };
 			check_throws<std::bad_alloc>([&]() {
-				def->register_instance_after_region(failed, &faults);
+				def->register_instance_after_region(*failed, &faults);
 			});
 			check_true(trace.fired, "registry append checkpoint was not reached");
 			check_false(def->has_live_instances(), "failed append entered the registry");

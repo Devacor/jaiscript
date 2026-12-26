@@ -15,6 +15,7 @@ namespace jai::detail {
 // A bound C++ data member read and written in place: registered once per bound field, it reaches the member through
 // its address instead of the _get_/_set_ call. read produces exactly what the bound getter returns; write takes only
 // values the setter would store unchanged and answers false otherwise, so the setter keeps every conversion and text.
+// A lane without locate says no more than that the name is a data member, which its getter reads.
 struct host_member_lane {
 	script_value (*read)(const void* address, engine* eng) = nullptr;
 	bool (*write)(void* address, const script_value& value) = nullptr;   // null: the member is read-only

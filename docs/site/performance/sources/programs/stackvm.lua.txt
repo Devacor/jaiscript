@@ -1,0 +1,418 @@
+-- stackvm: a text assembler builds a program for a small stack machine (collatz,
+-- a sieve, recursive gcd and a randomly generated arithmetic kernel), and an
+-- if/elseif-dispatch VM runs it with different inputs.
+
+local M <const> = 1000003
+local HASH_MOD <const> = 1000000007
+local MEM_SIZE <const> = 8192
+local KERNEL_OPS <const> = 14
+local RUNS <const> = 6
+
+local OPCODES = {
+  push = 0, pop = 1, dup = 2, load = 3, store = 4, inc = 5, loadi = 6, storei = 7,
+  add = 8, sub = 9, mul = 10, div = 11, mod = 12, lt = 13, le = 14, eq = 15,
+  jmp = 16, jz = 17, jnz = 18, call = 19, ret = 20, enter = 21, halt = 22,
+}
+local PUSH <const> = 0
+local POP <const> = 1
+local DUP <const> = 2
+local LOAD <const> = 3
+local STORE <const> = 4
+local INC <const> = 5
+local LOADI <const> = 6
+local STOREI <const> = 7
+local ADD <const> = 8
+local SUB <const> = 9
+local MUL <const> = 10
+local DIV <const> = 11
+local MOD <const> = 12
+local LT <const> = 13
+local LE <const> = 14
+local EQ <const> = 15
+local JMP <const> = 16
+local JZ <const> = 17
+local JNZ <const> = 18
+local CALL <const> = 19
+local RET <const> = 20
+local ENTER <const> = 21
+local HALT <const> = 22
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+  return setmetatable({ state = seed }, Rng)
+end
+
+function Rng:next()
+  self.state = (self.state * 1103515245 + 12345) % 2147483648
+  return self.state
+end
+
+function Rng:below(n)
+  return (self:next() // 65536) % n
+end
+
+local SOURCE = [[
+# main(n, s). locals: 0 n, 1 s, 2 total, 3 i, 4 j
+main:
+    enter 3; push 1; store 3
+main_collatz:
+    load 3; load 0; le; jz main_sieve
+    load 2; load 3; call collatz 1; add; store 2
+    inc 3 1; jmp main_collatz
+main_sieve:
+    load 2; push 31; mul
+    load 0; push 8; mul; call sieve 1
+    add; push 1000003; mod; store 2
+    push 1; store 3
+main_gcd_i:
+    load 3; push 24; le; jz main_kernel
+    push 1; store 4
+main_gcd_j:
+    load 4; push 24; le; jz main_gcd_next_i
+    load 2; load 3; load 4; load 1; add; call gcd 2; add; store 2
+    inc 4 1; jmp main_gcd_j
+main_gcd_next_i:
+    inc 3 1; jmp main_gcd_i
+main_kernel:
+    load 2; push 31; mul
+    load 0; load 1; call kernel 2
+    add; push 1000003; mod; ret
+
+# collatz(k): steps to reach 1. locals: 0 k, 1 steps
+collatz:
+    enter 1
+collatz_loop:
+    load 0; push 1; eq; jnz collatz_done
+    load 0; push 2; mod; jnz collatz_odd
+    load 0; push 2; div; store 0; jmp collatz_next
+collatz_odd:
+    load 0; push 3; mul; push 1; add; store 0
+collatz_next:
+    inc 1 1; jmp collatz_loop
+collatz_done:
+    load 1; ret
+
+# gcd(a, b), recursive. locals: 0 a, 1 b
+gcd:
+    load 1; jnz gcd_rec
+    load 0; ret
+gcd_rec:
+    load 1; load 0; load 1; mod; call gcd 2; ret
+
+# sieve(n): primes below n, marking composites in memory. locals: 0 n, 1 i, 2 j, 3 count
+sieve:
+    enter 3
+sieve_clear:
+    load 1; load 0; lt; jz sieve_cleared
+    load 1; push 0; storei; inc 1 1; jmp sieve_clear
+sieve_cleared:
+    push 2; store 1
+sieve_outer:
+    load 1; load 0; lt; jz sieve_done
+    load 1; loadi; jnz sieve_next
+    inc 3 1; load 1; load 1; mul; store 2
+sieve_inner:
+    load 2; load 0; lt; jz sieve_next
+    load 2; push 1; storei
+    load 2; load 1; add; store 2; jmp sieve_inner
+sieve_next:
+    inc 1 1; jmp sieve_outer
+sieve_done:
+    load 3; ret
+]]
+
+------------------------------------------------------------------ assembler
+
+local Assembler = {}
+Assembler.__index = Assembler
+
+function Assembler.new()
+  return setmetatable({ code = {}, labels = {}, label_count = 0, fixups = {}, counter = 0 }, Assembler)
+end
+
+function Assembler:emit(op, a, b)
+  self.code[#self.code + 1] = { op = op, a = a or 0, b = b or 0 }
+end
+
+function Assembler:fresh(base)
+  self.counter = self.counter + 1
+  return base .. "_" .. self.counter
+end
+
+function Assembler:mark(name)
+  if self.labels[name] then
+    error("label defined twice: " .. name)
+  end
+  self.labels[name] = #self.code
+  self.label_count = self.label_count + 1
+end
+
+function Assembler:jump(op, target, b)
+  self.fixups[#self.fixups + 1] = { at = #self.code + 1, label = target }
+  self:emit(op, -1, b)
+end
+
+function Assembler:assemble(text)
+  for line in text:gmatch("[^\n]+") do
+    line = line:gsub("#.*", "")
+    for part in line:gmatch("[^;]+") do
+      part = part:match("^%s*(.-)%s*$")
+      if part ~= "" then
+        if part:sub(-1) == ":" then
+          self:mark(part:sub(1, -2))
+        else
+          local words = {}
+          for w in part:gmatch("%S+") do
+            words[#words + 1] = w
+          end
+          local op = OPCODES[words[1]]
+          if not op then
+            error("unknown mnemonic: " .. words[1])
+          end
+          if op == JMP or op == JZ or op == JNZ or op == CALL then
+            self:jump(op, words[2], tonumber(words[3]) or 0)
+          else
+            self:emit(op, tonumber(words[2]) or 0, tonumber(words[3]) or 0)
+          end
+        end
+      end
+    end
+  end
+end
+
+function Assembler:link()
+  for _, f in ipairs(self.fixups) do
+    local addr = self.labels[f.label]
+    if not addr then
+      error("undefined label: " .. f.label)
+    end
+    self.code[f.at].a = addr
+  end
+  return self.code
+end
+
+-- kernel(n, s): a loop whose body is random arithmetic over three accumulators.
+-- locals: 0 n, 1 a, 2 b, 3 c, 4 i
+local function gen_kernel(as, rng)
+  as:assemble([[
+kernel:
+    enter 3
+    load 1; push 7; mul; push 1000003; mod; store 2
+    load 1; push 13; mul; push 1000003; mod; store 3
+kernel_loop:
+    load 4; load 0; lt; jz kernel_done
+]])
+  for _ = 1, KERNEL_OPS do
+    local dst = 1 + rng:below(3)
+    local src = 1 + rng:below(3)
+    local choice = rng:below(5)
+    local skip = nil
+    if rng:below(4) == 0 then
+      skip = as:fresh("kernel_skip")
+      as:emit(LOAD, src)
+      as:emit(PUSH, rng:below(M))
+      as:emit(LT)
+      as:jump(JZ, skip)
+    end
+    if choice == 0 then
+      as:emit(LOAD, dst)
+      as:emit(LOAD, src)
+      as:emit(ADD)
+    elseif choice == 1 then
+      as:emit(LOAD, dst)
+      as:emit(PUSH, M)
+      as:emit(ADD)
+      as:emit(LOAD, src)
+      as:emit(SUB)
+    elseif choice == 2 then
+      as:emit(LOAD, dst)
+      as:emit(LOAD, src)
+      as:emit(MUL)
+    elseif choice == 3 then
+      as:emit(LOAD, dst)
+      as:emit(PUSH, 1 + rng:below(1000))
+      as:emit(MUL)
+      as:emit(PUSH, 1 + rng:below(1000))
+      as:emit(ADD)
+    else
+      as:emit(LOAD, src)
+      as:emit(DUP)
+      as:emit(MUL)
+      as:emit(LOAD, 4)
+      as:emit(ADD)
+    end
+    as:emit(PUSH, M)
+    as:emit(MOD)
+    as:emit(STORE, dst)
+    if skip then
+      as:mark(skip)
+    end
+  end
+  as:assemble([[
+    inc 4 1; jmp kernel_loop
+kernel_done:
+    load 1; load 2; add; load 3; add; push 1000003; mod; ret
+]])
+end
+
+------------------------------------------------------------------ the machine
+
+local VM = {}
+VM.__index = VM
+
+function VM.new(program, mem_size)
+  local self = setmetatable({}, VM)
+  self.code = program
+  self.stack = {}
+  self.locals = {}
+  self.frames = {}
+  self.mem = {}
+  for i = 1, mem_size do
+    self.mem[i] = 0
+  end
+  self.executed = 0
+  self.max_depth = 0
+  return self
+end
+
+function VM:run(entry, args)
+  local code, stack, locals, frames, mem = self.code, self.stack, self.locals, self.frames, self.mem
+  local sp, nl = 0, 0
+  for _, a in ipairs(args) do
+    nl = nl + 1
+    locals[nl] = a
+  end
+  frames[1], frames[2] = -1, 0
+  local fsp = 2
+  local pc = entry
+  local fp = 0
+  while true do
+    local ins = code[pc + 1]
+    pc = pc + 1
+    self.executed = self.executed + 1
+    local op = ins.op
+    if op == PUSH then
+      sp = sp + 1
+      stack[sp] = ins.a
+    elseif op == POP then
+      sp = sp - 1
+    elseif op == DUP then
+      stack[sp + 1] = stack[sp]
+      sp = sp + 1
+    elseif op == LOAD then
+      sp = sp + 1
+      stack[sp] = locals[fp + ins.a + 1]
+    elseif op == STORE then
+      locals[fp + ins.a + 1] = stack[sp]
+      sp = sp - 1
+    elseif op == INC then
+      local i = fp + ins.a + 1
+      locals[i] = locals[i] + ins.b
+    elseif op == LOADI then
+      stack[sp] = mem[stack[sp] + 1]
+    elseif op == STOREI then
+      mem[stack[sp - 1] + 1] = stack[sp]
+      sp = sp - 2
+    elseif op == ADD then
+      stack[sp - 1] = stack[sp - 1] + stack[sp]
+      sp = sp - 1
+    elseif op == SUB then
+      stack[sp - 1] = stack[sp - 1] - stack[sp]
+      sp = sp - 1
+    elseif op == MUL then
+      stack[sp - 1] = stack[sp - 1] * stack[sp]
+      sp = sp - 1
+    elseif op == DIV then
+      stack[sp - 1] = stack[sp - 1] // stack[sp]
+      sp = sp - 1
+    elseif op == MOD then
+      stack[sp - 1] = stack[sp - 1] % stack[sp]
+      sp = sp - 1
+    elseif op == LT then
+      stack[sp - 1] = stack[sp - 1] < stack[sp] and 1 or 0
+      sp = sp - 1
+    elseif op == LE then
+      stack[sp - 1] = stack[sp - 1] <= stack[sp] and 1 or 0
+      sp = sp - 1
+    elseif op == EQ then
+      stack[sp - 1] = stack[sp - 1] == stack[sp] and 1 or 0
+      sp = sp - 1
+    elseif op == JMP then
+      pc = ins.a
+    elseif op == JZ then
+      local v = stack[sp]
+      sp = sp - 1
+      if v == 0 then
+        pc = ins.a
+      end
+    elseif op == JNZ then
+      local v = stack[sp]
+      sp = sp - 1
+      if v ~= 0 then
+        pc = ins.a
+      end
+    elseif op == CALL then
+      frames[fsp + 1] = pc
+      frames[fsp + 2] = fp
+      fsp = fsp + 2
+      local base = sp - ins.b
+      local new_fp = nl
+      for k = 1, ins.b do
+        nl = nl + 1
+        locals[nl] = stack[base + k]
+      end
+      sp = base
+      fp = new_fp
+      pc = ins.a
+      if fsp // 2 > self.max_depth then
+        self.max_depth = fsp // 2
+      end
+    elseif op == ENTER then
+      for _ = 1, ins.a do
+        nl = nl + 1
+        locals[nl] = 0
+      end
+    elseif op == RET then
+      local value = stack[sp]
+      sp = sp - 1
+      nl = fp
+      fp = frames[fsp]
+      pc = frames[fsp - 1]
+      fsp = fsp - 2
+      if pc < 0 then
+        return value
+      end
+      sp = sp + 1
+      stack[sp] = value
+    elseif op == HALT then
+      return stack[sp]
+    end
+  end
+end
+
+------------------------------------------------------------------ main
+
+local rng = Rng.new(777)
+local as = Assembler.new()
+as:assemble(SOURCE)
+gen_kernel(as, rng)
+local program = as:link()
+local entry = as.labels["main"]
+print(string.format("stackvm: %d instructions, %d labels", #program, as.label_count))
+
+print("begin")
+local vm = VM.new(program, MEM_SIZE)
+local checksum = 0
+local results = {}
+for run = 0, RUNS - 1 do
+  local n = 240 + run * 60
+  local s = 1000 + run * 37
+  local result = vm:run(entry, { n, s })
+  results[#results + 1] = result
+  checksum = (checksum * 1009 + result) % HASH_MOD
+end
+print("end")
+print("results " .. table.concat(results, " "))
+print(string.format("checksum %d executed %d max_depth %d", checksum, vm.executed, vm.max_depth))

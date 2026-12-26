@@ -9,6 +9,7 @@
 #include "../../include/jaiscript/detail/expr_children.hpp"
 #include "../../include/jaiscript/detail/namespace_function.hpp"
 #include "../../include/jaiscript/detail/native_stack.hpp"
+#include "../../include/jaiscript/detail/ref_lvalue.hpp"
 #include "../../include/jaiscript/serialization/archive_impl.hpp"
 
 namespace jai::detail {
@@ -80,14 +81,19 @@ struct site_walker {
 	void declare(const jai::statement* a_statement) {
 		if (a_statement->get_type() == node_type::variable_decl) {
 			const auto* decl = static_cast<const variable_decl*>(a_statement);
-			if (decl->slot_index == SIZE_MAX || decl->is_static) { return; }
+			if (decl->slot_index == SIZE_MAX) { return; }
 			coroutine_local local;
 			local.slot = decl->slot_index;
 			local.name = decl->name;
 			local.type = decl->type;
 			local.inferred = decl->inferred_type;
-			local.held = decl->type && decl->type->base_type == script_value_type::jai_reference_type ? coroutine_local::kind::reference : coroutine_local::kind::value;
 			local.boxed = decl->ref_escaping;
+			if (decl->is_static) {
+				local.held = coroutine_local::kind::static_local;
+				local.declaration = decl;
+			} else if (decl->type && decl->type->base_type == script_value_type::jai_reference_type) {
+				local.held = coroutine_local::kind::reference;
+			}
 			live.locals.push_back(std::move(local));
 		} else if (a_statement->get_type() == node_type::destructuring_decl) {
 			const auto* decl = static_cast<const destructuring_decl*>(a_statement);
@@ -96,6 +102,7 @@ struct site_walker {
 				coroutine_local local;
 				local.slot = decl->slot_indices[i];
 				local.name = decl->names[i].first;
+				local.declared_var = decl->declares_vars();
 				local.boxed = i < decl->ref_escaping.size() && decl->ref_escaping[i];
 				live.locals.push_back(std::move(local));
 			}
@@ -348,14 +355,14 @@ bool find_origin(engine& a_engine, std::string_view a_kind, std::string_view a_n
 		a_named = found->second->functions.find(leaf_id) != found->second->functions.end();
 		a_out.declaration = overload_with_code(a_engine, found->second->functions, leaf_id, a_code);
 		if (!a_out.declaration) { return false; }
-		a_out.closure = namespace_body_environment(a_engine, namespace_id);
+		a_out.closure = namespace_view(a_engine, namespace_id, a_out.declaration->unit);
 		return true;
 	}
 	const script_value* cell = engine_access::get_global_environment(a_engine)->get_value_ptr(leaf_id);
 	if (!cell) { return false; }
 	const script_value& value = cell->is_reference() ? cell->deref() : *cell;
 	const coroutine_mint* mint = value.is_function() ? value.as_function().target<coroutine_mint>() : nullptr;
-	if (!mint || !mint->declaration) { return false; }
+	if (!mint || !mint->declaration || mint->code_class) { return false; }
 	a_named = true;
 	if (function_code(a_engine, *mint->declaration) != a_code) { return false; }
 	a_out.declaration = mint->declaration;
@@ -369,6 +376,13 @@ struct coroutine_identity {
 	std::string code;
 };
 
+// Declared in the body of a class's code (coroutine_mint::code_class): no member of that class
+bool declared_in_class_code(const coroutine_handle& a_handle) noexcept {
+	const environment* const closure = a_handle.get_closure_env().get();
+	const environment* const scope = a_handle.declaring_scope();
+	return scope && scope != closure && !scope->is_program_scope();
+}
+
 // The names a paused coroutine's function is saved under, into a_out; the reason (empty: none) when the program no longer
 // defines that function
 std::string identify(engine& a_engine, const coroutine_handle& a_handle, coroutine_identity& a_out) {
@@ -377,6 +391,7 @@ std::string identify(engine& a_engine, const coroutine_handle& a_handle, corouti
 	result.code = function_code(a_engine, *function);
 	const uint64_t name_id = name_id_of(a_engine, *function);
 	const std::string leaf(function->name);
+	if (declared_in_class_code(a_handle)) { return "its function is declared inside another function"; }
 	if (const class_instance* receiver = a_handle.receiver().peek_class_instance()) {
 		const class_definition* held = receiver->get_class_definition();
 		const std::shared_ptr<class_definition> start = held ? engine_access::get_class_definition(a_engine, held->get_name()) : nullptr;
@@ -460,6 +475,56 @@ bool declares_type(const type_info_ptr& a_declared) {
 	return a_declared && a_declared->base_type != script_value_type::jai_any_type && a_declared->base_type != script_value_type::jai_reference_type;
 }
 
+// Whether a save writes a static's value without refusing, so the record can carry it: every part of it plain script data.
+// A function value, a coroutine or a C++ object in it, or an instance by value whose class declares coroutine methods (which
+// a save may also hold as a coroutine's receiver), leaves it out
+bool static_saves(engine& a_engine, const script_value& a_value) {
+	std::vector<script_value> pending{plain(a_value)};
+	std::unordered_set<const void*> seen;
+	while (!pending.empty()) {
+		const script_value value = std::move(pending.back());
+		pending.pop_back();
+		switch (value.type()) {
+			case script_value_type::jai_null_type: case script_value_type::jai_bool_type: case script_value_type::jai_int_type:
+			case script_value_type::jai_float_type: case script_value_type::jai_char_type: case script_value_type::jai_string_type:
+			case script_value_type::jai_utf8_string_type: case script_value_type::jai_vec2_type: case script_value_type::jai_vec3_type:
+			case script_value_type::jai_vec4_type: case script_value_type::jai_ivec2_type: case script_value_type::jai_ivec3_type:
+			case script_value_type::jai_color_type:
+				break;
+			case script_value_type::jai_array_type: {
+				const script_array* node = value.unchecked_array_node();
+				if (!node) { return false; }
+				if (!seen.insert(node).second) { break; }
+				for (size_t i = 0; i < node->size(); ++i) { pending.push_back(node->get(i, &a_engine)); }
+				break;
+			}
+			case script_value_type::jai_map_type: {
+				const script_map& entries = value.as_map();
+				if (!seen.insert(&entries).second) { break; }
+				for (const auto& [key, held] : entries) {
+					pending.push_back(key);
+					pending.push_back(plain(held));
+				}
+				break;
+			}
+			case script_value_type::jai_object_type: case script_value_type::jai_shared_ptr_type: case script_value_type::jai_weak_ptr_type: {
+				const auto holder = value.type() == script_value_type::jai_weak_ptr_type ? value.get_weak_ptr().lock() : value.get_object_holder();
+				if (!holder) { break; }
+				const class_instance* instance = holder->is_coroutine_handle() ? nullptr : holder->instance();
+				const class_definition* owner = instance ? instance->get_class_definition() : nullptr;
+				if (!owner || instance->cpp_object_pointer() || owner->archive_form()) { return false; }
+				if (value.type() == script_value_type::jai_object_type && owner->declares_coroutine_method()) { return false; }
+				if (!seen.insert(instance).second) { break; }
+				instance->for_each_field([&](uint64_t, const script_value& a_field) { pending.push_back(plain(a_field)); });
+				break;
+			}
+			default:
+				return false;
+		}
+	}
+	return true;
+}
+
 const script_value* record_member(const script_map& a_record, engine& a_engine, std::string_view a_key) {
 	auto found = a_record.find(text_value(a_engine, a_key));
 	return found == a_record.end() ? nullptr : &found->second;
@@ -493,7 +558,11 @@ struct record_reader {
 	// auto declaration inferred
 	script_value typed(const script_value& a_position, const coroutine_local& a_local) const {
 		const bool declared = declares_type(a_local.type);
-		if (!declared && !a_local.inferred) { return unpacked(a_position); }
+		if (!declared && !a_local.inferred) {
+			script_value result = unpacked(a_position);
+			if (a_local.declared_var || var_slot(a_local.type.get())) { var_stamp(result, a_local.type, &eng); }   // as dynamic as before the save
+			return result;
+		}
 		auto converted = declared ? field_store_convert_no_script(a_position, a_local.type, &eng)
 		                          : field_store_convert_no_script(unpacked(a_position), a_local.inferred, &eng);
 		if (!converted) { fail("its save holds a value its local '" + std::string(a_local.name) + "' cannot take"); }
@@ -592,7 +661,7 @@ std::shared_ptr<coroutine_handle> coroutine_of(const script_value& a_value) {
 std::string coroutine_display_name(const coroutine_handle& a_handle) {
 	if (const coroutine_handle::uncopied_state* uncopied = a_handle.uncopied()) { return uncopied->name; }
 	std::string result;
-	if (const class_instance* receiver = a_handle.receiver().peek_class_instance()) {
+	if (const class_instance* receiver = coroutine_snapshot_impl::declared_in_class_code(a_handle) ? nullptr : a_handle.receiver().peek_class_instance()) {
 		if (const class_definition* owner = receiver->get_class_definition()) { result = owner->get_name() + "::"; }
 	}
 	if (const auto function = a_handle.get_function()) { result += function->name; }
@@ -677,6 +746,17 @@ std::string coroutine_record_into(engine& a_engine, coroutine_handle& a_handle, 
 		const coroutine_local& local = site.locals[i];
 		const script_value* held = slot_value(local.slot);
 		const script_value null(std::monostate{}, &a_engine);
+		if (local.held == coroutine_local::kind::static_local) {   // its value, when the save writes it whole: a load fills an engine that holds none
+			const auto* cell = held ? held->get_reference_holder() : nullptr;
+			if (a_why == coroutine_capture::save && cell && cell->plain_cell() && !(local.type && local.type->is_reference()) && static_saves(a_engine, *held)) {
+				script_value carried = make_list(a_engine);
+				list_push(carried, declares_type(local.type) ? plain(*held) : packed(a_engine, *held));
+				list_push(locals, std::move(carried));
+			} else {
+				list_push(locals, null);
+			}
+			continue;
+		}
 		if (!held) {
 			list_push(locals, null);
 			continue;
@@ -688,7 +768,9 @@ std::string coroutine_record_into(engine& a_engine, coroutine_handle& a_handle, 
 			const script_map* entries = map_node(loop.range);
 			const bool element_cursor = elements && holder->container.get() == elements && !holder->has_map_key && holder->container_index == loop.at;
 			const bool entry_cursor = entries && local.binds_entry && holder->has_map_key && holder->container_map.get() == entries;
-			if (!element_cursor && !entry_cursor) { return local_reason(local, unnamed()); }
+			const bool element_object = elements && holder->object_view && !holder->owner_gone() && loop.at < elements->size() &&
+			                            elements->get(loop.at, &a_engine).get_object_holder() == holder->cell()->get_object_holder();   // a T& over handles
+			if (!element_cursor && !entry_cursor && !element_object) { return local_reason(local, unnamed()); }
 			list_push(locals, null);
 			continue;
 		}
@@ -743,7 +825,7 @@ std::string coroutine_record_into(engine& a_engine, coroutine_handle& a_handle, 
 				return (candidate.held != coroutine_local::kind::loop_variable || candidate.loop < k) && held && same_container(*held, range);
 			};
 			for (size_t j = 0; named && j < site.locals.size(); ++j) {
-				if (site.locals[j].slot == named->slot_index && owns(j)) { local_owner = j; break; }
+				if (site.locals[j].slot == named->binding.slot_index && owns(j)) { local_owner = j; break; }
 			}
 			for (size_t j = 0; local_owner == SIZE_MAX && j < site.locals.size(); ++j) {
 				if (owns(j)) { local_owner = j; }
@@ -758,7 +840,7 @@ std::string coroutine_record_into(engine& a_engine, coroutine_handle& a_handle, 
 				}
 			}
 			std::string global_owner;
-			if (local_owner == SIZE_MAX && field_owner.empty() && named && named->slot_index == SIZE_MAX) {
+			if (local_owner == SIZE_MAX && field_owner.empty() && named && named->binding.slot_index == SIZE_MAX) {
 				const uint64_t symbol = named->symbol_id != UINT64_MAX ? named->symbol_id : engine_access::symbolize(a_engine, named->name);
 				const script_value* cell = engine_access::get_global_environment(a_engine)->get_value_ptr(symbol);
 				if (cell && same_container(*cell, range)) { global_owner = std::string(named->name); }
@@ -774,7 +856,7 @@ std::string coroutine_record_into(engine& a_engine, coroutine_handle& a_handle, 
 				size_t expected = 2;
 				for (const coroutine_local& local : site.locals) {
 					const script_value* held = slot_value(local.slot);
-					if (local.held == coroutine_local::kind::loop_variable && local.loop == k && held && held->get_reference_holder()) { ++expected; }
+					if (local.held == coroutine_local::kind::loop_variable && local.loop == k && held && held->get_reference_holder() && !held->get_reference_holder()->object_view) { ++expected; }
 				}
 				if (container_holders(range) > expected) {
 					return "its range-for over '" + std::string(loop.variable_name) + "' walks storage the " + std::string(capture_noun(a_why)) + " cannot name";
@@ -832,13 +914,13 @@ void rebuild_from_record(engine& a_engine, coroutine_handle& a_handle, const scr
 } // namespace coroutine_snapshot_impl
 
 bool copy_coroutine_record(engine& a_engine, const script_value& a_copy, const script_map& a_record, const coroutine_handle& a_source,
-                           const script_value& a_receiver, std::vector<coroutine_site> a_sites) {
+                           const script_value& a_receiver, std::shared_ptr<environment> a_code_scope, std::vector<coroutine_site> a_sites) {
 	using namespace coroutine_snapshot_impl;
 	const std::shared_ptr<coroutine_handle> handle = coroutine_of(a_copy);
 	const std::shared_ptr<environment>& scope = a_source.get_closure_env();
 	if (!handle || !scope || !scope->is_method_env()) { return false; }
 	string_symbolizer* symbols = engine_access::get_symbolizer(a_engine);
-	auto closure = method_coroutine_scope(scope->get_parent(), symbols, symbols->get_this_id(), a_receiver, nullptr, scope->get_access_context());
+	auto closure = method_coroutine_scope(coroutine_scope_hold(std::move(a_code_scope)), symbols, symbols->get_this_id(), a_receiver, nullptr, scope->get_access_context());
 	record_reader reader{a_engine, coroutine_display_name(a_source), coroutine_capture::copy};
 	try {
 		rebuild_from_record(a_engine, *handle, a_record, reader, a_source.get_function(), std::move(closure), a_receiver, std::move(a_sites));
@@ -921,6 +1003,20 @@ void coroutine_snapshot_impl::rebuild_from_record(engine& a_engine, coroutine_ha
 
 		for (size_t i = 0; i < site.locals.size(); ++i) {
 			const coroutine_local& local = site.locals[i];
+			if (local.held == coroutine_local::kind::static_local) {   // the static this engine holds, else the one the save carries
+				script_value cell = engine_access::static_local_loading(a_engine, *local.declaration, nullptr);
+				const script_value& saved = locals[i];
+				if (cell.is_null() && functions_refused && saved.is_array() && saved.unchecked_array_node()->size() == 1) {
+					script_value value = reader.typed(saved.unchecked_array_node()->get(0, &a_engine), local);
+					if (value.is_function() || coroutine_of(value).get() == handle) { reader.fail("its save holds a value its local '" + std::string(local.name) + "' cannot take"); }
+					cell = engine_access::static_local_loading(a_engine, *local.declaration, &value);
+				}
+				if (cell.is_null()) {
+					reader.fail("its static '" + std::string(local.name) + "' is not initialized in this engine and the save could not hold its value; a call that reaches its declaration before the load initializes it");
+				}
+				slot_of(local) = std::move(cell);
+				continue;
+			}
 			if (local.held != coroutine_local::kind::value) { continue; }
 			script_value value = reader.typed(locals[i], local);
 			if ((functions_refused && value.is_function()) || coroutine_of(value).get() == handle) { reader.fail("its save holds a value its local '" + std::string(local.name) + "' cannot take"); }
@@ -964,6 +1060,7 @@ void coroutine_snapshot_impl::rebuild_from_record(engine& a_engine, coroutine_ha
 					if (element && element->base_type != script_value_type::jai_any_type && element->base_type != script_value_type::jai_null_type) { constraint = element; }
 				}
 				slot_of(local) = script_value::make_element_reference(const_cast<script_value&>(range).get_array_storage(), loop.at, &a_engine, constraint);
+				(void)bind_handle_object(slot_of(local), site.loops[a_loop]->element_type.get(), &a_engine);   // as the pass bound it (range_for_bind)
 				script_value::bind_view(slot_of(local));
 				continue;
 			}
@@ -1032,7 +1129,12 @@ void coroutine_snapshot_impl::rebuild_from_record(engine& a_engine, coroutine_ha
 		if (held != subjects.size()) { reader.fail("its save does not fit the function's locals"); }
 	}
 
-	handle->set_function(declaration, std::move(arguments), closure);
+	if (reader.why == coroutine_capture::save) {
+		handle->set_function(declaration, {}, closure);
+		handle->binding_args() = std::move(arguments);   // a load's values are the coroutine's own: no copy constructor runs on them
+	} else {
+		handle->set_function(declaration, arguments, closure, false);
+	}
 	handle->set_receiver(std::move(receiver));
 	if (phase == "created") {
 		handle->set_status(coroutine_handle::status::created);

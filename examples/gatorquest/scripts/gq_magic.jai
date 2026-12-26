@@ -40,21 +40,21 @@ int spell_power(int caster, int lo, int hi) {
 	} else {
 		v = v * (100 + MONS[MOB_KIND[caster]].tier * 15) / 100;
 	}
-	return imax(1, v);
+	return math::max(1, v);
 }
 
-void spell_hit(int caster, int t, SpellDef s) {
+void spell_hit(int caster, int t, const SpellDef& s) {
 	int dmg = spell_power(caster, s.lo, s.hi);
 	int w = MOB_WORLD[t];
 	fx_at(w, MOB_X[t], MOB_Y[t], s.fx, 10);
 	if (s.eff == 5) {
 		deal(t, dmg, caster, DMG_FIRE, false);
-		if (mob_alive(t)) { MOB_BURN[t] = imax(MOB_BURN[t], 16); }
+		if (mob_alive(t)) { MOB_BURN[t] = math::max(MOB_BURN[t], 16); }
 	} else if (s.eff == 4) {
 		deal(t, dmg, caster, DMG_COLD, false);
-		if (mob_alive(t)) { MOB_SLOW[t] = imax(MOB_SLOW[t], 40); }
+		if (mob_alive(t)) { MOB_SLOW[t] = math::max(MOB_SLOW[t], 40); }
 	} else if (s.eff == 7) {
-		if (mob_alive(t)) { MOB_POISON[t] = imax(MOB_POISON[t], dmg); }
+		if (mob_alive(t)) { MOB_POISON[t] = math::max(MOB_POISON[t], dmg); }
 		deal(t, 2, caster, DMG_POISON, false);
 	} else {
 		deal(t, dmg, caster, DMG_ENERGY, false);
@@ -63,7 +63,7 @@ void spell_hit(int caster, int t, SpellDef s) {
 
 // apply a spell; returns false when there was nothing to aim at (no mana spent)
 bool spell_effect(int caster, int spell, int t) {
-	SpellDef s = SPELLS[spell];
+	const SpellDef& s = SPELLS[spell];
 	int w = MOB_WORLD[caster];
 	int cx = MOB_X[caster];
 	int cy = MOB_Y[caster];
@@ -171,7 +171,7 @@ bool player_cast(int slot, int spell) {
 	if (mob_ghost(m)) { say_to(slot, "Ghosts cannot cast. Find a healer.", C_GRAY); return false; }
 	if (c.spells.size() <= spell || c.spells[spell] == 0) { say_to(slot, "You do not know that spell.", C_GRAY); return false; }
 	if (!pack_has(slot, I_SPELLBOOK, 1)) { say_to(slot, "You need a spellbook.", C_GRAY); return false; }
-	SpellDef s = SPELLS[spell];
+	const SpellDef& s = SPELLS[spell];
 	if (MOB_MP[m] < s.mana) { say_to(slot, "Insufficient mana.", C_BLUE); return false; }
 	for (int r = 0; r < s.reg.size(); ++r) {
 		if (!pack_has(slot, s.reg[r], 1)) {
@@ -208,7 +208,7 @@ bool player_cast(int slot, int spell) {
 }
 
 void mob_cast(int m, int spell, int t) {
-	SpellDef s = SPELLS[spell];
+	const SpellDef& s = SPELLS[spell];
 	say_near(MOB_WORLD[m], MOB_X[m], MOB_Y[m], `${cap_first(mob_the(m))} casts ${s.name}!`, C_PURPLE);
 	sound_at(MOB_WORLD[m], MOB_X[m], MOB_Y[m], s.snd);
 	spell_effect(m, spell, t);

@@ -29,6 +29,42 @@ public:
             check_eq(eng->execute("m[\"city\"]").as<std::string>(), "NYC");
         });
 
+        // a walk after inserts and erases takes them into the order it had: an entry's address comes back for another key, and many changes sort anew
+        test("a_walk_after_changes_is_in_key_order", [&]() {
+            auto eng = make_engine();
+            uint32_t seed = 7;
+            auto next = [&seed](uint32_t a_below) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % a_below; };
+            auto key = [&]() {
+                const auto n = static_cast<script_int>(next(60));
+                switch (next(3)) {
+                    case 0: return script_value(n, eng.get());
+                    case 1: return script_value(static_cast<double>(n) + 0.5, eng.get());
+                    default: return script_value(std::string("key ") + std::to_string(n), eng.get());
+                }
+            };
+            script_map walked(eng.get());
+            std::map<script_value, script_int, script_value_map_less> expected;
+            for (script_int round = 0; round < 600; ++round) {
+                for (uint32_t step = next(next(5) ? 5 : 90); step-- > 0;) {
+                    const script_value k = key();
+                    if (next(2)) {
+                        walked[k] = script_value(round, eng.get());
+                        expected[k] = round;
+                    } else {
+                        check_eq(expected.erase(k), walked.erase(k));
+                    }
+                }
+                check_eq(expected.size(), walked.size());
+                auto twin = expected.begin();
+                bool same = true;
+                for (const auto& [k, v] : walked) {
+                    same = same && twin != expected.end() && script_value_key_eq{}(k, twin->first) && v.as_int() == twin->second;
+                    if (twin != expected.end()) { ++twin; }
+                }
+                check(same && twin == expected.end());
+            }
+        });
+
         test("map_literal_mixed_types", [&]() {
             auto eng = make_engine();
 
@@ -85,20 +121,6 @@ public:
             check_eq(eng->execute("person[\"age\"]").as<int>(), 30);
         });
 
-        // TODO: Implement map.has() method
-        // test("map_has_key_method", [&]() {
-        //     auto eng = make_engine();
-
-        //     eng->execute(R"(
-        //         auto m = {"key1": "value1", "key2": "value2"};
-        //     )");
-
-        //     check_eq(eng->execute("m.has(\"key1\")").as<bool>(), true);
-        //     check_eq(eng->execute("m.has(\"key2\")").as<bool>(), true);
-        //     check_eq(eng->execute("m.has(\"key3\")").as<bool>(), false);
-        //     check_eq(eng->execute("m.has(\"nonexistent\")").as<bool>(), false);
-        // });
-
         test("map_size_method", [&]() {
             auto eng = make_engine();
 
@@ -136,21 +158,6 @@ public:
             check_eq(eng->execute("m.size()").as<int>(), 0);
             check_eq(eng->execute("m.empty()").as<bool>(), true);
         });
-
-        // TODO: Implement map.erase() method
-        // test("map_erase_key", [&]() {
-        //     auto eng = make_engine();
-
-        //     eng->execute(R"(
-        //         auto m = {"a": 1, "b": 2, "c": 3};
-        //         m.erase("b");
-        //     )");
-
-        //     check_eq(eng->execute("m.size()").as<int>(), 2);
-        //     check_eq(eng->execute("m.has(\"a\")").as<bool>(), true);
-        //     check_eq(eng->execute("m.has(\"b\")").as<bool>(), false);
-        //     check_eq(eng->execute("m.has(\"c\")").as<bool>(), true);
-        // });
 
         test("map_keys_method", [&]() {
             auto eng = make_engine();
@@ -355,7 +362,7 @@ public:
                 hp["fresh"] = 1;
                 hp["fresh"] += 1;
                 hp["count"] = hp.get("count", 0) + 1;
-                out + " " + hp
+                `${out} ${hp}`
             )");
             check_eq(std::string("Key \"helth\" not found in map|Key \"helth\" not found in map|Key \"helth\" not found in map|"
                                  "Key \"helth\" not found in map|Key \"helth\" not found in map|Key \"c\" not found in map|"
@@ -382,51 +389,19 @@ public:
             check_eq(eng->execute("getProperty(person, \"age\")").as<int>(), 30);
         });
 
-        // TODO: Fix - crashes when indexing directly into function return value
-        // test("map_as_return_value", [&]() {
-        //     auto eng = make_engine();
+        // indexing a call result directly once crashed
+        test("map_as_return_value", [&]() {
+            auto eng = make_engine();
 
-        //     eng->execute(R"(
-        //         function makeConfig() -> auto {
-        //             return {"debug": true, "port": 8080};
-        //         }
-        //     )");
+            eng->execute(R"(
+                function makeConfig() -> auto {
+                    return {"debug": true, "port": 8080};
+                }
+            )");
 
-        //     check_eq(eng->execute("makeConfig()[\"debug\"]").as<bool>(), true);
-        //     check_eq(eng->execute("makeConfig()[\"port\"]").as<int>(), 8080);
-        // });
-
-        // TODO: Implement map merge operator
-        // test("map_merge_operation", [&]() {
-        //     auto eng = make_engine();
-
-        //     eng->execute(R"(
-        //         auto map1 = {"a": 1, "b": 2};
-        //         auto map2 = {"c": 3, "d": 4};
-        //         auto merged = map1 + map2;
-        //     )");
-
-        //     check_eq(eng->execute("merged[\"a\"]").as<int>(), 1);
-        //     check_eq(eng->execute("merged[\"b\"]").as<int>(), 2);
-        //     check_eq(eng->execute("merged[\"c\"]").as<int>(), 3);
-        //     check_eq(eng->execute("merged[\"d\"]").as<int>(), 4);
-        //     check_eq(eng->execute("merged.size()").as<int>(), 4);
-        // });
-
-        // TODO: Implement map + operator for merging
-        // test("map_override_on_merge", [&]() {
-        //     auto eng = make_engine();
-
-        //     eng->execute(R"(
-        //         auto map1 = {"key": "value1", "other": "data"};
-        //         auto map2 = {"key": "value2"};
-        //         auto merged = map1 + map2;
-        //     )");
-
-        //     // Second map should override first
-        //     check_eq(eng->execute("merged[\"key\"]").as<std::string>(), "value2");
-        //     check_eq(eng->execute("merged[\"other\"]").as<std::string>(), "data");
-        // });
+            check_eq(eng->execute("makeConfig()[\"debug\"]").as<bool>(), true);
+            check_eq(eng->execute("makeConfig()[\"port\"]").as<int>(), 8080);
+        });
 
         test("map_merge_function", [&]() {
             auto eng = make_engine();
@@ -555,7 +530,6 @@ public:
                       std::string("alias text: ") + what + " (got: " + i_out + ")");
             };
             rejected_alias("map<string,int> m = {\"a\": 1}; for (auto& kv : m) { var& cheeky = kv.first; } 0", "var& cheeky = kv.first");
-            rejected_alias("map<string,int> m = {\"a\": 1}; for (auto kv : m) { auto& k = kv.first; } 0", "auto& alias of the key");
             rejected_alias("map<string,int> m = {\"a\": 1}; for (auto kv : m) { var& k = kv.first; } 0", "var& alias of the key");
             rejected_alias("function up(string& s) { s.to_upper(); } map<string,int> m = {\"a\": 1}; for (auto kv : m) { up(kv.first); } 0", "passed to a string& parameter");
             rejected_alias("map<string,int> m = {\"a\": 1}; for (auto& kv : m) { shared_ptr<auto> cheeky = kv.first; } 0", "shared_ptr<var> is not a spelling; shared_ptr<auto> is: shared_ptr<auto> cheeky = kv.first");
@@ -576,7 +550,9 @@ public:
             accepted("map<string,int> m = {\"a\": 1}; for (auto& kv : m) { kv.second = kv.second * 10; kv.second += 1; } to_string(m[\"a\"])", "11", "the value stays writable by reference");
             accepted("map<string,string> m = {\"a\": \"v\"}; for (auto& kv : m) { kv.second.to_upper(); } m[\"a\"]", "V", "a string value mutator by reference");
             accepted("function show(string s) { return s; } map<string,int> m = {\"a\": 1}; string r = \"\"; for (auto kv : m) { r += show(kv.first); } r", "a", "passed by value");
-            accepted("var m = {\"a\": 1}; for (auto kv : m) { kv.first.to_upper(); } to_json(m)", "{\"a\":1}", "a var map is dynamic: the runtime backstop keeps the key");
+            accepted("map<string,int> m = {\"a\": 1}; string r = \"\"; for (auto kv : m) { auto& k = kv.first; r += k + to_string(k.length()); } r", "a1", "auto& over the key is a const view");
+            accepted("var m = {\"a\": 1}; string r = \"\"; try { for (auto kv : m) { kv.first.to_upper(); } } catch (e) { r = e; } r + to_json(m)",
+                     "Cannot mutate 'kv.first': map keys are read-only{\"a\":1}", "a var map: the run time refuses the write");
             accepted("map<string,int> m = {\"a\": 1}; for (auto kv : m) { var k = kv.first; k.to_upper(); } to_json(m)", "{\"a\":1}", "a var copy of the key is the checker-invisible path: runtime backstop");
             accepted("var arr = [[\"a\", 1]]; for (auto kv : arr) { kv[0].to_upper(); } string s = to_json(arr); for (auto& kv : arr) { kv[0].to_upper(); } s + to_json(arr)", "[[\"a\",1]][[\"A\",1]]", "an array of pairs is not a map: by value copies, by reference writes through");
         });
@@ -587,22 +563,25 @@ public:
                 check_eq(expected, i_out, std::string("interp: ") + what);
                 check_eq(expected, v_out, std::string("vm: ") + what);
             };
+            // a warn region reports the load error as a warning and the write raises when it runs: the key is const (C++'s
+            // pair<const K, V>) whatever the checker knows (Const Map Keys)
+            const std::string key_write = "ERROR: Cannot mutate 'kv.first': map keys are read-only";
             row("map<string,int> m = {\"a\": 1, \"b\": 2}; string seen = \"\"; for (auto kv : m) { kv.first.to_upper(); seen += kv.first; } to_json(m) + seen + to_string(m.contains(\"a\"))",
-                "{\"a\":1,\"b\":2}ABtrue", "by-value pair: kv.first mutates the pair's copy, never the key");
-            row("map<string,int> m = {\"a\": 1, \"b\": 2}; for (auto& kv : m) { kv.first.to_upper(); kv.second = kv.second * 10; } to_json(m)",
-                "{\"a\":10,\"b\":20}", "by-reference pair: second aliases the value, first is a copy");
-            row("map<string,int> m = {\"a\": 1, \"b\": 2}; for (auto& kv : m) { kv.first.to_upper(); kv.first += \"!\"; } to_json(m)",
-                "{\"a\":1,\"b\":2}", "by-reference pair: mutator and += on first leave the key");
+                key_write, "by-value pair: kv.first is const in the pair's copy too");
+            row("map<string,int> m = {\"a\": 1, \"b\": 2}; for (auto& kv : m) { kv.second = kv.second * 10; kv.first.to_upper(); } to_json(m)",
+                key_write, "by-reference pair: second aliases the value, first is the const key");
+            row("map<string,int> m = {\"a\": 1, \"b\": 2}; for (auto& kv : m) { kv.first += \"!\"; } to_json(m)",
+                key_write, "by-reference pair: += on first");
             row("map<string,int> m = {\"a\": 1, \"b\": 2}; for (auto kv : m) { var k = kv.first; k.to_upper(); k += \"!\"; } to_json(m)",
                 "{\"a\":1,\"b\":2}", "var-sourced key copy mutated");
             row("map<string,int> m = {\"a\": 1, \"b\": 2}; string r = \"\"; for (auto kv : m) { var p = kv; p.first.to_upper(); r += p.first + kv.first; } to_json(m) + r",
-                "{\"a\":1,\"b\":2}AaBb", "the pair escaping whole: the copy's first mutates, the loop pair and the key do not");
+                "ERROR: Cannot mutate 'p.first': map keys are read-only", "a copy of the pair keeps its first const");
             row("map<string,int> m = {\"a\": 1, \"b\": 2}; var ks = m.keys(); ks[0].to_upper(); to_json(m) + to_json(ks)",
                 "{\"a\":1,\"b\":2}[\"A\",\"b\"]", "keys() hands out shared handles; the element detaches on write");
-            row("map<string,int> m = {\"b\": 2, \"a\": 1, \"c\": 3}; for (auto& kv : m) { kv.first.to_upper(); } m[\"a\"] = 100; string o = \"\"; for (auto kv : m) { o += kv.first; } o + to_string(m.size()) + to_string(m[\"a\"])",
-                "abc3100", "iteration order and lookups hold after the attempt");
-            row("map<var,int> m = {\"a\": 1, \"b\": 2}; for (auto kv : m) { kv.first.to_upper(); } for (auto& kv : m) { kv.first.to_upper(); } to_json(m) + to_string(m.contains(\"a\"))",
-                "{\"a\":1,\"b\":2}true", "string keys in map<var,V>, both shapes");
+            row("map<string,int> m = {\"b\": 2, \"a\": 1, \"c\": 3}; try { for (auto& kv : m) { kv.first.to_upper(); } } catch (e) { } m[\"a\"] = 100; string o = \"\"; for (auto kv : m) { o += kv.first; } o + to_string(m.size()) + to_string(m[\"a\"])",
+                "abc3100", "iteration order and lookups hold after the refused write");
+            row("map<var,int> m = {\"a\": 1, \"b\": 2}; for (auto& kv : m) { kv.first.to_upper(); } to_json(m)",
+                key_write, "string keys in map<var,V>");
             row("string k = \"a\"; map<string,int> m = {}; m[k] = 1; k.to_upper(); k += \"!\"; to_json(m) + to_string(m.contains(\"a\")) + k",
                 "{\"a\":1}trueA!", "a key inserted through a variable shares its node until the variable is written");
             row("map<string,int> m = {\"y\": 1}; m.filter([](k, v) { k.to_upper(); return true; }); var f = m; to_json(m) + to_json(f)",
@@ -611,12 +590,14 @@ public:
                 "{\"z\":1}", "remove_if predicate argument detaches on write");
             row("map<string,int> m = {\"v\": 1}; var e = m.to_array(); e[0][0].to_upper(); to_json(m) + to_json(e)",
                 "{\"v\":1}[[\"V\",1]]", "to_array() entries detach on write");
-            row("function tk(string s) { s.to_upper(); return s; } function tkr(string& s) { s.to_upper(); return s; } map<string,int> m = {\"u\": 1}; string r = \"\"; for (auto kv : m) { r += tk(kv.first) + kv.first; tkr(kv.first); r += kv.first; } to_json(m) + r",
-                "{\"u\":1}UuU", "kv.first through a by-value and a string& parameter: the pair's own copy is the lvalue");
-            row("map<string,int> m = {\"s\": 1}; string r = \"\"; for (auto kv : m) { auto& kr = kv.first; kr.to_upper(); r += kr + kv.first; } to_json(m) + r",
-                "{\"s\":1}SS", "auto& kr = kv.first aliases the pair's copy");
-            row("map<string,int> m = {\"w\": 1}; for (auto kv : m) { kv.first += \"!\"; kv.first = \"zzz\"; } to_json(m)",
-                "{\"w\":1}", "stores to kv.first replace the pair field");
+            row("function tk(string s) { s.to_upper(); return s; } map<string,int> m = {\"u\": 1}; string r = \"\"; for (auto kv : m) { r += tk(kv.first) + kv.first; } to_json(m) + r",
+                "{\"u\":1}Uu", "kv.first through a by-value parameter: the parameter's own copy");
+            row("function tkr(string& s) { s.to_upper(); return s; } map<string,int> m = {\"u\": 1}; for (auto kv : m) { tkr(kv.first); } to_json(m)",
+                "ERROR: Cannot alias 'kv.first': map keys are read-only (copy it instead: var k = kv.first, or take it as const T&)", "kv.first through a string& parameter");
+            row("map<string,int> m = {\"s\": 1}; string r = \"\"; for (auto kv : m) { auto& kr = kv.first; r += kr; kr.to_upper(); } to_json(m) + r",
+                "ERROR: Cannot mutate 'kr': map keys are read-only", "auto& kr = kv.first is a const view");
+            row("map<string,int> m = {\"w\": 1}; for (auto kv : m) { kv.first = \"zzz\"; } to_json(m)",
+                key_write, "a store to kv.first");
             row("map<int,string> m = {1: \"a\", 2: \"b\"}; for (auto kv : m) { kv.second.to_upper(); } string s1 = to_json(m); for (auto& kv : m) { kv.second.to_upper(); } s1 + to_json(m)",
                 "{\"$map\":[[1,\"a\"],[2,\"b\"]]}{\"$map\":[[1,\"A\"],[2,\"B\"]]}", "int keys: by-value second is a copy, by-reference second writes through");
             row("map<string,string> m = {\"k\": \"v\"}; m[\"k\"].to_upper(); string a = to_json(m); string key = \"k\"; m[key].to_lower(); a + to_json(m)",
@@ -728,9 +709,8 @@ out;
             check_eq(i_out, v_out, "backend parity");
         });
 
-        // script_map::recall / recall_or_insert against find through every mutator: an entry memo holds only while its map is
-        // unchanged and the remembered key equals the asked key; a copy's memo names its source; a new map at a dead map's address
-        // starts with no memo
+        // script_map::recall against find through every mutator: an entry memo holds only while its map is unchanged and the
+        // remembered key equals the asked key; a copy's memo names its source
         test("map_entry_memo_through_every_mutator", [this]() {
             auto e = jai::foundry::make_default_engine();
             auto key = [&](const std::string& t) { return jai::script_value(t, e.get()); };
@@ -745,14 +725,14 @@ out;
             };
             m[key("a")] = num(1);
             agrees(m, "a", "an insert");
-            m.recall_or_insert(memo, key("a"))->second = num(2);
+            m.recall(memo, key("a"))->second = num(2);
             check_eq(int64_t(2), m.find(key("a"))->second.as_int(), "a store through the memo lands in the entry");
             m[key("b")] = num(3);                         agrees(m, "a", "another insert");
             m[key("a")] = num(4);                         agrees(m, "a", "a value store");
             m.erase(key("a"));                            agrees(m, "a", "an erase of the key");
             check_true(m.recall(memo, key("a")) == nullptr, "an erased key is absent");
-            m.recall_or_insert(memo, key("a"))->second = num(5);
-            agrees(m, "a", "an insert through the memo");
+            m[key("a")] = num(5);
+            agrees(m, "a", "an insert after a remembered miss");
             m.erase(key("b"));                            agrees(m, "a", "an erase of another key");
             for (int i = 0; i < 2000; ++i) { m[key("g" + std::to_string(i))] = num(i); }
             agrees(m, "a", "growth");
@@ -768,21 +748,11 @@ out;
             m.recall(memo, key("a"));
             const jai::script_map::value_type* in_copy = copy.recall(memo, key("a"));
             check_true(in_copy == &*copy.find(key("a")), "a memo taken on the source misses on the copy");
-            alignas(jai::script_map) unsigned char buf[sizeof(jai::script_map)];
-            auto* first = new (buf) jai::script_map();
-            (*first)[key("a")] = num(9);
-            check_true(first->recall(first->lane_memo(), key("a")) != nullptr, "the first map's lane memo holds");
-            first->~script_map();
-            auto* second = new (buf) jai::script_map();
-            (*second)[key("a")] = num(10);
-            const jai::script_map::value_type* r2 = second->recall(second->lane_memo(), key("a"));
-            check_true(r2 == &*second->find(key("a")) && r2->second.as_int() == 10, "a new map at the dead map's address starts without its memo");
-            second->~script_map();
         });
 
-        // the vm's map lanes remember their last entry: a get then a store of one key, a key changed in place between them, a copy,
-        // a replaced map, an erase, a clear, a map kept across a re-run of its unit, and a parallel body reading the map (workers
-        // leave the shared memo alone) all read what the interpreter reads
+        // a get then a store of one key, a key changed in place between them, a copy,
+        // a replaced map, an erase, a clear, a map kept across a re-run of its unit, and a parallel body reading the map all
+        // read what the interpreter reads
         // an int key's lookup beside keys of other kinds (float, char, bool, string), present and absent, read through
         // a subscript, get and has on both backends
         test("map_int_keys_beside_other_kinds", [this, both_mode]() {
@@ -802,7 +772,7 @@ out;
             check_eq(i_out, v_out, "backend parity");
         });
 
-        test("map_lane_memo_parity", [this, both_mode]() {
+        test("map_get_then_store_parity", [this, both_mode]() {
             const char* src = R"JAI(
 map<string, int> m = {};
 array<string> src = ["a", "b", "a", "c", "b", "a"];
@@ -1002,6 +972,43 @@ out;
             check_eq(i_out, v_out, "backend parity");
             check_true(i_out.find("ERROR") == std::string::npos, "runs: " + i_out);
             check_eq(std::string("0 1 float text kept again false -1 -5,1028,1030,1032,1034,1036,1030.0,1030,true, 429 22878 1 -1 1338"), i_out, "pinned output");
+        });
+
+        // m[k] = v makes the entry before the value is judged: refused, or its copy constructor thrown out of, the entry leaves again
+        test("a_store_that_fails_makes_no_entry", [this, both_mode]() {
+            const char* src = R"JAI(
+class T { int v = 0; T(int n) { v = n; } T(const T& o) { v = o.v; if (o.v == 9) { throw "copy"; } } }
+class K { int n = 0; K(int i) { n = i; } bool operator<(const K& o) { return n < o.n; } }
+class Box { map<string, int> m; Box() {} }
+string r = ""; var no = "no"; var five = 5; T bad = T(9);
+void into(map<string, int>& m) { try { m["z"] = no; } catch (e) { r += `${m.size()} ${m.has("z")}; `; } }
+void rows() {
+	map<string, int> a = {"k": 4}; into(a); try { a["k"] = no; } catch (e) { r += `${a["k"]}; `; }
+	map<int, float> b; try { b[1] = no; } catch (e) { r += `${b.size()}; `; } b[1] = five; r += `${b}; `;
+	map<string, string> c; try { c["z"] = five; } catch (e) { r += `${c.size()}; `; }
+	map<string, T> d; try { d["z"] = five; } catch (e) { r += `${d.size()}; `; }
+	map<string, array<int>> f; try { f["z"] = five; } catch (e) { r += `${f.size()}; `; }
+	map<string, map<string, int>> g = {"in": {}}; try { g["in"]["z"] = no; } catch (e) { r += `${g}; `; }
+	map<K, int> h; h[K(1)] = 1; try { h[K(2)] = no; } catch (e) { r += `${h.size()} ${h.has(K(2))}; `; } h[K(2)] = 2; r += `${h[K(2)]}; `;
+	map<string, shared_ptr<T>> s; s["n"] = null; try { s["n"] = five; } catch (e) { r += `${s.size()}; `; } try { s["z"] = five; } catch (e) { r += `${s.size()}; `; }
+	Box box = Box(); try { box.m["z"] = no; } catch (e) { r += `${box.m.size()}; `; }
+}
+void walk() {
+	map<int, int> m; for (int i = 0; i < 5; ++i) { m[i] = i; }
+	for (auto& [k, v] : m) { try { m[k + 10] = no; } catch (e) { v += 1; } }
+	r += `${m}; `;
+}
+void thrown() {
+	map<string, T> d; try { d["z"] = bad; } catch (e) { r += `${e} ${d.size()}; `; } d["z"] = T(3); r += `${d["z"].v}; `;
+	map<string, var> v; try { v["z"] = bad; } catch (e) { r += `${e} ${v.size()}; `; }
+	map<K, T> k; k[K(1)] = T(1); try { k[K(2)] = bad; } catch (e) { r += `${e} ${k.size()} ${k.has(K(2))}; `; }
+}
+for (int i = 0; i < 60; ++i) { r = ""; rows(); walk(); thrown(); }
+r;
+)JAI";
+            auto [i_out, v_out] = both_mode(src, true);
+            check_eq(i_out, v_out, "backend parity");
+            check_eq(std::string(R"(1 false; 4; 0; {1: 5.0}; 0; 0; 0; {"in": {}}; 1 false; 2; 1; 1; 0; {0: 1, 1: 2, 2: 3, 3: 4, 4: 5}; copy 0; 3; copy 0; copy 1 false; )"), i_out, "pinned text");
         });
     }
 };

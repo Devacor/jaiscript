@@ -1,0 +1,112 @@
+// dasProfile's sampling model: one call calibrates, each batch under the budget regrows the
+// count (1.2x the projection, at most 100x); the batch that meets the budget is reported.
+float PROFILE_BUDGET_MS = 500.0;
+
+function profile_it(string name, function fn) -> float {
+	int n = 1;
+	float total = 0.0;
+	time::stopwatch batch;
+	while (true) {
+		batch.start();
+		for (int i = 0; i < n; ++i) { fn(); }
+		total = batch.elapsed() * 1000.0;
+		if (total >= PROFILE_BUDGET_MS || n >= 1000000000) { break; }
+		float per = math::max(total / n, 0.000001);
+		int next = cast<int>(PROFILE_BUDGET_MS / per * 1.2);
+		next = math::min(next, 100 * n);
+		next = math::max(next, n + 1);
+		n = math::min(next, 1000000000);
+	}
+	float seconds = total / 1000.0 / n;
+	print("\"{}\", {:.8f}, {}", name, seconds, n);
+	return seconds;
+}
+
+// treap from completely-unscientific-benchmarks; the Lua reference's paired returns are out-params here
+class Node {
+	var x = 0;
+	var y = 0;
+	var left = null;
+	var right = null;
+}
+
+random PRIORITIES(1);   // the treap's node priorities
+
+function merge(var lower, var greater) {
+	if (lower == null) { return greater; }
+	if (greater == null) { return lower; }
+	if (lower.y < greater.y) {
+		lower.right = merge(lower.right, greater);
+		return lower;
+	}
+	greater.left = merge(lower, greater.left);
+	return greater;
+}
+
+// the nodes under value; the others go to rest
+function split(var orig, var value, var& rest) {
+	if (orig == null) {
+		rest = null;
+		return null;
+	}
+	if (orig.x < value) {
+		orig.right = split(orig.right, value, rest);
+		return orig;
+	}
+	var lower = split(orig.left, value, orig.left);
+	rest = orig;
+	return lower;
+}
+
+function has_value(var& root, var x) {
+	var equal_greater = null;
+	var greater = null;
+	var lower = split(root, x, equal_greater);
+	var equal = split(equal_greater, x + 1, greater);
+	var res = equal != null;
+	root = merge(merge(lower, equal), greater);
+	return res;
+}
+
+function insert(var& root, var x) {
+	var equal_greater = null;
+	var greater = null;
+	var lower = split(root, x, equal_greater);
+	var equal = split(equal_greater, x + 1, greater);
+	if (equal == null) {
+		equal = new Node();
+		equal.x = x;
+		equal.y = PRIORITIES.next_int(0, 2147483647);
+	}
+	root = merge(merge(lower, equal), greater);
+}
+
+function erase(var& root, var x) {
+	var equal_greater = null;
+	var greater = null;
+	var lower = split(root, x, equal_greater);
+	var equal = split(equal_greater, x + 1, greater);
+	root = merge(lower, greater);
+}
+
+function tree_main() {
+	var root = null;
+	var cur = 5;
+	var res = 0;
+	for (var i = 1; i <= 20000; ++i) {
+		var a = i % 3;
+		cur = (cur * 57 + 43) % 10007;
+		if (a == 0) {
+			insert(root, cur);
+		} else if (a == 1) {
+			erase(root, cur);
+		} else if (has_value(root, cur)) {
+			res = res + 1;
+		}
+	}
+	return res;
+}
+
+var result = 0;
+profile_it("tree", []() { result = tree_main(); });
+print("checksum {}", result);

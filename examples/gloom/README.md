@@ -3,7 +3,7 @@
 A real-time 2.5D raycast shooter in the terminal — one tight four-map episode of
 corridors, keycards, secrets, and things that roar before they charge — written
 **entirely in JaiScript**. The C++ host (`gloom_host.*` + `gloom_adapter_jai.cpp`)
-is the same thin shell as the crawler/demoreel: a VT console, held-key input, a
+is the same thin shell as the crawler/old_reel: a VT console, held-key input, a
 `seeded_rng`, a monotonic clock, flags as globals — split into a shared,
 runtime-agnostic core and a per-language adapter. Everything else — the raycaster, the sub-cell renderer, enemy
 brains, weapons, particles, the episode, the autopilot — is script.
@@ -200,8 +200,8 @@ Three systems run through `parallel_transform` every tick — two pure bodies in
 in `render.jai`:
 
 - **Wall rays** — shared inputs ride inside every element, so elements are
-  column *chunks* (16 of them), each carrying the map snapshot packed
-  15-tiles-per-int64; the DDA inner loop is pure shift/mask. One ray per cell
+  column *chunks* (16 of them), each carrying the map snapshot, a render kind
+  per tile, for the DDA inner loop to read. One ray per cell
   column in the reference look, one per pixel column in the showcase look;
   sprites and particles keep full sub-cell resolution. This is the
   hand-chunking reference shape; a body with captured reads could read a global
@@ -227,8 +227,8 @@ headless ms/tick, on a loaded development machine; every row hash-identical):
 | 8 | 33.0 |
 
 Treat ±10% as machine noise: measure on a quiet machine, or measure twice. The
-[performance guide](../../docs/site/embedding/11-performance.html) covers
-measuring JaiScript.
+[embedding guide](../../docs/site/embedding/11-performance.html#measuring-yourself)
+covers measuring JaiScript.
 
 At four workers what stays serial is the per-frame palette snapshots, the
 barrier's all-primitive scan of the 13.6k-int grid, and the paint stages.
@@ -283,7 +283,7 @@ gloom_adapter_jai.cpp  the JaiScript adapter + main() (this exe)
 scripts/state.jai   RNG global
 scripts/util.jai    math helpers, mix32, the truecolor palette intern
 scripts/defs.jai    weapons, bestiary, pickups, ALL sprite art, weapon HUD art
-scripts/maps.jai    the four maps + parser + boot-time validator + packed snapshot
+scripts/maps.jai    the four maps + parser + boot-time validator + raycast snapshot
 scripts/pure.jai    the parallel_transform bodies: ray chunks, particle step
 scripts/particles.jai  pool class (access labels), burst kit, color ramps
 scripts/enemies.jai the Enemy class: coroutine brains in fields, pain, deaths

@@ -151,6 +151,108 @@ public:
 				out;
 			)"));
 		});
+		// A field bound by reference under its bare name binds what the `this.` spelling binds, in every arm (a reference return, its
+		// argument and store, a conditional's arms, a component, a cast, a declaration, an argument, a lambda and a function written in
+		// the method): a destroyed receiver and a narrower slot raise alike
+		test("a_bare_field_name_binds_what_this_binds_in_every_arm", [this]() {
+			auto eng = make_engine();
+			jai::stdlib::register_all(eng);
+			check_eq(std::string(R"x(ret bare RAISED Reference to a destroyed object;ret this RAISED Reference to a destroyed object;ret arg bare RAISED Reference to a destroyed object;ret arg this RAISED Reference to a destroyed object;ret write bare RAISED Reference to a destroyed object;ret write this RAISED Reference to a destroyed object;cond bare RAISED Reference to a destroyed object;cond this RAISED Reference to a destroyed object;comp bare RAISED Reference to a destroyed object;comp this RAISED Reference to a destroyed object;cast bare RAISED Reference to a 'Dog' now names a 'Cat';cast this RAISED Reference to a 'Dog' now names a 'Cat';dyn bare RAISED Reference to a 'Dog' now names a 'Cat';dyn this RAISED Reference to a 'Dog' now names a 'Cat';decl bare RAISED Reference to a 'Dog' now names a 'Cat';decl this RAISED Reference to a 'Dog' now names a 'Cat';arg bare RAISED Reference to a 'Dog' now names a 'Cat';arg this RAISED Reference to a 'Dog' now names a 'Cat';lambda bare RAISED Reference to a 'Dog' now names a 'Cat';lambda this RAISED Reference to a 'Dog' now names a 'Cat';nested bare RAISED Reference to a 'Dog' now names a 'Cat';nested this RAISED Reference to a 'Dog' now names a 'Cat';value after 9;)x"), run(*eng, R"JAI(
+				using math::vec2;
+				class Animal { int n = 0; }
+				class Dog : Animal { Dog() { n = 1; } }
+				class Cat : Animal { Cat() { n = 2; } }
+				class Box {
+					int hp = 5;
+					int mp = 6;
+					vec2 pos = vec2(1.0, 2.0);
+					var pet = Dog();
+					int& ret_bare() { return hp; }
+					int& ret_this() { return this.hp; }
+					int& cond_bare(bool a) { return a ? hp : mp; }
+					int& cond_this(bool a) { return a ? this.hp : this.mp; }
+					float& comp_bare() { return pos.x; }
+					float& comp_this() { return this.pos.x; }
+					int cast_bare() { Dog& d = cast<Dog&>(pet); pet = Cat(); return d.n; }
+					int cast_this() { Dog& d = cast<Dog&>(this.pet); pet = Cat(); return d.n; }
+					int dyn_bare() { Dog& d = dynamic_cast<Dog&>(pet); pet = Cat(); return d.n; }
+					int dyn_this() { Dog& d = dynamic_cast<Dog&>(this.pet); pet = Cat(); return d.n; }
+					int decl_bare() { Dog& d = pet; pet = Cat(); return d.n; }
+					int decl_this() { Dog& d = this.pet; pet = Cat(); return d.n; }
+					int arg_bare() { return hold(pet, [this]() { pet = Cat(); }); }
+					int arg_this() { return hold(this.pet, [this]() { pet = Cat(); }); }
+					int lambda_bare() { function f = [this]() { Dog& d = pet; pet = Cat(); return d.n; }; return f(); }
+					int lambda_this() { function f = [this]() { Dog& d = this.pet; pet = Cat(); return d.n; }; return f(); }
+					int nested_bare() { function f() { Dog& d = pet; pet = Cat(); return d.n; } return f(); }
+					int nested_this() { function f() { Dog& d = this.pet; pet = Cat(); return d.n; } return f(); }
+				}
+				function hold(Dog& d, function change) -> int { change(); return d.n; }
+				function read(int& r, function drop) -> int { drop(); return r; }
+				string LOG = "";
+				function t(string name, function f) { try { LOG = LOG + name + " " + to_string(f()) + ";"; } catch (e) { LOG = LOG + name + " RAISED " + e + ";"; } }
+				t("ret bare", []() { shared_ptr<Box> b = make_shared<Box>(); int& r = b.ret_bare(); b = null; return r; });
+				t("ret this", []() { shared_ptr<Box> b = make_shared<Box>(); int& r = b.ret_this(); b = null; return r; });
+				t("ret arg bare", []() { shared_ptr<Box> b = make_shared<Box>(); return read(b.ret_bare(), [&b]() { b = null; }); });
+				t("ret arg this", []() { shared_ptr<Box> b = make_shared<Box>(); return read(b.ret_this(), [&b]() { b = null; }); });
+				t("ret write bare", []() { shared_ptr<Box> b = make_shared<Box>(); int& r = b.ret_bare(); b = null; r = 9; return r; });
+				t("ret write this", []() { shared_ptr<Box> b = make_shared<Box>(); int& r = b.ret_this(); b = null; r = 9; return r; });
+				t("cond bare", []() { shared_ptr<Box> b = make_shared<Box>(); int& r = b.cond_bare(false); b = null; return r; });
+				t("cond this", []() { shared_ptr<Box> b = make_shared<Box>(); int& r = b.cond_this(false); b = null; return r; });
+				t("comp bare", []() { shared_ptr<Box> b = make_shared<Box>(); float& r = b.comp_bare(); b = null; return r; });
+				t("comp this", []() { shared_ptr<Box> b = make_shared<Box>(); float& r = b.comp_this(); b = null; return r; });
+				t("cast bare", []() { shared_ptr<Box> b = make_shared<Box>(); return b.cast_bare(); });
+				t("cast this", []() { shared_ptr<Box> b = make_shared<Box>(); return b.cast_this(); });
+				t("dyn bare", []() { shared_ptr<Box> b = make_shared<Box>(); return b.dyn_bare(); });
+				t("dyn this", []() { shared_ptr<Box> b = make_shared<Box>(); return b.dyn_this(); });
+				t("decl bare", []() { shared_ptr<Box> b = make_shared<Box>(); return b.decl_bare(); });
+				t("decl this", []() { shared_ptr<Box> b = make_shared<Box>(); return b.decl_this(); });
+				t("arg bare", []() { shared_ptr<Box> b = make_shared<Box>(); return b.arg_bare(); });
+				t("arg this", []() { shared_ptr<Box> b = make_shared<Box>(); return b.arg_this(); });
+				t("lambda bare", []() { shared_ptr<Box> b = make_shared<Box>(); return b.lambda_bare(); });
+				t("lambda this", []() { shared_ptr<Box> b = make_shared<Box>(); return b.lambda_this(); });
+				t("nested bare", []() { shared_ptr<Box> b = make_shared<Box>(); return b.nested_bare(); });
+				t("nested this", []() { shared_ptr<Box> b = make_shared<Box>(); return b.nested_this(); });
+				t("value after", []() { shared_ptr<Box> b = make_shared<Box>(); int& r = b.ret_bare(); r = 8; int& q = b.ret_this(); q += 1; return b.hp; });
+				LOG;
+			)JAI"));
+		});
+
+		// A reference to a field under its bare name owns nothing: the object dies at its last handle's drop, and a later touch raises
+		test("a_bare_field_reference_lets_its_object_die_with_its_last_handle", [this]() {
+			auto eng = make_engine();
+			jai::stdlib::register_all(eng);
+			check_eq(std::string("Ndropped:Reference to a destroyed object"), run(*eng, R"JAI(
+				string LOG = "";
+				class Node { int v = 3; ~Node() { LOG = LOG + "N"; } int& v_ref() { return v; } }
+				shared_ptr<Node> n = new Node();
+				int& r = n.v_ref();
+				n = null;
+				LOG = LOG + "dropped:";
+				try { r = 4; LOG = LOG + "wrote"; } catch (e) { LOG = LOG + e; }
+				LOG;
+			)JAI"));
+		});
+		// A component of a field (pos.x) names the field as the field's own reference does: its object dies at its last handle's drop
+		test("a_component_reference_to_a_field_lets_its_object_die_with_its_last_handle", [this]() {
+			auto eng = make_engine();
+			jai::stdlib::register_all(eng);
+			check_eq(std::string("B:Reference to a destroyed object|B:Reference to a destroyed object|B:Reference to a destroyed object"), run(*eng, R"JAI(
+				using math::vec2;
+				string LOG = "";
+				class Body { vec2 pos = vec2(1.0, 2.0); ~Body() { LOG = LOG + "B"; } float& spelled() { return this.pos.x; } float& bare() { return pos.x; } }
+				function touch(float& r) { r = 4.0; LOG = LOG + "wrote"; }
+				shared_ptr<Body> a = new Body();
+				float& ra = a.spelled();
+				a = null; LOG = LOG + ":"; try { touch(ra); } catch (e) { LOG = LOG + e; } LOG = LOG + "|";
+				shared_ptr<Body> b = new Body();
+				float& rb = b.bare();
+				b = null; LOG = LOG + ":"; try { touch(rb); } catch (e) { LOG = LOG + e; } LOG = LOG + "|";
+				shared_ptr<Body> c = new Body();
+				float& rc = c.pos.x;
+				c = null; LOG = LOG + ":"; try { touch(rc); } catch (e) { LOG = LOG + e; }
+				LOG;
+			)JAI"));
+		});
 	}
 };
 

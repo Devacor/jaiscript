@@ -38,6 +38,8 @@ enum class foreign_word : unsigned char {
 	long_type,
 	short_type,
 	std_namespace,
+	multiple_declarators,
+	for_multiple_declarators,
 };
 
 inline constexpr std::string_view foreign_word_text(foreign_word w) noexcept {
@@ -102,6 +104,10 @@ inline constexpr std::string_view foreign_word_text(foreign_word w) noexcept {
 			return "JaiScript has no 'short': write int";
 		case foreign_word::std_namespace:
 			return "JaiScript has no 'std::': write array<T> for vector, map<K, V> for map, string for string and print(...) for cout";
+		case foreign_word::multiple_declarators:
+			return "JaiScript declares one name per declaration: int a = 1; int b = 2;";
+		case foreign_word::for_multiple_declarators:
+			return "a for loop's initializer declares one variable: declare the others before the loop";
 	}
 	return {};
 }

@@ -122,7 +122,7 @@ cmake --build build --target jaiscript_runner   # the runner/REPL — the binary
 cmake --build build --target jaiscript_fuzz     # the differential fuzzer
 cmake --build build --target jai_gloom          # GLOOM, the raycast shooter
 cmake --build build --target jai_crawler        # GRUBWELL, the dungeon crawler
-cmake --build build --target jai_demoreel       # the demoscene reel
+cmake --build build --target jai_old_reel       # the demoscene reel
 ```
 
 Note that the runner's CMake target is `jaiscript_runner` (the library already owns the name
@@ -131,7 +131,7 @@ Note that the runner's CMake target is `jaiscript_runner` (the library already o
 ## WebAssembly
 
 Configured with Emscripten's toolchain file, the tree builds the library and `tools/jaiscript_web`, the
-engine the site's Play page and landing page run, with the runner's console builtins (`key_down`,
+engine the site's Demos page and front page run, with the runner's console builtins (`key_down`,
 `read_key`, `term_cols`, `term_rows`, `env_var`), file IO and the standard library:
 
 ```bash
@@ -154,10 +154,14 @@ of the tree compiles with `-fwasm-exceptions`, so the library catches the except
 
 `python docs/site_tools/build_play.py --emsdk <dir>` builds the threaded worker and the Asyncify build
 into `docs/site/play/engine/`, and the worker without threads into `docs/site/play/engine/plain/`,
-which the landing page's scene and the docs' runnable samples load on any page; it also bundles the
-example games into `docs/site/play/games/`; `python docs/site_tools/serve_site.py` serves
-the site with the headers the Play pages need. `tools/ci/gates.sh wasm` builds the worker engine and
-plays GLOOM's, the crawler's and the demoreel's shims to the native gates' hashes.
+which the docs' runnable samples load on any page; it also bundles the
+example games into `docs/site/play/games/` and writes the build's id to
+`docs/site/play/engine/build.json`. The demos and the samples end the address of everything their
+engine workers load with that id, so a browser that kept one build's engine never runs another
+build's scripts on it. With `--runner <jaiscript>` it also makes JaiScript Intro's song, which the page
+streams (ffmpeg must be on PATH); without it the script makes the song in the page before it starts.
+`python docs/site_tools/serve_site.py` serves the site with the headers the demos need. `tools/ci/gates.sh wasm` builds the worker engine and
+plays GLOOM's, the crawler's and Old Reel's shims to the native gates' hashes.
 
 ## Where the binaries end up
 
@@ -179,8 +183,8 @@ build/bin/jaiscript_tests
 ```
 
 The example games copy their scripts next to the binary (`gloom_scripts/`, `crawler_scripts/`,
-`demoreel_scenes/`) but prefer the source directory in the tree (`examples/gloom/scripts/`,
-`examples/crawler/scripts/`, `examples/demoreel/scenes/`) when they can find it, so editing a
+`old_reel_scenes/`) but prefer the source directory in the tree (`examples/gloom/scripts/`,
+`examples/crawler/scripts/`, `examples/old_reel/scenes/`) when they can find it, so editing a
 script in the tree is what hot reload picks up. Build the games in Release: they render every
 frame in script, and a Debug frame takes tens of times longer. Each game's `README.md` has the
 flags.
@@ -208,11 +212,11 @@ ON when JaiScript is the top-level project and OFF when it is added to another p
 | `JAISCRIPT_BUILD_RUNNER` | top-level | The standalone runner / REPL (`jaiscript_runner`, binary `jaiscript`) |
 | `JAISCRIPT_BUILD_LSP` | top-level | The language server `jaiscript_lsp` the VS Code extension launches |
 | `JAISCRIPT_BUILD_SPIDER` | top-level | `jai_spider`, the web application host, and its SQLite, compiled from the amalgamation in `tools/jai_spider/third_party/sqlite` |
-| `JAISCRIPT_BUILD_EXAMPLES` | top-level | `jai_gloom`, `jai_crawler`, `jai_demoreel`, and in a top-level build `embed_quickstart` (the embedding quickstart's host) |
+| `JAISCRIPT_BUILD_EXAMPLES` | top-level | `jai_gloom`, `jai_crawler`, `jai_old_reel`, and in a top-level build `embed_quickstart` (the embedding quickstart's host) |
 | `JAISCRIPT_INTERPRETER` | top-level | `jaiscript_interpreter`, the library plus the tree-walking interpreter, which the suite, the fuzzer, the runner and `jai_spider` link. OFF: they link `jaiscript`, and the interpreter is not compiled at all |
 | `JAISCRIPT_INSTALL` | top-level | The install rules and the `JaiScript` CMake package (`find_package(JaiScript)`) |
 | `JAISCRIPT_ENABLE_DEBUGGER` | ON | Compiles the DAP-over-TCP debug listener. Turn it OFF for shipping or mobile builds and no socket code is compiled in at all |
-| `JAISCRIPT_ENABLE_IMAGE` | ON | Compiles the `image::` module (`stdlib::register_image`: the in-house PNG, JPEG and GIF codecs and the resampler). The option defines `JAISCRIPT_ENABLE_IMAGE` for the library; without that definition the module's translation units (`source/implementation/stdlib/image*.cpp`) are empty, so a host that compiles `source/jaiscript.cpp` or the implementation files itself gets the module only by defining it, and a build without it carries none of the codecs (calling `register_image` is then a link error). A host that links the static library and never calls `register_image` links none of it either way |
+| `JAISCRIPT_ENABLE_IMAGE` | ON | Compiles the `image::` module (`stdlib::register_image`: the in-house PNG, JPEG, GIF and WebP codecs and the resampler). The option defines `JAISCRIPT_ENABLE_IMAGE` for the library; without that definition the module's translation units (`source/implementation/stdlib/image*.cpp`) are empty, so a host that compiles `source/jaiscript.cpp` or the implementation files itself gets the module only by defining it, and a build without it carries none of the codecs (calling `register_image` is then a link error). A host that links the static library and never calls `register_image` links none of it either way |
 | `JAISCRIPT_ENABLE_BENCHMARKS` | OFF | Adds the performance suites to `jaiscript_tests` (see below) |
 | `JAISCRIPT_NATIVE_ARCH` | OFF | `-march=native` for Release. Faster; the binary stops being portable |
 | `JAISCRIPT_ENABLE_LTO` | OFF | `-flto` for GCC/Clang Release builds |
@@ -228,9 +232,10 @@ These build the engine differently for measuring or testing it. None belongs in 
 
 | Option | Default | What it does |
 |---|---|---|
-| `JAISCRIPT_VM_COVERAGE` | OFF | The VM counts every instruction where it runs and why, and every opcode that ran (`engine::vm_coverage_report`, `jaiscript --coverage`) |
+| `JAISCRIPT_VM_COVERAGE` | OFF | The VM counts every instruction its stack loop runs, by function, source line and opcode (`engine::vm_coverage_report`, `jaiscript --coverage`) |
 | `JAISCRIPT_VM_COVERAGE_TIMING` | OFF | Over `JAISCRIPT_VM_COVERAGE`: the report adds each instruction's own clock, each script function's exclusive and inclusive time, and the parallel regions' phase timers |
-| `JAISCRIPT_MISS_INJECTION` | OFF | The VM can force a cell-block miss at every nth plain cell instruction (`engine::cells_miss_every`, `jaiscript --miss-every`) |
+| `JAISCRIPT_MISS_INJECTION` | OFF | The VM can force a miss at every nth guarded fast row (`engine::cells_miss_every`, `jaiscript --miss-every`) |
+| `JAISCRIPT_STACK_MOVES` | OFF | The VM's value stack moves to a fresh block at every push, and the old block is filled: a pointer into the stack kept while script ran fails at once, and a write through one is reported on stderr |
 | `JAISCRIPT_EXPERIMENT_VM_NO_GS` | OFF | `/GS-` on `vm_backend.cpp` (MSVC), to measure the stack-check cost |
 | `JAISCRIPT_RUNNER_PADDING_CONTROL` | OFF | A code-placement control build of the runner, for benchmarking |
 
@@ -256,11 +261,18 @@ build/bin/jaiscript_tests --backend=vm-reference   # the VM in reference mode
 ```
 
 **All must pass.** The reference mode (`engine::vm_reference_mode(true)`, the runner's `--backend=vm-reference`) runs
-the VM on its plain general path: no superinstruction, typed or dynamic row, closed region, graft, counted loop, return
-fusion, tail call, builtin dispatch index, inline cache or const fold, and the shared switches (`type_proofs`,
-`ir_passes`, `parameter_alias`, `local_alias`, `aggregate_lowering`) off. It is the VM's differential partner:
-`jaiscript_fuzz --vm-reference` runs every program on the optimized VM and on the reference VM, and a divergence is a
-bug of an optimized lane. Every choice is made at compile or backend construction, so it costs the optimized VM nothing. The two backends are held to identical results, output, and error text; a
+the VM on its plain stack instructions: no register form, inlined leaf, tail call, builtin dispatch index, inline cache or
+const fold, and the shared switches (`type_proofs`, `parameter_alias`, `local_alias`, `aggregate_lowering`) off. It is the VM's
+differential partner: `jaiscript_fuzz --vm-reference` runs every program on the optimized VM and on the reference VM, and a
+divergence is a bug of an optimized lane. Every choice is made at compile or backend construction, so it costs the optimized VM
+nothing.
+
+The VM compiles a program once, to stack instructions, and translates each function body from them to registers. The stack
+instructions themselves run what stays out of registers: a program's top level until one of its loops has run a while, a body past the
+register limit, every frame under an attached debugger, and the reference mode. The interpreter evaluates the syntax tree and shares
+none of it, so it is the independent check on both.
+
+The two backends are held to identical results, output, and error text; a
 change that only satisfies one of them is not done. See
 [../CONTRIBUTING.md](../CONTRIBUTING.md).
 
@@ -305,7 +317,7 @@ JaiScript/
 │   ├── lsp/                The language server
 │   ├── ci/                 The CI gates (gates.sh), the targeted and battery tiers, the timing lock
 │   └── vscode-jaiscript/   The VS Code extension (syntax, debugging)
-├── examples/               GLOOM and its idiomatic rewrite, GRUBWELL, the demoreel, Gator Quest, JaiDoom, embed_quickstart
+├── examples/               GLOOM and its idiomatic rewrite, GRUBWELL, JaiScript Intro, Gator Quest, JaiDoom, Rollback Duel, Old Reel, embed_quickstart
 └── docs/                   This directory, and the documentation site under docs/site/
 ```
 
@@ -339,7 +351,7 @@ cmake --install build-jai
 ```
 
 ```cmake
-find_package(JaiScript 0.6 CONFIG REQUIRED)          # -DCMAKE_PREFIX_PATH=/opt/jaiscript
+find_package(JaiScript 0.8 CONFIG REQUIRED)          # -DCMAKE_PREFIX_PATH=/opt/jaiscript
 target_link_libraries(my_game PRIVATE JaiScript::jaiscript)
 ```
 

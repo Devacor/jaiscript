@@ -8,10 +8,12 @@
 #include "reflection.hpp"
 #include "web_text.hpp"
 #include "spider.hpp"
+#include "mail.hpp"
 #include "random.hpp"
 #include "crypto.hpp"
 #include "atomic.hpp"
 #include "image.hpp"
+#include "rollback.hpp"
 // Native math:: vectors and colors are core language values; host adapters are opt-in.
 
 namespace jai {

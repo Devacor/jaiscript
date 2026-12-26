@@ -59,6 +59,22 @@ namespace jai::detail::utf8 {
         for (size_t at = 0; at < b && at < n.bytes.size(); ++c) { at += decode(n.bytes, at).length; }
         return c;
     }
+    // a pad's side: `count` characters of the fill (bytes, for a string), tiled from its start
+    inline std::string tiled(const std::string& fill, size_t count, bool characters) {
+        std::string out;
+        out.reserve(count);   // a count no text can hold raises here
+        if (!characters) {
+            while (out.size() < count) { out.append(fill, 0, std::min(fill.size(), count - out.size())); }
+            return out;
+        }
+        for (size_t at = 0; count > 0; --count) {
+            if (at == fill.size()) { at = 0; }
+            const size_t width = decode(fill, at).length;
+            out.append(fill, at, width);
+            at += width;
+        }
+        return out;
+    }
     // a script position (negative counts from the end) as a character index, clamped to [0, len]; -1 when it stays below 0
     inline script_int normalize(script_int pos, size_t len) { if (pos < 0) pos += static_cast<script_int>(len); return pos; }
 

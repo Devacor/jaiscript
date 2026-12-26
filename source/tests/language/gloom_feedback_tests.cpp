@@ -237,7 +237,7 @@ public:
 		// text matches the array style, with the numbers actually printed (the
 		// placeholder machinery resolves symbol ids, so raw counts printed garbage
 		// like "Array index bool out of bounds for array of size class_definition").
-		// Char-char ordering comparisons ride in (the demoreel key[0] path needs
+		// Char-char ordering comparisons ride in (the old reel key[0] path needs
 		// c0 >= '1' && c0 <= '9').
 		// ============================================================
 
@@ -257,7 +257,7 @@ public:
 					parts.push(s);                       // source string untouched
 					parts[0] + " " + parts[1] + " " + parts[2] + " " + parts[3] + " " + parts[4] + " " + parts[5];
 				)", std::string("char true char true 2 hello")},
-				{"demoreel_handle_key_shape_is_live", R"(
+				{"old_reel_handle_key_shape_is_live", R"(
 					int nscenes = 9;
 					int started = -1;
 					function start_scene(int i) { started = i; }

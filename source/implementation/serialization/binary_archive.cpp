@@ -1,4 +1,7 @@
 #include <jaiscript/serialization/binary_archive.hpp>
+#include "factory_record.hpp"
+#include <algorithm>
+#include <jaiscript/detail/container_enforce.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
 #include <jaiscript/detail/math_values.hpp>
 #include <jaiscript/detail/work_budget.hpp>
@@ -216,6 +219,22 @@ const script_value* binary_archive_writer::next_child(value_frame& f, script_val
     return nullptr;
 }
 
+bool binary_archive_writer::declares_enum(const value_frame& f, const script_value& value) const {
+    const type_info* slot = nullptr;
+    const type_info_ptr tag = f.source.get_type_info();
+    switch (f.shape) {
+        case frame_shape::values:
+            return f.class_def && f.index - 1 < f.names.size() && member_declares_enum(f.class_def, f.names[f.index - 1], value);
+        case frame_shape::array:
+            if (tag && tag->is_array()) { slot = tag->element_type().get(); }
+            break;
+        case frame_shape::map:
+            if (tag && tag->is_map()) { slot = f.value_next ? tag->key_type().get() : tag->value_type().get(); }
+            break;
+    }
+    return slot && slot->is_enum && slot->enum_owns(value.type_info_raw());
+}
+
 // A coroutine is a shared handle whose object is its record: the record once under the id, every later handle the id alone
 bool binary_archive_writer::begin_coroutine(coroutine_handle& a_coroutine, std::vector<value_frame>& frames) {
     auto [id, is_new] = track_shared_ptr(&a_coroutine);
@@ -261,6 +280,23 @@ bool binary_archive_writer::begin_value(const script_value& given, std::vector<v
         if (class_def && class_def->archive_form()) {
             return begin_value(class_def->archive_form()(value, *class_def, engine_ref_), frames);
         }
+    }
+    // an enum's value in a slot no type declares it for: the record a load turns back into the enum (a map of "$type" and "$val",
+    // which the reader hands the rebuild as it reads it). A declared slot's is the number
+    if (tag == script_value_type::jai_int_type && value.raw_storage_index() == script_value::TYPEID_INT && value.type_info_raw() && value.type_info_raw()->is_enum &&
+        (frames.empty() || !declares_enum(frames.back(), value))) [[unlikely]] {
+        const auto text = [this](const std::string& a_text) {
+            write_uint8(static_cast<uint8_t>(script_value_type::jai_string_type));
+            write_string(a_text);
+        };
+        write_uint8(static_cast<uint8_t>(script_value_type::jai_map_type));
+        write_uint32(2);
+        text("$type");
+        text(value.type_info_raw()->type_name);
+        text("$val");
+        write_uint8(static_cast<uint8_t>(script_value_type::jai_int_type));
+        write_int64(value.unchecked_as_int());
+        return true;
     }
     write_uint8(static_cast<uint8_t>(tag));
 
@@ -413,6 +449,8 @@ bool binary_archive_writer::begin_value(const script_value& given, std::vector<v
             if (!property_values.empty()) {
                 value_frame& f = frames.emplace_back(frame_shape::values, script_value(std::monostate{}, engine_ref_));
                 f.values = std::move(property_values);
+                f.names = std::move(property_names);
+                f.class_def = class_def;
                 if (instance && !payload) {
                     open_written_instance(instance.get());
                     f.instance = true;
@@ -423,7 +461,7 @@ bool binary_archive_writer::begin_value(const script_value& given, std::vector<v
 
         default:
             refuse_function_in_coroutine(value);
-            throw serialization_error("Unsupported type for binary serialization: " + std::to_string(static_cast<int>(value.type())));
+            throw serialization_error("Unsupported type for binary serialization: " + detail::container_value_type_name(value));
     }
     return true;
 }
@@ -938,6 +976,7 @@ void binary_archive_reader::take_child(engine* eng, value_frame& f, script_value
             if (!f.have_key) {
                 f.key = std::move(child);
                 f.have_key = true;
+                if (f.key.is_map() || f.key.is_array()) { container_keys_[&f.built.as_map()].push_back(f.key); }
             } else {
                 const_cast<script_map&>(f.built.as_map()).insert_or_assign(std::move(f.key), std::move(child));
                 f.key = script_value(std::monostate{}, eng);
@@ -953,6 +992,115 @@ void binary_archive_reader::take_child(engine* eng, value_frame& f, script_value
     }
 }
 
+namespace {
+
+// The record a deserialization factory constructs from, already read: seek_property finds one of its properties and the primitive
+// read that follows answers its value, as a C++ load's reads do from a record it has opened. A binary reader lends its user
+// context and shared-pointer ids; a script load has none
+class factory_record_reader {
+public:
+    factory_record_reader(engine* a_eng, binary_archive_reader* a_base, const std::vector<std::string>& a_names, const std::vector<script_value>& a_values) :
+        eng_(a_eng), base_(a_base), names_(a_names), values_(a_values) {}
+
+    static constexpr bool needs_property_keys = true;
+
+    bool seek_property(const std::string& name) {
+        for (size_t i = 0; i < names_.size(); ++i) {
+            if (names_[i] == name) { at_ = i; return true; }
+        }
+        return false;
+    }
+    bool has_property(const std::string& name) const { return std::find(names_.begin(), names_.end(), name) != names_.end(); }
+    bool read_property_name(std::string& name) {
+        if (next_ >= names_.size()) { return false; }
+        at_ = next_++;
+        name = names_[at_];
+        return true;
+    }
+    int8_t read_int8() { return integer<int8_t>(); }
+    int16_t read_int16() { return integer<int16_t>(); }
+    int32_t read_int32() { return integer<int32_t>(); }
+    int64_t read_int64() { return integer<int64_t>(); }
+    uint8_t read_uint8() { return integer<uint8_t>(); }
+    uint16_t read_uint16() { return integer<uint16_t>(); }
+    uint32_t read_uint32() { return integer<uint32_t>(); }
+    uint64_t read_uint64() { return integer<uint64_t>(); }
+    float read_float32() { return static_cast<float>(number()); }
+    double read_float64() { return number(); }
+    bool read_bool() {
+        const script_value& v = current();
+        if (!v.is_bool()) { throw_archive_expected("a bool", kind_of(v)); }
+        return v.as<script_bool>();
+    }
+    std::string read_string() {
+        const script_value& v = current();
+        if (!v.is_string()) { throw_archive_expected("a string", kind_of(v)); }
+        return v.as<script_string>();
+    }
+    void begin_object(std::string&, uint32_t&) { primitives_only(); }
+    void end_object() { primitives_only(); }
+    size_t begin_array() { primitives_only(); }
+    void end_array() { primitives_only(); }
+    size_t begin_map() { primitives_only(); }
+    void end_map() { primitives_only(); }
+    bool read_map_key(std::string&) { primitives_only(); }
+    void clear_property_value() {}
+    engine* get_engine() const { return eng_; }
+    void* get_user_context_raw(std::type_index ti) const { return base_ ? base_->get_user_context_raw(ti) : nullptr; }
+    bool has_deserialized_shared(uint32_t id) const { return base_ && base_->has_deserialized_shared(id); }
+    std::shared_ptr<void> get_deserialized_shared_adjusted(uint32_t id, std::type_index target) const { return base_ ? base_->get_deserialized_shared_adjusted(id, target) : nullptr; }
+    void register_deserialized_shared_typed(uint32_t id, std::shared_ptr<void> complete, std::type_index type) {
+        if (base_) { base_->register_deserialized_shared_typed(id, std::move(complete), type); }
+    }
+
+private:
+    engine* eng_;
+    binary_archive_reader* base_;
+    const std::vector<std::string>& names_;
+    const std::vector<script_value>& values_;
+    size_t at_ = SIZE_MAX;
+    size_t next_ = 0;
+
+    static const char* kind_of(const script_value& v) {
+        if (v.is_int()) { return "an integer"; }
+        if (v.is_float()) { return "a float"; }
+        if (v.is_bool()) { return "a bool"; }
+        if (v.is_text()) { return "a string"; }
+        if (v.is_null()) { return "null"; }
+        if (v.is_array()) { return "an array"; }
+        if (v.is_map()) { return "a map"; }
+        return "an object";
+    }
+    const script_value& current() const {
+        if (at_ >= values_.size()) { throw serialization_error("A deserialization factory reads a property after seek_property finds it"); }
+        return values_[at_];
+    }
+    template<typename T> T integer() {
+        const script_value& v = current();
+        if (v.is_int()) { return archive_integer<T>(static_cast<int64_t>(v.as<script_int>())); }
+        if (v.is_float()) { return archive_integer<T>(static_cast<double>(v.as<script_float>())); }
+        throw_archive_expected("an integer", kind_of(v));
+    }
+    double number() {
+        const script_value& v = current();
+        if (v.is_float()) { return v.as<script_float>(); }
+        if (v.is_int()) { return static_cast<double>(v.as<script_int>()); }
+        throw_archive_expected("a number", kind_of(v));
+    }
+    [[noreturn]] static void primitives_only() {
+        throw serialization_error("A deserialization factory reads the record's properties one primitive at a time (seek_property, then read_int32, read_string, ...)");
+    }
+};
+
+}
+
+script_value construct_through_factory(engine* eng, binary_archive_reader* base, const class_metadata& metadata, const std::vector<std::string>& names,
+                                       const std::vector<script_value>& values, uint32_t version) {
+    factory_record_reader record(eng, base, names, values);
+    any_archive_reader any_ar(record);
+    return metadata.custom_construct(any_ar, version);
+}
+
 script_value binary_archive_reader::finish_frame(engine* eng, value_frame& f) {
     if (f.shape != frame_shape::object) { return std::move(f.built); }
     // the name in the data is text: the class it names is known by its registered spelling from here on
@@ -962,8 +1110,7 @@ script_value binary_archive_reader::finish_frame(engine* eng, value_frame& f) {
     const uint32_t property_count = static_cast<uint32_t>(f.names.size());
     const auto* metadata = detail::engine_access::get_serialization_registry(*eng).get_class_metadata(f.type_name);
     if (metadata && metadata->custom_construct) {
-        any_archive_reader any_ar(*this);
-        script_value constructed_obj = metadata->custom_construct(any_ar, f.version);
+        script_value constructed_obj = construct_through_factory(eng, this, *metadata, f.names, f.values, f.version);
 
         auto instance = constructed_obj.as<strong_ptr<class_instance>>();
         if (instance) {
@@ -975,6 +1122,16 @@ script_value binary_archive_reader::finish_frame(engine* eng, value_frame& f) {
                         const auto& prop_name = f.names[i];
                         const auto& prop_value = f.values[i];
 
+                        const uint64_t field_id = detail::engine_access::symbolize(*class_eng, prop_name);
+                        if (const uint32_t slot = instance->plain_field_slot(field_id, class_definition::k_user_getter | class_definition::k_user_setter);
+                            slot != class_definition::k_no_field_slot) {
+                            // a field the value does not convert into keeps its constructed value
+                            if (auto stored = instance->field_store_at(slot, field_id, prop_value, [&] { return prop_value; })) { instance->field_slot_write(slot, std::move(stored).value()); }
+                            if (detail::engine_access::backend_unwinding(*class_eng)) {
+                                return constructed_obj;
+                            }
+                            continue;
+                        }
                         uint64_t setter_id = detail::engine_access::symbolize(*class_eng, "_set_" + prop_name);
                         auto setter = class_def->get_method(setter_id);
                         if (setter.type() == script_value_type::jai_function_type) {
@@ -990,18 +1147,7 @@ script_value binary_archive_reader::finish_frame(engine* eng, value_frame& f) {
                         }
                     }
 
-                    uint64_t post_load_id = detail::engine_access::symbolize(*class_eng, "post_load");
-                    auto post_load = class_def->get_method(post_load_id, false);
-                    if (post_load.type() == script_value_type::jai_function_type) {
-                        std::vector<script_value> args = {
-                            constructed_obj,
-                            script_value(static_cast<script_int>(f.version), class_eng)
-                        };
-                        auto loaded = post_load.as_function()(args);
-                        if (!loaded) {
-                            throw runtime_error(class_eng->format_error(loaded));
-                        }
-                    }
+                    detail::engine_access::defer_post_load(*class_eng, constructed_obj, f.version);
                 }
             }
         }

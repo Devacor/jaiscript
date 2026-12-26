@@ -3,6 +3,7 @@
 
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
+#include <jaiscript/detail/engine_access.hpp>
 
 #ifdef JAISCRIPT_ENABLE_DEBUGGER
 
@@ -102,6 +103,7 @@ public:
     }
 
     std::string run(jai::backend_type type, const dap_script& script) {
+        std::atomic<bool> started{false};
         auto eng = make_default_engine();
         eng->set_backend(type);
         jai::stdlib::register_all(eng);
@@ -115,7 +117,6 @@ public:
         dap::client cli(conn->port());
         check_true(cli.connected());
         if (!cli.connected()) return "<no connection>";
-        std::atomic<bool> started{false};
         if (script.attach_when_started) { eng->add_function("started", [&started]() { started = true; }); }
         cli.request("initialize", "{\"adapterID\":\"jaiscript\"}");
         if (!script.attach_when_started) cli.request("attach");
@@ -170,6 +171,71 @@ public:
         const std::string compiled = run(jai::backend_type::vm, script);
         check_eq(interpreted, compiled, "the vm shows what the interpreter shows");
         check_eq(expected, interpreted, "interpreter");
+    }
+
+    // A pause that lands inside a hot typed loop reads every local current; registers: the loop runs in register form (engine_access::register_vm)
+    void a_pause_inside_a_hot_typed_loop(jai::backend_type type, bool registers) {
+        std::atomic<bool> started{false};
+        auto eng = make_default_engine();
+        eng->set_backend(type);
+        if (registers) { jai::detail::engine_access::register_vm(*eng, true); }
+        jai::stdlib::register_all(eng);
+        eng->add_function("started", [&started]() { started = true; });
+        auto conn = std::make_shared<jai::debug::debug_connector>(0);
+        eng->set_debug_connector(conn);
+        dap::client cli(conn->port());
+        check_true(cli.connected());
+        cli.request("initialize");
+        std::atomic<bool> done{false};
+        eng->execution_budget(60.0);   // a pause that never lands leaves a loop the budget ends once the session does
+        std::string error;
+        std::thread runner([&] {
+            try {
+                eng->execute(
+                    "function spin(int n) -> int {\n"
+                    "    int sum = 0;\n"
+                    "    for (int i = 0; i < n; ++i) {\n"
+                    "        sum += i;\n"
+                    "    }\n"
+                    "    return sum;\n"
+                    "}\n"
+                    "started();\n"
+                    "int got = spin(2000000000);\n");
+            } catch (const std::exception& e) {
+                error = e.what();
+            }
+            done = true;
+        });
+        struct joined { jai::engine& eng; std::thread& thread; ~joined() { eng.debugger().set_enabled(false); if (thread.joinable()) thread.join(); } } join{*eng, runner};
+        stall_watch watch;
+        while (!started.load() && !watch.stalled(0)) { std::this_thread::yield(); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // well into the loop
+        cli.request("attach");
+        cli.request("pause", "{\"threadId\":1}");
+        check_true(cli.wait_event("stopped").has_value());
+        const dap::json trace = cli.request("stackTrace", "{\"threadId\":1}");
+        check_eq(std::string("spin"), trace["body"]["stackFrames"][0]["name"].str());
+        const int frame = trace["body"]["stackFrames"][0]["id"].as_int();
+        const dap::json scopes = cli.request("scopes", "{\"frameId\":" + std::to_string(frame) + "}");
+        const dap::json vars = cli.request("variables", "{\"variablesReference\":" + std::to_string(scopes["body"]["scopes"][0]["variablesReference"].as_int()) + "}");
+        int64_t i = -1, sum = -1, n = -1;
+        for (const auto& v : vars["body"]["variables"].items) {
+            const int64_t value = std::strtoll(v["value"].str().c_str(), nullptr, 10);
+            if (v["name"].str() == "i") i = value;
+            if (v["name"].str() == "sum") sum = value;
+            if (v["name"].str() == "n") n = value;
+        }
+        check_eq(int64_t(2000000000), n);
+        check_gt(i, int64_t(0));
+        // the VM may stop where the block missed, at the loop's update (i added, not yet stepped); otherwise at the body
+        const bool added = sum == i * (i + 1) / 2;
+        check_true(added || sum == i * (i - 1) / 2, "the locals agree with one point of one iteration");
+        eng->debugger().post_command([&] { eng->debugger().set_variable("n", eng->make_value(0)); });
+        cli.request("continue", "{\"threadId\":1}");
+        eng->debugger().set_enabled(false);
+        runner.join();
+        check_true(error.empty(), error);
+        if (error.empty()) { check_eq(added ? sum : sum + i, eng->get_variable("got").as_int(), "the stopped iteration finishes, then n = 0 ends the loop"); }
     }
 
     void forge_tests() override {
@@ -274,7 +340,7 @@ public:
             s.source =
                 "function square(int v) -> int {\n"             // 1
                 "    int r = v * v;\n"                          // 2
-                "    sleep(0.2);\n"                             // 3
+                "    sleep(v == 3 ? 1.0 : 0.0);\n"              // 3
                 "    return r;\n"                               // 4
                 "}\n"                                           // 5
                 "function run() -> int {\n"                     // 6
@@ -292,70 +358,42 @@ public:
                 "step\n  run graft.jai:9 | acc=18\n  <script> graft.jai:13\n");
         });
 
-        // A typed loop the vm runs in cells: a pause lands in it with every local current (the cells written back to their slots)
+        // The callers of the frame a session begins in are inside their calls' statements: a step out stops at the next one
+        test("a_step_out_of_a_pause_stops_at_the_callers_next_statement", [this]() {
+            dap_script s;
+            s.file = "callers.jai";
+            s.attach_when_started = true;
+            s.source =
+                "function down(int n) -> int {\n"               // 1
+                "    int r = 3;\n"                              // 2
+                "    if (n > 0) {\n"                            // 3
+                "        r = down(n - 1);\n"                    // 4
+                "        return r;\n"                           // 5
+                "    }\n"                                       // 6
+                "    sleep(1.0);\n"                             // 7
+                "    return r;\n"                               // 8
+                "}\n"                                           // 9
+                "function run() -> int {\n"                     // 10
+                "    int acc = 9;\n"                            // 11
+                "    acc += down(1);\n"                         // 12
+                "    return acc;\n"                             // 13
+                "}\n"                                           // 14
+                "started();\n"                                  // 15
+                "int got = run();\n";                           // 16
+            s.actions = {"stepOut", "stepOut"};
+            check_both(s,
+                "pause\n  down callers.jai:7 | n=0, r=3\n  down callers.jai:4 | n=1, r=3\n  run callers.jai:12 | acc=9\n  <script> callers.jai:16\n"
+                "step\n  down callers.jai:5 | n=1, r=3\n  run callers.jai:12 | acc=9\n  <script> callers.jai:16\n"
+                "step\n  run callers.jai:13 | acc=12\n  <script> callers.jai:16\n");
+        });
+
+        // A typed loop: a pause lands in it with every local current
         test("a_pause_inside_a_hot_typed_loop_reads_current_locals", [this]() {
-            for (const auto type : {jai::backend_type::interpreter, jai::backend_type::vm}) {
-                auto eng = make_default_engine();
-                eng->set_backend(type);
-                jai::stdlib::register_all(eng);
-                std::atomic<bool> started{false};
-                eng->add_function("started", [&started]() { started = true; });
-                auto conn = std::make_shared<jai::debug::debug_connector>(0);
-                eng->set_debug_connector(conn);
-                dap::client cli(conn->port());
-                check_true(cli.connected());
-                cli.request("initialize");
-                std::atomic<bool> done{false};
-                eng->execution_budget(60.0);   // a pause that never lands leaves a loop the budget ends once the session does
-                std::string error;
-                std::thread runner([&] {
-                    try {
-                        eng->execute(
-                            "function spin(int n) -> int {\n"
-                            "    int sum = 0;\n"
-                            "    for (int i = 0; i < n; ++i) {\n"
-                            "        sum += i;\n"
-                            "    }\n"
-                            "    return sum;\n"
-                            "}\n"
-                            "started();\n"
-                            "int got = spin(2000000000);\n");
-                    } catch (const std::exception& e) {
-                        error = e.what();
-                    }
-                    done = true;
-                });
-                struct joined { jai::engine& eng; std::thread& thread; ~joined() { eng.debugger().set_enabled(false); if (thread.joinable()) thread.join(); } } join{*eng, runner};
-                stall_watch watch;
-                while (!started.load() && !watch.stalled(0)) { std::this_thread::yield(); }
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));   // well into the loop
-                cli.request("attach");
-                cli.request("pause", "{\"threadId\":1}");
-                check_true(cli.wait_event("stopped").has_value());
-                const dap::json trace = cli.request("stackTrace", "{\"threadId\":1}");
-                check_eq(std::string("spin"), trace["body"]["stackFrames"][0]["name"].str());
-                const int frame = trace["body"]["stackFrames"][0]["id"].as_int();
-                const dap::json scopes = cli.request("scopes", "{\"frameId\":" + std::to_string(frame) + "}");
-                const dap::json vars = cli.request("variables", "{\"variablesReference\":" + std::to_string(scopes["body"]["scopes"][0]["variablesReference"].as_int()) + "}");
-                int64_t i = -1, sum = -1, n = -1;
-                for (const auto& v : vars["body"]["variables"].items) {
-                    const int64_t value = std::strtoll(v["value"].str().c_str(), nullptr, 10);
-                    if (v["name"].str() == "i") i = value;
-                    if (v["name"].str() == "sum") sum = value;
-                    if (v["name"].str() == "n") n = value;
-                }
-                check_eq(int64_t(2000000000), n);
-                check_gt(i, int64_t(0));
-                // the VM may stop where the block missed, at the loop's update (i added, not yet stepped); otherwise at the body
-                const bool added = sum == i * (i + 1) / 2;
-                check_true(added || sum == i * (i - 1) / 2, "the locals agree with one point of one iteration");
-                eng->debugger().post_command([&] { eng->debugger().set_variable("n", eng->make_value(0)); });
-                cli.request("continue", "{\"threadId\":1}");
-                eng->debugger().set_enabled(false);
-                runner.join();
-                check_true(error.empty(), error);
-                if (error.empty()) { check_eq(added ? sum : sum + i, eng->get_variable("got").as_int(), "the stopped iteration finishes, then n = 0 ends the loop"); }
-            }
+            for (const auto type : {jai::backend_type::interpreter, jai::backend_type::vm}) { a_pause_inside_a_hot_typed_loop(type, false); }
+        });
+        // the loop's frame is in the register loop when the pause arrives: its next sync point hands it to the loop that stops
+        test("a_pause_inside_a_hot_typed_loop_in_register_form_reads_current_locals", [this]() {
+            a_pause_inside_a_hot_typed_loop(jai::backend_type::vm, true);
         });
 
         test("lambdas_and_their_captures", [this]() {
@@ -698,6 +736,96 @@ public:
             }
         });
 
+        test("an_inline_array_shows_and_sets_its_elements_as_the_boxed_one_does", [this]() {
+            // the VM's inline layout under the debugger: the elements list, expand and take a store as boxed
+            // elements do, a reference to an element sees the store, and the inspection leaves the array inline
+            struct arm { jai::backend_type type; bool inline_elements; const char* name; };
+            const arm arms[] = {{jai::backend_type::interpreter, true, "interpreter"}, {jai::backend_type::vm, true, "vm inline"},
+                                {jai::backend_type::vm, false, "vm boxed"}};
+            std::string oracle_listing, oracle_element;
+            for (const arm& a : arms) {
+                live_session s(a.type, "inline_elements.jai",
+                    "class P { int x = 0; float y = 0.0; void bump() { x += 100; } }\n"       // 1
+                    "array<P> ps;\n"                                                           // 2
+                    "function run() -> int {\n"                                                // 3
+                    "    for (int i = 0; i < 3; ++i) { ps.push(P{i, i * 0.5}); }\n"            // 4
+                    "    P& r = ps[1];\n"                                                      // 5
+                    "    ps[2].bump();\n"                                                      // 6
+                    "    return ps[0].x + ps[1].x + ps[2].x + r.x;\n"                          // 7
+                    "}\n"                                                                      // 8
+                    "int got = run();\n",                                                      // 9
+                    {"{\"line\":7}"}, "",
+                    [&a](jai::engine& e) { jai::detail::engine_access::inline_elements(e, a.inline_elements); });
+                check_true(s.stop().has_value(), a.name);
+                const dap::json ps = live_session::find(s.variables(s.globals_ref()), "ps");
+                check_eq(3, ps["indexedVariables"].as_int(), a.name);
+                const std::string listing = s.listing(ps["variablesReference"].as_int());
+                const dap::json second = live_session::find(s.variables(ps["variablesReference"].as_int()), "[1]");
+                const std::string element = s.listing(second["variablesReference"].as_int());
+                if (oracle_listing.empty()) { oracle_listing = listing; oracle_element = element; }
+                check_eq(oracle_listing, listing, a.name);
+                check_eq(oracle_element, element, a.name);
+                check_eq(std::string("102"), s.value_of("ps[2].x"), a.name);
+                check_eq(std::string("50"), s.set(second["variablesReference"].as_int(), "x", "50"), a.name);
+                check_eq(std::string("50"), s.value_of("r.x"), a.name);
+                check_eq(std::string("50"), s.value_of("ps[1].x"), a.name);
+                s.resume();
+                s.finish();
+                check_true(s.error.empty(), s.error);
+                check_eq(int64_t(0 + 50 + 102 + 50), s.eng->get_variable("got").as_int(), a.name);
+                const script_value ps_value = s.eng->get_variable("ps");
+                const script_value& held = ps_value.deref();
+                check_eq(a.type == jai::backend_type::vm && a.inline_elements, held.unchecked_array_node()->is_inline(), a.name);
+            }
+            check_true(oracle_listing.find("[1]=P{x: 1") != std::string::npos, oracle_listing);
+        });
+
+        // an operator that stands in its call's place runs as a frame while a session is armed, over the object and the element a stop wrote
+        test("an_operator_runs_over_the_operands_a_stop_wrote", [this]() {
+            std::string oracle;
+            for (const auto type : k_backends) {
+                live_session s(type, "operands.jai",
+                    "class V {\n"                                                              // 1
+                    "    float x = 0.0; V(float a) { x = a; }\n"                               // 2
+                    "    V& operator+=(const V& o) {\n"                                        // 3
+                    "        x += o.x;\n"                                                      // 4
+                    "        return this;\n"                                                   // 5
+                    "    }\n"                                                                  // 6
+                    "    V operator+(const V& o) { return V(x + o.x); }\n"                     // 7
+                    "}\n"                                                                      // 8
+                    "array<V> vs = [V(1.0), V(2.0)];\n"                                        // 9
+                    "function run(const V& d, V t) -> float {\n"                               // 10
+                    "    float s = 0.0;\n"                                                     // 11
+                    "    for (int i = 0; i < 300; ++i) {\n"                                    // 12
+                    "        t += vs[i % 2];\n"                                                // 13
+                    "        V c = d + vs[i % 2];\n"                                           // 14
+                    "        s += c.x + t.x;\n"                                                // 15
+                    "    }\n"                                                                  // 16
+                    "    return s;\n"                                                          // 17
+                    "}\n"                                                                      // 18
+                    "float got = run(V(0.25), V(0.5));\n",                                     // 19
+                    {"{\"line\":15,\"condition\":\"i == 200\"}", "{\"line\":4,\"condition\":\"o.x == 50.0\",\"hitCondition\":\"== 1\"}"});
+                const char* name = backend_name(type);
+                check_true(s.stop().has_value(), name);
+                std::string seen = s.value_of("t.x") + " " + s.value_of("c.x");
+                const dap::json vs = live_session::find(s.variables(s.globals_ref()), "vs");
+                const dap::json second = live_session::find(s.variables(vs["variablesReference"].as_int()), "[1]");
+                seen += " " + s.set(second["variablesReference"].as_int(), "x", "50.0");
+                const dap::json t = live_session::find(s.variables(s.locals_ref()), "t");
+                seen += " " + s.set(t["variablesReference"].as_int(), "x", "1000.0");
+                s.resume();
+                check_true(s.stop().has_value(), name);
+                seen += " " + s.value_of("o.x") + " " + s.value_of("t.x", "watch", s.frame_id(1));
+                s.resume();
+                s.finish();
+                check_true(s.error.empty(), s.error);
+                seen += " " + s.eng->get_variable("got").to_string();
+                if (oracle.empty()) { oracle = seen; }
+                check_eq(oracle, seen, name);
+            }
+            check_true(oracle.starts_with("301.5 1.25 "), oracle);
+        });
+
         test("set_variable_stores_through_the_scripts_own_rules", [this]() {
             for (const auto type : k_backends) {
                 live_session s(type, "setvar.jai",
@@ -731,6 +859,37 @@ public:
                 s.finish();
                 check_true(s.error.empty(), s.error);
                 check_eq(int64_t(40 + 100 + 20 + 1000 + 2), s.eng->get_variable("got").as_int(), backend_name(type));
+            }
+        });
+
+        test("a_var_takes_a_value_of_any_kind_from_the_panel_and_the_console", [this]() {
+            for (const auto type : k_backends) {
+                live_session s(type, "setany.jai",
+                    "enum Side { Left, Right }\n"                                                                      // 1
+                    "class Bag { var field = 1; static var shared = 1; string play(var given, int count) {\n"                    // 2
+                    "    var i = 1; var s = \"a\"; var b = true; var none = null; var side = Side::Left; auto locked = 1; int typed = 2;\n"
+                    "    return `${given} ${i} ${s} ${b} ${none} ${side} ${locked} ${typed} ${field} ${shared} ${count}`;\n"    // 4
+                    "} }\n"                                                                                            // 5
+                    "var three = 3; string got = Bag().play(2.5, three);\n",                                          // 6
+                    {"{\"line\":4}"});
+                check_true(s.stop().has_value(), backend_name(type));
+                const int locals = s.locals_ref();
+                const auto text = std::string("\"text\"");
+                check_eq(text, s.set(locals, "given", text), backend_name(type));
+                check_eq(std::string("2.5"), s.set(locals, "i", "2.5"), backend_name(type));
+                check_eq(std::string("5"), s.set(locals, "s", "5"), backend_name(type));
+                check_eq(std::string("[1, 2]"), s.value_of("b = [1, 2]; b", "repl"), backend_name(type));
+                check_eq(std::string("4"), s.value_of("none = \"x\"; none = 4; none", "repl"), backend_name(type));
+                check_eq(text, s.set(locals, "side", text), backend_name(type));
+                check_eq(text, s.value_of("field = \"text\"; field", "repl"), backend_name(type));
+                check_eq(text, s.value_of("shared = \"text\"; shared", "repl"), backend_name(type));
+                check_eq(std::string("error: Cannot assign string to 'locked' (declared int)"), s.set(locals, "locked", text), backend_name(type));
+                check_eq(std::string("error: Cannot assign string to 'typed' (declared int)"), s.value_of("typed = \"text\"", "repl"), backend_name(type));
+                check_eq(std::string("error: Cannot assign string to 'count' (declared int)"), s.set(locals, "count", text), "an int parameter given a var");
+                s.resume();
+                s.finish();
+                check_true(s.error.empty(), s.error);
+                check_eq(std::string("text 2.5 5 [1, 2] 4 text 1 2 text text 3"), s.eng->get_variable("got").as_string(), backend_name(type));
             }
         });
 

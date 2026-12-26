@@ -91,7 +91,7 @@ bool safe_write(string path, string text) {
 	if (read_file_or_empty(tmp) != text) { return false; }
 	if (file::exists(path)) {
 		string old = read_file_or_empty(path);
-		if (unseal(old, text.substr(0, text.find(" "))) != "") { file::write(path + ".bak", old); }
+		if (unseal(old, text.substr(0, text.find(" "))) != "" && !file::write(path + ".bak", old)) { return false; }
 	}
 	if (!file::write(path, text)) { return false; }
 	if (read_file_or_empty(path) != text) { return false; }
@@ -144,7 +144,7 @@ array<int> rec_ints(map<string, string>& r, string key) {
 	return dec_ints(v);
 }
 
-string save_enc_item(Item it) { return enc_item(it) + "." + to_string(it.ser); }
+string save_enc_item(const Item& it) { return enc_item(it) + "." + to_string(it.ser); }
 
 Item save_dec_item(string s) {
 	Item it = dec_item(s);
@@ -285,9 +285,9 @@ bool player_restore(int slot, string body) {
 	MOB_HP[m] = MOB_HPMAX[m];
 	MOB_MP[m] = MOB_MPMAX[m];
 	if (vit.size() >= 6) {
-		MOB_HP[m] = iclamp(vit[0], 0, MOB_HPMAX[m]);
-		MOB_MP[m] = iclamp(vit[1], 0, MOB_MPMAX[m]);
-		if (vit[2] != 0) { MOB_FLAGS[m] = MOB_FLAGS[m] | MF_GHOST; MOB_HP[m] = 0; }
+		MOB_HP[m] = math::clamp(vit[0], 0, MOB_HPMAX[m]);
+		MOB_MP[m] = math::clamp(vit[1], 0, MOB_MPMAX[m]);
+		if (vit[2] != 0) { occ_clear(m); MOB_FLAGS[m] = MOB_FLAGS[m] | MF_GHOST; MOB_HP[m] = 0; }
 		MOB_POISON[m] = vit[3];
 	}
 	if (MOB_HP[m] <= 0 && !mob_ghost(m)) { MOB_HP[m] = 1; }
@@ -428,7 +428,7 @@ bool world_from_body(string body, bool keep_players) {
 			array<string> f = line.split(" ");
 			if (f.size() < 8) { continue; }
 			GI_ITEM[i] = save_dec_item(f[1]);
-			GI_W[i] = iclamp(f[2].to_int(0), 0, WORLD_COUNT - 1);
+			GI_W[i] = math::clamp(f[2].to_int(0), 0, WORLD_COUNT - 1);
 			GI_X[i] = f[3].to_int(0);
 			GI_Y[i] = f[4].to_int(0);
 			GI_SER[i] = f[5].to_int(0);
@@ -436,7 +436,7 @@ bool world_from_body(string body, bool keep_players) {
 			GI_OWNER[i] = f[7].to_int(-1);
 		}
 	}
-	// occupancy exactly as saved (two mobiles can share a tile with a ghost; the order matters)
+	// occupancy exactly as saved (where two mobiles met on one tile, the order matters)
 	for (int k = 0; k < occ.size(); ++k) {
 		array<string> iv = occ[k].split(":");
 		int i = iv[0].to_int(-1);

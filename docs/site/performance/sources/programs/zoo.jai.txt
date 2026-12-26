@@ -1,0 +1,327 @@
+// zoo: a one-dimensional predator/prey world. Every entity is a shared_ptr<Entity>;
+// plants, herbivores, grazers and carnivores override virtual methods, and
+// entities are born and die every step.
+
+const int WORLD = 160;
+const int STEPS = 1200;
+const int HASH_MOD = 1000000007;
+
+class Rng {
+    int state = 1;
+    Rng(int seed) { state = seed; }
+    int next() {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        return state;
+    }
+    int below(int n) { return (next() / 65536) % n; }
+}
+
+class Entity {
+    int id = 0;
+    int x = 0;
+    int energy = 0;
+    int age = 0;
+    bool alive = true;
+
+    Entity(int i, int px, int e) {
+        id = i;
+        x = px;
+        energy = e;
+    }
+
+    string kind() = 0;
+    void step(World& w) = 0;
+    int score() { return id * 7 + energy * 3 + age; }
+}
+
+class Plant : Entity {
+    Plant(int i, int px, int e) : super(i, px, e) {}
+
+    string kind() override { return "plant"; }
+
+    void step(World& w) override {
+        age++;
+        energy += 4;
+        if (energy > 40) {
+            energy = 40;
+        }
+        if (energy >= 30) {
+            int target = (x + w.rng.below(5) - 2 + WORLD) % WORLD;
+            if (w.plants_at(target) < 4) {
+                energy -= 15;
+                w.spawn(new Plant(w.new_id(), target, 5));
+            }
+        }
+        if (age > 60) {
+            alive = false;
+        }
+    }
+}
+
+class Animal : Entity {
+    int dir = 1;
+
+    Animal(int i, int px, int e, int d) : super(i, px, e) { dir = d; }
+
+    int speed() { return 1; }
+    int upkeep() { return 1; }
+    int max_age() { return 100; }
+    int breed_at() { return 100; }
+    shared_ptr<Animal> offspring(World& w, int e) = 0;
+    bool try_eat(World& w) = 0;
+
+    void step(World& w) override {
+        age++;
+        energy -= upkeep();
+        x = (x + dir * speed() + WORLD) % WORLD;
+        if (w.rng.below(8) == 0) {
+            dir = -dir;
+        }
+        try_eat(w);
+        if (energy >= breed_at()) {
+            int half = energy / 2;
+            energy -= half;
+            w.spawn(offspring(w, half));
+        }
+        if (energy <= 0 || age > max_age()) {
+            alive = false;
+        }
+    }
+}
+
+class Herbivore : Animal {
+    Herbivore(int i, int px, int e, int d) : super(i, px, e, d) {}
+
+    string kind() override { return "herbivore"; }
+    int upkeep() override { return 2; }
+    int max_age() override { return 80; }
+    int breed_at() override { return 50; }
+    int bite() { return 12; }
+
+    shared_ptr<Animal> offspring(World& w, int e) override {
+        return new Herbivore(w.new_id(), x, e, -dir);
+    }
+
+    bool try_eat(World& w) override {
+        for (auto& other : w.buckets[x]) {
+            if (!other.alive) {
+                continue;
+            }
+            if (auto plant = dynamic_cast<Plant>(other)) {
+                int take = math::min(plant.energy, bite());
+                plant.energy -= take;
+                energy += take;
+                if (plant.energy <= 0) {
+                    plant.alive = false;
+                    w.eaten++;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+class Grazer : Herbivore {
+    Grazer(int i, int px, int e, int d) : super(i, px, e, d) {}
+
+    string kind() override { return "grazer"; }
+    int upkeep() override { return 2; }
+    int max_age() override { return 90; }
+    int bite() override { return 8; }
+
+    shared_ptr<Animal> offspring(World& w, int e) override {
+        return new Grazer(w.new_id(), x, e, dir);
+    }
+
+    bool try_eat(World& w) override {
+        if (super::try_eat(w)) {
+            return true;
+        }
+        x = (x + dir + WORLD) % WORLD;
+        return super::try_eat(w);
+    }
+}
+
+class Carnivore : Animal {
+    int kills = 0;
+
+    Carnivore(int i, int px, int e, int d) : super(i, px, e, d) {}
+
+    string kind() override { return "carnivore"; }
+    int speed() override { return 2; }
+    int upkeep() override { return 3; }
+    int max_age() override { return 120; }
+    int breed_at() override { return 130; }
+
+    shared_ptr<Animal> offspring(World& w, int e) override {
+        return new Carnivore(w.new_id(), x, e, -dir);
+    }
+
+    bool try_eat(World& w) override {
+        for (auto& other : w.buckets[x]) {
+            if (!other.alive) {
+                continue;
+            }
+            if (auto prey = dynamic_cast<Herbivore>(other)) {
+                energy += prey.energy / 2 + 6;
+                prey.alive = false;
+                kills++;
+                w.eaten++;
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+class World {
+    array<shared_ptr<Entity>> entities;
+    array<shared_ptr<Entity>> births;
+    array<array<shared_ptr<Entity>>> buckets;
+    Rng rng = Rng(424242);
+    int next_id = 0;
+    int born = 0;
+    int died = 0;
+    int eaten = 0;
+
+    World() {
+        buckets.resize(WORLD);
+    }
+
+    int new_id() {
+        next_id++;
+        return next_id;
+    }
+
+    void spawn(shared_ptr<Entity> e) {
+        births.push(e);
+        born++;
+    }
+
+    int random_dir() { return rng.below(2) == 0 ? 1 : -1; }
+
+    void add_plants(int n) {
+        for (int i = 0; i < n; i++) {
+            spawn(new Plant(new_id(), rng.below(WORLD), 10 + rng.below(20)));
+        }
+    }
+
+    void add_herbivores(int n) {
+        for (int i = 0; i < n; i++) {
+            spawn(new Herbivore(new_id(), rng.below(WORLD), 30, random_dir()));
+        }
+    }
+
+    void add_grazers(int n) {
+        for (int i = 0; i < n; i++) {
+            spawn(new Grazer(new_id(), rng.below(WORLD), 30, random_dir()));
+        }
+    }
+
+    void add_carnivores(int n) {
+        for (int i = 0; i < n; i++) {
+            spawn(new Carnivore(new_id(), rng.below(WORLD), 60, random_dir()));
+        }
+    }
+
+    int plants_at(int cell) {
+        int result = 0;
+        for (auto& e : buckets[cell]) {
+            if (e.alive && dynamic_cast<Plant>(e)) {
+                result++;
+            }
+        }
+        return result;
+    }
+
+    void settle_births() {
+        for (auto& b : births) {
+            entities.push(b);
+        }
+        births.clear();
+    }
+
+    void tick() {
+        for (auto& b : buckets) {
+            b.clear();
+        }
+        for (auto& e : entities) {
+            buckets[e.x].push(e);
+        }
+        World& self = this;    // e.step(this) raises "Cannot pass non-lvalue to reference parameter" (NOTES.md)
+        for (auto& e : entities) {
+            if (e.alive) {
+                e.step(self);
+            }
+        }
+        int before = entities.size();
+        entities.remove_if(e => !e.alive);
+        died += before - entities.size();
+        settle_births();
+    }
+
+    map<string, int> census() {
+        map<string, int> result;
+        for (auto& e : entities) {
+            string k = e.kind();
+            result[k] = result.get(k, 0) + 1;
+        }
+        return result;
+    }
+
+    void migrate() {
+        auto counts = census();
+        if (counts.get("plant", 0) < 20) {
+            add_plants(20);
+        }
+        if (counts.get("herbivore", 0) + counts.get("grazer", 0) < 6) {
+            add_herbivores(4);
+            add_grazers(2);
+        }
+        if (counts.get("carnivore", 0) < 2) {
+            add_carnivores(2);
+        }
+        settle_births();
+    }
+}
+
+World world;
+world.add_plants(300);
+world.add_herbivores(60);
+world.add_grazers(30);
+world.add_carnivores(10);
+world.settle_births();
+print("zoo: {} entities at start", world.entities.size());
+
+print("begin");
+int checksum = 0;
+int peak = 0;
+for (int step = 0; step < STEPS; step++) {
+    world.tick();
+    if (step % 25 == 24) {
+        world.migrate();
+    }
+    if (world.entities.size() > peak) {
+        peak = world.entities.size();
+    }
+    int step_sum = 0;
+    for (auto& e : world.entities) {
+        step_sum = (step_sum + e.score()) % HASH_MOD;
+    }
+    checksum = (checksum * 17 + step_sum) % HASH_MOD;
+    if (step % 10 == 9) {
+        auto counts = world.census();
+        for (auto [k, v] : counts) {
+            checksum = (checksum + v * k.size()) % HASH_MOD;
+        }
+    }
+}
+print("end");
+
+array<string> parts;
+for (auto [k, v] : world.census()) {
+    parts.push(k + "=" + to_string(v));
+}
+print("population {} peak {}", parts.join(" "), peak);
+print("checksum {} born {} died {} eaten {}", checksum, world.born, world.died, world.eaten);

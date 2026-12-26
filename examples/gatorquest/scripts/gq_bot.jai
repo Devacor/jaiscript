@@ -48,14 +48,16 @@ bool BFS_AVOID_MOBS;
 array<int> bfs_path(int m, int tx, int ty, bool near, int maxn) {
 	int w = MOB_WORLD[m];
 	int ww = W_W[w];
-	int n = ww * W_H[w];
+	int hh = W_H[w];
+	int n = ww * hh;
 	while (BFS_SEEN.size() < n) { BFS_SEEN.push(0); BFS_FIRST.push(0); }
 	BFS_STAMP = BFS_STAMP + 1;
+	int stamp = BFS_STAMP;
 	int sx = MOB_X[m];
 	int sy = MOB_Y[m];
 	array<int> out;
 	if ((near && cheb(sx, sy, tx, ty) <= 1) || (sx == tx && sy == ty)) { return out; }
-	BFS_Q = [];
+	BFS_Q.clear();
 	BFS_Q.push(sy * ww + sx);
 	BFS_SEEN[sy * ww + sx] = BFS_STAMP;
 	BFS_FIRST[sy * ww + sx] = -1;
@@ -67,14 +69,16 @@ array<int> bfs_path(int m, int tx, int ty, bool near, int maxn) {
 		int cx = cur % ww;
 		int cy = cur / ww;
 		for (int d = 0; d < 8; ++d) {
-			int nx = cx + DX[d];
-			int ny = cy + DY[d];
-			if (nx < 0 || ny < 0 || nx >= ww || ny >= W_H[w]) { continue; }
+			int ddx = DX[d];
+			int ddy = DY[d];
+			int nx = cx + ddx;
+			int ny = cy + ddy;
+			if (nx < 0 || ny < 0 || nx >= ww || ny >= hh) { continue; }
 			int ni = ny * ww + nx;
-			if (BFS_SEEN[ni] == BFS_STAMP) { continue; }
+			if (BFS_SEEN[ni] == stamp) { continue; }
 			if (!bot_walkable(w, nx, ny, tx, ty)) { continue; }
-			if (DX[d] != 0 && DY[d] != 0 && walk_at(w, cx + DX[d], cy) == 0 && walk_at(w, cx, cy + DY[d]) == 0) { continue; }
-			BFS_SEEN[ni] = BFS_STAMP;
+			if (ddx != 0 && ddy != 0 && walk_at(w, cx + ddx, cy) == 0 && walk_at(w, cx, cy + ddy) == 0) { continue; }
+			BFS_SEEN[ni] = stamp;
 			BFS_FIRST[ni] = cur * 8 + d;           // parent tile and the step that reached us
 			if ((nx == tx && ny == ty) || (near && cheb(nx, ny, tx, ty) <= 1)) { found = ni; break; }
 			BFS_Q.push(ni);
@@ -92,7 +96,7 @@ array<int> bfs_path(int m, int tx, int ty, bool near, int maxn) {
 }
 
 // ------------------------------------------------------------ bot helpers ---
-int bot_roll(Bot& b, int n) { return hash3(TICK, b.slot * 97 + b.step, 12345) % imax(1, n); }
+int bot_roll(Bot& b, int n) { return hash3(TICK, b.slot * 97 + b.step, 12345) % math::max(1, n); }
 
 int find_role_npc(int w, int role) {
 	for (int i = 0; i < MOB_KIND.size(); ++i) {
@@ -104,14 +108,16 @@ int find_role_npc(int w, int role) {
 // nearest tile in the mobile's world with this resource class (or station); -1s when none
 array<int> find_tile_near(int m, int res, int station, int maxr) {
 	int w = MOB_WORLD[m];
+	int mx = MOB_X[m];
+	int my = MOB_Y[m];
 	for (int r = 1; r <= maxr; ++r) {
 		for (int dy = -r; dy <= r; ++dy) {
 			for (int dx = -r; dx <= r; ++dx) {
-				if (iabs(dx) != r && iabs(dy) != r) { continue; }
-				int x = MOB_X[m] + dx;
-				int y = MOB_Y[m] + dy;
+				if (math::abs(dx) != r && math::abs(dy) != r) { continue; }
+				int x = mx + dx;
+				int y = my + dy;
 				if (!in_world(w, x, y)) { continue; }
-				TileDef td = TILES_DEF[tile_now(w, x, y)];
+				const TileDef& td = TILES_DEF[tile_now(w, x, y)];
 				if ((res > 0 && td.res == res) || (station > 0 && td.station == station)) { return [x, y]; }
 			}
 		}
@@ -173,11 +179,13 @@ bool bot_go(Bot& b, int m, int x, int y, bool near) {
 
 int bot_nearest_hostile(int m, int r, bool bosses) {
 	int w = MOB_WORLD[m];
+	int mx = MOB_X[m];
+	int my = MOB_Y[m];
 	int best = -1;
 	int bestd = r + 1;
 	for (int dy = -r; dy <= r; ++dy) {
 		for (int dx = -r; dx <= r; ++dx) {
-			int o = mob_at(w, MOB_X[m] + dx, MOB_Y[m] + dy);
+			int o = mob_at(w, mx + dx, my + dy);
 			if (o < 0 || !hostile(m, o) || !mob_alive(o)) { continue; }
 			if (!bosses && (MOB_FLAGS[o] & MF_BOSS) != 0) { continue; }
 			if (mob_fac(o) == Fac.animal && bot_roll_static(o) != 0) { continue; }
@@ -203,9 +211,9 @@ int nearest_ground_item(int m, int slot, int r) {
 	return best;
 }
 
-int item_score(Item it) {
+int item_score(const Item& it) {
 	if (it.base < 0) { return -1; }
-	ItemDef d = ITEMS[it.base];
+	const ItemDef& d = ITEMS[it.base];
 	int s = d.armor * 10 + (d.lo + d.hi) * 5 + it.bonus * 12 + it.rarity * 15;
 	for (int c = 0; c < AF_NAME.size(); ++c) { s = s + item_stat(it, c); }
 	return s;
@@ -215,7 +223,7 @@ int item_score(Item it) {
 bool bot_gear_up(Bot& b) {
 	Character& c = CHARS[b.slot];
 	for (int i = 0; i < c.pack.size(); ++i) {
-		Item it = c.pack[i];
+		const Item& it = c.pack[i];
 		if (!item_equippable(it)) { continue; }
 		int s = ITEMS[it.base].slot;
 		if (ITEMS[it.base].kind == Kind.weapon && ITEMS[it.base].range > 1 && !pack_has(b.slot, I_ARROW, 5) && ITEMS[it.base].skill == Sk.archery) { continue; }
@@ -347,7 +355,7 @@ void bot_craft_at(Bot& b, int m, int station, string output, int times) {
 }
 
 bool recipe_has_inputs(int slot, int r) {
-	RecipeDef d = RECIPES[r];
+	const RecipeDef& d = RECIPES[r];
 	for (int k = 0; k < d.in_item.size(); ++k) {
 		if (!pack_has(slot, d.in_item[k], d.in_qty[k])) { return false; }
 	}

@@ -22,13 +22,13 @@ function page_open(int w, int h) -> void {
 function page_size_cols() -> int { return SCREEN_COLS > 0 ? SCREEN_COLS : 100; }
 function page_size_rows() -> int { return SCREEN_ROWS > 0 ? SCREEN_ROWS : 30; }
 
-function page_text(int x, int y, Line l) -> void {
+function page_text(int x, int y, const Line& l) -> void {
 	if (y < 0 || y >= PAGE_H || x < 0) { return; }
 	OVERLAYS.push(Overlay{x, y, l.text, l.cells});
 }
 
 // a framed text box in the frame and panel colours; the lines sit one cell in from each side
-function page_box(int x, int y, int w, string label, array<Line> lines, int frame_rgb, int label_rgb) -> void {
+function page_box(int x, int y, int w, string label, const array<Line>& lines, int frame_rgb, int label_rgb) -> void {
 	string bg = sgr_bg(INK_PANEL);
 	Line top;
 	top.text = bg;
@@ -69,7 +69,7 @@ function page_present() -> void {
 
 function page_row(int cy) -> string {
 	array<Overlay> on_row;
-	for (auto o : OVERLAYS) {
+	for (const auto& o : OVERLAYS) {
 		if (o.y != cy) { continue; }
 		int j = on_row.size();
 		on_row.push(o);
@@ -81,7 +81,7 @@ function page_row(int cy) -> string {
 	}
 	string row = "";
 	int x = 0;
-	for (auto o : on_row) {
+	for (const auto& o : on_row) {
 		if (o.x < x) { continue; }
 		row += page_pixels(cy, x, imin(o.x, PAGE_W));
 		row += o.text + RESET;
@@ -429,7 +429,7 @@ function creation_backdrop() -> void {
 	}
 }
 
-function stat_bonus_line(Stats bonus) -> Line {
+function stat_bonus_line(const Stats& bonus) -> Line {
 	Line l;
 	array<string> names = ["hp", "atk", "def", "eva", "crit", "focus"];
 	array<int> values = [bonus.hp, bonus.atk, bonus.def, bonus.eva, bonus.crit, bonus.focus];
@@ -479,7 +479,7 @@ function creation_page(int step, int cursor) -> void {
 }
 
 // letters, enter to finish, esc for a nameless run
-function name_page(Hero hero) -> string {
+function name_page(const Hero& hero) -> string {
 	string name = "";
 	while (true) {
 		creation_backdrop();
@@ -534,7 +534,7 @@ function page_wash(int tint, float amount, float brightness) -> void {
 }
 
 function run_summary_lines() -> array<Line> {
-	Player p = G.player;
+	const Player& p = G.player;
 	array<Line> lines;
 	Line who;
 	who.put(INK_BRIGHT, p.name);
@@ -563,10 +563,10 @@ function death_screen() -> void {
 function killer_portrait() -> void {
 	string glyph = "";
 	int rgb = 0;
-	for (auto kv : BESTIARY) {
-		if (kv.second.name == G.death_cause) {
-			glyph = kv.second.glyph;
-			rgb = kv.second.ink;
+	for (const auto& [id, breed] : BESTIARY) {
+		if (breed.name == G.death_cause) {
+			glyph = breed.glyph;
+			rgb = breed.ink;
 		}
 	}
 	if (glyph == "") { return; }

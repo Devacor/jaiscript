@@ -69,7 +69,7 @@ inline bool is_instance_of_class(const script_value& value_in, const class_defin
 // C++17 [dcl.init]: an initializer that is a prvalue of the class itself initializes the object directly, ahead of any constructor:
 // a temporary of exactly the class, no other slot holding it, is the constructed object
 inline bool prvalue_of_class(const script_value& arg, const class_definition& cls) {
-    if (arg.is_reference() || held_through_handle(arg) || !uniquely_held(arg)) { return false; }
+    if (arg.raw_storage_index() != script_value::TYPEID_OBJECT || held_through_handle(arg) || !uniquely_held(arg)) { return false; }
     return arg.unchecked_object_handle()->unchecked_instance()->get_class_definition() == &cls;
 }
 
@@ -189,11 +189,12 @@ inline checked_result<void> aggregate_fill_own_fields(class_instance& instance, 
             }
             continue;
         }
-        script_value value = clone_for_assignment(*given);
+        script_value value = take_for_assignment(const_cast<script_value&>(*given));   // the arguments die with the construction: a temporary is the field
         type_info_ptr declared = cls.get_field_declared_type(id);
         if (declared && declared->base_type != script_value_type::jai_any_type) {
             auto converted = field_store_convert(value, declared, eng, id, &cls, false);
             if (!converted) { return converted.error_value(); }
+            // no unwinding assert here: a conversion that threw leaves a placeholder in an object that dies with the throw
             value = std::move(converted.value());
         }
         instance.set_field(id, value);

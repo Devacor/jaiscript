@@ -3,7 +3,7 @@
 //   threaded worker build blocks in its run; sleep() waits in Atomics.wait, and the
 //   page writes keys and the terminal size into an Int32Array they share:
 //     [0] the word sleep() waits on, [1] columns, [2] rows, [3] key events written, [16 + n % RING] event n (code | down << 16)
-//   and a sandbox program's live file arrives through a second buffer (play-host.js's edit) on the same reads
+//   and a sandbox program's live file arrives through a second buffer (play-host.js's edit) as a sleep ends
 // - otherwise: the Asyncify build runs one step per timer, every sleep() returns to this worker's event loop, and keys and
 //   sizes and the live file's text arrive as messages between steps.
 // Output goes back to the page as UTF-8 chunks and sound commands as {sound, bytes} (play-audio.js); {exit} ends the run.
@@ -11,15 +11,38 @@
 
 const RING = 1024;
 const LIVE_FILE = "/sandbox/program.jai";
+// The page ends this worker's address with the build's id (play-host.js), and so does every address loaded from here
+const VERSION = self.location.search;
+const engineFile = (name) => "engine/" + name + VERSION;
+
+// A gzip file's bytes, with how much of it has arrived on the screen
+async function loadPacked(address, name) {
+	const response = await fetch(address + VERSION);
+	if (!response.ok) { throw new Error("cannot load " + name + " (" + response.status + ")"); }
+	const megabytes = (bytes) => (bytes / 1e6).toFixed(1);
+	const size = Number(response.headers.get("Content-Length"));
+	let arrived = 0;
+	const counter = new TransformStream({ transform(chunk, out) {
+		arrived += chunk.length;
+		write(new TextEncoder().encode("\x1b[2;3HLoading " + name + ": " + megabytes(arrived) + (size ? " of " + megabytes(size) : "") + " MB  "));
+		out.enqueue(chunk);
+	} });
+	return new Uint8Array(await new Response(response.body.pipeThrough(counter).pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+}
 
 async function loadBundle(jai, game) {
-	const response = await fetch(game);
+	const response = await fetch(game + VERSION);
 	if (!response.ok) { throw new Error("cannot load " + game + " (" + response.status + ")"); }
 	const bundle = await response.json();
 	for (const [path, text] of Object.entries(bundle.files)) {
 		const full = "/game/" + path;
 		jai.FS.mkdirTree(full.slice(0, full.lastIndexOf("/")));
 		jai.FS.writeFile(full, text);
+	}
+	for (const [path, packed] of Object.entries(bundle.packed || {})) {
+		const full = "/game/" + path;
+		jai.FS.mkdirTree(full.slice(0, full.lastIndexOf("/")));
+		jai.FS.writeFile(full, await loadPacked(packed, path.slice(path.lastIndexOf("/") + 1)));
 	}
 	jai.FS.chdir("/game");
 	return { entry: bundle.entry, args: (bundle.args || []).join(String.fromCharCode(10)) };
@@ -36,7 +59,7 @@ const write = (bytes) => self.postMessage({ out: bytes }, [bytes.buffer]);
 const sound = (op, id, bytes, value) => self.postMessage({ sound: [op, id, value], bytes }, bytes ? [bytes.buffer] : []);
 
 async function runShared({ shared, edits, game, source, live, budget }) {
-	importScripts("engine/jaiscript_web_worker.js");
+	importScripts(engineFile("jaiscript_web_worker.js"));
 	const words = new Int32Array(shared);
 	const editWords = new Int32Array(edits, 0, 2);
 	let editSeen = 0;
@@ -53,12 +76,15 @@ async function runShared({ shared, edits, game, source, live, budget }) {
 		jai.FS.writeFile(LIVE_FILE, text);
 	};
 	const jai = await createJaiScript({
-		locateFile: (path) => "engine/" + path,
+		locateFile: engineFile,
 		jaiwebWrite: write,
 		jaiwebSound: sound,
-		jaiwebSleep: (ms) => { Atomics.wait(words, 0, 0, ms); },
-		jaiwebPump: () => {
+		// a wait can run over by a system timer's tick, so one too short to matter is none
+		jaiwebSleep: (ms) => {
+			if (ms >= 1) { Atomics.wait(words, 0, 0, ms); }
 			takeEdit(jai);
+		},
+		jaiwebPump: () => {
 			const written = Atomics.load(words, 3);
 			while (read < written) {
 				const event = Atomics.load(words, 16 + (read % RING));
@@ -84,8 +110,8 @@ async function runShared({ shared, edits, game, source, live, budget }) {
 }
 
 async function runStepped({ game, source, live, budget, cols, rows }) {
-	importScripts("engine/jaiscript_web.js");
-	const jai = await createJaiScript({ locateFile: (path) => "engine/" + path, jaiwebWrite: write, jaiwebSound: sound });
+	importScripts(engineFile("jaiscript_web.js"));
+	const jai = await createJaiScript({ locateFile: engineFile, jaiwebWrite: write, jaiwebSound: sound });
 	self.onmessage = (message) => {
 		const data = message.data;
 		if (data.key !== undefined) { jai._jaiweb_key(data.key, data.down ? 1 : 0); }
@@ -145,7 +171,7 @@ function probeThreads() {
 
 if (self.name === "em-pthread") {
 	// the engine's threads start from the script of the worker that made them, this one: each runs the engine's thread
-	importScripts("engine/jaiscript_web_worker.js");
+	importScripts(engineFile("jaiscript_web_worker.js"));
 } else if (self.name === "jai-probe") {
 	self.postMessage("alive");
 } else {

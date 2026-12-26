@@ -259,11 +259,11 @@ bool npc_in_reach(int slot, int npc) {
 	return mob_live(npc) && MOB_WORLD[npc] == MOB_WORLD[m] && cheb(MOB_X[m], MOB_Y[m], MOB_X[npc], MOB_Y[npc]) <= 3;
 }
 
-int buy_price(int item) { return imax(1, ITEMS[item].value * 11 / 10); }
-int sell_price(Item it) {
+int buy_price(int item) { return math::max(1, ITEMS[item].value * 11 / 10); }
+int sell_price(const Item& it) {
 	int v = item_value(it) / 3;
 	if (it.base == I_GOLDCARP) { v = 750; }
-	return imax(1, v);
+	return math::max(1, v);
 }
 
 void shop_buy(int slot, int npc, int index) {
@@ -292,7 +292,7 @@ void shop_sell(int slot, int npc, int index) {
 	if (role < 0 || ROLES[role].shop < 0) { return; }
 	Character& c = CHARS[slot];
 	if (index < 0 || index >= c.pack.size()) { return; }
-	Item one = c.pack[index];
+	const Item& one = c.pack[index];
 	if (ITEMS[one.base].kind == Kind.quest || one.base == I_SPELLBOOK) { say_to(slot, "You would rather keep that.", C_GRAY); return; }
 	Item sold = pack_take_at(slot, index, 1);
 	int price = sell_price(sold);
@@ -369,9 +369,9 @@ void open_chest(int slot, int w, int x, int y) {
 		say_to(slot, "You pry open the chest...", C_YELLOW);
 		sound_at(w, x, y, "chest");
 		drop_near(make_item(I_GOLD, 15 * tier + rnd(30 * tier)), w, x, y + 1, -1, 3000);
-		drop_near(roll_equipment(imin(5, tier + 1), luck, tier >= 3 ? 1 : 0), w, x, y + 1, -1, 3000);
+		drop_near(roll_equipment(math::min(5, tier + 1), luck, tier >= 3 ? 1 : 0), w, x, y + 1, -1, 3000);
 		for (int i = 0; i < 1 + rnd(3); ++i) { drop_near(roll_consumable(tier), w, x, y + 1, -1, 3000); }
-		if (rnd(100) < 10 * tier) { drop_near(make_item(iid(["Amethyst", "Ruby", "Sapphire", "Emerald", "Diamond"][imin(4, tier - 1)]), 1), w, x, y + 1, -1, 3000); }
+		if (rnd(100) < 10 * tier) { drop_near(make_item(iid(["Amethyst", "Ruby", "Sapphire", "Emerald", "Diamond"][math::min(4, tier - 1)]), 1), w, x, y + 1, -1, 3000); }
 		fx_at(w, x, y, Fx.gold, 14);
 		return;
 	}
@@ -408,7 +408,7 @@ void interact(int slot) {
 		int o = mob_at(w, x, y);
 		if (o >= 0 && MOB_ROLE[o] >= 0) { MOB_DIR[m] = dir; npc_talk(slot, o); return; }
 		int t = tile_now(w, x, y);
-		TileDef td = TILES_DEF[t];
+		const TileDef& td = TILES_DEF[t];
 		int res = td.res;
 		if (t == T_LAVA && c.skill[Sk.fishing] >= 600) { res = 4; }
 		if (t == T_SKY && w == 6) { res = 4; }
@@ -565,7 +565,7 @@ bool near_station(int slot, int station) {
 }
 
 bool recipe_ok(int slot, int r, bool verbose) {
-	RecipeDef d = RECIPES[r];
+	const RecipeDef& d = RECIPES[r];
 	Character& c = CHARS[slot];
 	if (c.skill[d.skill] < d.min) {
 		if (verbose) { say_to(slot, `You need ${tenths(d.min)} ${SKILL_NAME[d.skill]} to make that.`, C_GRAY); }
@@ -603,7 +603,7 @@ void craft_start(int slot, int r) {
 
 void craft_finish(int slot, int r) {
 	if (!recipe_ok(slot, r, true)) { return; }
-	RecipeDef d = RECIPES[r];
+	const RecipeDef& d = RECIPES[r];
 	Character& c = CHARS[slot];
 	int m = c.mob;
 	int w = MOB_WORLD[m];
@@ -649,7 +649,7 @@ void use_item(int slot, int index) {
 	if (index < 0 || index >= c.pack.size()) { return; }
 	if (mob_ghost(m)) { say_to(slot, "Ghostly paws pass right through it.", C_GRAY); return; }
 	Item it = c.pack[index];
-	ItemDef d = ITEMS[it.base];
+	const ItemDef& d = ITEMS[it.base];
 	int w = MOB_WORLD[m];
 	if (item_equippable(it)) { equip_from_pack(slot, index); return; }
 	string eff = EFF_NAME[d.eff];
@@ -669,7 +669,7 @@ void use_item(int slot, int index) {
 	}
 	if (eff == "mana") {
 		pack_take_at(slot, index, 1);
-		MOB_MP[m] = imin(MOB_MPMAX[m], MOB_MP[m] + d.pow);
+		MOB_MP[m] = math::min(MOB_MPMAX[m], MOB_MP[m] + d.pow);
 		fx_at(w, MOB_X[m], MOB_Y[m], Fx.magic, 8);
 		sound_at(w, MOB_X[m], MOB_Y[m], "drink");
 		return;
@@ -837,7 +837,7 @@ void pick_up(int slot) {
 	}
 	for (int ri = 0; ri < reach.size(); ++ri) {
 		int i = reach[ri];
-		Item it = GI_ITEM[i];
+		const Item& it = GI_ITEM[i];
 		if (!pack_add(slot, it)) { say_to(slot, "Your backpack is full.", C_RED); break; }
 		ev(Ev.pickup, w, GI_X[i], GI_Y[i], GI_SER[i], it.base, 0, -1, "");
 		string rare = it.rarity >= 2 ? ` (${RARITY_NAME[it.rarity]})` : "";

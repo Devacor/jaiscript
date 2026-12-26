@@ -7,6 +7,9 @@
 #include <jaiscript/core/value.hpp>
 #include <jaiscript/core/checked_result.hpp>
 #include <jaiscript/detail/env_storage.hpp>
+#include <jaiscript/detail/lvalue_shape.hpp>
+#include <jaiscript/detail/namespace_member.hpp>
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -27,6 +30,7 @@ namespace jai {
         // margin - recursive native call paths raise the catchable recursion error
         // instead of dying on a hardware stack overflow (implemented in environment.cpp)
         bool native_stack_low() noexcept;
+        struct parallel_method_pin_table;
     }
 
     // environment for storing variables in a scope
@@ -93,9 +97,14 @@ namespace jai {
         // the running unit's own inline cell turns plain in place
         bool define_variable(uint64_t id, const script_value& value);
         bool define_variable(uint64_t id, script_value&& value);
+        // The new cell define_variable just made for `id`, taken back: the name is what it was before the declaration
+        void undeclare_variable(uint64_t id);
         // The program-scope cell the running unit already declared for `id` (a re-run of the same unit), else null; the
-        // unit's own inline cell turns plain (a declaration switched from inline)
+        // unit's own inline cell turns plain (a declaration switched from inline), and its cell another unit shadowed is the binding again
         script_value* same_unit_cell(uint64_t id);
+        // The cell define_variable writes in place for the running unit (a re-run, a textual include), else null; changes nothing
+        const script_value* in_place_cell(uint64_t id) const;
+        bool declared_by_several_units(uint64_t id) const { return !parent_ && root_ && root_->versions.count(id) != 0; }   // declaring_units(id).size() > 1, allocating nothing
         // Inline and plain declarations of one name never mix across units. An inline declaration
         // in this program or namespace scope: create (nothing there), adopt (an inline cell, a host global, the running
         // unit's own plain cell - which turns inline), or conflict (a plain declaration of `owner` defined it)
@@ -106,11 +115,20 @@ namespace jai {
         bool plain_declare(uint64_t id);
         // A plain extern names a global some unit or the host defines; a lookup that finds nothing says so
         void note_extern(uint64_t id, bool function);
+        bool extern_named(uint64_t id) const;
         std::string_view undefined_text(uint64_t id, std::string_view otherwise = "Undefined variable '{0}'") const;
         // Root only: what says why a name that is not defined is not defined yet, as its error's whole text in permanent storage
         // (empty: nothing to say). undefined_text asks it after the externs: a generic's instance that still waits answers
         // (detail::undeclared_instance_text).
         void explain_undefined(std::function<std::string_view(uint64_t)> a_reason);
+        // A parallel worker's root only: its region's copies of the statics and namespace variables the code in its scopes names
+        void set_region_pins(const detail::parallel_method_pin_table* a_pins) { root_tables_mut().region_pins = a_pins; }
+        // Those of the region this scope's code runs in (null: the program's own code)
+        const detail::parallel_method_pin_table* region_pins() const noexcept {
+            const environment* root = this;
+            while (root->parent_) { root = root->parent_.get(); }
+            return root->root_ ? root->root_->region_pins : nullptr;
+        }
         std::pair<std::string_view, uint64_t> unknown_name_error(std::string_view name) const;
 
         // Get a variable value (searches parent scopes, then this/static fields based on kind)
@@ -153,9 +171,12 @@ namespace jai {
 
         // Get all variables including parent scopes
         std::unordered_map<std::string_view, script_value> get_all_variables() const;
+        // get_all_variables' names over the cells themselves: no value is copied, so a parallel region's lanes may walk a scope they share
+        std::unordered_map<std::string_view, const script_value*> get_all_variable_cells() const;
 
         // The debugger's view of a frame's scopes: each variable of `from` and its parents short of `stop` or a program scope (the
-        // program's, a namespace's), a name `out` already holds (an inner declaration) or the engine's own (__*, this) left out
+        // program's, a namespace's), a name `out` already holds (an inner declaration) or the engine's own (__*, or one no source can
+        // spell: a switch's subject held at program scope, a body's enum, f().Kind) left out: a lambda's captured `this` is one of its captures
         static void append_scope_variables(const environment* from, const environment* stop,
                                            std::vector<std::pair<std::string, script_value>>& out);
         // The storage of `id` in the scopes append_scope_variables walks (null when none of them declares it)
@@ -218,30 +239,52 @@ namespace jai {
             return p;
         }
         bool is_program_scope() const noexcept { return !parent_ || namespace_scope_; }
+        // Where a program's own top level stands: a program scope, or for a run's length the scope the host gave its instance variables
+        bool program_top() const noexcept { return is_program_scope() || program_top_; }
+        void set_program_top(bool top) noexcept { program_top_ = top; }
         void mark_namespace_scope() noexcept { namespace_scope_ = true; }
+        // A unit's view of a namespace (detail/namespace_scope.hpp namespace_view): the names that unit's code there reads bare, each the
+        // namespace scope's own cell. A null cell is the unit's own member whose declaration has not run: a lookup ends there, finding nothing
+        void view_namespace(std::shared_ptr<environment> a_scope, uint64_t a_namespace);
+        const environment* viewed_scope() const noexcept { return root_ ? root_->viewed_scope.get() : nullptr; }
+        void alias(uint64_t id, script_value* cell);
+        void alias_own_cells(environment& a_scope);
+        bool waits_for(uint64_t id) const noexcept {
+            const auto* it = flat_lookup_.find(id);
+            return it && !*it && local_ids_.contains(id);
+        }
 
-        // A { } block's (or a loop's, a branch's) scope: a free function called from inside it sees the scope it was defined
-        // in, never the block's declarations (C++ scoping; a function defined inside the block keeps its caller's chain)
-        bool block_scope() const noexcept { return block_scope_; }
-        void set_block_scope(bool block) noexcept { block_scope_ = block; }
-        // The environment a free function's call is parented on: the caller's, past the block scopes it stands in when
-        // the function was declared outside every block
-        static std::shared_ptr<environment> call_parent(std::shared_ptr<environment> caller, bool block_defined) {
-            if (!block_defined) {
-                while (caller && caller->block_scope_ && caller->parent_) { caller = caller->parent_; }
-            }
-            return caller;
-        }
-        // A free function's call scope (vm): one that defined nothing is invisible to lookups while the activations above it
-        // run, so a call made under it is parented past it and a recursion's chain stays as deep as the source's nesting
+        // A free function's call scope. Its chain is its caller's, so the class whose code runs in it is its own answer
+        // (find_access_context ends here): the class its function was written in, or none
         void set_call_scope() noexcept { call_scope_ = true; }
-        static std::shared_ptr<environment> past_idle_call_scopes(std::shared_ptr<environment> env, bool block_defined) {
-            while (env && env->call_scope_ && env->parent_ && env->local_ids_.empty() && !env->access_context_) {
-                env = env->parent_;
-                while (!block_defined && env->block_scope_ && env->parent_) { env = env->parent_; }
-            }
-            return env;
+        bool call_scope() const noexcept { return call_scope_; }
+        // The root of `env`'s chain: the program scope a plain function's bare names resolve in where no declaring scope stands (the
+        // engine's global environment, a parallel worker's partition root)
+        static const std::shared_ptr<environment>& chain_root(const std::shared_ptr<environment>& env) {
+            if (!env || !env->parent_) { return env; }
+            const environment* e = env.get();
+            while (e->parent_->parent_) { e = e->parent_.get(); }
+            return e->parent_;
         }
+        // A name this scope keeps past its end while a function it declared, or one of a scope inside it, is held outside: a function's or
+        // a coroutine's it declares, or a variable's a computed include declares there. Such a function holds the scope weakly
+        // (script_defined_function::declaring_scope): a pool never recycles it, so the function's hold ends exactly when the scope dies
+        void note_kept_name(uint64_t id);
+        bool keeps_name(uint64_t id) const { return kept_names_ && kept_names_->contains(id); }
+        bool may_be_kept() const noexcept { return kept_names_ != nullptr; }
+        // This scope (`self`) ends: its variables die. A function or coroutine it declared that a value outside it still holds keeps the
+        // rest alive: that value has the scope's hold and the scope's own cell a value of the same function that holds nothing, so no cycle
+        // forms and the scope dies with the last outside value, as it does with a coroutine's last handle outside. True: it is held, it must
+        // not be cleared now
+        static bool end_declaring_scope(const std::shared_ptr<environment>& self);
+        // `v` read in value position (returned, stored, passed): a function an ended scope's cell holds becomes a value holding that
+        // scope, as the escaped one does; anything else is itself (nullopt)
+        static std::optional<script_value> escaping_function_value(const script_value& v);
+        // The other way: `v`, a function, an overload set or a coroutine a scope declared, as that scope's own cell keeps it once the
+        // scope has ended
+        static script_value ended_scope_value(const script_value& v);
+        // The value `cell` holds: its own, or the one a capture by reference shares with it. null: a reference to anything else
+        static const script_value* value_of_cell(const script_value& cell) noexcept;
 
         // Static method environment accessors (only valid when kind == static_method)
         std::shared_ptr<class_definition> get_class_definition() const { return method_ ? method_->class_def : nullptr; }
@@ -254,6 +297,7 @@ namespace jai {
         // OWN-storage probe for the member-shadowing ladder's function-scope phase:
         // names DEFINED in this env only (local_ids_-gated) - never ancestor cache
         // entries (their provenance spans the whole chain), never kind fallbacks.
+        bool declares(uint64_t id) const { return local_ids_.contains(id); }
         script_value* get_own_value_ptr(uint64_t id) {
             if (!local_ids_.contains(id)) return nullptr;
             if (symbolizer_->shadow_count() != 0) [[unlikely]] {
@@ -276,23 +320,30 @@ namespace jai {
         // can't be pool-recycled while its child chain is live; the global env is
         // engine-lifetime with in-place redefinition into stable storage).
         uint64_t local_epoch() const noexcept { return local_epoch_; }
+#ifndef NDEBUG
+        // The cell a lookup of the name from this scope finds, walked without a cache, a memo or a count: what a remembered cell is checked against
+        const script_value* walked_cell(uint64_t id) const;
+#endif
 
-        // Access-enforcement context: the class whose method/ctor body this scope env
-        // executes (stamped by the backend at method-scope creation; nullptr elsewhere).
-        // Lambdas inherit through the parent chain — the walk only runs on the
-        // enforcement slow path (target class has nonpublic members). Raw pointer:
-        // class_definitions are engine-lifetime and hot reload mutates them in place.
+        // Access-enforcement context: the class whose code this scope env executes, by where the code is written (a method's,
+        // constructor's or initializer's scope, stamped by the backend where it is made; a free function's call scope and a
+        // lambda's capture environment, stamped with the class their function was written in: script_defined_function::
+        // access_class; nullptr elsewhere). A scope inside one inherits through the parent chain, which ends at a free
+        // function's call scope: above it stands the caller. The walk only runs on the enforcement slow path (target class
+        // has nonpublic members). Raw pointer: class_definitions are engine-lifetime and hot reload mutates them in place.
         void set_access_context(class_definition* cls) { access_context_ = cls; }
         class_definition* get_access_context() const { return access_context_; }
         const class_definition* find_access_context() const {
             for (const environment* env = this; env; env = env->parent_.get()) {
                 if (env->access_context_) return env->access_context_;
+                if (env->call_scope_) return nullptr;
             }
             return nullptr;
         }
 
         // Clear all values but keep parent chain intact (for proper scope cleanup)
         void clear_values();
+        void end_shared_variables();
 
         // Clear cached parent pointers (keeps local variable pointers which are stable)
         // Call on hot reload to invalidate stale pointers to object fields
@@ -323,30 +374,51 @@ namespace jai {
         // Get parent environment (needed for method_environment handling)
         std::shared_ptr<environment> get_parent() const { return parent_; }
 
-        // Set parent environment (use this instead of directly setting parent_)
-        void set_parent(std::shared_ptr<environment> new_parent) {
-            parent_ = new_parent;
-            if (parent_) { engine_ = parent_->engine_; }
-            bump_env_epoch();
-        }
-
         // The pure env-storage prefix of get_ref/get_value_ptr (this special-case, flat
-        // caches, parent-chain walk) with provenance: cacheable is true only when the
+        // caches, parent-chain walk) with provenance: kept_under is nonzero only when the
         // pointer is a found-env LOCAL (stable storage), so the vm's per-instruction
-        // lookup caches never memoize this/static-field fallbacks. nullptr = the prefix is
+        // lookup caches never memoize this/static-field fallbacks: this environment's epoch,
+        // as the running code sees it for a name several units declare. nullptr = the prefix is
         // exhausted; the caller runs its original full lookup for the fallback tails.
-        script_value* vm_storage_lookup(uint64_t id, bool& cacheable);
+        script_value* vm_storage_lookup(uint64_t id, uint64_t& kept_under);
         const detail::env_value_store& own_values() const noexcept { return local_storage_; }
         // This scope's own names with their cells, in declaration order
         std::vector<std::pair<uint64_t, const script_value*>> own_definitions() const;
+
+        // Sandbox checkpoint / restore helpers (used only by engine_sandbox.cpp)
+        size_t storage_size() const noexcept { return local_storage_.size(); }
+        script_value* mutable_cell(size_t index) noexcept { return index < local_storage_.size() ? &local_storage_[index] : nullptr; }
+        const script_value* cell_at(size_t index) const noexcept { return index < local_storage_.size() ? &local_storage_[index] : nullptr; }
+
+        // Root only: the earlier cells of a name redeclared across units, each with the unit that
+        // declared it, and the unit of the cell in flat_lookup_ (absent = 0: host, function, class)
+        struct binding_version { unit_stamp unit; script_value* cell; };
+
+        struct sandbox_structure {
+            size_t storage_count = 0;
+            std::unordered_set<uint64_t> local_ids;
+            std::unordered_map<uint64_t, script_value*> local_bindings;
+            bool has_root = false;
+            std::unordered_map<uint64_t, std::vector<binding_version>> root_versions;
+            std::unordered_map<uint64_t, unit_stamp> root_unit_of;
+            std::unordered_map<uint64_t, std::vector<uint32_t>> root_inlines;
+            std::unordered_map<uint64_t, bool> root_externs;
+        };
+        sandbox_structure capture_sandbox_structure() const;
+        void restore_sandbox_structure(const sandbox_structure& snap);
 
     protected:
         // Invalidate the vm's env-lookup inline caches (defined in environment.cpp:
         // symbolizer is forward-declared here)
         void bump_env_epoch() noexcept;
+        void take_serial() noexcept;
 
     private:
+        friend class engine;
         static environment* sole_closure_env(const script_value& a_value) noexcept;
+        script_value* promote_version(uint64_t id, const unit_stamp& unit);
+        void note_binding_moved(uint64_t id);
+        void count_shared_cells(bool a_added);
 
         // === Lazy-Cached Flat Lookup ===
         // THIS scope's values, each at a fixed address for the env's life
@@ -359,9 +431,6 @@ namespace jai {
 
         // Track which IDs we defined locally (for O(1) "is local" checks)
         detail::env_id_set<> local_ids_;
-        // Root only: the earlier cells of a name redeclared across units, each with the unit that
-        // declared it, and the unit of the cell in flat_lookup_ (absent = 0: host, function, class)
-        struct binding_version { unit_stamp unit; script_value* cell; };
         // the program scope's unit bookkeeping, made on its first use (no other environment keeps any)
         struct root_tables {
             std::unordered_map<uint64_t, std::vector<binding_version>> versions;
@@ -369,11 +438,17 @@ namespace jai {
             std::unordered_map<uint64_t, std::vector<uint32_t>> inline_cells;   // an inline cell's declaring units
             std::unordered_map<uint64_t, bool> extern_names;   // plain externs (true = function)
             std::function<std::string_view(uint64_t)> undefined_reason;   // explain_undefined
+            std::shared_ptr<environment> viewed_scope;   // a namespace view's: the scope whose cells it aliases (view_namespace)
+            uint64_t viewed_namespace = 0;
+            const detail::parallel_method_pin_table* region_pins = nullptr;   // set_region_pins
         };
         std::unique_ptr<root_tables> root_;
+        std::unique_ptr<detail::env_id_set<>> kept_names_;   // see note_kept_name(); a scope that has it is never reset for reuse
+        void end_variables();
         root_tables& root_tables_mut();
         script_value* shadowed_cell(uint64_t id) const;
-        script_value* uncached_value_ptr(uint64_t id);
+        script_value* uncached_value_ptr(uint64_t id, const environment* stop = nullptr);
+        std::string_view later_member_text(uint64_t id) const;
         script_value* kind_fallback_ptr(uint64_t id);
 
         // Parent pointer kept for: closure semantics, 'this' lookup, debugging
@@ -408,8 +483,8 @@ namespace jai {
         class_definition* access_context_ = nullptr;
         uint64_t local_epoch_ = 0;   // generation serial; 0 = never cache (see local_epoch())
         bool vm_pinned_scope_ = false;   // see vm_pinned_scope(); reset paths clear it
-        bool block_scope_ = false;       // see block_scope(); reset paths clear it
         bool call_scope_ = false;        // see set_call_scope(); reset paths clear it
+        bool program_top_ = false;       // see program_top(); a run that sets it puts it back
 
 
         // Internal helpers for kind-specific lookups
@@ -491,36 +566,6 @@ namespace jai {
         return target.clone();
     }
 
-    // Lvalue-shaped initializer / assignment source (identifier, member, subscript, and a
-    // conditional or ?? with such an operand, which may yield it): an existing object the
-    // store must copy. Everything else (call, construction, literal, operator result) is a
-    // temporary the store may move. Shared by both backends.
-    inline bool is_lvalue_shaped_expr(const expression* e) noexcept {
-        if (!e) return false;
-        const node_type t = e->get_type();
-        if (t == node_type::identifier_expr || t == node_type::member_expr || t == node_type::this_expr) return true;   // this: C++'s *this
-        if (t == node_type::ternary_expr) {
-            const auto* n = static_cast<const ternary_expr*>(e);
-            return is_lvalue_shaped_expr(n->then_expression.get()) || is_lvalue_shaped_expr(n->else_expression.get());
-        }
-        if (t != node_type::binary_expr) return false;
-        const auto* b = static_cast<const binary_expr*>(e);
-        if (b->op.type == token_type::question_question) {
-            return is_lvalue_shaped_expr(b->left.get()) || is_lvalue_shaped_expr(b->right.get());
-        }
-        return b->op.type == token_type::left_bracket;
-    }
-
-    // The decl copy rule for an evaluated initializer (`T x = e`, `T f = e` in a class body,
-    // `static T s = e`): a reference-wrapped read (subscript, ternary over elements) or an
-    // lvalue-shaped initializer copies through clone_for_assignment; a temporary moves.
-    inline script_value initializer_store_value(script_value&& evaluated, const expression* initializer) {
-        if (evaluated.is_reference() || is_lvalue_shaped_expr(initializer)) {
-            return clone_for_assignment(evaluated);
-        }
-        return std::move(evaluated);
-    }
-
     struct script_defined_function;
 
     /// Stack-based call frame for fast function parameter access - avoids hash map
@@ -538,14 +583,14 @@ struct reverse_destroyed_values : std::vector<script_value> {
 };
 
 namespace detail {
-    // The cells a dying frame shared with its lambdas, checked for cycles once the frame's locals have died
-    struct shared_cell_release {
+    // Around the end of a frame: the cells its locals left to a cycle are looked at once more when all of it has gone
+    struct cell_recheck {
         engine* eng;
-        std::vector<script_value> cells;
-        explicit shared_cell_release(engine* e) noexcept : eng(e) {}
-        shared_cell_release(const shared_cell_release&) = delete;
-        shared_cell_release& operator=(const shared_cell_release&) = delete;
-        ~shared_cell_release() { if (!cells.empty()) { script_value::release_cell_cycles(cells, eng); } }
+        size_t listed;
+        explicit cell_recheck(engine* e) noexcept : eng(e), listed(script_value::listed_cells(e)) {}
+        cell_recheck(const cell_recheck&) = delete;
+        cell_recheck& operator=(const cell_recheck&) = delete;
+        ~cell_recheck() { script_value::recheck_cells(listed, eng); }
     };
 }
 
@@ -578,6 +623,12 @@ struct call_frame {
             scope_this = nullptr;
             scope_static = nullptr;
         }
+        void take_member_scope(const call_frame& around) noexcept {
+            scope_state = around.scope_state;
+            scope_floor = around.scope_floor;
+            scope_this = around.scope_this;
+            scope_static = around.scope_static;
+        }
 
         std::string_view function_name;
         const ast_node* current_node = nullptr;
@@ -594,8 +645,12 @@ struct call_frame {
 
         /// O(1) access by slot index - much faster than hash map or linear search
         reverse_destroyed_values locals;
-        // A slot was boxed into a cell on demand (a reference bound to it): the frame's exit checks its cells for cycles
+        // The vm's: a slot was boxed into a cell on demand (a reference bound to it), so the frame ends its locals slot by slot
         bool boxed_cells = false;
+        // Some slot of this activation holds its caller's object read-only: its backend's detail::alias_slot_marks names which, in the
+        // entry alias_entry - 1 (0: none yet); both sit in the padding after boxed_cells
+        bool alias_marked = false;
+        uint32_t alias_entry = 0;
 
         /// Invalid slot constant - SIZE_MAX naturally fails bounds check
         static constexpr size_t INVALID_SLOT = SIZE_MAX;
@@ -674,6 +729,9 @@ struct call_frame {
         struct call_site_context {
             const std::vector<expression_ptr>* arg_exprs = nullptr;
             const std::vector<script_value>* values = nullptr;   // the arguments as passed (a host callable's T& resolution)
+            const expression* call = nullptr;   // the call or the construction they stand in
+            std::string_view base = {};   // else the C++ base whose constructor an initializer list calls, its arguments evaluated in scope
+            const std::shared_ptr<environment>* scope = nullptr;
         };
     }
 
@@ -699,12 +757,12 @@ struct call_frame {
 
         // Cached return-type classification (detail::return_conv, filled through
         // detail::return_conv_of on both backends; 0 = not yet classified). Derived purely
-        // from return_type on first call; mutable like backend_body_cache (workers hold
-        // private function copies, so lazy fills never cross threads).
-        mutable uint8_t backend_return_conv = 0;
-        mutable uint8_t backend_lean_bind = 0;   // 1: every parameter a by-value primitive or string slot in order (a matching argument is its own slot), 2: not
-        mutable uint8_t backend_frame_plan = 0;   // the vm's frame shape: 1 general, 2 plain over a lean bind, 3 plain with T& parameters (no frame env; a closure not a method's)
-        mutable uint64_t backend_lean_kinds = 0;   // the vm's lean bind as storage kinds (vm_backend.cpp lean_kinds_of; 0 = not yet computed)
+        // from return_type on first call. This memo and the vm's three below are atomic: the lanes of a parallel region that
+        // first call a host-held callback together fill them at once (the same value; plain loads and stores on x86)
+        mutable std::atomic<uint8_t> backend_return_conv{0};
+        mutable std::atomic<uint8_t> backend_lean_bind{0};   // 1: every parameter a by-value primitive, string or shared_ptr slot in order (a matching argument is its own slot), 2: not
+        mutable std::atomic<uint8_t> backend_frame_plan{0};   // the vm's frame shape: 1 general, 2 plain over a lean bind, 3 plain with T& parameters (no frame env; a closure not a method's)
+        mutable std::atomic<uint64_t> backend_lean_kinds{0};   // the vm's lean bind as storage kinds (vm_backend.cpp lean_kinds_of; 0 = not yet computed)
 
         // Precomputed so ref-free call sites can skip the per-call arg-metadata build
         bool has_reference_parameters = false;
@@ -718,25 +776,106 @@ struct call_frame {
         bool alias_candidate = false;
         mutable uint64_t alias_proof_epoch = 0;
         mutable uint32_t alias_proof_mask = 0;
+        // var parameters' verdicts by the types of the call's var arguments (each proof typed by them), against alias_class_epoch: the
+        // main thread alone reads and writes them, outside parallel regions (detail::readonly_class_parameter_alias)
+        mutable std::vector<std::pair<std::vector<const type_info*>, uint32_t>> alias_class_proofs;
+        mutable uint64_t alias_class_epoch = 0;
         unit_stamp unit{};   // the unit and the execution that declared it
-        bool block_defined = false;   // declared inside a block scope (an include in a { }): a call keeps the caller's chain
+        // A function declared in a body or a block: the scope that declared it, held weakly (C++ lookup is where the function is
+        // written: its bare names are that scope's while the scope lives, the program's once it is gone); empty for a function written
+        // at program scope and for a lambda. declaring_scope_raw is non-null exactly when a scope declared it (identity, never read)
+        std::weak_ptr<environment> declaring_scope;
+        const environment* declaring_scope_raw = nullptr;
+        // A function declared where an object's code runs (an instance method's, a constructor's or an initializer's body, a [this]
+        // lambda's): that object, held as a [this] lambda holds it, so its bare member names and `this` mean what they mean there
+        script_value captured_this{std::monostate{}, static_cast<engine*>(nullptr)};
+        bool captures_this = false;
+        // The class whose code made this function's value (a lambda or a nested function written in a method, a constructor or
+        // an initializer; null outside every class): its body has that class's access wherever it is called from
+        class_definition* access_class = nullptr;
         bool declared = false;   // a function declaration's (never a lambda's): another signature of its name joins it in an overload set
         size_t line = 0;   // the declaration's line (an overload's diagnostics name it)
         uint64_t context = 0;   // the host entry that declared it (engine::host_entry_generation)
         std::string_view saved_source;   // a lambda's lambda_expr::saved_source (connect_source saves it)
         uint64_t generic_stamp = 0;   // a generic's instance: function_decl::instance_stamp (detail::declare_function_overload)
         std::shared_ptr<const function_decl> decl;   // the vm's mint pins its declaration, so the inliner's stamps on it resolve while the function lives (the interpreter's decl already owns its mint)
+        mutable std::shared_ptr<script_defined_function> shorter;   // the vm's: the function over each of decl's shorter forms (function_decl::shorter)
+        detail::namespace_member home;   // a namespace's function: its namespace and name (detail/namespace_function.hpp)
         // A converted closure: closure_env is null, backend_body_cache is the chunk compiled
-        // with a slot per captured name, and captures holds each name's cell in capture_ids' order (body stays the lambda's own)
+        // with a slot per captured name, and captures_storage holds each name's cell in capture_ids' order (body stays the lambda's own)
         struct converted_captures {
-            std::vector<script_value> cells;
+            static constexpr size_t k_inline = 4;
+            alignas(script_value) unsigned char inline_storage[k_inline * sizeof(script_value)];
+            std::vector<script_value> overflow_cells;
+            uint32_t count = 0;
+            uint64_t by_ref_mask = 0;
             std::shared_ptr<const std::vector<uint64_t>> ids;
             std::shared_ptr<script_defined_function> environment_twin;
+
+            converted_captures() noexcept = default;
+            converted_captures(const converted_captures&) = delete;
+            converted_captures& operator=(const converted_captures&) = delete;
+            ~converted_captures() noexcept { clear(); }
+
+            size_t size() const noexcept { return count; }
+            bool empty() const noexcept { return count == 0; }
+            bool is_by_ref(size_t i) const noexcept { return i < 64 && ((by_ref_mask >> i) & 1u) != 0; }
+            script_value* inline_ptr(size_t i) noexcept { return reinterpret_cast<script_value*>(inline_storage) + i; }
+            const script_value* inline_ptr(size_t i) const noexcept { return reinterpret_cast<const script_value*>(inline_storage) + i; }
+            script_value& at(size_t i) noexcept { return i < k_inline ? *inline_ptr(i) : overflow_cells[i - k_inline]; }
+            const script_value& at(size_t i) const noexcept { return i < k_inline ? *inline_ptr(i) : overflow_cells[i - k_inline]; }
+            void push_back(script_value&& v) {
+                if (count < k_inline) {
+                    new (inline_ptr(count)) script_value(std::move(v));
+                    ++count;
+                } else {
+                    overflow_cells.push_back(std::move(v));
+                    ++count;
+                }
+            }
+            void push_back(const script_value& v) {
+                if (count < k_inline) {
+                    new (inline_ptr(count)) script_value(v);
+                    ++count;
+                } else {
+                    overflow_cells.push_back(v);
+                    ++count;
+                }
+            }
+            // last captured, first destroyed: the order the environment form's scope gives its names up
+            void clear() noexcept {
+                while (!overflow_cells.empty()) { overflow_cells.pop_back(); }
+                const size_t n_in = count < k_inline ? count : k_inline;
+                for (size_t i = n_in; i-- > 0;) { inline_ptr(i)->~script_value(); }
+                count = 0;
+            }
         };
-        std::unique_ptr<converted_captures> captures;
+        converted_captures captures_storage;
+        bool is_converted = false;
 
         const std::vector<parameter>& parameters() const noexcept { return *shared_parameters; }
-        bool converted() const noexcept { return captures != nullptr; }
+        bool converted() const noexcept { return is_converted; }
+        const converted_captures* captures_ptr() const noexcept { return is_converted ? &captures_storage : nullptr; }
+        // what it closes over lives as long as the engine: no closure environment, or a namespace's (its scope or host layer)
+        bool program_lifetime() const noexcept { return !closure_env || closure_env->is_program_scope(); }
+        // The environment a call of this plain function (no closure environment) stands under, its call scope's parent or the scope a
+        // lazy frame of it runs in: its declaring scope while that lives (a scope that ended and was cleared has no parent left), else
+        // the program scope at the root of `caller`'s chain. Who calls the function never changes what its names mean (KEEP
+        // BYTE-PARALLEL: both backends call only this)
+        std::shared_ptr<environment> lexical_parent(const std::shared_ptr<environment>& caller) const {
+            if (declaring_scope_raw) {
+                if (auto scope = declaring_scope.lock(); scope && scope->parent_raw()) { return scope; }
+            }
+            return environment::chain_root(caller);
+        }
+        // No body declared it and it holds no object: its bare names are the program's, lexical_parent the root of the caller's chain
+        bool reads_program_scope() const noexcept { return !declaring_scope_raw && !captures_this; }
+        // `env` is the environment lexical_parent names: a frame running in it reads every name as its own call would
+        JAI_FORCEINLINE bool stands_in(const environment* env) const noexcept {
+            if (reads_program_scope()) { return !env || !env->parent_raw(); }
+            return stands_in_declaring_scope(env);
+        }
+        bool stands_in_declaring_scope(const environment* env) const noexcept;
         // fn as code that runs its body by name sees it: a converted closure answers its twin over one environment holding its
         // cells (made once; the parallel builtins and admission run bodies that way), any other function itself
         static std::shared_ptr<script_defined_function> environment_form(const std::shared_ptr<script_defined_function>& fn, engine* eng);
@@ -758,6 +897,12 @@ struct call_frame {
                 if (p.is_reference) { has_reference_parameters = true; break; }
             }
         }
+
+        // Fast converted-closure constructor: precomputed has_reference_parameters, skips param scan
+        script_defined_function(std::string_view n, std::shared_ptr<const std::vector<parameter>> params,
+                            type_info_ptr retType, std::shared_ptr<block_stmt> b,
+                            size_t slots, bool has_refs) noexcept
+            : name(n), shared_parameters(std::move(params)), return_type(std::move(retType)), body(std::move(b)), local_count(slots), has_reference_parameters(has_refs) {}
     };
 
 } // namespace jai

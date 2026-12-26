@@ -3,6 +3,7 @@
 #include <jaiscript/core/dynamic_binder.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
 #include <jaiscript/detail/os_random.hpp>
+#include <jaiscript/detail/parallel_schedule.hpp>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -26,7 +27,7 @@ namespace stdlib {
 
 	void random::seed(int64_t a_seed) {
 		core_.seed(static_cast<uint64_t>(a_seed));
-		region_cursors_ = nullptr;
+		region_place_ = nullptr;
 		region_element_ = SIZE_MAX;
 	}
 
@@ -39,23 +40,23 @@ namespace stdlib {
 		if (this != &a_other) {
 			a_other.follow_region();
 			core_ = a_other.core_;
-			region_cursors_ = nullptr;
+			region_place_ = nullptr;
 			region_element_ = SIZE_MAX;
 		}
 		return *this;
 	}
 
 	void random::follow_region() const {
-		if (!region_cursors_) { return; }
-		const size_t element = region_cursors_->empty() ? SIZE_MAX : region_cursors_->front().element_cursor_index();
+		if (!region_place_) { return; }
+		const size_t element = region_place_->index;
 		if (element != region_element_) {
 			region_element_ = element;
 			core_.seed(detail::region_element_key(region_seed_, element));
 		}
 	}
 
-	void random::begin_region(const std::vector<script_value>* a_cursors, uint64_t a_seed) noexcept {
-		region_cursors_ = a_cursors;
+	void random::begin_region(const detail::parallel_schedule_cursor* a_place, uint64_t a_seed) noexcept {
+		region_place_ = a_place;
 		region_seed_ = a_seed;
 		region_element_ = SIZE_MAX;
 	}
@@ -129,7 +130,7 @@ namespace stdlib {
 		}
 		if (parsed.is_zero()) { return false; }
 		core_ = parsed;
-		region_cursors_ = nullptr;
+		region_place_ = nullptr;
 		region_element_ = SIZE_MAX;
 		return true;
 	}
@@ -157,15 +158,15 @@ namespace random_detail {
 		return source ? source->next() : 0;
 	}
 
-	script_value region_copy(const script_value& a_value, engine* a_engine, const std::vector<script_value>* a_cursors, uint64_t a_seed) {
+	script_value region_copy(const script_value& a_value, engine* a_engine, const detail::parallel_schedule_cursor* a_place, uint64_t a_seed) {
 		const random* source = as_random(a_value, random_type_id(a_engine));
 		random copy = source ? *source : random(0);
-		copy.begin_region(a_cursors, a_seed);
+		copy.begin_region(a_place, a_seed);
 		return detail::value_converter<random>::to(copy, a_engine);
 	}
 
-	void begin_region(const script_value& a_copy, const std::vector<script_value>* a_cursors, uint64_t a_seed) {
-		if (random* copy = as_random(a_copy, random_type_id(a_copy.deref().payload_engine()))) { copy->begin_region(a_cursors, a_seed); }
+	void begin_region(const script_value& a_copy, const detail::parallel_schedule_cursor* a_place, uint64_t a_seed) {
+		if (random* copy = as_random(a_copy, random_type_id(a_copy.deref().payload_engine()))) { copy->begin_region(a_place, a_seed); }
 	}
 
 	JAI_NOINLINE checked_result<script_value> shuffle_needs_array() {
@@ -175,6 +176,7 @@ namespace random_detail {
 } // namespace random_detail
 
 	void register_random_functions(engine& eng_ref) {
+		detail::engine_access::library_names own_names(eng_ref);
 		using namespace random_detail;
 		engine* eng = &eng_ref;
 		using R = checked_result<script_value>;
@@ -197,19 +199,23 @@ namespace random_detail {
 				return elements.get(a_random.next_index(elements.size()), eng);
 			})
 			.property("state", [](const random& a_random) -> std::string { return a_random.state(); }, unused_setter)
+			.clone_by_copy()
 			.build();
 
 		const auto random_class = detail::engine_access::get_class_definition(eng_ref, "random");
 		const uint64_t type_id = random_class->get_type_id();
 		// shuffle writes its argument in place, and a refused state store raises a catchable error: both are checked methods
-		random_class->add_method("shuffle", host_writeback_function{ [type_id, eng](const std::vector<script_value>& a_args) -> R {
+		param_type_info written;   // any kind: what is no array has its own text
+		written.written = true;
+		random_class->add_host_method("shuffle", /*writes=*/true, host_writeback_function{ [type_id, eng](const std::vector<script_value>& a_args) -> R {
 			random* generator = a_args.size() == 2 ? as_random(a_args[0], type_id) : nullptr;
 			if (!generator || !a_args[1].deref().is_array()) { return shuffle_needs_array(); }
+			(void)detail::host_reference_argument(eng, a_args, 0, 1);   // refuses a const's: the array is written in place, nothing is stored back
 			script_value& target = const_cast<script_value&>(a_args[1].deref());
 			script_array& elements = *target.unchecked_get_array_storage();
 			for (size_t i = elements.size(); i > 1; --i) { elements.swap_elements(i - 1, generator->next_index(i)); }
 			return script_value(std::monostate{}, eng);
-		}, 1 }, 1);
+		}, 1 }, 1, { written });
 		random_class->add_method("_set_state", [type_id, eng](const std::vector<script_value>& a_args) -> R {
 			random* generator = a_args.size() == 2 ? as_random(a_args[0], type_id) : nullptr;
 			const std::string* hex = generator ? a_args[1].deref().text_bytes() : nullptr;

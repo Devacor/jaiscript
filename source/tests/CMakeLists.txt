@@ -50,8 +50,8 @@ add_executable(jaiscript_tests
 # Link against JaiScript library
 target_link_libraries(jaiscript_tests PRIVATE ${JAISCRIPT_VERIFIER_LIBRARY})
 if(WIN32)
-    # the runner's crash report writes a minidump (MiniDumpWriteDump) into JAI_CRASH_DUMP_DIR
-    target_link_libraries(jaiscript_tests PRIVATE dbghelp)
+    # the runner's crash report writes a minidump (MiniDumpWriteDump) into JAI_CRASH_DUMP_DIR; the Spider Client suite holds the tools' WinHTTP transport
+    target_link_libraries(jaiscript_tests PRIVATE dbghelp winhttp)
 endif()
 
 # JAISCRIPT_TESTS_SOURCE_ROOT: the JaiScript folder, so corpus tests find examples/ from any working directory
@@ -173,6 +173,8 @@ if(JAISCRIPT_ENABLE_IMAGE)
         ${PROJECT_SOURCE_DIR}/source/implementation/stdlib/image_jpeg.cpp
         ${PROJECT_SOURCE_DIR}/source/implementation/stdlib/image_pixels.cpp
         ${PROJECT_SOURCE_DIR}/source/implementation/stdlib/image_png.cpp
+        ${PROJECT_SOURCE_DIR}/source/implementation/stdlib/image_webp.cpp
+        ${PROJECT_SOURCE_DIR}/source/implementation/stdlib/image_webp_lossy.cpp
     )
     target_compile_definitions(jaiscript_image_fuzz PRIVATE JAISCRIPT_ENABLE_IMAGE)
     target_compile_features(jaiscript_image_fuzz PRIVATE cxx_std_20)

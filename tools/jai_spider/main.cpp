@@ -10,6 +10,7 @@
 #include <jaiscript/stdlib/stdlib.hpp>
 
 #include "../jaiscript/http_transport.hpp"
+#include "../jaiscript/mail_transport.hpp"
 #include "../jaiscript/file_io.hpp"
 #include "console.hpp"
 #include "database.hpp"
@@ -361,8 +362,11 @@ struct app_build {
 	std::string failure;
 	spider_host::stamp_set watched;
 	std::vector<double> task_periods;   // the app's spider::every declarations, in order
+	steady::time_point verified{};   // when app_sources began confirming the stamps, for a build judged current
 
 	bool stale() const { return !spider_host::stamps_hold(watched); }
+	// a job that arrived before the stamps were confirmed is served as of that check: an edit after it came after the job too
+	bool stale_for(const steady::time_point& a_arrived) const { return !(verified > a_arrived) && stale(); }
 };
 
 // What waits for a worker: a request to answer, or a run of a background task
@@ -642,7 +646,7 @@ private:
 		while (!stopping_.load()) {
 			std::optional<job> next = jobs_.pop();
 			if (!next) { break; }
-			if (!ready || ready->stale()) { ready = build_app(false); }
+			if (!ready || ready->stale_for(next->arrived)) { ready = build_app(false); }
 			if (next->what == job::kind::request) {
 				answer(*ready, *next);
 			} else {
@@ -672,7 +676,9 @@ private:
 			return nullptr;
 		}
 		if (built->eng) {
+			const steady::time_point verifying = steady::now();
 			const spider_host::source_news news = sources_.note_good(built->watched, record->texts());
+			if (news.current) { built->verified = verifying; }
 			report(news);
 			finish_build(*built, news.current);
 			return built;
@@ -724,6 +730,7 @@ private:
 		jai::stdlib::register_image(*eng);
 #endif
 		jai_runner::register_http_client(*eng);
+		jai_runner::register_mail_client(*eng);
 		jai_runner::register_file_io(*eng);
 		register_http_text(*eng);
 		spider_host::register_database(*eng, app_dir_);

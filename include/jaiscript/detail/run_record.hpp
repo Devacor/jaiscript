@@ -37,13 +37,15 @@ namespace jai::detail {
         uint64_t stamped_generation = UINT64_MAX;
         unit_stamp unit{};
         int load_depth = 0;
+        int load_boundary = 0;
         std::string_view typed_load_who;
-        std::vector<std::pair<script_value, script_int>> deferred_post_loads;
+        std::vector<load_step> deferred_post_loads;
         bool terminal_error = false;
+        bool cleanup_armed = false;
+        bool cleanup_spent = false;
         uint64_t steps_taken = 0;
         int vm_depth_gate = 0;
         size_t vm_frame_bytes = 0;
-        size_t memory_used = 0;
         uint32_t memory_raises = 0;
         bool import_pass_open = false;
         int step_mode = 0;

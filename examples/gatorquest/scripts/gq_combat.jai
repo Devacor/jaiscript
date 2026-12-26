@@ -29,7 +29,7 @@ void skill_gain(int slot, int sk, bool success) {
 	if (rnd(1000) >= chance) { return; }
 	int amount = s < 300 ? 3 : (s < 600 ? 2 : 1);
 	int before_rank = skill_rank(s);
-	c.skill[sk] = imin(1000, s + amount);
+	c.skill[sk] = math::min(1000, s + amount);
 	c.version = c.version + 1;
 	say_to(slot, `Your ${SKILL_NAME[sk]} skill has increased by 0.${amount}. It is now ${tenths(c.skill[sk])}.`, C_CYAN);
 	int m = c.mob;
@@ -54,13 +54,13 @@ void skill_gain(int slot, int sk, bool success) {
 // -1 below Neophyte; 0 Neophyte (30.0) ... 7 Grandmaster (100.0)
 int skill_rank(int tenths_v) {
 	if (tenths_v < 300) { return -1; }
-	return imin(7, tenths_v / 100 - 3);
+	return math::min(7, tenths_v / 100 - 3);
 }
 
 // succeed against a difficulty (skill tenths where the odds are even); gains either way
 bool skill_check(int slot, int sk, int difficulty) {
 	int s = CHARS[slot].skill[sk];
-	int chance = iclamp(500 + (s - difficulty), 30, 990);
+	int chance = math::clamp(500 + (s - difficulty), 30, 990);
 	bool ok = rnd(1000) < chance;
 	skill_gain(slot, sk, ok);
 	return ok;
@@ -113,7 +113,7 @@ void deal(int d, int amount, int a, int type, bool crit) {
 	if (!mob_alive(d) || (MOB_FLAGS[d] & MF_INVULN) != 0) { return; }
 	int w = MOB_WORLD[d];
 	if (MOB_PLAYER[d] < 0) {
-		MonDef md = MONS[MOB_KIND[d]];
+		const MonDef& md = MONS[MOB_KIND[d]];
 		if (type == DMG_FIRE && md.fireproof) { amount = amount / 4; }
 		if (type == DMG_COLD && md.frostproof) { amount = amount / 4; }
 		if (type == DMG_POISON && md.undead) { amount = amount / 2; }
@@ -131,7 +131,7 @@ void deal(int d, int amount, int a, int type, bool crit) {
 	MOB_HIT_T[d] = TICK;
 	ev(Ev.dmg, w, MOB_X[d], MOB_Y[d], MOB_SER[d], amount, type + (crit ? 16 : 0), -1, "");
 	if (MOB_PLAYER[d] >= 0) {
-		shake(MOB_PLAYER[d], imin(6, 1 + amount * 12 / imax(1, MOB_HPMAX[d])));
+		shake(MOB_PLAYER[d], math::min(6, 1 + amount * 12 / math::max(1, MOB_HPMAX[d])));
 		CHARS[MOB_PLAYER[d]].action = 0;    // a hit interrupts fishing, mining, crafting
 	}
 	// wake up and hit back
@@ -146,21 +146,21 @@ void deal(int d, int amount, int a, int type, bool crit) {
 void heal_mob(int m, int amount, int src) {
 	if (!mob_alive(m)) { return; }
 	int before = MOB_HP[m];
-	MOB_HP[m] = imin(MOB_HPMAX[m], MOB_HP[m] + amount);
+	MOB_HP[m] = math::min(MOB_HPMAX[m], MOB_HP[m] + amount);
 	int got = MOB_HP[m] - before;
 	if (got > 0) { ev(Ev.heal, MOB_WORLD[m], MOB_X[m], MOB_Y[m], MOB_SER[m], got, 0, -1, ""); }
 }
 
 // ---------------------------------------------------------------- attack ---
 int weapon_skill(int slot) {
-	Item wpn = CHARS[slot].worn[Slot.weapon];
+	const Item& wpn = CHARS[slot].worn[Slot.weapon];
 	if (wpn.base < 0) { return Sk.wrestling; }
 	return ITEMS[wpn.base].skill;
 }
 
 int attack_range(int m) {
 	if (MOB_PLAYER[m] >= 0) {
-		Item wpn = CHARS[MOB_PLAYER[m]].worn[Slot.weapon];
+		const Item& wpn = CHARS[MOB_PLAYER[m]].worn[Slot.weapon];
 		return wpn.base < 0 ? 1 : ITEMS[wpn.base].range;
 	}
 	return MONS[MOB_KIND[m]].range;
@@ -169,10 +169,10 @@ int attack_range(int m) {
 int swing_ticks(int m) {
 	if (MOB_PLAYER[m] >= 0) {
 		int slot = MOB_PLAYER[m];
-		Item wpn = CHARS[slot].worn[Slot.weapon];
+		const Item& wpn = CHARS[slot].worn[Slot.weapon];
 		int base = wpn.base < 0 ? 6 : ITEMS[wpn.base].speed;
 		base = base - player_bonus(slot, 8) - player_dex(slot) / 40;
-		return imax(3, base);
+		return math::max(3, base);
 	}
 	return MONS[MOB_KIND[m]].aspeed;
 }
@@ -180,14 +180,14 @@ int swing_ticks(int m) {
 int defense_skill(int d) {
 	if (MOB_PLAYER[d] >= 0) {
 		int slot = MOB_PLAYER[d];
-		return imax(CHARS[slot].skill[weapon_skill(slot)], CHARS[slot].skill[Sk.wrestling]);
+		return math::max(CHARS[slot].skill[weapon_skill(slot)], CHARS[slot].skill[Sk.wrestling]);
 	}
 	return MONS[MOB_KIND[d]].skill;
 }
 
 int proj_kind(int a) {
 	if (MOB_PLAYER[a] >= 0) {
-		Item wpn = CHARS[MOB_PLAYER[a]].worn[Slot.weapon];
+		const Item& wpn = CHARS[MOB_PLAYER[a]].worn[Slot.weapon];
 		if (wpn.base >= 0 && ITEMS[wpn.base].skill == Sk.magery) { return 1; }
 		return 0;
 	}
@@ -216,7 +216,7 @@ void attack(int a, int d) {
 	int extra_poison = 0;
 	int leech = 0;
 	if (slot >= 0) {
-		Item wpn = CHARS[slot].worn[Slot.weapon];
+		const Item& wpn = CHARS[slot].worn[Slot.weapon];
 		sk = weapon_skill(slot);
 		askill = CHARS[slot].skill[sk];
 		if (wpn.base >= 0) {
@@ -243,7 +243,7 @@ void attack(int a, int d) {
 		extra_poison = player_bonus(slot, 3);
 		leech = player_bonus(slot, 4);
 	} else {
-		MonDef md = MONS[MOB_KIND[a]];
+		const MonDef& md = MONS[MOB_KIND[a]];
 		lo = md.lo;
 		hi = md.hi;
 		askill = md.skill;
@@ -255,7 +255,7 @@ void attack(int a, int d) {
 		ev(Ev.proj, w, MOB_X[a], MOB_Y[a], MOB_X[d], MOB_Y[d], proj_kind(a), -1, "");
 	}
 	int dskill = defense_skill(d);
-	int hit = iclamp(500 + (askill - dskill) / 2 + (slot >= 0 ? player_dex(slot) : 0), 100, 950);
+	int hit = math::clamp(500 + (askill - dskill) / 2 + (slot >= 0 ? player_dex(slot) : 0), 100, 950);
 	if (rnd(1000) >= hit) {
 		ev(Ev.miss, w, MOB_X[d], MOB_Y[d], MOB_SER[d], 0, 0, -1, "");
 		sound_at(w, MOB_X[a], MOB_Y[a], ranged ? "bow" : "swing");
@@ -295,10 +295,10 @@ void attack(int a, int d) {
 	int thorns = ds >= 0 ? player_bonus(ds, 15) : 0;
 	int att_hp_before = MOB_HP[a];
 	deal(d, dmg, a, DMG_PHYS, is_crit);
-	if (leech > 0 && mob_alive(a)) { heal_mob(a, imax(1, dmg * leech / 100), a); }
+	if (leech > 0 && mob_alive(a)) { heal_mob(a, math::max(1, dmg * leech / 100), a); }
 	if (extra_fire > 0 && mob_alive(d)) { deal(d, extra_fire, a, DMG_FIRE, false); fx_at(w, MOB_X[d], MOB_Y[d], Fx.fire, 4); }
-	if (extra_cold > 0 && mob_alive(d)) { deal(d, extra_cold, a, DMG_COLD, false); MOB_SLOW[d] = imax(MOB_SLOW[d], 20); }
-	if (extra_poison > 0 && mob_alive(d)) { MOB_POISON[d] = imax(MOB_POISON[d], 40 + extra_poison * 10); }
+	if (extra_cold > 0 && mob_alive(d)) { deal(d, extra_cold, a, DMG_COLD, false); MOB_SLOW[d] = math::max(MOB_SLOW[d], 20); }
+	if (extra_poison > 0 && mob_alive(d)) { MOB_POISON[d] = math::max(MOB_POISON[d], 40 + extra_poison * 10); }
 	if (thorns > 0 && mob_alive(a) && att_hp_before > 0) { deal(a, thorns, d, DMG_PHYS, false); }
 }
 
@@ -313,7 +313,7 @@ void kill(int d, int a) {
 		return;
 	}
 	int kind = MOB_KIND[d];
-	MonDef md = MONS[kind];
+	const MonDef& md = MONS[kind];
 	STAT_KILLS = STAT_KILLS + 1;
 	ev(Ev.death, w, x, y, MOB_SER[d], kind, 0, -1, "");
 	sound_at(w, x, y, md.boss ? "bossdie" : "die");
@@ -368,6 +368,7 @@ void player_die(int slot, int a) {
 	int m = c.mob;
 	int w = MOB_WORLD[m];
 	MOB_HP[m] = 0;
+	occ_clear(m);
 	MOB_FLAGS[m] = (MOB_FLAGS[m] | MF_GHOST) & ~MF_SWIM;
 	MOB_TARGET[m] = -1;
 	MOB_POISON[m] = 0;
@@ -381,7 +382,7 @@ void player_die(int slot, int a) {
 		c.gold = 0;
 	}
 	string by = mob_live(a) ? mob_the(a) : "misadventure";
-	say_to(slot, `You have been slain by ${by}! Your ghost drifts free. Find a healer or a shrine.`, C_RED);
+	say_to(slot, `You have been slain by ${by}! Your ghost drifts free. Follow the arrow to a healer.`, C_RED);
 	ev(Ev.banner, -1, 0, 0, -1, 0, 0, slot, "YOU HAVE DIED");
 	sound_at(w, MOB_X[m], MOB_Y[m], "death");
 	fx_at(w, MOB_X[m], MOB_Y[m], Fx.smoke, 12);
@@ -405,14 +406,37 @@ void player_resurrect(int slot, int pct) {
 	int m = c.mob;
 	if (!mob_ghost(m)) { return; }
 	MOB_FLAGS[m] = MOB_FLAGS[m] & ~MF_GHOST;
+	int w = MOB_WORLD[m];
+	if (mob_at(w, MOB_X[m], MOB_Y[m]) >= 0) {
+		array<int> p = find_free_spot(w, MOB_X[m], MOB_Y[m], 6, LAND_MASK);
+		mob_place(m, w, p[0], p[1]);
+	} else {
+		occ_set(m);
+	}
 	player_refresh(slot);
-	MOB_HP[m] = imax(1, MOB_HPMAX[m] * pct / 100);
+	MOB_HP[m] = math::max(1, MOB_HPMAX[m] * pct / 100);
 	MOB_MP[m] = MOB_MPMAX[m] / 2;
 	c.version = c.version + 1;
 	say_to(slot, "You feel the warm mud of life again!", C_GREEN);
 	ev(Ev.banner, -1, 0, 0, -2, 0, 0, slot, "RESURRECTED");
 	fx_at(MOB_WORLD[m], MOB_X[m], MOB_Y[m], Fx.holy, 20);
 	sound_at(MOB_WORLD[m], MOB_X[m], MOB_Y[m], "res");
+}
+
+// where a ghost goes to live again: the nearest healer of its world as [x, y, 1], else the way out as [x, y, 0]
+array<int> ghost_refuge(int m) {
+	int w = MOB_WORLD[m];
+	int best = 1 << 20;
+	array<int> result;
+	for (int i = 0; i < MOB_KIND.size(); ++i) {
+		if (MOB_KIND[i] < 0 || MOB_WORLD[i] != w || MOB_ROLE[i] < 0 || !ROLES[MOB_ROLE[i]].heals) { continue; }
+		int d = cheb(MOB_X[m], MOB_Y[m], MOB_X[i], MOB_Y[i]);
+		if (d < best) { best = d; result = [MOB_X[i], MOB_Y[i], 1]; }
+	}
+	if (result.size() > 0) { return result; }
+	int g = gate_in(w, 0);
+	for (int i = 0; i < GATE_W.size() && g < 0; ++i) { if (GATE_W[i] == w) { g = i; } }
+	return g < 0 ? [] : [GATE_X[g], GATE_Y[g], 0];
 }
 
 // ------------------------------------------------------ status and regen ---
@@ -433,7 +457,7 @@ void status_tick() {
 		// lava burns whoever stands in it without protection
 		if (walk_at(w, MOB_X[m], MOB_Y[m]) == 5 && !mob_ghost(m)) {
 			bool proof = slot >= 0 ? CHARS[slot].buff_fire > TICK : MONS[MOB_KIND[m]].fireproof;
-			if (!proof) { MOB_BURN[m] = imax(MOB_BURN[m], 12); }
+			if (!proof) { MOB_BURN[m] = math::max(MOB_BURN[m], 12); }
 		}
 		if (MOB_BURN[m] > 0) {
 			MOB_BURN[m] = MOB_BURN[m] - 1;
@@ -447,16 +471,16 @@ void status_tick() {
 			if (mob_ghost(m)) { continue; }
 			Character& c = CHARS[slot];
 			int regen = player_bonus(slot, 14) + (c.buff_regen > TICK ? 3 : 0);
-			int hp_every = imax(4, 28 - regen * 5 - player_str(slot) / 12);
+			int hp_every = math::max(4, 28 - regen * 5 - player_str(slot) / 12);
 			if ((TICK + slot) % hp_every == 0 && MOB_HP[m] < MOB_HPMAX[m]) { MOB_HP[m] = MOB_HP[m] + 1; }
-			int mp_every = imax(3, 22 - c.skill[Sk.meditation] / 70 - player_bonus(slot, 19) * 3);
+			int mp_every = math::max(3, 22 - c.skill[Sk.meditation] / 70 - player_bonus(slot, 19) * 3);
 			if ((TICK + slot) % mp_every == 0 && MOB_MP[m] < MOB_MPMAX[m]) {
 				MOB_MP[m] = MOB_MP[m] + 1;
 				if (MOB_MP[m] < MOB_MPMAX[m] && rnd(20) == 0) { skill_gain(slot, Sk.meditation, true); }
 			}
 		} else {
 			int rg = MONS[MOB_KIND[m]].regen;
-			if (rg > 0 && TICK % 10 == 0 && MOB_HP[m] < MOB_HPMAX[m]) { MOB_HP[m] = imin(MOB_HPMAX[m], MOB_HP[m] + rg); }
+			if (rg > 0 && TICK % 10 == 0 && MOB_HP[m] < MOB_HPMAX[m]) { MOB_HP[m] = math::min(MOB_HPMAX[m], MOB_HP[m] + rg); }
 			// out-of-combat monsters recover slowly
 			if (MOB_TARGET[m] < 0 && TICK % 20 == 0 && MOB_HP[m] < MOB_HPMAX[m]) { MOB_HP[m] = MOB_HP[m] + 1; }
 		}

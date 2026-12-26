@@ -5,34 +5,19 @@
 #include <jaiscript/core/execution_backend.hpp>
 #include <jaiscript/detail/environment.hpp>
 #include <jaiscript/detail/ast.hpp>
+#include <jaiscript/detail/class_runtime.hpp>
+#include <jaiscript/detail/engine_access.hpp>
 #include <iostream>
 #include <iomanip>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-
-#ifndef __has_feature
-#define __has_feature(x) 0
-#endif
+#include <algorithm>
+#include <vector>
 
 using namespace jai::foundry;
 
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#include <psapi.h>
-#endif
-
 namespace jai::foundry::tests {
-
-// the process's committed private memory (0 where the platform gives no cheap answer)
-inline size_t process_private_bytes() {
-#ifdef _WIN32
-	PROCESS_MEMORY_COUNTERS_EX counters{};
-	if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))) { return counters.PrivateUsage; }
-#endif
-	return 0;
-}
 
 class hot_reload_tests : public suite {
 public:
@@ -46,8 +31,10 @@ public:
 
     void forge_tests() override {
 		test("reloaded_code_is_freed_once_nothing_runs_it", [this]() {
-			// a file reloaded 200 times: each version's functions, methods, constructors and lambdas die once nothing runs them (recursion and mutual
-			// calls included), memory stays flat, and a coroutine suspended in the first version keeps running its own body
+			// a file reloaded 250 times: each version's functions, methods, constructors and lambdas die once nothing runs them (recursion and mutual
+			// calls included) and the caches that hold recent versions (the 64 texts the parse cache keeps, the code the vm retires at its next
+			// retire point) let them go, the engine's type table stays the size it was, and a coroutine suspended in the first version keeps
+			// running its own body
 			for (auto backend : {jai::backend_type::interpreter, jai::backend_type::vm}) {
 				const std::string label = backend == jai::backend_type::vm ? "vm" : "interpreter";
 				auto engine = jai::foundry::make_engine();
@@ -56,6 +43,10 @@ public:
 					const jai::script_value f = engine->execute(name);
 					const auto* thunk = f.as_function().target<jai::script_callable_thunk>();
 					return std::weak_ptr<const jai::block_stmt>(thunk->payload.fn->body);
+				};
+				auto method_of = [&](const char* cls, const char* name) {
+					const auto definition = jai::detail::engine_access::get_class_definition(*engine, cls);
+					return std::weak_ptr<const jai::function_decl>(definition ? definition->single_method_overload_ptr(jai::detail::engine_access::symbolize(*engine, name)) : nullptr);
 				};
 				auto source = [](int round) {
 					const std::string k = std::to_string(round);
@@ -77,21 +68,24 @@ public:
 					engine->execute_file(file.string());
 				};
 				reload(0);
-				const auto fact0 = body_of("fact"), ping0 = body_of("ping"), adder0 = body_of("adder"), drive0 = body_of("drive");
-				size_t at_100 = 0;
-				for (int round = 1; round <= 200; ++round) {
+				const auto fact0 = body_of("fact"), ping0 = body_of("ping"), pong0 = body_of("pong"), adder0 = body_of("adder"), drive0 = body_of("drive");
+				size_t types_at_100 = 0;
+				std::vector<std::weak_ptr<const void>> later;   // the code of versions 101 to 120, held by nothing 130 reloads later
+				for (int round = 1; round <= 250; ++round) {
 					reload(round);
-					if (round == 100) { at_100 = jai::foundry::tests::process_private_bytes(); }
+					if (round == 100) { types_at_100 = jai::detail::engine_access::interned_type_count(*engine); }
+					if (round > 100 && round <= 120) {
+						for (const char* name : {"fact", "ping", "pong", "drive", "adder"}) { later.push_back(body_of(name)); }
+						for (const char* name : {"sum", "other", "twice"}) { later.push_back(method_of("Node", name)); }
+					}
 				}
-				const size_t at_200 = jai::foundry::tests::process_private_bytes();
-				check(fact0.expired() && ping0.expired() && adder0.expired() && drive0.expired(), label + ": the first version's code is freed");
+				check(fact0.expired() && ping0.expired() && pong0.expired() && adder0.expired() && drive0.expired(), label + ": the first version's code is freed");
+				check_eq(size_t(0), static_cast<size_t>(std::count_if(later.begin(), later.end(), [](const std::weak_ptr<const void>& w) { return !w.expired(); })),
+				         label + ": versions 101 to 120 are freed");
+				check_eq(types_at_100, jai::detail::engine_access::interned_type_count(*engine), label + ": 150 more reloads intern no type");
 				check_eq((int64_t)1, engine->execute("KEPT.next()").as_int(), label + ": the suspended coroutine runs its own body");
-				check_eq((int64_t)200000, engine->execute("counter().next()").as_int(), label + ": a new coroutine runs the last version");
+				check_eq((int64_t)250000, engine->execute("counter().next()").as_int(), label + ": a new coroutine runs the last version");
 				check_eq(engine->execute("drive()").as_int(), engine->execute("drive()").as_int(), label + ": the last version still runs");
-#if !defined(__SANITIZE_ADDRESS__) && !__has_feature(address_sanitizer)
-				// ASan's quarantine holds freed memory, so private bytes keep growing there
-				check(at_200 <= at_100 + 4 * 1024 * 1024, label + ": 100 more reloads keep memory flat (" + std::to_string(at_100) + " -> " + std::to_string(at_200) + ")");
-#endif
 				std::error_code ignored;
 				std::filesystem::remove(file, ignored);
 			}
@@ -542,7 +536,7 @@ public:
                 auto holder = DataHolder();
                 holder.int_val = 100;
                 holder.array_val = [10, 20, 30, 40];
-                holder.map_val = {"a": 1, "b": 2};
+                holder.map_val = {"a": "one", "b": "two"};
                 
                 // Verify initial values
                 check_value("int_val is 100", holder.int_val == 100);
@@ -1046,7 +1040,7 @@ public:
                         y = y + 1.0;
                     }
 
-                    void analyze() {       // New method
+                    float analyze() {      // New method
                         return x * y;
                     }
                 }

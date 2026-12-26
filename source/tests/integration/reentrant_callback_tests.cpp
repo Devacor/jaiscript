@@ -567,43 +567,20 @@ public:
 			// converts in the calling frame and the function's own try catches it, on both backends, proofs on and off
 			// (an acceptance case; the unfused call's argument zone does the same). The engine's teardown never reads the program
 			// scope's r: a property reference owns nothing, so the getter runs no more once the engine dies.
-			struct source_t { engine* eng = nullptr; int throw_at = 3; bool armed = false; int calls = 0; };
-			auto run = [&](bool vm, bool proofs, int throw_at) -> std::string {
-				source_t source{ nullptr, throw_at };   // declared first: the engine refers to it until it dies
-				auto e = jai::foundry::make_default_engine();
-				source.eng = e.get();
-				e->set_backend(vm ? backend_type::vm : backend_type::interpreter);
-				if (!proofs) { e->type_proofs(false); }
-				stdlib::register_all(*e);
-				dynamic_binder<source_t>(*e, "Source").property("number", [](source_t& s) -> script_int {
-					if (s.armed && ++s.calls == s.throw_at) { throw std::runtime_error("boom"); }
-					return 1;
-				}, nullptr).build();
-				e->add_global_ref("box", source);
-				(void)e->execute("var& r = box.number; var SRC = [0];");
-				std::string result;
-				{
-					auto reference = detail::engine_access::get_global_environment(*e)->get_ref("r");
-					if (!reference) { return "no reference"; }
-					auto src = e->get_variable("SRC");
-					src.as_array()[0] = reference.value().get();
-					source.armed = true; source.calls = 0;
-					std::string out;
-					try { out = e->execute("string probe() { array<int> dst = []; int i = 0; try { while (i < 4) { dst.push(SRC[0]); i++; } } catch (err) { return \"caught:\" + err + \"|\" + to_string(i) + \"|\" + to_string(dst.size()); } return \"ok:\" + to_string(dst.size()); } probe();").to_string(); }
-					catch (const std::exception& ex) { out = std::string("throw:") + ex.what(); }
-					result = out + "|calls=" + std::to_string(source.calls);
-				}
-				const int calls_before_teardown = source.calls;
-				e.reset();
-				if (source.calls != calls_before_teardown) { result += "|teardown ran the getter"; }
-				return result;
-			};
 			for (bool proofs : { true, false }) {
 				for (int at : { 3, 1 }) {
-					const std::string i = run(false, proofs, at), v = run(true, proofs, at);
+					const std::string i = throwing_getter_push(false, false, proofs, at), v = throwing_getter_push(true, false, proofs, at);
 					check_eq(i, v, "the fused push's argument: both backends");
 					const std::string want = at == 3 ? "caught:boom|2|2|calls=3" : "caught:boom|0|0|calls=1";
 					check_eq(want, v, "caught by the pushing function's own try");
+				}
+			}
+		});
+		test("a_native_getters_exception_in_a_push_argument_is_the_scripts_in_register_form", [this]() {
+			// the same fixture with probe in register form: the getter runs once a push, and its exception is the pushing function's to catch
+			for (bool proofs : { true, false }) {
+				for (int at : { 3, 1 }) {
+					check_eq(std::string(at == 3 ? "caught:boom|2|2|calls=3" : "caught:boom|0|0|calls=1"), throwing_getter_push(true, true, proofs, at), "caught by the pushing function's own try");
 				}
 			}
 		});
@@ -631,6 +608,42 @@ public:
 			check_true(nested_failures.empty(), nested_failures.empty() ? std::string() : "nested execute could not see its instance vars: " + nested_failures.front());
 			check_eq((int64_t)111, r.as_int(), "instance-scoped nested runs landed and left the outer frame intact");
 		});
+	}
+
+private:
+	// A property reference planted in an array<var> element through the native array view, its getter throwing on call throw_at: what a
+	// function that pushes the element four times inside its own try returns, and the getter's calls
+	struct throwing_source { engine* eng = nullptr; int throw_at = 3; bool armed = false; int calls = 0; };
+	static std::string throwing_getter_push(bool vm, bool registers, bool proofs, int throw_at) {
+		throwing_source source{ nullptr, throw_at };   // declared first: the engine refers to it until it dies
+		auto e = jai::foundry::make_default_engine();
+		source.eng = e.get();
+		e->set_backend(vm ? backend_type::vm : backend_type::interpreter);
+		if (registers) { detail::engine_access::register_vm(*e, true); }
+		if (!proofs) { e->type_proofs(false); }
+		stdlib::register_all(*e);
+		dynamic_binder<throwing_source>(*e, "Source").property("number", [](throwing_source& s) -> script_int {
+			if (s.armed && ++s.calls == s.throw_at) { throw std::runtime_error("boom"); }
+			return 1;
+		}, nullptr).build();
+		e->add_global_ref("box", source);
+		(void)e->execute("var& r = box.number; var SRC = [0];");
+		std::string result;
+		{
+			auto reference = detail::engine_access::get_global_environment(*e)->get_ref("r");
+			if (!reference) { return "no reference"; }
+			auto src = e->get_variable("SRC");
+			src.as_array()[0] = reference.value().get();
+			source.armed = true; source.calls = 0;
+			std::string out;
+			try { out = e->execute("string probe() { array<int> dst = []; int i = 0; try { while (i < 4) { dst.push(SRC[0]); i++; } } catch (err) { return \"caught:\" + err + \"|\" + to_string(i) + \"|\" + to_string(dst.size()); } return \"ok:\" + to_string(dst.size()); } probe();").to_string(); }
+			catch (const std::exception& ex) { out = std::string("throw:") + ex.what(); }
+			result = out + "|calls=" + std::to_string(source.calls);
+		}
+		const int calls_before_teardown = source.calls;
+		e.reset();
+		if (source.calls != calls_before_teardown) { result += "|teardown ran the getter"; }
+		return result;
 	}
 };
 

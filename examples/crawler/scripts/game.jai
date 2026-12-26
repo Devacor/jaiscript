@@ -242,7 +242,7 @@ function floor_summary() -> void {
 	log_ink(INK_DIM, `Floor ${G.floor} behind you after ${G.turn - FLOOR_START_TURN} turns: ${now.kills - FLOOR_START.kills} kills, +${now.gold - FLOOR_START.gold} gold${levels}.`);
 }
 
-function start_new_game(Species species, Profession calling, string hero_name) -> void {
+function start_new_game(const Species& species, const Profession& calling, string hero_name) -> void {
 	NOTICED = {};
 	G.player = Player(species, calling);
 	if (hero_name != "") { G.player.name = hero_name; }
@@ -331,7 +331,7 @@ function player_turn(int rot) -> bool {
 }
 
 // on the overhead map the keys walk by compass, and the facing follows the step
-function player_move_map(Step d) -> bool {
+function player_move_map(const Step& d) -> bool {
 	if (iabs(d.dx) + iabs(d.dy) != 1) {
 		log_msg("Your facing-locked feet refuse the diagonal.");
 		return false;
@@ -470,7 +470,7 @@ function monsters_act() -> void {
 		notice_player(m);
 	}
 	array<Monster> living;
-	for (auto m : G.monsters) {
+	for (const auto& m : G.monsters) {
 		if (m.alive) { living.push(m); }
 	}
 	G.monsters = living;
@@ -501,7 +501,7 @@ function accumulate_hash() -> void {
 	h = mix32(h, G.player.inventory.size() * 16 + G.player.effects.size());
 	int live = 0;
 	int acc = 0;
-	for (auto m : G.monsters) {
+	for (const auto& m : G.monsters) {
 		if (!m.alive) { continue; }
 		live += 1;
 		acc = (acc + m.x * 977 + m.y * 331 + m.hp * 7) & 0xFFFFFFFF;
@@ -596,7 +596,7 @@ function turn_key_for(int target_facing) -> string { return (target_facing - G.f
 function key_toward(int target_facing) -> string { return target_facing == G.facing ? "w" : turn_key_for(target_facing); }
 
 function pilot_has_upgrade() -> bool {
-	for (auto it : G.player.inventory) {
+	for (const auto& it : G.player.inventory) {
 		if (!it.is_gear()) { continue; }
 		var current = G.player.worn(it.kind);
 		if (current == null || gear_score(it) > gear_score(current)) { return true; }
@@ -618,7 +618,7 @@ coroutine string pilot_brain() {
 	while (true) {
 		if (G.player.hp * 3 < G.player.total_max_hp()) {
 			bool has_potion = false;
-			for (auto it : G.player.inventory) {
+			for (const auto& it : G.player.inventory) {
 				if (it.kind == "potion") { has_potion = true; }
 			}
 			if (has_potion) { yield "p"; continue; }
@@ -631,7 +631,7 @@ coroutine string pilot_brain() {
 		}
 		// a foe at a cardinal neighbour: face it, then walk into it
 		string fight_key = "";
-		for (auto m : G.monsters) {
+		for (const auto& m : G.monsters) {
 			if (!m.alive) { continue; }
 			int mdx = m.x - G.player.x;
 			int mdy = m.y - G.player.y;
@@ -644,7 +644,7 @@ coroutine string pilot_brain() {
 		if (loot_floor != G.floor || ground_index_at(loot_x, loot_y) < 0) { loot_x = -1; }
 		if (loot_x < 0 && G.player.inventory.size() < 20) {
 			int best_d = 14;
-			for (auto it : G.ground) {
+			for (const auto& it : G.ground) {
 				int d = cheb(it.x, it.y, G.player.x, G.player.y);
 				if (d < best_d) {
 					best_d = d;
@@ -658,7 +658,7 @@ coroutine string pilot_brain() {
 		int gy = loot_x >= 0 ? loot_y : G.stairs_y;
 		if (G.floor >= 10) {
 			gx = -1;
-			for (auto m : G.monsters) {
+			for (const auto& m : G.monsters) {
 				if (m.alive && m.behavior == "boss") {
 					gx = m.x;
 					gy = m.y;
@@ -682,7 +682,7 @@ class SaveFile { int version; int seed; int rng; Game game; }
 
 function save_game() -> void {
 	G.boss_co = null;
-	file::write(save_path, to_json(SaveFile{SAVE_VERSION, host_seed, RNG.state(), G}));
+	if (!file::write(save_path, to_json(SaveFile{SAVE_VERSION, host_seed, RNG.state(), G}))) { host_log("Save FAILED writing " + save_path); }
 }
 
 function load_game() -> bool {
@@ -711,7 +711,7 @@ function load_game() -> bool {
 
 // -------------------------------------------------------------- summary ---
 function print_run_summary(string label) -> void {
-	Player p = G.player;
+	const Player& p = G.player;
 	host_log("");
 	host_log(`=== ${label} ===`);
 	host_log(`backend: ${host_backend}  seed: ${host_seed}`);

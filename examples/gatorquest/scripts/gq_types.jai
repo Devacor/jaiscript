@@ -75,6 +75,10 @@ class ClientView {
 	int armor = 0;
 	int luck = 0;
 	int ghost = 0;
+	bool guided = false;          // a ghost is told where to go: a healer, or the way out of a world without one
+	int guide_x = 0;
+	int guide_y = 0;
+	bool guide_heals = false;
 	string name = "";
 	string title = "";
 	int hue = 0;

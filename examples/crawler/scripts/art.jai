@@ -20,7 +20,7 @@ function theme_index(int floor) -> int {
 	return (floor - 1) / 2;
 }
 
-function theme_of(int floor) -> Theme { return DEPTH_THEMES[theme_index(floor)]; }
+function theme_of(int floor) -> Theme& { return DEPTH_THEMES[theme_index(floor)]; }
 function theme_name(int floor) -> string { return theme_of(floor).name; }
 
 // ---------------------------------------------------------------- textures ---
@@ -186,7 +186,7 @@ function tex_mushrooms(array<int>& t, int seed) -> void {
 	}
 }
 
-function stamp(array<int>& t, int u0, int v0, array<string> rows, string key, int code) -> void {
+function stamp(array<int>& t, int u0, int v0, const array<string>& rows, string key, int code) -> void {
 	for (int r = 0; r < rows.size(); ++r) {
 		string row = rows[r];
 		for (int c = 0; c < row.size(); ++c) {
@@ -340,7 +340,7 @@ array<int> ART_OFF = [];
 array<int> ART_TEX = [];
 map<string, int> ART_ID = {};
 
-function art(string name, array<string> rows) -> void {
+function art(string name, const array<string>& rows) -> void {
 	int w = rows[0].size();
 	ART_ID[name] = ART_W.size();
 	ART_W.push(w);

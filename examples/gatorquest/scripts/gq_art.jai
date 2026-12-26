@@ -4,20 +4,26 @@
 
 import "gq_vid.jai";
 
+using math::ivec3;
+
 // ---- named colors
 array<string> COLOR_NAMES = ["white", "black", "gray", "darkgray", "red", "crimson", "green", "moss", "olive", "teal", "cyan", "blue",
 	"navy", "purple", "pink", "yellow", "gold", "orange", "brown", "tan", "straw", "leather", "wood", "steel", "silver", "iron", "rust",
 	"bone", "ice", "lava", "obsidian", "slime", "ghost", "ghoul", "wisp", "char", "paper", "pearl", "copper", "mithril", "sky", "snow",
 	"stone", "hue0", "hue1", "hue2", "hue3", "hue4", "hue5", "hue6", "hue7", "hue8", "hue9", "hue10", "hue11", "hue12", "hue13", "hue14", "hue15"];
-array<int> COLOR_RGB = [
-	255, 255, 255, 24, 22, 28, 128, 128, 136, 70, 70, 78, 214, 48, 40, 150, 24, 44, 70, 178, 64, 96, 124, 52, 124, 128, 44,
-	40, 150, 146, 90, 220, 232, 60, 104, 224, 36, 48, 118, 156, 76, 206, 240, 150, 176, 244, 222, 70, 244, 192, 44, 244, 140, 40,
-	124, 82, 42, 204, 172, 122, 222, 202, 112, 146, 94, 52, 136, 92, 50, 172, 182, 194, 204, 210, 220, 114, 114, 124, 164, 84, 42,
-	232, 222, 190, 172, 222, 255, 255, 104, 30, 56, 34, 70, 124, 224, 64, 204, 232, 244, 124, 164, 112, 184, 255, 204, 64, 44, 34,
-	236, 226, 200, 236, 236, 246, 204, 124, 72, 150, 222, 232, 150, 202, 255, 240, 246, 255, 144, 144, 144,
+array<ivec3> COLOR_RGB = [
+	ivec3(255, 255, 255), ivec3(24, 22, 28), ivec3(128, 128, 136), ivec3(70, 70, 78), ivec3(214, 48, 40), ivec3(150, 24, 44),
+	ivec3(70, 178, 64), ivec3(96, 124, 52), ivec3(124, 128, 44), ivec3(40, 150, 146), ivec3(90, 220, 232), ivec3(60, 104, 224),
+	ivec3(36, 48, 118), ivec3(156, 76, 206), ivec3(240, 150, 176), ivec3(244, 222, 70), ivec3(244, 192, 44), ivec3(244, 140, 40),
+	ivec3(124, 82, 42), ivec3(204, 172, 122), ivec3(222, 202, 112), ivec3(146, 94, 52), ivec3(136, 92, 50), ivec3(172, 182, 194),
+	ivec3(204, 210, 220), ivec3(114, 114, 124), ivec3(164, 84, 42), ivec3(232, 222, 190), ivec3(172, 222, 255), ivec3(255, 104, 30),
+	ivec3(56, 34, 70), ivec3(124, 224, 64), ivec3(204, 232, 244), ivec3(124, 164, 112), ivec3(184, 255, 204), ivec3(64, 44, 34),
+	ivec3(236, 226, 200), ivec3(236, 236, 246), ivec3(204, 124, 72), ivec3(150, 222, 232), ivec3(150, 202, 255), ivec3(240, 246, 255),
+	ivec3(144, 144, 144),
 	// player gator hues
-	82, 150, 60, 60, 130, 100, 150, 140, 50, 110, 90, 60, 60, 110, 150, 150, 70, 60, 120, 80, 150, 80, 160, 140,
-	170, 120, 60, 90, 90, 90, 200, 190, 170, 60, 170, 90, 150, 50, 90, 50, 90, 60, 200, 150, 60, 40, 140, 170
+	ivec3(82, 150, 60), ivec3(60, 130, 100), ivec3(150, 140, 50), ivec3(110, 90, 60), ivec3(60, 110, 150), ivec3(150, 70, 60),
+	ivec3(120, 80, 150), ivec3(80, 160, 140), ivec3(170, 120, 60), ivec3(90, 90, 90), ivec3(200, 190, 170), ivec3(60, 170, 90),
+	ivec3(150, 50, 90), ivec3(50, 90, 60), ivec3(200, 150, 60), ivec3(40, 140, 170)
 ];
 map<string, int> COLOR_INDEX;
 
@@ -28,21 +34,18 @@ void colors_init() {
 
 int crgb(string name) {
 	int i = COLOR_INDEX.get(name, 2);
-	return rgb(COLOR_RGB[i * 3], COLOR_RGB[i * 3 + 1], COLOR_RGB[i * 3 + 2]);
+	return rgb_of(COLOR_RGB[i]);
 }
 
 // scale a named color: pct 100 = itself
 int cscale(string name, int pct) {
 	int i = COLOR_INDEX.get(name, 2);
-	return rgb(COLOR_RGB[i * 3] * pct / 100, COLOR_RGB[i * 3 + 1] * pct / 100, COLOR_RGB[i * 3 + 2] * pct / 100);
+	return rgb_of(COLOR_RGB[i] * pct / 100);
 }
 
 int clight(string name, int pct) {
 	int i = COLOR_INDEX.get(name, 2);
-	int r = COLOR_RGB[i * 3];
-	int g = COLOR_RGB[i * 3 + 1];
-	int b = COLOR_RGB[i * 3 + 2];
-	return rgb(r + (255 - r) * pct / 100, g + (255 - g) * pct / 100, b + (255 - b) * pct / 100);
+	return rgb_of(COLOR_RGB[i] + (255 - COLOR_RGB[i]) * pct / 100);
 }
 
 // ------------------------------------------------------------ textures ---
@@ -64,7 +67,7 @@ int ANIM_BREEZE = 3;
 // a speckle test on the 8x8 design grid, stable across tile sizes
 bool speck(int u, int v, int salt, int permille) { return (hash3(u, v, salt) % 1000) < permille; }
 
-bool disc_hit(int fx, int fy, int cx, int cy, int r) { return (fx - cx) * (fx - cx) + (fy - cy) * (fy - cy) <= r * r; }
+bool disc_hit(int fx, int fy, int cx, int cy, int r) { return math::distance_squared(fx, fy, cx, cy) <= r * r; }
 
 // a color nudged by an element's id (a stone, a plank, a brick): a little lighter or darker, warmer or cooler
 int vary(int r, int g, int b, int id, int salt, int lift) {
@@ -188,21 +191,21 @@ int tex_pixel(int t, int vr, int f, int px, int py, int S) {
 		}
 		if (t == T_PINE) {
 			int half = (fy - 60) * 380 / 820;
-			if (fy > 60 && fy < 820 && iabs(cx - 500) < half) {
+			if (fy > 60 && fy < 820 && math::abs(cx - 500) < half) {
 				if ((cx + fy / 3) % 250 < 60) { return cx < 500 ? rgb(66, 140, 76) : rgb(40, 110, 60); }
 				return cx < 470 ? rgb(34, 98, 54) : rgb(22, 74, 42);
 			}
 			if (fx > 420 && fx < 580 && fy >= 800) { return rgb(96, 64, 34); }
-			if (fy > 780 && iabs(fx - 580) < 330) { return rgb(48, 108, 44); }
+			if (fy > 780 && math::abs(fx - 580) < 330) { return rgb(48, 108, 44); }
 			return bg;
 		}
 		if (t == T_CYPRESS) {
-			if (iabs(fx - 500) < 260 - iabs(fy - 400) / 4 && fy < 780) { return speck(u, v, 97, 250) ? rgb(130, 150, 110) : rgb(52, 92, 40); }
+			if (math::abs(fx - 500) < 260 - math::abs(fy - 400) / 4 && fy < 780) { return speck(u, v, 97, 250) ? rgb(130, 150, 110) : rgb(52, 92, 40); }
 			if (fx > 380 && fx < 620 && fy >= 700) { return rgb(90, 70, 50); }
 			return bg;
 		}
 		if (t == T_DEADTREE) {
-			if ((iabs(fx - 500) < 90 && fy > 200) || (fy > 250 && fy < 350 && fx > 250 && fx < 750) || (fy > 150 && fy < 250 && (fx < 300 || fx > 700) && fx > 150 && fx < 850)) { return rgb(96, 84, 70); }
+			if ((math::abs(fx - 500) < 90 && fy > 200) || (fy > 250 && fy < 350 && fx > 250 && fx < 750) || (fy > 150 && fy < 250 && (fx < 300 || fx > 700) && fx > 150 && fx < 850)) { return rgb(96, 84, 70); }
 			return bg;
 		}
 		if (disc_hit(cx, fy, 500, 560, 330)) {
@@ -418,7 +421,7 @@ int tex_pixel(int t, int vr, int f, int px, int py, int S) {
 	}
 	if (t == T_GATE) {
 		if (disc_hit(fx, fy, 500, 500, 460)) {
-			int ring = (iabs(fx - 500) + iabs(fy - 500)) / 90 + f;
+			int ring = (math::abs(fx - 500) + math::abs(fy - 500)) / 90 + f;
 			array<int> swirl = [rgb(90, 60, 230), rgb(140, 100, 250), rgb(60, 160, 250), rgb(200, 180, 255)];
 			return swirl[ring % 4];
 		}
@@ -435,7 +438,7 @@ int tex_pixel(int t, int vr, int f, int px, int py, int S) {
 		return rgb(190, 190, 180);
 	}
 	if (t == T_CRYSTAL) {
-		if ((iabs(fx - 300) < 120 && fy > 200) || (iabs(fx - 650) < 140 && fy > 350) || (iabs(fx - 480) < 90 && fy > 100 && fy < 600)) {
+		if ((math::abs(fx - 300) < 120 && fy > 200) || (math::abs(fx - 650) < 140 && fy > 350) || (math::abs(fx - 480) < 90 && fy > 100 && fy < 600)) {
 			return (u + v + f) % 3 == 0 ? rgb(220, 255, 255) : rgb(90, 220, 240);
 		}
 		return rgb(130, 180, 230);
@@ -491,10 +494,10 @@ int season_px(int t, int c) {
 	bool ground = t == T_GRASS || t == T_TALLGRASS || t == T_FLOWERS;
 	bool leaf = t == T_OAK || t == T_PINE || t == T_BUSH || t == T_REEDS || t == T_CYPRESS;
 	if (!ground && !leaf) { return c; }
-	int r = PAL_R[c];
-	int g = PAL_G[c];
-	int b = PAL_B[c];
-	int lum = (r * 3 + g * 6 + b) / 10;
+	int r = PAL_RGB[c].x;
+	int g = PAL_RGB[c].y;
+	int b = PAL_RGB[c].z;
+	int lum = math::dot(PAL_RGB[c], ivec3(3, 6, 1)) / 10;
 	bool green = g > r + 6 && g > b;
 	if (SEASON == 2) {
 		if (ground) { return rgb(176 + lum / 4, 188 + lum / 5, 210 + lum / 6); }

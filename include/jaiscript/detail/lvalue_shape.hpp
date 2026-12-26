@@ -12,9 +12,61 @@
 
 namespace jai::detail {
 
+	// The two expressions a conditional or a ?? hands one of on as it is; none of any other
+	struct expression_arms {
+		const expression* first = nullptr;
+		const expression* second = nullptr;
+		explicit operator bool() const noexcept { return first != nullptr; }
+	};
+	inline expression_arms arms_of(const expression* e) noexcept {
+		if (e && e->get_type() == node_type::ternary_expr) { return { static_cast<const ternary_expr*>(e)->then_expression.get(), static_cast<const ternary_expr*>(e)->else_expression.get() }; }
+		if (e && e->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(e)->op.type == token_type::question_question) {
+			return { static_cast<const binary_expr*>(e)->left.get(), static_cast<const binary_expr*>(e)->right.get() };
+		}
+		return {};
+	}
+
+} // namespace jai::detail
+
+namespace jai {
+
+	// Lvalue-shaped initializer / assignment source (identifier, member, subscript, and a
+	// conditional or ?? with such an operand, which may yield it): an existing object the
+	// store must copy. Everything else (call, construction, literal, operator result) is a
+	// temporary the store may move. Shared by both backends.
+	inline bool is_lvalue_shaped_expr(const expression* e) noexcept {
+		if (!e) return false;
+		const node_type t = e->get_type();
+		if (t == node_type::identifier_expr || t == node_type::member_expr || t == node_type::this_expr) return true;   // this: C++'s *this
+		if (const auto arms = detail::arms_of(e)) { return is_lvalue_shaped_expr(arms.first) || is_lvalue_shaped_expr(arms.second); }
+		return t == node_type::binary_expr && static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket;
+	}
+
+	// The shape of the container a subscript reads: an element is a place by its shape where the chain of subscripts starts from one. One
+	// that starts from a call's result is a place where the call returned a T&, which its value tells at each step; so does a member's of such a
+	// result where a reference binds the element
+	inline bool is_lvalue_shaped_container(const expression* e) noexcept {
+		for (e = detail::written_operand(e); e && e->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket;) {
+			e = detail::written_operand(static_cast<const binary_expr*>(e)->left.get());
+		}
+		if (e && e->get_type() == node_type::member_expr && (static_cast<const member_expr*>(e)->place_read & member_expr::place_read_container)) { return false; }
+		return is_lvalue_shaped_expr(e);
+	}
+
+} // namespace jai
+
+namespace jai::detail {
+
+	// The right operand as the program wrote it: the VM reads it with its place where a class's operator writes through its T& (cast_expr::placed)
+	inline const expression* written_right(const binary_expr& operation) {
+		const expression* const right = operation.right.get();
+		const auto* const read = right->get_type() == node_type::cast_expr ? static_cast<const cast_expr*>(right) : nullptr;
+		return read && read->placed ? read->placed.get() : right;
+	}
+
 	// Structural classifier for ref-bindable lvalue arguments: chains of plain member
-	// steps (no ::, ?., ->), cast<T&> links and subscripts with int-literal or identifier indices over
-	// an identifier or `this` base, at least one step deep. Bare identifiers keep the
+	// steps (. and ->, no ?.), cast<T&> links and subscripts with int-literal or identifier indices over
+	// an identifier, `this` or a static (C::o, ns::o) base, at least one step deep. Bare identifiers keep the
 	// existing slot/env metadata path; everything else keeps the non-lvalue error.
 	inline bool is_ref_bindable_lvalue(const expression* e) {
 		bool has_step = false;
@@ -22,7 +74,10 @@ namespace jai::detail {
 			const node_type t = e->get_type();
 			if (t == node_type::member_expr) {
 				const auto* m = static_cast<const member_expr*>(e);
-				if (m->is_static || m->null_safe || m->is_arrow) {
+				if (m->is_static) {
+					return has_step;
+				}
+				if (m->null_safe) {
 					return false;
 				}
 				e = m->object.get();
@@ -32,7 +87,7 @@ namespace jai::detail {
 				if (b->op.type != token_type::left_bracket || !b->right) {
 					return false;
 				}
-				const node_type it = b->right->get_type();
+				const node_type it = written_right(*b)->get_type();
 				if (it == node_type::literal_expr) {
 					if (static_cast<const literal_expr*>(b->right.get())->value.raw_storage_index() != script_value::TYPEID_INT) {
 						return false;
@@ -54,6 +109,28 @@ namespace jai::detail {
 		return false;
 	}
 
+	// The container a builtin call hands an element of back from (xs.first(), last(), front(), back(), m.get(key)), null for any other call
+	inline const expression* element_handing_receiver(const expression* e) {
+		if (!e || e->get_type() != node_type::call_expr) { return nullptr; }
+		const auto* call = static_cast<const call_expr*>(e);
+		if (!call->callee || call->callee->get_type() != node_type::member_expr) { return nullptr; }
+		const auto* m = static_cast<const member_expr*>(call->callee.get());
+		if (m->is_static) { return nullptr; }
+		const bool element = call->arguments.empty() ? (m->member == "first" || m->member == "last" || m->member == "front" || m->member == "back")
+		                                             : call->arguments.size() == 1 && m->member == "get";
+		return element ? m->object.get() : nullptr;
+	}
+	// get(key, fallback): the element, or the fallback itself where the key is missing
+	inline bool hands_element_or_fallback(const call_expr* call) {
+		const auto* m = call->callee && call->callee->get_type() == node_type::member_expr ? static_cast<const member_expr*>(call->callee.get()) : nullptr;
+		return m && !m->is_static && m->member == "get" && call->arguments.size() == 2;
+	}
+
+	// A call argument a reference parameter binds by its shape: a chain above, or `this`, the object the method runs on (C++'s *this)
+	inline bool is_ref_bindable_argument(const expression* e) {
+		return e && (e->get_type() == node_type::this_expr || is_ref_bindable_lvalue(e));
+	}
+
 	// A subscript names an element when its container is an lvalue: a name, member or element by shape, or any container
 	// expression that evaluated to a reference (a call returning T&, cast<T&>, a conditional of lvalues)
 	inline bool subscript_base_is_lvalue(bool lvalue_shape, const script_value& container_raw) {
@@ -68,6 +145,73 @@ namespace jai::detail {
 	// (see the element-share branch in resolve_ref_lvalue).
 	inline bool is_member_final_ref_lvalue(const expression* e) {
 		return e && e->get_type() == node_type::member_expr && is_ref_bindable_lvalue(e);
+	}
+
+	// A read chain's link: a member read or a subscript (transient_read.hpp, "Read chains")
+	inline bool read_chain_link(const expression* e) {
+		if (e->get_type() == node_type::member_expr) { return !static_cast<const member_expr*>(e)->is_static; }
+		return e->get_type() == node_type::binary_expr && static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket;
+	}
+
+	// What a chain's link reads from
+	inline const expression* link_base(const expression* link) {
+		return link->get_type() == node_type::member_expr ? static_cast<const member_expr*>(link)->object.get() : static_cast<const binary_expr*>(link)->left.get();
+	}
+
+	// What a chain of members, subscripts and casts starts at
+	inline const expression* chain_start(const expression* chain) {
+		for (;;) {
+			if (read_chain_link(chain)) { chain = link_base(chain); }
+			else if (chain->get_type() == node_type::cast_expr) { chain = static_cast<const cast_expr*>(chain)->operand.get(); }
+			else { return chain; }
+		}
+	}
+
+	// `link` is one of the links a store into `target` goes through, the store's own aside
+	inline bool store_goes_through(const expression* target, const expression* link) {
+		while (target && read_chain_link(target)) {
+			target = link_base(target);
+			if (target == link) { return true; }
+		}
+		return false;
+	}
+
+	// A declared result that names what outlives the call: a handle or a T&
+	inline bool returns_a_place(const type_info* returned) {
+		return returned && (returned->base_type == script_value_type::jai_shared_ptr_type || returned->base_type == script_value_type::jai_reference_type);
+	}
+
+	inline bool chain_root_is_temporary(const expression* root) {
+		switch (root->get_type()) {
+			case node_type::identifier_expr:
+			case node_type::this_expr:
+			case node_type::super_expr:
+			case node_type::member_expr:   // a static read (C::x, ns::v): a link would have continued the walk
+				return false;
+			default:
+				return true;
+		}
+	}
+
+	// e gives a temporary an object can live in: anything but a name, a member, an element or a plain literal, also as a conditional, a ?? or a
+	// cast<T&> hands it on
+	inline bool gives_temporary(const expression* e) {
+		e = written_operand(e);
+		if (!e || read_chain_link(e) || e->get_type() == node_type::literal_expr) { return false; }
+		if (const expression_arms arms = arms_of(e)) { return gives_temporary(arms.first) || gives_temporary(arms.second); }
+		if (e->get_type() == node_type::cast_expr && static_cast<const cast_expr*>(e)->by_reference) { return gives_temporary(static_cast<const cast_expr*>(e)->operand.get()); }
+		return chain_root_is_temporary(e);
+	}
+
+	// `mk().q`, `mk()[0]`, or a conditional or ?? that may yield one: an instance nothing but the value read holds is a part of a
+	// temporary, which a variable copies
+	inline bool reads_part_of_temporary(const expression* e) {
+		e = written_operand(e);
+		if (!e) { return false; }
+		if (const expression_arms arms = arms_of(e)) { return reads_part_of_temporary(arms.first) || reads_part_of_temporary(arms.second); }
+		if (!read_chain_link(e)) { return false; }
+		while (e && read_chain_link(e)) { e = link_base(e); }
+		return e && chain_root_is_temporary(e);
 	}
 
 	// The storage index a value of T's kind has (int, float, bool, string), 0xFF when every store runs T's table, 0 for no
@@ -127,17 +271,16 @@ namespace jai::detail {
 		}
 	}
 
-	// What a reference binding can name without running code that may return by value: a variable, a member, an element,
+	// What a reference binding can name without running code that may return by value: a variable, `this`, a member, an element,
 	// cast<T&>, a conditional of those
 	inline bool names_storage(const expression* e) {
 		if (!e) { return false; }
 		switch (e->get_type()) {
 			case node_type::identifier_expr:
+			case node_type::this_expr:
 				return true;
-			case node_type::member_expr: {
-				const auto* m = static_cast<const member_expr*>(e);
-				return !m->null_safe && !m->is_arrow;
-			}
+			case node_type::member_expr:
+				return !static_cast<const member_expr*>(e)->null_safe;
 			case node_type::binary_expr:
 				return static_cast<const binary_expr*>(e)->op.type == token_type::left_bracket;
 			case node_type::cast_expr:
@@ -151,9 +294,40 @@ namespace jai::detail {
 		}
 	}
 
+	// `this` where an lvalue is taken: the object itself (C++ *this)
+	inline expression_ptr this_by_reference(type_info_ptr object, expression_ptr self) {
+		auto result = std::make_shared<cast_expr>(self->location, std::move(object), true, std::move(self));
+		result->binding_ref = true;
+		return result;
+	}
+
 	// A conditional whose arms both name storage is the lvalue it picks (C++): a reference binding names the chosen arm
 	inline bool conditional_names_storage(const expression* e) {
 		return e && e->get_type() == node_type::ternary_expr && names_storage(e);
+	}
+	// ... or may be one: an arm is a call, storage where it returns T&, which the checker knows (type_checker::infer_ternary)
+	inline bool conditional_may_name_storage(const expression* e) {
+		if (!e || e->get_type() != node_type::ternary_expr) { return false; }
+		const auto* t = static_cast<const ternary_expr*>(e);
+		for (const expression* arm : { t->then_expression.get(), t->else_expression.get() }) {
+			if (!names_storage(arm) && arm->get_type() != node_type::call_expr && !conditional_may_name_storage(arm)) { return false; }
+		}
+		return true;
+	}
+
+	inline constexpr std::string_view cast_non_lvalue_text =
+		"Cannot take reference of non-lvalue expression in cast<T&> (computed properties, "
+		"C++-backed members and non-object receivers are not ref-bindable)";
+
+	// The cast<T&>(e) an expression is or its chain of members and subscripts starts at, null where it is neither. A store through it writes what e names
+	inline const cast_expr* chain_cast(const expression* target) {
+		while (target && read_chain_link(target)) { target = link_base(target); }
+		const cast_expr* found = nullptr;
+		while (target && target->get_type() == node_type::cast_expr && static_cast<const cast_expr*>(target)->by_reference && !static_cast<const cast_expr*>(target)->implicit_ref) {
+			found = static_cast<const cast_expr*>(target);
+			target = found->operand.get();
+		}
+		return found;
 	}
 
 	// An assignment target that evaluates to the reference it stores through (after the parser's rewrite): cast<T&>(e), a
@@ -182,7 +356,7 @@ namespace jai::detail {
 			case node_type::identifier_expr: {
 				const auto* id = static_cast<const identifier_expr*>(e);
 				if (unspellable_name(id->name)) { return "..."; }   // a compiler's own value: no source spells it
-				return (id->global_qualified ? "::" : "") + std::string(id->name);
+				return (id->binding.global_qualified ? "::" : "") + std::string(id->name);
 			}
 			case node_type::this_expr:
 				return "this";
@@ -192,9 +366,16 @@ namespace jai::detail {
 			}
 			case node_type::binary_expr: {
 				const auto* b = static_cast<const binary_expr*>(e);
-				if (b->op.type != token_type::left_bracket) { return "..."; }
-				const node_type k = b->right->get_type();
-				return target_spelling(b->left.get()) + "[" + (k == node_type::identifier_expr || k == node_type::literal_expr ? target_spelling(b->right.get()) : "...") + "]";
+				const expression* const written = written_right(*b);
+				const node_type k = written->get_type();
+				const std::string right = k == node_type::identifier_expr || k == node_type::literal_expr ? target_spelling(written) : "...";
+				return b->op.type == token_type::left_bracket ? target_spelling(b->left.get()) + "[" + right + "]"
+				                                              : "(" + target_spelling(b->left.get()) + " " + std::string(b->op.lexeme) + " " + right + ")";
+			}
+			case node_type::unary_expr: {
+				const auto* u = static_cast<const unary_expr*>(e);
+				const std::string operand = target_spelling(u->operand.get()), op(u->op.lexeme);
+				return "(" + (u->is_postfix ? operand + op : op + operand) + ")";
 			}
 			case node_type::literal_expr: {
 				const script_value& v = static_cast<const literal_expr*>(e)->value;
@@ -202,6 +383,15 @@ namespace jai::detail {
 			}
 			case node_type::call_expr:
 				return target_spelling(static_cast<const call_expr*>(e)->callee.get()) + "(...)";
+			case node_type::cast_expr: {   // the parser's own around a conditional's arm: the program wrote the arm
+				const auto* c = static_cast<const cast_expr*>(e);
+				return c->implicit_ref ? target_spelling(c->operand.get()) : "...";
+			}
+			case node_type::ternary_expr: {
+				const auto* c = static_cast<const ternary_expr*>(e);
+				if (c->null_chain) { return "..."; }
+				return "(" + target_spelling(c->condition.get()) + " ? " + target_spelling(c->then_expression.get()) + " : " + target_spelling(c->else_expression.get()) + ")";
+			}
 			default:
 				return "...";
 		}
@@ -231,7 +421,9 @@ namespace jai::detail {
 				return "Cannot assign to a literal";
 			case node_type::cast_expr: {
 				const auto* c = static_cast<const cast_expr*>(t);
-				if (c->implicit_ref) { return non_lvalue_target_text(c->operand.get()); }
+				if (c->by_reference) {
+					return !c->implicit_ref && read_chain_link(c->operand.get()) ? std::string(cast_non_lvalue_text) : non_lvalue_target_text(c->operand.get());
+				}
 				const std::string type = c->target ? c->target->canonical_name() : std::string("T");
 				const std::string operand = target_spelling(c->operand.get());
 				std::string text = "Cannot assign to the result of cast<" + type + ">(" + operand + "): it is a temporary value";

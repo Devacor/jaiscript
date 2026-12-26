@@ -13,14 +13,14 @@ Item make_item(int base, int qty) {
 	return it;
 }
 
-string item_base_name(Item it) {
+string item_base_name(const Item& it) {
 	string n = ITEMS[it.base].name;
 	if (it.prefix >= 0) { n = AFFIXES[it.prefix].name + " " + n; }
 	if (it.suffix >= 0) { n = n + " " + AFFIXES[it.suffix].name; }
 	return n;
 }
 
-string item_name(Item it) {
+string item_name(const Item& it) {
 	if (it.base < 0) { return "nothing"; }
 	string n = item_base_name(it);
 	if (it.bonus > 0 && (ITEMS[it.base].kind == Kind.weapon || ITEMS[it.base].slot >= 0)) { n = n + " +" + to_string(it.bonus); }
@@ -29,29 +29,31 @@ string item_name(Item it) {
 }
 
 // sum of one affix code on an item (fixed legendary affixes, prefix, suffix)
-int item_stat(Item it, int code) {
+int item_stat(const Item& it, int code) {
 	if (it.base < 0) { return 0; }
 	int v = 0;
-	ItemDef d = ITEMS[it.base];
-	for (int k = 0; k < d.aff_code.size(); ++k) {
-		if (d.aff_code[k] == code) { v = v + d.aff_val[k]; }
+	const ItemDef& d = ITEMS[it.base];
+	const auto& codes = d.aff_code;
+	const auto& vals = d.aff_val;
+	for (int k = 0; k < codes.size(); ++k) {
+		if (codes[k] == code) { v = v + vals[k]; }
 	}
 	if (it.prefix >= 0 && AFFIXES[it.prefix].code == code) { v = v + it.pmag; }
 	if (it.suffix >= 0 && AFFIXES[it.suffix].code == code) { v = v + it.smag; }
 	return v;
 }
 
-int item_value(Item it) {
+int item_value(const Item& it) {
 	if (it.base < 0) { return 0; }
 	int v = ITEMS[it.base].value;
-	if (it.prefix >= 0) { v = v + 20 + iabs(it.pmag) * 6; }
-	if (it.suffix >= 0) { v = v + 20 + iabs(it.smag) * 6; }
+	if (it.prefix >= 0) { v = v + 20 + math::abs(it.pmag) * 6; }
+	if (it.suffix >= 0) { v = v + 20 + math::abs(it.smag) * 6; }
 	v = v * (100 + it.rarity * 60) / 100 + it.bonus * 15;
 	if (it.prefix >= 0 && AFFIXES[it.prefix].name == "Soggy") { v = v / 4; }
-	return imax(1, v);
+	return math::max(1, v);
 }
 
-bool item_equippable(Item it) { return it.base >= 0 && ITEMS[it.base].slot >= 0; }
+bool item_equippable(const Item& it) { return it.base >= 0 && ITEMS[it.base].slot >= 0; }
 bool item_stacks(int base) { return ITEMS[base].stack; }
 
 // ---- random magic items
@@ -61,13 +63,13 @@ int roll_rarity(int luck, int floor_rarity) {
 	if (r < 4) { rar = 3; }
 	else if (r < 30) { rar = 2; }
 	else if (r < 180) { rar = 1; }
-	return imax(rar, floor_rarity);
+	return math::max(rar, floor_rarity);
 }
 
 int roll_affix(bool prefix, bool weapon, int tier) {
 	array<int> fits;
 	for (int i = 0; i < AFFIXES.size(); ++i) {
-		AffixDef a = AFFIXES[i];
+		const AffixDef& a = AFFIXES[i];
 		if (a.prefix != prefix || a.tier > tier + 1) { continue; }
 		if (a.applies == 1 && !weapon) { continue; }
 		if (a.applies == 2 && weapon) { continue; }
@@ -78,7 +80,7 @@ int roll_affix(bool prefix, bool weapon, int tier) {
 }
 
 int roll_mag(int affix, int rarity) {
-	AffixDef a = AFFIXES[affix];
+	const AffixDef& a = AFFIXES[affix];
 	int v = rnd_range(a.lo, a.hi);
 	if (rarity >= 3) { v = a.hi + (a.hi - a.lo) / 2; }
 	return v;
@@ -88,7 +90,7 @@ int roll_mag(int affix, int rarity) {
 Item roll_equipment(int tier, int luck, int floor_rarity) {
 	array<int> pool;
 	for (int i = 0; i < ITEMS.size(); ++i) {
-		ItemDef d = ITEMS[i];
+		const ItemDef& d = ITEMS[i];
 		if (d.slot < 0 || d.rarity != 0 || d.kind == Kind.trinket) { continue; }
 		if (d.tier > tier || d.tier < tier - 2) { continue; }
 		pool.push(i);
@@ -133,7 +135,8 @@ int pack_count(int slot, int base) {
 	int n = 0;
 	array<Item>& pack = CHARS[slot].pack;
 	for (int i = 0; i < pack.size(); ++i) {
-		if (pack[i].base == base) { n = n + pack[i].qty; }
+		const Item& it = pack[i];
+		if (it.base == base) { n = n + it.qty; }
 	}
 	return n;
 }
@@ -141,7 +144,7 @@ int pack_count(int slot, int base) {
 bool pack_has(int slot, int base, int qty) { return pack_count(slot, base) >= qty; }
 
 // add to the backpack; stacks merge. false = no room (the caller drops it at your feet)
-bool pack_add(int slot, Item it) {
+bool pack_add(int slot, const Item& it) {
 	Character& c = CHARS[slot];
 	if (ITEMS[it.base].kind == Kind.gold) {
 		c.gold = c.gold + it.qty;
@@ -169,7 +172,7 @@ bool pack_take(int slot, int base, int qty) {
 	int left = qty;
 	for (int i = c.pack.size() - 1; i >= 0 && left > 0; --i) {
 		if (c.pack[i].base != base) { continue; }
-		int take = imin(left, c.pack[i].qty);
+		int take = math::min(left, c.pack[i].qty);
 		c.pack[i].qty = c.pack[i].qty - take;
 		left = left - take;
 		if (c.pack[i].qty <= 0) { c.pack.remove(i); }
@@ -182,7 +185,7 @@ bool pack_take(int slot, int base, int qty) {
 Item pack_take_at(int slot, int index, int qty) {
 	Character& c = CHARS[slot];
 	Item out = c.pack[index];
-	int take = imin(qty, c.pack[index].qty);
+	int take = math::min(qty, c.pack[index].qty);
 	out.qty = take;
 	c.pack[index].qty = c.pack[index].qty - take;
 	if (c.pack[index].qty <= 0) { c.pack.remove(index); }
@@ -195,7 +198,8 @@ int player_bonus(int slot, int code) {
 	int v = 0;
 	array<Item>& worn = CHARS[slot].worn;
 	for (int i = 0; i < worn.size(); ++i) {
-		if (worn[i].base >= 0) { v = v + item_stat(worn[i], code); }
+		const Item& it = worn[i];
+		if (it.base >= 0) { v = v + item_stat(it, code); }
 	}
 	return v;
 }
@@ -224,8 +228,8 @@ void player_refresh(int slot) {
 	if (!mob_live(m)) { return; }
 	int hpmax = 40 + player_str(slot) + player_bonus(slot, 10);
 	int mpmax = player_int(slot) + player_bonus(slot, 11);
-	MOB_HPMAX[m] = imax(10, hpmax);
-	MOB_MPMAX[m] = imax(0, mpmax);
+	MOB_HPMAX[m] = math::max(10, hpmax);
+	MOB_MPMAX[m] = math::max(0, mpmax);
 	if (MOB_HP[m] > MOB_HPMAX[m]) { MOB_HP[m] = MOB_HPMAX[m]; }
 	if (MOB_MP[m] > MOB_MPMAX[m]) { MOB_MP[m] = MOB_MPMAX[m]; }
 	c.version = c.version + 1;
@@ -261,7 +265,7 @@ bool unequip(int slot, int s) {
 }
 
 // ---- ground items
-int gi_add(Item it, int w, int x, int y, int owner, int ttl) {
+int gi_add(const Item& it, int w, int x, int y, int owner, int ttl) {
 	int i = -1;
 	for (int k = 0; k < GI_ITEM.size(); ++k) {
 		if (GI_ITEM[k].base < 0) { i = k; break; }
@@ -305,7 +309,7 @@ void ground_tick() {
 }
 
 // drop near (x, y): the tile itself, else a free neighbour (loot pops outward)
-void drop_near(Item it, int w, int x, int y, int owner, int ttl) {
+void drop_near(const Item& it, int w, int x, int y, int owner, int ttl) {
 	// loot never lands where nobody can stand: open sky, walls, lava
 	int k0 = walk_at(w, x, y);
 	if (k0 == 0 || k0 == 3 || k0 == 5) {
@@ -333,7 +337,7 @@ void drop_near(Item it, int w, int x, int y, int owner, int ttl) {
 // the monster's loot: gold, its drop table, sometimes a magic item
 void loot_drop(int m, int killer_slot) {
 	int kind = MOB_KIND[m];
-	MonDef d = MONS[kind];
+	const MonDef& d = MONS[kind];
 	int w = MOB_WORLD[m];
 	int x = MOB_X[m];
 	int y = MOB_Y[m];
@@ -360,7 +364,7 @@ void loot_drop(int m, int killer_slot) {
 	if (rnd(1000) < magic) { drop_near(roll_equipment(d.tier, luck, elite ? 1 : 0), w, x, y, -1, 3000); }
 	if (rnd(1000) < 180 + d.tier * 20) { drop_near(roll_consumable(d.tier), w, x, y, -1, 3000); }
 	if (d.boss) {
-		for (int k = 0; k < 3; ++k) { drop_near(roll_equipment(imin(5, d.tier + 1), luck, 2), w, x, y, -1, 6000); }
+		for (int k = 0; k < 3; ++k) { drop_near(roll_equipment(math::min(5, d.tier + 1), luck, 2), w, x, y, -1, 6000); }
 		for (int k = 0; k < 4; ++k) { drop_near(roll_consumable(d.tier), w, x, y, -1, 6000); }
 	}
 }

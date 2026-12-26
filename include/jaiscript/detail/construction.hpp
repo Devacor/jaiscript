@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace jai::detail {
@@ -26,13 +27,15 @@ namespace jai::detail {
 	// kernel's construct_level; the vm's prologues are compiled)
 	class construction_host {
 	public:
-		construction_host(engine* a_eng, string_symbolizer* a_symbols, string_symbolizer* a_envSymbols, int& a_callDepth, int a_depthGate, const bool& a_unwinding) :
+		construction_host(engine* a_eng, string_symbolizer* a_symbols, string_symbolizer* a_envSymbols, int& a_callDepth, int a_depthGate, const bool& a_unwinding,
+		                  type_info*& a_nextHandle) :
 			eng(a_eng),
 			symbols(a_symbols),
 			env_symbols(a_envSymbols),
 			call_depth(a_callDepth),
 			depth_gate(a_depthGate),
-			unwinding(a_unwinding) {
+			unwinding(a_unwinding),
+			next_handle(a_nextHandle) {
 		}
 
 		engine* const eng;
@@ -41,6 +44,7 @@ namespace jai::detail {
 		int& call_depth;
 		const int depth_gate;   // a call depth at or past it asks pass_depth_gate
 		const bool& unwinding;
+		type_info*& next_handle;   // handle_construction_scope's
 
 		virtual checked_result<void> evaluate_field_initializers(const strong_ptr<class_instance>& instance, const std::shared_ptr<script_class_definition>& cls,
 		                                                         construction_scope& scope, bool skip_parent_recursion, const aggregate_plan* aggregate) = 0;
@@ -49,7 +53,7 @@ namespace jai::detail {
 		void close_scope(construction_scope&) {}
 		// The picked constructor's T& parameters bind the call's places now, ahead of any of the construction's code (C++: the
 		// parameters bind at the call): each such argument becomes its reference. A host without the call's site leaves them
-		virtual checked_result<void> bind_reference_arguments(const function_decl& ctor, std::vector<script_value>& args) = 0;
+		virtual checked_result<void> bind_reference_arguments(const class_definition& cls, const function_decl& ctor, std::vector<script_value>& args) = 0;
 		// The class's implicit default constructor on the instance under construction (`this_value`): its bases, then its fields
 		virtual checked_result<void> construct_implicitly(const std::shared_ptr<script_class_definition>& cls, const std::shared_ptr<environment>& definition_env,
 		                                                  const script_value& this_value) = 0;
@@ -95,50 +99,41 @@ namespace jai::detail {
 		return std::any_of(ctors.begin(), ctors.end(), [](const std::shared_ptr<function_decl>& ctor) { return constructor_takes_references(*ctor); });
 	}
 
-	// A constructor's prologue evaluates code (an initializer-list argument, or a field initializer the class does not stamp): it needs
-	// a scope of its own
-	inline bool prologue_evaluates(const script_class_definition& level, const function_decl& ctor) {
-		bool delegates = false;
-		for (const auto& init : ctor.initializers) {
-			if (!init.arguments.empty() || init.kind == constructor_initializer::kind_t::field) { return true; }
-			delegates = delegates || init.target == "this";
-		}
-		if (delegates || level.chain_initializers_all_literal()) { return false; }
-		const auto& fields = level.get_field_initializer_asts();
-		return std::any_of(fields.begin(), fields.end(), [](const auto& field) { return field.second != nullptr; });
-	}
-
 	// A one-argument construction from an object of the class, ahead of the declared constructors: a prvalue of exactly the class is
 	// the object (C++17 [dcl.init]); else, C++ [class.copy.ctor], a class that declares constructors, none of them from an object of
 	// itself, still has the implicit copy constructor T(const T&), a candidate when the argument is an object of the class (or of a
 	// class derived from it) held by value or through a shared_ptr: the answer is the copy when the scorer ranks it ahead of every
 	// declared constructor (a declared T(shared_ptr<T>) takes a handle as it is), nullopt when a declared one takes the call
 	std::optional<checked_result<script_value>> implicit_copy_construction(const script_class_definition& cls, const std::vector<script_value>& args, engine* eng);
+	// That candidate is the scorer's pick for the arguments (a base an initializer list names and a delegation ask it alone)
+	bool implicit_copy_takes(const script_class_definition& cls, const script_value* args, size_t argc, engine* eng);
+	// T(a), a an object of T: the implicit copy, or a itself where nothing else holds it, may answer ahead of the declared constructors
+	bool copy_may_answer(const script_class_definition& cls, const script_value& a);
 
 	// A T& argument that names no place: a reference or a host object a T& result named binds as it is, a temporary the parameter
 	// takes (a string&, a const T&, one the body never writes through) binds as one, anything else raises
 	checked_result<void> bind_placeless_reference_argument(engine* eng, const function_decl& ctor, size_t i, script_value& arg, bool may_prove);
 
 	// A construction whose result is a handle (new T(...), make_shared<T>(...)): its constructor's `this` is that handle's object, so
-	// a handle made from `this` there shares it. The next construction to start takes the stamp; one nested in its arguments runs first
+	// a handle made from `this` there shares it. The backend's next construction to start takes the stamp (std::exchange); one nested in its
+	// arguments runs first
 	struct handle_construction_scope {
-		engine* eng;
-		handle_construction_scope(engine* a_engine, type_info* a_handle) : eng(a_engine) {
-			if (eng && !engine_access::parallel_region_active(*eng)) { engine_access::handle_construction(*eng) = a_handle; } else { eng = nullptr; }
-		}
-		~handle_construction_scope() { if (eng) { engine_access::handle_construction(*eng) = nullptr; } }
+		type_info*& next;
+		handle_construction_scope(type_info*& a_next, type_info* a_handle) : next(a_next) { next = a_handle; }
+		~handle_construction_scope() { next = nullptr; }
 	};
-	inline type_info* take_handle_construction(engine* a_engine) noexcept {
-		if (!a_engine) { return nullptr; }
-		type_info*& slot = engine_access::handle_construction(*a_engine);
-		type_info* result = slot;
-		slot = nullptr;
-		return result;
-	}
 	inline script_value constructed_this(const script_class_definition& a_cls, strong_ptr<class_instance> a_instance, type_info* a_handle, engine* a_engine) {
 		script_value result = script_value::make_class_object(a_cls, std::move(a_instance), a_engine);
 		if (a_handle) { result.set_type_info(type_info_ptr{a_handle}); }
 		return result;
+	}
+
+	// A construction of a class a pure method leaves abstract: its text rides the error's {0}. The checker refuses one it sees, so the kernels
+	// ask nothing: a route the load cannot see asks ahead of them, and a backend's site memo takes no abstract class (class_became_abstract)
+	JAI_NOINLINE inline error_propagator raise_abstract_construction(const class_definition& cls, engine* eng) {
+		const uint64_t id = eng ? engine_access::park_error_text(*eng, cls.abstract_text()) : 0;
+		return id ? error_propagator{make_error_code(runtime_error_code::no_constructor_found), "{0}", id, 0}
+		          : error_propagator{make_error_code(runtime_error_code::no_constructor_found), "cannot construct an abstract class", 0, 0};
 	}
 
 	// A construction ahead of any of its code: the overload, its T& parameters bound to the call's places (captured_out then holds
@@ -149,7 +144,7 @@ namespace jai::detail {
 	inline checked_result<script_value> prepare_construction(Host& host, const std::shared_ptr<script_class_definition>& cls, const std::vector<script_value>& args,
 	                                                         std::optional<call_depth_guard>& initializer_depth, std::shared_ptr<function_decl>& ctor_out,
 	                                                         std::vector<script_value>& captured_out, bool check_access) {
-		type_info* const handle = take_handle_construction(host.eng);
+		type_info* const handle = std::exchange(host.next_handle, nullptr);
 		if (host.call_depth >= host.depth_gate) {
 			if (auto blocked = host.pass_depth_gate()) { return *blocked; }
 		}
@@ -190,7 +185,7 @@ namespace jai::detail {
 			} else {
 				captured_out = args;
 			}
-			if (auto bound = host.bind_reference_arguments(*ctor, captured_out); !bound) { return bound.error_value(); }
+			if (auto bound = host.bind_reference_arguments(*cls, *ctor, captured_out); !bound) { return bound.error_value(); }
 		}
 		auto instance = cls->create_instance();
 		instance->construction_pending(true);
@@ -216,20 +211,44 @@ namespace jai::detail {
 		return result;
 	}
 
+	// Where a class's field initializers read names outside a constructor's activation: `this`, then its namespace's scope or the program's
+	std::shared_ptr<environment> initializer_environment(script_class_definition& cls, const script_value& this_value, engine& eng, string_symbolizer* symbols);
+
 	// A literal-only chain's field initializers stamped without an environment: parents first, then the class's own
 	void stamp_literal_field_initializers(class_instance& instance, const script_class_definition& cls, bool skip_parent_recursion, engine* eng);
+	// The script class a field of the level declared `named` holds, found where the level's code finds its name; null for any other
+	script_class_definition* declared_value_class(const script_class_definition& level, const type_info& named, engine& eng);
+	// script_class_definition::default_plan, made again where it is stale; null in a parallel region that finds it so
+	const script_class_definition::default_plan* default_plan_of(const script_class_definition& cls, engine& eng);
+	// What the initializers of the instance's chain leave in it, by their native steps (make_own_defaults: `count` of cls's own from `first` on, into an
+	// instance that answers as cls); false where one of them runs code, what was made then to be made again
+	bool make_defaults(class_instance& instance, const script_class_definition& cls, engine& eng);
+	bool make_own_defaults(class_instance& instance, const script_class_definition& cls, size_t first, size_t count, engine& eng);
+	// Every default of a new object that runs no prologue: its class's plan seeded them, or their steps do now
+	inline bool defaults_stand(class_instance& instance, const script_class_definition& cls, engine& eng) { return instance.seeded_from_plan() || make_defaults(instance, cls, eng); }
 
-	// The common default construction (no arguments, no base to construct, a literal-only chain) inline at the call; nullopt
-	// leaves the call to construct_default_instance
+	// The common default construction (no arguments, no base to construct, a literal-only chain, or natively one whose every initializer has a step)
+	// inline at the call; nullopt leaves the call to construct_default_instance
 	inline std::optional<script_value> construct_literal_default(const std::shared_ptr<script_class_definition>& cls, const std::vector<script_value>& args,
-	                                                             engine* eng, int& call_depth, int depth_gate) {
-		if (!args.empty() || call_depth >= depth_gate || cls->base_needs_construction() || !cls->chain_initializers_all_literal() || native_stack_low()) {
+	                                                             engine* eng, int& call_depth, int depth_gate, bool native) {
+		if (!args.empty() || call_depth >= depth_gate || cls->base_needs_construction() || native_stack_low()) {
 			return std::nullopt;
+		}
+		const bool literal = cls->chain_initializers_all_literal();
+		if (!literal) {
+			const auto* const plan = native && eng ? default_plan_of(*cls, *eng) : nullptr;
+			if (!plan || !plan->native) { return std::nullopt; }
 		}
 		call_depth_guard depth(call_depth);
 		auto instance = cls->create_instance();
 		auto result = script_value::make_class_object(*cls, instance, eng);
-		if (!instance->seeded_from_plan()) { stamp_literal_field_initializers(*instance, *cls, false, eng); }
+		if (instance->seeded_from_plan()) { return result; }
+		if (literal) {
+			stamp_literal_field_initializers(*instance, *cls, false, eng);
+		} else if (!make_defaults(*instance, *cls, *eng)) {
+			instance->construction_pending(true);
+			return std::nullopt;
+		}
 		return result;
 	}
 

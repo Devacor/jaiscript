@@ -24,8 +24,9 @@ namespace {
 		return token(token_type::identifier, view, id, at);
 	}
 
-	// a::b::Name<x::y>: its segments, cut at each '::' outside the angle brackets
+	// a::b::Name<x::y>: its segments, cut at each '::' outside the angle brackets; a body's enum (C::m().Kind) is one name
 	void qualified_name_tokens(std::string_view name, const source_location& at, string_symbolizer& symbols, std::vector<token>& out) {
+		const size_t first = out.size();
 		size_t start = 0;
 		int depth = 0;
 		for (size_t i = 0; i + 1 < name.size(); ++i) {
@@ -36,6 +37,10 @@ namespace {
 				out.emplace_back(token_type::colon_colon, "::", at);
 				start = i + 2;
 				++i;
+			} else if (depth == 0 && name[i] == '.') {
+				out.erase(out.begin() + static_cast<std::ptrdiff_t>(first), out.end());
+				start = 0;
+				break;
 			}
 		}
 		out.push_back(make_name(name.substr(start), at, symbols));
@@ -145,6 +150,7 @@ namespace {
 				if (parameter != definition.parameters.end()) {
 					for (token piece : spelled.at(tokens, i, static_cast<size_t>(parameter - definition.parameters.begin()))) {
 						piece.location = t.location;
+						piece.argument = true;
 						out.push_back(std::move(piece));
 					}
 					continue;
@@ -236,7 +242,7 @@ bool generic_declared_override(const generic_definition& definition) {
 	return false;
 }
 
-uint64_t generic_stamp(const std::vector<token>& tokens) {
+uint64_t generic_stamp(const std::vector<token>& tokens, const std::map<std::string, std::string>& class_answers) {
 	uint64_t hash = 14695981039346656037ull;
 	for (const token& t : tokens) {
 		stamp_mix(hash, static_cast<uint64_t>(t.type));
@@ -248,6 +254,10 @@ uint64_t generic_stamp(const std::vector<token>& tokens) {
 		stamp_mix(hash, static_cast<uint64_t>(t.location.line));
 		stamp_mix(hash, static_cast<uint64_t>(t.location.column));
 		if (t.less_reading != 0) { stamp_mix(hash, 0x3Cull + t.less_reading); }   // a '<' read another way is another text
+	}
+	for (const auto& [asked, answer] : class_answers) {
+		stamp_mix(hash, asked.data(), asked.size());
+		stamp_mix(hash, answer.data(), answer.size());
 	}
 	return hash == 0 ? 1 : hash;   // 0 marks a declaration written by hand
 }
@@ -407,6 +417,7 @@ std::vector<token> generic_instance_tokens(const generic_definition& definition,
 				if (parameter != definition.parameters.end()) {
 					for (token piece : spelled.at(tokens, i, static_cast<size_t>(parameter - definition.parameters.begin()))) {
 						piece.location = t.location;
+						piece.argument = true;
 						out.push_back(std::move(piece));
 					}
 					continue;

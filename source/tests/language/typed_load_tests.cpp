@@ -2,6 +2,7 @@
 // that carries archive records (docs/site/embedding/08-serialization.html): from_json<T> and jai::make_record refuse a saved
 // value its field cannot take whether or not the object that holds it is written with a $type
 #include <jaiscript/testing/foundry.hpp>
+#include <jaiscript/testing/temporary_directory.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/jaiscript.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
@@ -10,6 +11,8 @@
 #include <jaiscript/detail/type_value.hpp>
 #include <jaiscript/serialization/binary_archive.hpp>
 #include <jaiscript/serialization/json_archive.hpp>
+#include <array>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -46,6 +49,535 @@ public:
 	static std::string tagged(const std::string& members) { return "{\"$type\":\"Outer\",\"$val\":" + members + "}"; }
 
 	void forge_tests() override {
+		test("a_saved_handle_in_a_tagged_parent_is_copied_after_its_hook", [this]() {
+			auto writer = make_engine();
+			stdlib::register_all(*writer);
+			writer->execute(R"jai(
+				class Price { int amount; }
+				class Order { shared_ptr<Price> first; shared_ptr<Price> second; }
+				auto p = new Price(4);
+				Order order(p, p);
+			)jai");
+			const auto json = quoted(writer->execute("to_json(order);").as_string());
+			const auto binary = "base64_decode(" + quoted(writer->execute("base64_encode(to_binary(order));").as_string()) + ")";
+			for (const auto& load : {"from_json<Order>(" + json + ")", "from_json(" + json + ")",
+			                         "from_binary<Order>(" + binary + ")", "from_binary(" + binary + ")"}) {
+				auto e = make_engine();
+				stdlib::register_all(*e);
+				e->execute(R"jai(
+					int calls = 0;
+					class Price { int amount; void post_load(int v) { ++amount; ++calls; } }
+					class Order {
+						Price first; Price second; int total;
+						void post_load(int v) { total = first.amount + second.amount; }
+					}
+				)jai");
+				check_eq(std::string("5 10 1"), outcome(*e, "auto o = " + load + "; o.first.amount = 9; format(\"{} {} {}\", o.second.amount, o.total, calls);"), load);
+			}
+		});
+
+		// the copy constructor runs once, after the object's hook, and a hook that runs before it reads the saved object in the field
+		test("a_reload_can_remove_or_retype_a_field_waiting_for_a_loaded_copy", [this]() {
+			const auto file = test_temp_directory() / "replace_order.jai";
+			const std::string reload = "import " + quoted(file.generic_string()) + ";";
+			const std::string saved = R"({"$type":"Order","$val":{"price":{"$id":1,"$type":"Price","$val":{"amount":4}}}})";
+			const auto load = [&](const std::string& fields, bool in_copy) {
+				std::ofstream(file) << "class Order { int stamp = 2; " << fields << " }";
+				auto e = make_engine();
+				stdlib::register_all(*e);
+				e->execute("class Price { int amount; Price() {} Price(const Price& p) { amount = p.amount; " +
+				           (in_copy ? reload : "") + " } void post_load(int v) { ++amount; " + (in_copy ? "" : reload) +
+				           " } } class Order { Price price; }");
+				return outcome(*e, "auto order = from_json<Order>(" + quoted(saved) +
+				                   "); reflect::has_field(order, \"price\") ? to_string(reflect::get(order, \"price\")) : \"gone\";");
+			};
+			for (bool in_copy : {true, false}) {
+				check_eq(std::string("17"), load("int price = 17;", in_copy));
+				check_eq(std::string("gone"), load("", in_copy));
+				check_eq(std::string("Price{amount: 5}"), load("Price price;", in_copy));
+			}
+		});
+
+		test("a_field_that_became_a_value_shows_the_saved_object_until_it_is_copied", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			e->execute(R"jai(
+				string trace = "";
+				class Price {
+					int amount;
+					Price() {}
+					Price(const Price& p) { trace += "C"; amount = p.amount; }
+					void post_load(int v) { trace += "H"; ++amount; }
+				}
+				class Tag { weak_ptr<Order> owner; int seen = -1; void post_load(int v) { trace += "T"; auto o = owner.lock(); if (o != null) { seen = o.price.amount; } } }
+				class Order { shared_ptr<Tag> tag; Price price; int total; void post_load(int v) { trace += "O"; total = price.amount; } }
+			)jai");
+			const std::string price = R"({"$id":3,"$type":"Price","$val":{"amount":4}})";
+			const std::string tag = R"({"$id":2,"$type":"Tag","$val":{"owner":{"$ref":1}}})";
+			check_eq(std::string("THCO 4 5 5"), outcome(*e, "trace = \"\"; auto o = from_json(" + quoted("{\"$id\":1,\"$type\":\"Order\",\"$val\":{\"tag\":" + tag + ",\"price\":" + price + "}}") +
+			                                                    "); format(\"{} {} {} {}\", trace, o.tag.seen, o.price.amount, o.total);"));
+		});
+
+		// a copy or a hook that throws fails the load, and the next load starts clean; every object of a load is destroyed once
+		test("a_load_refused_while_a_field_copies_its_object_leaves_nothing_behind", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			e->execute(R"jai(
+				string trace = "";
+				int alive = 0;
+				int limit = 100;
+				class Price {
+					int amount;
+					Price() { alive += 1; }
+					Price(const Price& p) { trace += "C"; if (p.amount > limit) { throw "too high"; } alive += 1; amount = p.amount; }
+					~Price() { alive -= 1; }
+					void post_load(int v) { trace += "H"; if (amount == 13) { throw "unlucky"; } ++amount; }
+				}
+				class Order { Price a; Price b; shared_ptr<Price> c; int total; void post_load(int v) { trace += "P"; total = a.amount + b.amount + c.amount; } }
+				string load(int amount, int most) {
+					trace = "";
+					limit = most;
+					string text = `{"$type":"Order","$val":{"a":{"$id":1,"$type":"Price","$val":{"amount":${amount}}},"b":{"$id":1},"c":{"$id":1}}}`;
+					try { auto o = from_json<Order>(text); return `${trace} ${o.total} ${alive}`; } catch (e) { return `${trace} ${e}`; }
+				}
+			)jai");
+			check_eq(std::string("HCCP 15 3"), outcome(*e, "load(4, 100);"));
+			check_eq(std::string("HC too high"), outcome(*e, "load(4, 4);"));
+			check_eq(std::string("H unlucky"), outcome(*e, "load(13, 100);"));
+			check_eq(std::string("HCCP 21 3"), outcome(*e, "load(6, 100);"));
+			check_eq(std::string("0"), outcome(*e, "to_string(alive);"));
+		});
+
+		// arrays and maps of handles that became ones of values: every copy is made after its object's hook, whatever the format
+		test("containers_that_became_ones_of_values_copy_their_objects_after_the_hooks", [this]() {
+			auto writer = make_engine();
+			stdlib::register_all(*writer);
+			writer->execute(R"jai(
+				class Price { int amount; }
+				class Order { array<shared_ptr<Price>> lines; map<string, shared_ptr<Price>> named; array<array<shared_ptr<Price>>> grid; shared_ptr<Price> last; }
+				auto p = new Price(4);
+				Order order;
+				order.lines = [p, p]; order.named = {"a": p}; order.grid = [[p], []]; order.last = p;
+			)jai");
+			const auto json = quoted(writer->execute("to_json(order);").as_string());
+			const auto binary = "base64_decode(" + quoted(writer->execute("base64_encode(to_binary(order));").as_string()) + ")";
+			for (const auto& load : {"from_json<Order>(" + json + ")", "from_json(" + json + ")", "from_binary<Order>(" + binary + ")", "from_binary(" + binary + ")"}) {
+				auto e = make_engine();
+				stdlib::register_all(*e);
+				e->execute(R"jai(
+					string trace = "";
+					class Price {
+						int amount;
+						Price() {}
+						Price(const Price& p) { trace += "C"; amount = p.amount; }
+						void post_load(int v) { trace += "H"; ++amount; }
+					}
+					class Order {
+						array<Price> lines; map<string, Price> named; array<array<Price>> grid; shared_ptr<Price> last; int total;
+						void post_load(int v) { trace += "P"; total = lines[0].amount + lines[1].amount + named["a"].amount + grid[0][0].amount; }
+					}
+				)jai");
+				check_eq(std::string("HCCCCP 20 5 5 5 90"), outcome(*e, "auto o = " + load + "; o.last.amount = 90; `${trace} ${o.total} ${o.lines[1].amount} ${o.named[\"a\"].amount} ${o.grid[0][0].amount} ${o.last.amount}`;"), load);
+			}
+		});
+
+		// the text or the number a key was saved as takes its declared kind around the loaded values: no copy is made before their hooks
+		test("a_loaded_map_keeps_what_post_load_changes_whatever_its_key_type", [this]() {
+			const auto round_trip = [&](const std::string& key, const std::string& a, const std::string& declared, const std::string& made, const std::string& read) {
+				auto e = make_engine();
+				stdlib::register_all(*e);
+				return outcome(*e, R"jai(
+					enum Shade { Red = 1, Green = 2 }
+					string trace = "";
+					class Price {
+						int amount;
+						Price(int n = 0) { amount = n; }
+						Price(const Price& p) { trace += "C"; amount = p.amount + 10; }
+						void post_load(int v) { trace += "H"; ++amount; }
+					}
+					class Order {
+						map<)jai" + key + ", " + declared + R"jai(> prices; int total;
+						void post_load(int v) { trace += "P"; total = prices[)jai" + a + "]" + read + R"jai(; }
+					}
+					Order order;
+					order.prices[)jai" + a + "] = " + made + R"jai(;
+					string shown = "";
+					for (const auto& text : [to_json(order)]) { trace = ""; auto o = from_json<Order>(text); shown += `${trace} ${o.total}`; }
+					for (const auto& bytes : [to_binary(order)]) { trace = ""; auto o = from_binary<Order>(bytes); shown += `, ${trace} ${o.total}`; }
+					shown;)jai");
+			};
+			for (const auto& [key, a] : std::vector<std::pair<std::string, std::string>>{{"string", "\"a\""}, {"utf8_string", "utf8_string(\"a\")"}, {"char", "'a'"}, {"int", "7"}, {"bool", "true"}, {"Shade", "Shade::Green"}}) {
+				const std::string expected = "HP 5, HP 5";
+				check_eq(expected, round_trip(key, a, "Price", "Price(4)", ".amount"), key);
+				check_eq(expected, round_trip(key, a, "var", "Price(4)", ".amount"), key + " to var");
+				check_eq(expected, round_trip(key, a, "shared_ptr<Price>", "make_shared<Price>(4)", ".amount"), key + " to a handle");
+				check_eq(expected, round_trip(key, a, "array<Price>", "[Price(4)]", "[0].amount"), key + " to an array");
+				check_eq(expected, round_trip(key, a, "array<var>", "[Price(4)]", "[0].amount"), key + " to an array of var");
+				check_eq(expected, round_trip(key, a, "map<Shade, Price>", "{Shade::Red: Price(4)}", "[Shade::Red].amount"), key + " to a map");
+			}
+		});
+
+		// keys take the declared kind by the load's rules, and a value saved as one beside the handles is not copied
+		test("a_map_that_became_one_of_values_keeps_its_keys_and_copies_only_what_was_a_handle", [this]() {
+			const auto load = [&](const std::string& key, const std::string& a, const std::string& b, const std::string& c) {
+				auto e = make_engine();
+				stdlib::register_all(*e);
+				return outcome(*e, R"jai(
+					string trace = "";
+					enum Shade { Red = 1, Green = 2, Blue = 3 }
+					class Price {
+						int amount;
+						Price() {}
+						Price(const Price& p) { trace += "C"; amount = p.amount + 10; }
+						void post_load(int v) { trace += "H"; ++amount; }
+					}
+					class Order {
+						map<)jai" + key + R"jai(, Price> prices; int total;
+						void post_load(int v) { trace += "P"; for (const auto& [k, p] : prices) { total += p.amount; } }
+					}
+					auto o = from_json<Order>()jai" + quoted(R"({"$type":"Order","$val":{"prices":{)" + a + R"(:{"$id":1,"$type":"Price","$val":{"amount":4}},)" + b +
+				                                             R"(:{"$type":"Price","$val":{"amount":7}},)" + c + R"(:{"$id":1}}}})") + R"jai();
+					`${trace} ${o.total} ${o.prices.size()}`;)jai");
+			};
+			check_eq(std::string("HHCCP 38 3"), load("string", R"("a")", R"("b")", R"("c")"));
+			check_eq(std::string("HHCCP 38 3"), load("utf8_string", R"("a")", R"("b")", R"("c")"));
+			check_eq(std::string("HHCCP 38 3"), load("Shade", R"("Red")", R"("Green")", R"("Blue")"));
+		});
+
+		// until the copy is made the field is a value to whoever reads it: a hook that copies it changes its own copy
+		test("a_hook_that_copies_a_value_field_before_it_has_its_own_object_changes_only_the_copy", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			check_eq(std::string("4 5"), outcome(*e, R"jai(
+				class Price { int amount; void post_load(int v) { ++amount; } }
+				void spend(Price p) { p.amount = 70; }
+				class Peek {
+					weak_ptr<Order> owner; int seen;
+					void post_load(int v) {
+						auto o = owner.lock();
+						auto a = o.price; a.amount = 50;
+						var b = o.price; b.amount = 60;
+						spend(o.price);
+						seen = o.price.amount;
+					}
+				}
+				class Order { shared_ptr<Peek> peek; Price price; }
+				auto o = from_json<Order>(R"({"$id":9,"$type":"Order","$val":{"peek":{"$id":8,"$type":"Peek","$val":{"owner":{"$ref":9}}},"price":{"$id":1,"$type":"Price","$val":{"amount":4}}}})");
+				`${o.peek.seen} ${o.price.amount}`;
+			)jai"));
+		});
+
+		test("a_price_converted_inside_an_invoice_reads_its_saved_rate_after_its_hook", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			check_eq(std::string("4 4 4"), outcome(*e, R"jai(
+				class Rate { int n; void post_load(int v) { ++n; } }
+				string saved = to_json(Rate(2));
+				class Price {
+					int value;
+					Price() {}
+					Price(int amount) { value = amount + from_json<Rate>(saved).n; }
+				}
+				class Invoice { Price price; }
+				Price direct(1);
+				auto a = from_json<Invoice>(R"({"price":1})");
+				auto b = from_binary<Invoice>(to_binary({"price":1}));
+				format("{} {} {}", direct.value, a.price.value, b.price.value);
+			)jai"));
+		});
+
+		test("every_script_call_a_load_makes_uses_the_ordinary_rules", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			e->execute(R"jai(
+				string log = "";
+				class Count { int n; void post_load(int v) { ++n; log += "H"; } }
+				class Token {
+					int n;
+					Token() {}
+					Token(int x) {
+						n = from_json<Count>(R"({"n":2})").n + x;
+						log += "C";
+					}
+				}
+				class Source {
+					int to_int() {
+						auto c = from_json<Count>(R"({"n":2})");
+						log += "M";
+						return c.n;
+					}
+				}
+				class Old {
+					int n;
+					~Old() { if (n == 0) { auto c = from_json<Count>(R"({"n":2})"); log += to_string(c.n); } }
+				}
+				class Box { Old item; }
+			)jai");
+			check_eq(std::string("4 HC"), outcome(*e, R"jai(log = ""; auto t = from_json<Token>("1"); format("{} {}",t.n,log);)jai"));
+			check_eq(std::string("3 HM"), outcome(*e, R"jai(log = ""; int n = from_json<int>(to_json(Source())); format("{} {}",n,log);)jai"));
+			check_eq(std::string("H3"), outcome(*e, R"jai(log = ""; Box b = from_json<Box>(R"({"item":{"n":1}})"); log;)jai"));
+		});
+
+		// probe() loads a record of its own and tries a store the ordinary rules refuse: whoever calls it, "3 refused"
+		test("a_load_inside_any_user_code_a_load_reaches_is_whole", [this]() {
+			const std::string probe = R"jai(
+				string log = "";
+				class Rate { int n; void post_load(int v) { ++n; } }
+				string saved = to_json(Rate(2));
+				string probe() {
+					int n = from_json<Rate>(saved).n;
+					array<utf8_string> names;
+					var text = "Ann";
+					try { names.push(text); return `${n} taken`; } catch (e) {}
+					return `${n} refused`;
+				}
+			)jai";
+			const std::vector<std::array<std::string, 3>> cases = {
+				{"field initializer", "class T { int n; string p = probe(); T() {} T(int a) { log = p; } }", "from_json<Box>(\"{\\\"item\\\":1}\")"},
+				{"base constructor", "class B { B() {} B(int a) { log = probe(); } } class T : B { T() {} T(int a) : super(a) {} }", "from_json<Box>(\"{\\\"item\\\":1}\")"},
+				{"operator=", "class T { int n; T& operator=(int a) { log = probe(); return this; } }", "from_json<Box>(\"{\\\"item\\\":1}\")"},
+				{"lambda", "class T { T() {} T(int a) { auto f = []() { log = probe(); }; f(); } }", "from_json<Box>(\"{\\\"item\\\":1}\")"},
+				{"coroutine", "coroutine int steps() { yield 1; log = probe(); yield 2; } class T { T() {} T(int a) { for (int s : steps()) { a += s; } } }", "from_json<Box>(\"{\\\"item\\\":1}\")"},
+				{"operator<", "class T { int k; T() {} T(int a) { k = a; } bool operator<(const T& o) { log = probe(); return k < o.k; } }", "from_json<map<T, int>>(to_json(keys(T(1), T(2))))"},
+				{"hash", "class T { int k; T() {} T(int a) { k = a; } int hash() { log = probe(); return k; } bool operator==(const T& o) { return k == o.k; } }", "from_binary<map<T, int>>(to_binary(keys(T(1), T(2))))"},
+			};
+			for (const auto& [name, classes, load] : cases) {
+				auto e = make_engine();
+				stdlib::register_all(*e);
+				e->execute(probe + classes + " class Box { T item; }");
+				if (name == "operator<" || name == "hash") { e->execute("map<T, int> keys(const T& a, const T& b) { map<T, int> m; m[a] = 1; m[b] = 2; return m; }"); }
+				check_eq(std::string("3 refused"), outcome(*e, "log = \"\"; { auto loaded = " + load + "; } log;"), name);
+			}
+		});
+
+		test("a_copy_constructor_during_a_load_runs_its_own_load_to_completion", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			e->execute(R"jai(
+				int calls = 0;
+				class Count {
+					int n;
+					void post_load(int v) { ++calls; ++n; }
+				}
+				class Price {
+					int value;
+					Price() {}
+					Price(const Price& other) {
+						try { from_json<array<Count>>(R"([{"n":1},{"n":"bad"}])"); } catch(e) {}
+						value = from_json<Count>(R"({"n":2})").n;
+						array<utf8_string> names;
+						var name = "Ann";
+						try { names.push(name); value += 100; } catch(e) {}
+					}
+				}
+				auto price = new Price();
+			)jai");
+			for (const std::string load : {"from_json<Price>(to_json(price))", "from_binary<Price>(to_binary(price))"}) {
+				check_eq(std::string("3 1"), outcome(*e, "calls = 0; auto result = " + load + "; format(\"{} {}\", result.value, calls);"), load);
+			}
+		});
+
+		// A document that saved a handle, loaded into a value: the ordinary copy of an object whose hook has run
+		test("a_saved_handle_loads_into_a_value_after_its_hook", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			e->execute(R"jai(
+				string log = "";
+				function see;
+				class Price {
+					int n;
+					function read;
+					Price() {}
+					Price(int x) { n = x; }
+					Price(const Price& other) { log += "C"; n = other.n + 10; read = other.read; see = [this]() { return n; }; }
+					void post_load(int v) { log += "H"; n += 1; read = [this]() { return n; }; }
+				}
+				auto price = new Price(4);
+			)jai");
+			for (const std::string load : {"from_json<Price>(to_json(price))", "from_binary<Price>(to_binary(price))"}) {
+				check_eq(std::string("15 15 HC"), outcome(*e, "log = \"\"; Price result = " + load + "; format(\"{} {} {}\", result.n, result.read(), log);"), load);
+				check_eq(std::string("9 9"), outcome(*e, "result.n = 9; format(\"{} {}\", see(), result.read());"), "what the copy constructor kept stands on the loaded object");
+			}
+		});
+
+		test("values_of_one_saved_handle_are_copies_its_parent_sees_loaded", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			e->execute(R"jai(
+				int calls = 0;
+				class Price { int n; void post_load(int v) { n += 1; ++calls; } }
+				class Sale { Price a; Price b; int sum; void post_load(int v) { sum = a.n + b.n; } }
+				class Box { Price item; }
+				auto price = new Price(4);
+				auto box = new Box(Price(4));
+			)jai");
+			for (const std::string load : {"from_json<Sale>(to_json({\"a\":price, \"b\":price}))", "from_binary<Sale>(to_binary({\"a\":price, \"b\":price}))"}) {
+				check_eq(std::string("9 5 10 1"), outcome(*e, "calls = 0; auto sale = " + load + "; sale.a.n = 9; format(\"{} {} {} {}\", sale.a.n, sale.b.n, sale.sum, calls);"), load);
+			}
+			check_eq(std::string("5 5 5 5 5 4 5"), outcome(*e, R"jai(
+				calls = 0;
+				auto a = from_json<array<Price>>(to_json([price, price]));
+				auto b = from_binary<array<Price>>(to_binary([price, price]));
+				auto m = from_json<map<string, Price>>(to_json({"a": price, "b": price}));
+				auto grid = from_json<array<array<Price>>>(to_json([[price, price]]));
+				Box c = from_json<Box>(to_json(box));
+				a[0].n = 9; b[0].n = 9; m["a"].n = 9; grid[0][0].n = 9;
+				format("{} {} {} {} {} {} {}", a[1].n, b[1].n, m["b"].n, grid[0][1].n, c.item.n, price.n, calls);
+			)jai"));
+		});
+
+		test("a_nested_load_finishes_its_own_hooks_before_returning", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			check_eq(std::string("9 9 2"), outcome(*e, R"jai(
+				int calls = 0;
+				class Child { int n; void post_load(int v) { calls++; n++; } }
+				class Parent {
+					int value;
+					Parent() {
+						try { from_json<array<Child>>("[{\"n\":2},{\"n\":\"bad\"}]"); } catch (e) {}
+						value = from_json<Child>("{\"n\":8}").n;
+					}
+				}
+				auto a = from_json<Parent>("{}");
+				auto b = from_json("{\"$type\":\"Parent\",\"$val\":{}}");
+				format("{} {} {}", a.value, b.value, calls);
+			)jai"));
+		});
+
+		test("a_plain_parent_observes_its_loaded_childs_hook", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			check_eq(std::string("8 6 4"), outcome(*e, R"jai(
+				int calls = 0;
+				class Child { int value; void post_load(int v) { calls++; value *= 2; } }
+				class Parent { Child child; int result; void post_load(int v) { calls++; result = child.value; } }
+				auto a = from_json<Parent>("{\"child\":{\"$type\":\"Child\",\"$val\":{\"value\":4}}}");
+				auto b = from_json<Parent>("{\"$type\":\"Parent\",\"$val\":{\"child\":{\"value\":3}}}");
+				format("{} {} {}", a.result, b.result, calls);
+			)jai"));
+		});
+
+		test("a_constructor_uses_ordinary_slot_rules_inside_an_archive", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			check_eq(std::string("00 00 00"), outcome(*e, R"jai(
+				enum Mode { first, second }
+				class Entry {
+					array<utf8_string> names;
+					Mode mode;
+					Entry() {
+						var n = 1;
+						var label = "Ann";
+						try { names.push(label); } catch(e) {}
+						try { mode = n; } catch(e) {}
+					}
+					string state() { return format("{}{:d}", names.size(), mode); }
+				}
+				auto a = from_json<Entry>("{}");
+				auto b = from_json("{\"$type\":\"Entry\",\"$val\":{}}");
+				format("{} {} {}", Entry().state(), a.state(), b.state());
+			)jai"));
+		});
+
+		test("json_preserves_distinct_text_keys", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			check_eq(std::string("2 1 2 2 1 2"), outcome(*e, R"jai(
+				map<var,int> m;
+				string raw = "a\"b";
+				utf8_string text = raw;
+				m[raw] = 1;
+				m[text] = 2;
+				auto a = from_json(to_json(m));
+				auto b = from_json<map<var, int>>(to_json(m, 2));
+				format("{} {} {} {} {} {}", a.size(), a[raw], a[text], b.size(), b[raw], b[text]);
+			)jai"));
+			check_eq(std::string("3 4"), outcome(*e, R"jai(
+				utf8_string key = "book";
+				map<utf8_string,int> items;
+				items[key] = 3;
+				auto back = from_json<map<utf8_string,int>>(to_json(items));
+				auto plain = from_json<map<utf8_string,int>>("{\"book\":4}");
+				format("{} {}", back[key], plain[key]);
+			)jai"));
+			check_eq(std::string("map"), outcome(*e, R"jai(reflect::type_of(from_json("{\"$utf8\":\"user data\"}"));)jai"));
+		});
+
+		test("a_loaded_utf8_container_recovers_characters_from_json_strings", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			check_eq(std::string("1 1 1 1 1"), outcome(*e, R"jai(
+				class Page { array<utf8_string> labels; map<string,utf8_string> captions; }
+				Page p;
+				utf8_string word = "\xc3\xa9";
+				p.labels.push(word);
+				p.captions["title"] = word;
+				auto a = from_json(to_json(p));
+				auto b = from_json<Page>(to_json(p));
+				auto c = from_json<array<utf8_string>>(to_json(p.labels));
+				format("{} {} {} {} {}", a.labels[0].size(), a.captions["title"].size(),
+					b.labels[0].size(), b.captions["title"].size(), c[0].size());
+			)jai"));
+		});
+
+		test("a_plain_document_runs_post_load_after_its_children", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			e->execute(R"(
+				string log = "";
+				class Line {
+					int price;
+					void post_load(int version) { price *= 2; log += to_string(price) + " "; }
+				}
+				class Cart {
+					array<Line> items;
+					int total;
+					void post_load(int version) {
+						for (auto& line : items) { total += line.price; }
+						log += "cart";
+					}
+				}
+			)");
+			for (const std::string load : {
+				R"(from_json<Cart>("{\"items\":[{\"price\":3},{\"price\":5}]}"))",
+				R"(from_binary<Cart>(to_binary({"items":[{"price":3},{"price":5}]})))",
+				R"(from_json<Cart>(to_json(Cart{[Line(3),Line(5)]})))",
+				R"(from_binary<Cart>(to_binary(Cart{[Line(3),Line(5)]})))",
+				R"(from_json(to_json(Cart{[Line(3),Line(5)]})))",
+				R"(from_binary(to_binary(Cart{[Line(3),Line(5)]})))"
+			}) {
+				check_eq(std::string("6 10 cart/6/10/16"), outcome(*e, "log = \"\"; auto c = " + load +
+					"; log + \"/\" + to_string(c.items[0].price) + \"/\" + to_string(c.items[1].price) + \"/\" + to_string(c.total);"), load);
+			}
+		});
+
+		test("a_typed_load_runs_hooks_only_on_a_complete_document", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			e->execute(R"(
+				int calls = 0;
+				class User {
+					int id;
+					void post_load(int version) { calls++; if (id < 1) { throw "bad id"; } }
+				}
+			)");
+			check_eq(std::string("0"), outcome(*e, R"(
+				try { from_json<array<User>>("[{\"id\":5},{\"id\":\"bad\"}]"); } catch (e) {}
+				calls;
+			)"));
+			check_eq(std::string("bad id"), outcome(*e, R"(
+				string result = "accepted";
+				try { from_json<User>("{\"id\":-1}"); } catch (e) { result = to_string(e); }
+				result;
+			)"));
+			check_eq(std::string("1"), outcome(*e, "calls;"));
+			check_eq(std::string("3"), outcome(*e, R"(
+				from_binary<map<string, User>>(to_binary({"a":{"id":1},"b":{"id":2}}));
+				calls;
+			)"));
+		});
+
 		test("a_tagged_record_refuses_the_member_its_untagged_form_refuses", [this]() {
 			auto e = make_engine();
 			stdlib::register_all(*e);
@@ -289,8 +821,8 @@ public:
 		test("a_weak_fields_ref_to_another_class_is_refused_by_a_typed_load_and_kept_out_by_an_untyped_one", [this]() {
 			// Where the weak_ptr<T> slot rule meets the load rule: a $ref that names an object of another class. A typed load
 			// refuses it whether or not the holder is written with a $type, with the text every member its field cannot take
-			// gets; an untyped load keeps the field's constructed value (a weak field is constructed null: lock() on it raises,
-			// where a $ref to no object loads an empty pointer), as for any saved value the field cannot take.
+			// gets; an untyped load keeps the field's constructed value (a weak field is constructed empty,
+			// as a $ref to no object loads it), as for any saved value the field cannot take.
 			auto e = make_engine();
 			stdlib::register_all(*e);
 			e->execute("class Kin { int id = 1; } class Heir : Kin { int extra = 5; } class Stranger { int n = 2; }"
@@ -311,7 +843,7 @@ public:
 			const std::vector<row> rows = {
 				{"its own class", 1, "Kin 1", "Kin 1"},
 				{"a derived class", 3, "Heir 7", "Heir 7"},
-				{"another class", 2, "ERR: " + refusal, "null"},
+				{"another class", 2, "ERR: " + refusal, "empty"},
 				{"no object", 9, "empty", "empty"},
 			};
 			for (const auto& r : rows) {

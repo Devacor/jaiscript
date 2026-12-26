@@ -2,6 +2,7 @@
 // SGR colours in 16, 256 and 24-bit, cursor moves, erases, the alternate screen) and draws block elements, quadrants,
 // sextants and light box lines as rectangles in the cell, so a half-block pixel is exactly half a cell and no glyph cache
 // can fill up. Other characters are the font's. A cell is twice as tall as it is wide: half-block pixels come out square.
+// With `crop` the canvas shows the part a program draws in, so a picture smaller than the grid still fills the page's stage.
 "use strict";
 
 const JaiScreen = (() => {
@@ -28,10 +29,17 @@ const JaiScreen = (() => {
 
 	const css = (rgb) => "#" + rgb.toString(16).padStart(6, "0");
 
+	const PICTURE = { cols: 40, rows: 14 };   // a smaller drawn part is a line of text and not a picture
+
 	class Screen {
-		constructor(container, cols, rows) {
+		// options: crop, onDraw() after each picture, onTitle(text) when a program sets the window's title
+		constructor(container, cols, rows, options = {}) {
 			this.cols = cols;
 			this.rows = rows;
+			this.options = options;
+			this.whole = { x: 0, y: 0, cols, rows };
+			this.view = this.whole;
+			this.room = null;
 			this.canvas = document.createElement("canvas");
 			this.canvas.className = "play-canvas";
 			container.appendChild(this.canvas);
@@ -60,25 +68,52 @@ const JaiScreen = (() => {
 			this.params = "";
 			this.saved = { x: 0, y: 0 };
 			this.erase(0, this.cols * this.rows);
+			if (this.view !== this.whole) {
+				this.view = this.whole;
+				if (this.room) { this.fit(this.room.width, this.room.height); }
+			}
 		}
 
-		// The cell size that fits the columns across width and the rows into height, in whole device pixels
+		// The cell size that fits the shown columns across width and the shown rows into height, in whole device pixels
 		fit(width, height) {
+			this.room = { width, height };
 			const ratio = window.devicePixelRatio || 1;
-			const across = Math.floor((width * ratio) / this.cols);
-			const down = Math.floor((height * ratio) / (this.rows * 2));
-			const w = Math.max(3, Math.min(across, down, Math.round(11 * ratio)));
-			if (w === this.cell.w && this.canvas.width === w * this.cols) { return; }
+			const { cols, rows } = this.view;
+			const across = Math.floor((width * ratio) / cols);
+			const down = Math.floor((height * ratio) / (rows * 2));
+			// a cropped picture too small for whole-pixel cells is drawn at twice its size and scaled to fill the room
+			const exact = Math.min((width * ratio) / cols, (height * ratio) / (rows * 2));
+			const twice = this.options.crop && exact < 8;
+			const w = twice ? Math.max(3, Math.ceil(exact * 2)) : Math.max(3, Math.min(across, down, this.options.crop ? across : Math.round(11 * ratio)));
+			const shown = twice ? exact / w : 1;
+			this.canvas.style.width = (w * cols * shown) / ratio + "px";
+			this.canvas.style.height = (w * 2 * rows * shown) / ratio + "px";
+			this.canvas.style.imageRendering = twice ? "auto" : "";
+			if (this.canvas.width === w * cols && this.canvas.height === w * 2 * rows) { return; }
 			this.cell = { w, h: w * 2 };
-			this.canvas.width = w * this.cols;
-			this.canvas.height = w * 2 * this.rows;
-			this.canvas.style.width = this.canvas.width / ratio + "px";
-			this.canvas.style.height = this.canvas.height / ratio + "px";
+			this.canvas.width = w * cols;
+			this.canvas.height = w * 2 * rows;
 			this.dirty.fill(1);
 			this.schedule();
 		}
 
+		get hasPicture() { return this.view !== this.whole; }
+
+		// Shows the cells written since the last full erase, once they are a picture's
+		crop() {
+			const { x0, y0, x1, y1 } = this.drawn;
+			const cols = x1 - x0 + 1;
+			const rows = y1 - y0 + 1;
+			const old = this.view;
+			if (cols < PICTURE.cols || rows < PICTURE.rows) { return; }
+			if (old !== this.whole && old.x === x0 && old.y === y0 && old.cols === cols && old.rows === rows) { return; }
+			this.view = { x: x0, y: y0, cols, rows };
+			this.dirty.fill(1);
+			if (this.room) { this.fit(this.room.width, this.room.height); }
+		}
+
 		erase(from, to) {
+			if (from <= 0 && to >= this.chars.length) { this.drawn = { x0: this.cols, y0: this.rows, x1: -1, y1: -1 }; }
 			for (let i = Math.max(0, from); i < Math.min(to, this.chars.length); i += 1) {
 				this.chars[i] = 32;
 				this.fgs[i] = this.fg;
@@ -117,6 +152,11 @@ const JaiScreen = (() => {
 				this.attrs[i] = this.attr;
 				this.dirty[i] = 1;
 			}
+			const d = this.drawn;
+			if (this.x < d.x0) { d.x0 = this.x; }
+			if (this.x > d.x1) { d.x1 = this.x; }
+			if (this.y < d.y0) { d.y0 = this.y; }
+			if (this.y > d.y1) { d.y1 = this.y; }
 			if (this.x === this.cols - 1) { this.wrapPending = true; } else { this.x += 1; }
 		}
 
@@ -206,7 +246,7 @@ const JaiScreen = (() => {
 					else if (code >= 32) { this.put(code); }
 				} else if (this.state === 1) {
 					if (ch === "[") { this.state = 2; this.params = ""; }
-					else if (ch === "]") { this.state = 3; }
+					else if (ch === "]") { this.state = 3; this.params = ""; }
 					else if (ch === "7") { this.saved = { x: this.x, y: this.y }; this.state = 0; }
 					else if (ch === "8") { this.move(this.saved.x, this.saved.y); this.state = 0; }
 					else if (ch === "c") { this.reset(); }
@@ -215,8 +255,10 @@ const JaiScreen = (() => {
 					if (code >= 0x40 && code <= 0x7e) { this.csi(ch); this.state = 0; }
 					else { this.params += ch; }
 				} else if (this.state === 3) {
-					// an OSC string runs to BEL or ESC \
-					if (code === 7) { this.state = 0; } else if (code === 27) { this.state = 1; }
+					// an OSC string runs to BEL or ESC \: 0 and 2 set the title
+					if (code !== 7 && code !== 27) { this.params += ch; continue; }
+					this.state = code === 7 ? 0 : 1;
+					if (/^[02];/.test(this.params) && this.options.onTitle) { this.options.onTitle(this.params.slice(2)); }
 				}
 			}
 			this.schedule();
@@ -227,16 +269,21 @@ const JaiScreen = (() => {
 		}
 
 		draw() {
+			if (this.options.crop) { this.crop(); }
 			const g = this.context;
 			const { w, h } = this.cell;
+			const view = this.view;
 			const font = `${Math.round(h * 0.78)}px "JetBrains Mono", Menlo, Consolas, monospace`;
 			g.textBaseline = "middle";
 			g.textAlign = "center";
 			for (let i = 0; i < this.chars.length; i += 1) {
 				if (!this.dirty[i]) { continue; }
 				this.dirty[i] = 0;
-				const x = (i % this.cols) * w;
-				const y = Math.floor(i / this.cols) * h;
+				const col = (i % this.cols) - view.x;
+				const row = Math.floor(i / this.cols) - view.y;
+				if (col < 0 || row < 0 || col >= view.cols || row >= view.rows) { continue; }
+				const x = col * w;
+				const y = row * h;
 				g.fillStyle = css(this.bgs[i]);
 				g.fillRect(x, y, w, h);
 				const code = this.chars[i];
@@ -251,6 +298,7 @@ const JaiScreen = (() => {
 				}
 				g.globalAlpha = 1;
 			}
+			if (this.options.onDraw) { this.options.onDraw(); }
 		}
 
 		// Block elements, quadrants, sextants, shades and light box lines in the current fill; false for anything else

@@ -1,12 +1,17 @@
 /* The Play page: a terminal stage, the controls around it and the sandbox tab's editor */
 .play-picker { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0 .75rem; }
+.play-older { margin: -.25rem 0 .75rem; align-items: center; }
+.play-older-label { font-size: .9rem; opacity: .75; }
+.play-older .btn { font-size: .8rem; padding: .3rem .7rem; }
+/* a link to a tab leaves the page at its top */
+.play-pick, #sandbox { scroll-margin-top: 30rem; }
 .play-pick[aria-pressed="true"] { border-color: var(--accent, #ffce6e); color: var(--accent, #ffce6e); }
 .play-stage { position: relative; isolation: isolate; background: #05060a; border-radius: 8px; padding: 8px; overflow: hidden; }
 .play-term { outline: none; display: flex; justify-content: center; }
 .play-term:focus-visible { box-shadow: 0 0 0 2px var(--accent, #ffce6e); }
 /* above xterm.js's own layers (its helpers and decorations reach z-index 10) */
 .play-cover { position: absolute; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center;
-	gap: .75rem; background: rgba(5, 6, 10, .78); }
+	gap: .75rem; background: linear-gradient(rgba(5, 6, 10, .35), rgba(5, 6, 10, .55)), var(--poster, none) center / cover #05060a; }
 .play-cover[hidden] { display: none; }
 .play-game .xterm-viewport { overflow-y: hidden; }
 .play-canvas { display: block; image-rendering: pixelated; }
@@ -19,14 +24,62 @@
 .play-mute[aria-pressed="true"] { opacity: .7; }
 .play-volume { width: 6.5rem; accent-color: var(--accent, #ffce6e); }
 .play-status { font-size: .8rem; opacity: .65; margin-top: .25rem; }
-.sandbox-editor { width: 100%; min-height: 18rem; box-sizing: border-box; resize: vertical; padding: .75rem; border-radius: 8px;
-	font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: .9rem; line-height: 1.45; tab-size: 4;
-	background: var(--code-bg, #0f1119); color: var(--text, #e6e3f0); border: 1px solid var(--border, #2a2d3a); }
-.sandbox-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .6rem 0; }
-.sandbox-tools select { padding: .35rem .5rem; border-radius: 6px; background: var(--code-bg, #0f1119); color: inherit;
-	border: 1px solid var(--border, #2a2d3a); }
+/* the picture and its controls beside the code; on a narrow window the picture stays in sight above the code */
+.sandbox-live { display: grid; gap: .75rem 1rem; align-items: start; grid-template: "picture" "tools" "code" / minmax(0, 1fr); }
+.sandbox-output { grid-area: picture; position: sticky; top: 0; z-index: 2; min-height: 12rem; }
+.sandbox-output .play-term[hidden] { display: none; }
+.sandbox-tools { grid-area: tools; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.sandbox-tools select { max-width: 100%; padding: .35rem .5rem; border-radius: 6px; background: var(--code-bg); color: inherit;
+	border: 1px solid var(--border); }
+.sandbox-news { flex: 1 0 100%; min-height: 3em; margin: 0; font: .82rem/1.5 var(--mono); color: var(--fg-dim); overflow-wrap: anywhere; }
+.sandbox-mistake { color: var(--err, #ff6b6b); }
+.sandbox-live .sandbox-code { grid-area: code; margin: 0; }
+.sandbox-code:focus-within { border-color: var(--accent); }
+/* the editor's letters are transparent over the highlighted ones, which size the box they share; a narrow tab keeps the
+   programs' longest lines in sight */
+.sandbox-text { display: grid; position: relative; max-height: 52rem; overflow: auto; scrollbar-width: thin; }
+.sandbox-text > pre, .sandbox-editor { grid-area: 1 / 1; min-width: 100%; box-sizing: border-box; margin: 0; padding: .7rem 1rem; border: 0;
+	font: 400 .76rem/1.5 var(--mono); letter-spacing: 0; tab-size: 2; white-space: pre; overflow: hidden; }
+.sandbox-text > pre { width: max-content; }
+.sandbox-text .tk-num { text-decoration: underline dotted; text-underline-offset: .25em; }
+.sandbox-editor { position: relative; width: 100%; resize: none; outline: none; background: none; color: transparent; caret-color: var(--fg); }
+.sandbox-editor::selection { color: transparent; background: color-mix(in srgb, var(--link) 35%, transparent); }
+.sandbox-wrong { position: absolute; left: 0; right: 0; top: calc(.7rem + (var(--line) - 1) * 1.14rem); height: 1.14rem;
+	background: color-mix(in srgb, #ff4040 28%, transparent); }
+@media (min-width: 62rem) {
+	.sandbox-live { grid-template: "picture code" auto "tools code" 1fr / minmax(0, 1fr) minmax(0, 1fr); }
+	.sandbox-output { position: relative; }
+}
+/* room for the longest line of code: the pair reaches past the page's text on both sides */
+@media (min-width: 82rem) { .sandbox-live { margin-inline: -3.5rem; } }
 .sandbox-output .play-term { justify-content: flex-start; }
 .sandbox-intro { margin: 0 0 .25rem; }
+.demo-more { margin: 1rem 0; border: 1px solid var(--border, #2a2d3a); border-radius: 8px; padding: .6rem 1rem; }
+.demo-more > summary { cursor: pointer; font-weight: 600; }
+/* a finger has no keyboard: a pad and buttons under the game, in landscape over its lower corners */
+.play-touch { display: none; }
+@media (pointer: coarse) {
+	#game { position: relative; }
+	.play-touch { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-top: .75rem;
+		touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+	.play-touch > * { touch-action: none; }
+	.touch-pad { flex: none; width: 8.5rem; height: 8.5rem; border-radius: 50%; border: 1px solid var(--border-strong, #3a3f52);
+		background: radial-gradient(circle, rgba(255, 206, 110, .22) 0 18%, transparent 19%),
+			conic-gradient(from -45deg, rgba(255, 255, 255, .1) 0 25%, rgba(255, 255, 255, .04) 0 50%, rgba(255, 255, 255, .1) 0 75%, rgba(255, 255, 255, .04) 0); }
+	/* the first button lies under the right thumb */
+	.touch-buttons { display: flex; flex-flow: row-reverse wrap-reverse; gap: .45rem; margin-left: auto; }
+	.touch-buttons .btn { min-width: 3.1rem; min-height: 3.1rem; padding: .3rem .6rem; background: rgba(5, 6, 10, .6); color: #f2efe6; }
+	.touch-numbers { flex: 1 0 100%; display: flex; justify-content: flex-end; gap: .45rem; }
+	.touch-numbers .btn { min-width: 2rem; padding: .3rem; }
+	.touch-buttons .btn:active { border-color: var(--accent, #ffce6e); }
+	.play-keys { display: none; }
+}
+@media (pointer: coarse) and (orientation: landscape) {
+	.play-touch { position: absolute; z-index: 15; left: .75rem; right: .75rem; bottom: .75rem; align-items: flex-end; opacity: .75; pointer-events: none; }
+	.play-touch > *, .touch-buttons .btn { pointer-events: auto; }
+	.touch-buttons, .touch-numbers { pointer-events: none; }
+	.touch-buttons { max-width: 40%; }
+}
 /* no sidebar here: the page takes the sidebar's width back and centres in the layout */
-.layout > .content:has(> .play-page) { max-width: 75rem; margin-inline: auto; }
+.layout > .content:has(> .play-page) { width: 100%; min-width: 0; max-width: 75rem; margin-inline: auto; }
 .play-page { max-width: none; }

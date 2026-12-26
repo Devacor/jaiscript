@@ -1,0 +1,913 @@
+{
+	"about": {
+		"measured": "26 December 2026",
+		"jaiscript": "0.8.0",
+		"machine": "an Intel Core Ultra 9 285HX under Windows 11",
+		"lua": "5.4.8",
+		"lua_kernels": "5.5.1"
+	},
+	"tables": [
+		{
+			"id": "programs",
+			"tab": "programs",
+			"heading": "Whole programs, from start to exit",
+			"note": "Milliseconds from the start of the process to its exit: loading, the work and everything between. JaiScript loads its <a href=\"../embedding/04-jaibite.html\"><code>.jaibite</code> files</a>, as a program ships; a first run checks and compiles the source as well.",
+			"unit": "ms",
+			"columns": ["lua", "jai", "first"],
+			"sorted": true,
+			"rows": [
+				{
+					"id": "coroutines",
+					"name": "Generators and actors",
+					"what": "Numbers pulled through three chained coroutines, then 400 actors that each walk, wait and act, resumed once a frame.",
+					"log": "program:apps/coroutines",
+					"source": {"jai": "apps/coroutines/coroutines.jai", "lua": "apps/coroutines/coroutines.lua"},
+					"times": {"lua": 601.7, "jai": 155.4, "first": 157.3}
+				},
+				{
+					"id": "strings",
+					"name": "Text report",
+					"what": "A 750-page report of padded columns, built row by row with string formatting.",
+					"log": "program:apps/strings",
+					"source": {"jai": "apps/strings/strings.jai", "lua": "apps/strings/strings.lua"},
+					"times": {"lua": 68.1, "jai": 49.4, "first": 51.4}
+				},
+				{
+					"id": "raytrace",
+					"name": "Ray tracer",
+					"what": "Spheres over a checkered floor with shadows and reflections. Its vectors are a small class with operators.",
+					"log": "program:apps/raytrace",
+					"source": {"jai": "apps/raytrace/raytrace.jai", "lua": "apps/raytrace/raytrace.lua"},
+					"times": {"lua": 43.7, "jai": 39.3, "first": 42.5}
+				},
+				{
+					"id": "spatial",
+					"name": "Crowd of 100,000",
+					"what": "100,000 objects steer around their neighbours, found through a map of grid cells rebuilt every step.",
+					"log": "program:apps/spatial",
+					"source": {"jai": "apps/spatial/spatial.jai", "lua": "apps/spatial/spatial.lua"},
+					"times": {"lua": 939.6, "jai": 829.2, "first": 837.1}
+				},
+				{
+					"id": "text",
+					"name": "Word count",
+					"what": "18,000 lines cleaned, split into words, counted in a map and sorted.",
+					"log": "program:apps/text",
+					"source": {"jai": "apps/text/text.jai", "lua": "apps/text/text.lua"},
+					"times": {"lua": 93.1, "jai": 84.7, "first": 86.6}
+				},
+				{
+					"id": "bytecode",
+					"name": "Virtual machine",
+					"what": "A small stack machine written in the script runs its own programs: one big switch in a loop.",
+					"log": "program:apps/bytecode",
+					"source": {"jai": "apps/bytecode/bytecode.jai", "lua": "apps/bytecode/bytecode.lua"},
+					"times": {"lua": 482.7, "jai": 352.7, "first": 350.8}
+				},
+				{
+					"id": "deltablue",
+					"name": "DeltaBlue",
+					"what": "A constraint solver, a classic benchmark: a deep class hierarchy, virtual methods, growing lists.",
+					"log": "program:apps/deltablue",
+					"source": {"jai": "apps/deltablue/deltablue.jai", "lua": "apps/deltablue/deltablue.lua"},
+					"times": {"lua": 381.4, "jai": 422.2, "first": 425.1}
+				},
+				{
+					"id": "richards",
+					"name": "Richards",
+					"what": "An operating system's scheduler, a classic benchmark: four kinds of task and linked queues of packets.",
+					"log": "program:apps/richards",
+					"source": {"jai": "apps/richards/richards.jai", "lua": "apps/richards/richards.lua"},
+					"times": {"lua": 307.9, "jai": 258.7, "first": 262.7}
+				},
+				{
+					"id": "astar",
+					"name": "Path finding",
+					"what": "40 searches over a 160 by 160 grid, with a priority queue written in the script.",
+					"log": "program:apps/astar",
+					"source": {"jai": "apps/astar/astar.jai", "lua": "apps/astar/astar.lua"},
+					"times": {"lua": 44.0, "jai": 49.7, "first": 52.0}
+				},
+				{
+					"id": "json",
+					"name": "JSON in script",
+					"what": "A 100 KB document written to text and read back by a codec written in the script.",
+					"log": "program:apps/json",
+					"source": {"jai": "apps/json/json.jai", "lua": "apps/json/json.lua"},
+					"times": {"lua": 154.6, "jai": 173.0, "first": 175.9}
+				},
+				{
+					"id": "json_builtin",
+					"name": "JSON, built in",
+					"what": "The same document through JaiScript's own to_json and from_json. Lua ships no JSON.",
+					"log": "program:apps/json_builtin",
+					"source": {"jai": "apps/json_builtin/json_builtin.jai"},
+					"times": {"jai": 65.5, "first": 67.2}
+				},
+				{
+					"id": "closures",
+					"name": "Closures",
+					"what": "Functions made by functions: mapped, filtered and sorted over arrays, and 80,000 calls to counters.",
+					"log": "program:apps/closures",
+					"source": {"jai": "apps/closures/closures.jai", "lua": "apps/closures/closures.lua"},
+					"times": {"lua": 72.4, "jai": 88.6, "first": 90.4}
+				},
+				{
+					"id": "entities",
+					"name": "Game entities",
+					"what": "75 frames of about 4,000 entities that wander, chase, shoot, die and respawn.",
+					"log": "program:apps/entities",
+					"source": {"jai": "apps/entities/entities.jai", "lua": "apps/entities/entities.lua"},
+					"times": {"lua": 51.3, "jai": 59.7, "first": 61.9}
+				},
+				{
+					"id": "tracker",
+					"name": "Music tracker",
+					"what": "Plays a song written as text: oscillators, envelopes and effects mixed into samples.",
+					"log": "program:programs/tracker",
+					"source": {"jai": "programs/tracker/tracker.jai", "lua": "programs/tracker/tracker.lua"},
+					"times": {"lua": 437.3, "jai": 350.1, "first": 356.7}
+				},
+				{
+					"id": "market",
+					"name": "Market",
+					"what": "40 traders buy and sell goods kept in maps by name, with a ranked report every few ticks.",
+					"log": "program:programs/market",
+					"source": {"jai": "programs/market/market.jai", "lua": "programs/market/market.lua"},
+					"times": {"lua": 144.6, "jai": 132.5, "first": 134.1}
+				},
+				{
+					"id": "stackvm",
+					"name": "Assembler and machine",
+					"what": "Turns text into a program for a stack machine, then runs it.",
+					"log": "program:programs/stackvm",
+					"source": {"jai": "programs/stackvm/stackvm.jai", "lua": "programs/stackvm/stackvm.lua"},
+					"times": {"lua": 122.4, "jai": 99.9, "first": 104.2}
+				},
+				{
+					"id": "exprcalc",
+					"name": "Expression language",
+					"what": "Reads, parses and evaluates programs in a tiny arithmetic language.",
+					"log": "program:programs/exprcalc",
+					"source": {"jai": "programs/exprcalc/exprcalc.jai", "lua": "programs/exprcalc/exprcalc.lua"},
+					"times": {"lua": 152.4, "jai": 141.7, "first": 145.1}
+				},
+				{
+					"id": "zoo",
+					"name": "Predators and prey",
+					"what": "Plants and animals of four classes that eat, breed and die, step by step.",
+					"log": "program:programs/zoo",
+					"source": {"jai": "programs/zoo/zoo.jai", "lua": "programs/zoo/zoo.lua"},
+					"times": {"lua": 273.7, "jai": 257.8, "first": 259.1}
+				},
+				{
+					"id": "astar_weighted",
+					"name": "Path finding, weighted",
+					"what": "60 searches over ground of different cost, each path rebuilt at the end.",
+					"log": "program:programs/astar",
+					"source": {"jai": "programs/astar/astar.jai", "lua": "programs/astar/astar.lua"},
+					"times": {"lua": 113.0, "jai": 119.6, "first": 121.1}
+				},
+				{
+					"id": "assetpipe",
+					"name": "Asset build",
+					"what": "A project's files in a dependency graph: what changed is built again, the rest comes from a cache.",
+					"log": "program:programs/assetpipe",
+					"source": {"jai": "programs/assetpipe/assetpipe.jai", "lua": "programs/assetpipe/assetpipe.lua"},
+					"times": {"lua": 259.9, "jai": 338.1, "first": 345.3}
+				},
+				{
+					"id": "eventsim",
+					"name": "Service desk",
+					"what": "A queue of timed events runs callbacks and coroutines for 4,000 customers.",
+					"log": "program:programs/eventsim",
+					"source": {"jai": "programs/eventsim/eventsim.jai", "lua": "programs/eventsim/eventsim.lua"},
+					"times": {"lua": 62.9, "jai": 72.7, "first": 75.6}
+				},
+				{
+					"id": "bigconfig",
+					"name": "Big config table",
+					"what": "170 KB of untyped tables, read and changed by name millions of times.",
+					"log": "program:programs/bigconfig",
+					"source": {"jai": "programs/bigconfig/bigconfig.jai", "lua": "programs/bigconfig/bigconfig.lua"},
+					"times": {"lua": 1399.0, "jai": 1565.1, "first": 1589.5}
+				},
+				{
+					"id": "cardduel",
+					"name": "Card game",
+					"what": "A league of decks plays duels. Cards are closures over both fighters, minions are classes.",
+					"log": "program:programs/cardduel",
+					"source": {"jai": "programs/cardduel/cardduel.jai", "lua": "programs/cardduel/cardduel.lua"},
+					"times": {"lua": 280.3, "jai": 492.9, "first": 498.1}
+				}
+			]
+		},
+		{
+			"id": "games",
+			"tab": "games",
+			"heading": "Games and demos",
+			"note": "Seconds of work for one minute of play, loading included; the intro is its whole 3 minutes 48 seconds. Lua has no parallel loop, so its time stands against one core and against eight.",
+			"unit": "s",
+			"columns": ["lua", "jai", "workers"],
+			"rows": [
+				{
+					"id": "jaiscript_intro",
+					"name": "JaiScript Intro",
+					"unit": "s",
+					"what": "All of the front page's JaiScript Intro at 120 by 40 cells: 6,840 frames, worked out from 40 frames of each of its 19 shots.",
+					"log": "minute:jaiscript_intro",
+					"source": {"jai": "https://github.com/Devacor/jaiscript/tree/main/examples/jaiscript_intro", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/jaiscript_intro/lua"},
+					"times": {"lua": 472.0, "jai": 329.0, "workers": 56.0}
+				},
+				{
+					"id": "gloom_rendered",
+					"name": "GLOOM Rendered",
+					"unit": "s",
+					"what": "A raycast shooter as it is played: game logic, and a picture with textures and light on every pixel. 1,800 ticks.",
+					"log": "minute:gloom_rendered",
+					"source": {"jai": "https://github.com/Devacor/jaiscript/tree/main/examples/gloom", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/gloom/ports/lua"},
+					"times": {"lua": 3.425, "jai": 3.261, "workers": 2.968}
+				},
+				{
+					"id": "gloom_headless",
+					"name": "GLOOM Headless",
+					"unit": "s",
+					"what": "The same game with its plainest picture, so more of the time is game logic. 1,800 ticks.",
+					"log": "minute:gloom_headless",
+					"source": {"jai": "https://github.com/Devacor/jaiscript/tree/main/examples/gloom", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/gloom/ports/lua"},
+					"times": {"lua": 0.6933, "jai": 0.8105, "workers": 0.6003}
+				},
+				{
+					"id": "ossuary",
+					"name": "OSSUARY",
+					"unit": "s",
+					"what": "A scene of the old reel: a ray marched through a distance function for every pixel. 1,800 frames, worked out from 90.",
+					"log": "minute:ossuary",
+					"source": {"jai": "https://github.com/Devacor/jaiscript/tree/main/examples/old_reel", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/old_reel/ports/lua"},
+					"times": {"lua": 81.82, "jai": 72.39, "workers": 11.86}
+				},
+				{
+					"id": "maelstrom",
+					"name": "MAELSTROM",
+					"unit": "s",
+					"what": "A scene of the old reel: a fluid simulation over arrays of floats. 1,800 frames, worked out from 90.",
+					"log": "minute:maelstrom",
+					"source": {"jai": "https://github.com/Devacor/jaiscript/tree/main/examples/old_reel", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/old_reel/ports/lua"},
+					"times": {"lua": 13.93, "jai": 10.47, "workers": 7.201}
+				},
+				{
+					"id": "globhunter",
+					"name": "GLOBHUNTER",
+					"unit": "s",
+					"what": "A scene of the old reel: a textured raycaster. It has no parallel loop, so eight cores change nothing. 1,800 frames, worked out from 90.",
+					"log": "minute:globhunter",
+					"source": {"jai": "https://github.com/Devacor/jaiscript/tree/main/examples/old_reel", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/old_reel/ports/lua"},
+					"times": {"lua": 3.866, "jai": 2.655, "workers": 2.661}
+				},
+				{
+					"id": "gatorquest",
+					"name": "Gator Quest",
+					"unit": "s",
+					"what": "The simulation of an online role-playing game: monsters, combat, items, quests and bots. It has no parallel loop, so eight cores change nothing. 600 ticks.",
+					"log": "minute:gatorquest",
+					"source": {"jai": "https://github.com/Devacor/jaiscript/tree/main/examples/gatorquest", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/gatorquest/lua"},
+					"times": {"lua": 1.14, "jai": 1.212, "workers": 1.212}
+				}
+			],
+			"first_column": "Game"
+		},
+		{
+			"id": "kernels",
+			"tab": "small",
+			"heading": "Small programs",
+			"note": "Milliseconds for one run of the work, loading left out, against Lua 5.5. The last column is the same program with <code>var</code> in place of every type.",
+			"unit": "ms",
+			"columns": ["lua", "jai", "untyped"],
+			"headings": {
+				"lua": "Lua 5.5",
+				"untyped": "JaiScript with var"
+			},
+			"sorted": true,
+			"rows": [
+				{
+					"id": "float2string",
+					"name": "Numbers to text",
+					"what": "Many floats turned into strings.",
+					"log": "k:float2string",
+					"source": {"jai": "kernels/jai/float2string_typed.jai", "untyped": "kernels/jai/float2string_dyn.jai", "lua": "kernels/lua/float2string.lua"},
+					"times": {"lua": 15.919, "jai": 3.098, "untyped": 3.179},
+					"first": true
+				},
+				{
+					"id": "mandelbrot",
+					"name": "Mandelbrot",
+					"what": "The fractal, in plain float arithmetic.",
+					"log": "k:mandelbrot",
+					"source": {"jai": "kernels/jai/mandelbrot_typed.jai", "untyped": "kernels/jai/mandelbrot_dyn.jai", "lua": "kernels/lua/mandelbrot.lua"},
+					"times": {"lua": 4.0, "jai": 1.486, "untyped": 1.504}
+				},
+				{
+					"id": "mandelbrot_complex",
+					"name": "Mandelbrot with a class",
+					"what": "The same fractal through a complex-number class with + and *, which makes a new value at each step.",
+					"log": "k:mandelbrot_complex",
+					"source": {"jai": "kernels/jai/mandelbrot_complex_typed.jai", "untyped": "kernels/jai/mandelbrot_complex_dyn.jai", "lua": "kernels/lua/mandelbrot_complex.lua"},
+					"times": {"lua": 63.889, "jai": 29.232, "untyped": 229.58},
+					"first": true
+				},
+				{
+					"id": "exp",
+					"name": "math::exp",
+					"what": "A million calls to exp.",
+					"log": "k:exp",
+					"source": {"jai": "kernels/jai/exp_typed.jai", "untyped": "kernels/jai/exp_dyn.jai", "lua": "kernels/lua/exp.lua"},
+					"times": {"lua": 19.2, "jai": 9.156, "untyped": 9.118}
+				},
+				{
+					"id": "spectral_norm",
+					"name": "Spectral norm",
+					"what": "Matrix times vector: arrays of floats and a small function in the inner loop.",
+					"log": "k:spectral_norm",
+					"source": {"jai": "kernels/jai/spectral_norm_typed.jai", "untyped": "kernels/jai/spectral_norm_dyn.jai", "lua": "kernels/lua/spectral_norm.lua"},
+					"times": {"lua": 52.636, "jai": 25.183, "untyped": 45.686}
+				},
+				{
+					"id": "fib_loop",
+					"name": "Fibonacci in a loop",
+					"what": "Six million steps of integer arithmetic.",
+					"log": "k:fib_loop",
+					"source": {"jai": "kernels/jai/fib_loop_typed.jai", "untyped": "kernels/jai/fib_loop_dyn.jai", "lua": "kernels/lua/fib_loop.lua"},
+					"times": {"lua": 48.583, "jai": 28.108, "untyped": 28.108},
+					"first": true
+				},
+				{
+					"id": "string2float",
+					"name": "Text to numbers",
+					"what": "Many strings read as floats.",
+					"log": "k:string2float",
+					"source": {"jai": "kernels/jai/string2float_typed.jai", "untyped": "kernels/jai/string2float_dyn.jai", "lua": "kernels/lua/string2float.lua"},
+					"times": {"lua": 3.596, "jai": 2.719, "untyped": 2.621}
+				},
+				{
+					"id": "sort",
+					"name": "Sort",
+					"what": "100,000 numbers sorted with a comparison written in the script.",
+					"log": "k:sort",
+					"source": {"jai": "kernels/jai/sort_typed.jai", "untyped": "kernels/jai/sort_dyn.jai", "lua": "kernels/lua/sort.lua"},
+					"times": {"lua": 48.667, "jai": 31.592, "untyped": 32.723},
+					"first": true
+				},
+				{
+					"id": "primes",
+					"name": "Primes",
+					"what": "Trial division up to 14,000.",
+					"log": "k:primes",
+					"source": {"jai": "kernels/jai/primes_typed.jai", "untyped": "kernels/jai/primes_dyn.jai", "lua": "kernels/lua/primes.lua"},
+					"times": {"lua": 52.273, "jai": 45.895, "untyped": 45.968}
+				},
+				{
+					"id": "sha256",
+					"name": "SHA-256",
+					"what": "The hash written in the script: integer bit operations.",
+					"log": "k:sha256",
+					"source": {"jai": "kernels/jai/sha256_typed.jai", "untyped": "kernels/jai/sha256_dyn.jai", "lua": "kernels/lua/sha256.lua"},
+					"times": {"lua": 4.314, "jai": 2.394, "untyped": 4.506},
+					"first": true
+				},
+				{
+					"id": "queen",
+					"name": "Eight queens",
+					"what": "Every way to place eight queens, by recursion over an array.",
+					"log": "k:queen",
+					"source": {"jai": "kernels/jai/queen_typed.jai", "untyped": "kernels/jai/queen_dyn.jai", "lua": "kernels/lua/queen.lua"},
+					"times": {"lua": 1.057, "jai": 0.955, "untyped": 1.831},
+					"first": true
+				},
+				{
+					"id": "particles",
+					"name": "Particles",
+					"what": "50,000 objects moved ten times.",
+					"log": "k:particles",
+					"source": {"jai": "kernels/jai/particles_typed.jai", "untyped": "kernels/jai/particles_dyn.jai", "lua": "kernels/lua/particles.lua"},
+					"times": {"lua": 43.0, "jai": 54.536, "untyped": 56.39}
+				},
+				{
+					"id": "nbodies",
+					"name": "Five planets",
+					"what": "An orbit simulation: float fields of a few objects.",
+					"log": "k:nbodies",
+					"source": {"jai": "kernels/jai/nbodies_typed.jai", "untyped": "kernels/jai/nbodies_dyn.jai", "lua": "kernels/lua/nbodies.lua"},
+					"times": {"lua": 34.882, "jai": 40.805, "untyped": 57.689},
+					"first": true
+				},
+				{
+					"id": "fib_recursive",
+					"name": "Recursive Fibonacci",
+					"what": "fib(31): nothing but calls.",
+					"log": "k:fib_recursive",
+					"source": {"jai": "kernels/jai/fib_recursive_typed.jai", "untyped": "kernels/jai/fib_recursive_dyn.jai", "lua": "kernels/lua/fib_recursive.lua"},
+					"times": {"lua": 44.538, "jai": 55.745, "untyped": 100.605},
+					"first": true
+				},
+				{
+					"id": "dict",
+					"name": "Count in a map",
+					"what": "500,000 strings counted in a map.",
+					"log": "k:dict",
+					"source": {"jai": "kernels/jai/dict_typed.jai", "untyped": "kernels/jai/dict_dyn.jai", "lua": "kernels/lua/dict.lua"},
+					"times": {"lua": 34.438, "jai": 64.896, "untyped": 63.604},
+					"first": true
+				},
+				{
+					"id": "tree",
+					"name": "Search tree",
+					"what": "A treap of linked nodes, split and merged at every step.",
+					"log": "k:tree",
+					"source": {"jai": "kernels/jai/tree_typed.jai", "untyped": "kernels/jai/tree_dyn.jai", "lua": "kernels/lua/tree.lua"},
+					"times": {"lua": 27.0, "jai": 62.377, "untyped": 157.246},
+					"first": true
+				}
+			]
+		},
+		{
+			"id": "statements",
+			"tab": "small",
+			"heading": "Single operations",
+			"note": "Nanoseconds for one pass of a counted loop, the loop included.",
+			"unit": "ns",
+			"columns": ["lua", "jai"],
+			"sorted": true,
+			"rows": [
+				{
+					"id": "call1",
+					"name": "Call a small function",
+					"what": "A function of one line, one argument.",
+					"log": "p:call1",
+					"source": {"jai": "statements/statements.jai#call1", "lua": "statements/statements.lua#call1"},
+					"times": {"lua": 11.5, "jai": 2.69},
+					"first": true
+				},
+				{
+					"id": "call0",
+					"name": "Call it without arguments",
+					"what": "A function of one line.",
+					"log": "p:call0",
+					"source": {"jai": "statements/statements.jai#call0", "lua": "statements/statements.lua#call0"},
+					"times": {"lua": 10.0, "jai": 2.47}
+				},
+				{
+					"id": "call3",
+					"name": "Call it with three arguments",
+					"what": "A function of one line.",
+					"log": "p:call3",
+					"source": {"jai": "statements/statements.jai#call3", "lua": "statements/statements.lua#call3"},
+					"times": {"lua": 14.5, "jai": 3.61}
+				},
+				{
+					"id": "new",
+					"name": "Make an object",
+					"what": "A new object, held by a shared_ptr, and dropped again.",
+					"log": "p:new",
+					"source": {"jai": "statements/statements.jai#new", "lua": "statements/statements.lua#new"},
+					"times": {"lua": 94.5, "jai": 36.1},
+					"first": true
+				},
+				{
+					"id": "nsetter",
+					"name": "Set through a longer method",
+					"what": "A switch in its body keeps JaiScript from copying it into the loop.",
+					"log": "p:nsetter",
+					"source": {"jai": "statements/statements.jai#nsetter", "lua": "statements/statements.lua#nsetter"},
+					"times": {"lua": 16.0, "jai": 7.55}
+				},
+				{
+					"id": "ncall3",
+					"name": "Call a longer function, three arguments",
+					"what": "A switch in its body keeps JaiScript from copying it into the loop.",
+					"log": "p:ncall3",
+					"source": {"jai": "statements/statements.jai#ncall3", "lua": "statements/statements.lua#ncall3"},
+					"times": {"lua": 14.5, "jai": 4.74}
+				},
+				{
+					"id": "hmethod_add",
+					"name": "Call a method",
+					"what": "A method of one line, on an object held by a shared_ptr.",
+					"log": "p:hmethod_add",
+					"source": {"jai": "statements/statements.jai#hmethod_add", "lua": "statements/statements.lua#hmethod_add"},
+					"times": {"lua": 19.0, "jai": 6.63},
+					"first": true
+				},
+				{
+					"id": "hmethod_inc",
+					"name": "Call a method that writes",
+					"what": "A method of one line that changes its object.",
+					"log": "p:hmethod_inc",
+					"source": {"jai": "statements/statements.jai#hmethod_inc", "lua": "statements/statements.lua#hmethod_inc"},
+					"times": {"lua": 20.5, "jai": 7.5}
+				},
+				{
+					"id": "method_get",
+					"name": "Read through a getter",
+					"what": "On an object held by value.",
+					"log": "p:method_get",
+					"source": {"jai": "statements/statements.jai#method_get", "lua": "statements/statements.lua#method_get"},
+					"times": {"lua": 16.5, "jai": 5.88}
+				},
+				{
+					"id": "hmethod_get",
+					"name": "Read through a getter, shared",
+					"what": "On an object held by a shared_ptr.",
+					"log": "p:hmethod_get",
+					"source": {"jai": "statements/statements.jai#hmethod_get", "lua": "statements/statements.lua#hmethod_get"},
+					"times": {"lua": 17.0, "jai": 5.87}
+				},
+				{
+					"id": "ncall1",
+					"name": "Call a longer function",
+					"what": "A switch in its body keeps JaiScript from copying it into the loop.",
+					"log": "p:ncall1",
+					"source": {"jai": "statements/statements.jai#ncall1", "lua": "statements/statements.lua#ncall1"},
+					"times": {"lua": 11.5, "jai": 4.07}
+				},
+				{
+					"id": "nmethod",
+					"name": "Call a longer method",
+					"what": "A switch in its body keeps JaiScript from copying it into the loop.",
+					"log": "p:nmethod",
+					"source": {"jai": "statements/statements.jai#nmethod", "lua": "statements/statements.lua#nmethod"},
+					"times": {"lua": 19.0, "jai": 7.41}
+				},
+				{
+					"id": "push_pop",
+					"name": "Push and pop",
+					"what": "One number onto the end of an array and off again.",
+					"log": "p:push_pop",
+					"source": {"jai": "statements/statements.jai#push_pop", "lua": "statements/statements.lua#push_pop"},
+					"times": {"lua": 12.5, "jai": 7.53},
+					"first": true
+				},
+				{
+					"id": "valobj",
+					"name": "Make an object, by value",
+					"what": "A new object in a local variable, and dropped again.",
+					"log": "p:valobj",
+					"source": {"jai": "statements/statements.jai#valobj", "lua": "statements/statements.lua#valobj"},
+					"times": {"lua": 94.5, "jai": 65.07}
+				},
+				{
+					"id": "while",
+					"name": "while loop",
+					"what": "A sum in a while loop.",
+					"log": "p:while",
+					"source": {"jai": "statements/statements.jai#while", "lua": "statements/statements.lua#while"},
+					"times": {"lua": 3.5, "jai": 2.47}
+				},
+				{
+					"id": "arr_read",
+					"name": "Read an array element",
+					"what": "From an array<int>.",
+					"log": "p:arr_read",
+					"source": {"jai": "statements/statements.jai#arr_read", "lua": "statements/statements.lua#arr_read"},
+					"times": {"lua": 6.0, "jai": 4.54},
+					"first": true
+				},
+				{
+					"id": "vararr_read",
+					"name": "Read an element of any type",
+					"what": "From an array<var>.",
+					"log": "p:vararr_read",
+					"source": {"jai": "statements/statements.jai#vararr_read", "lua": "statements/statements.lua#vararr_read"},
+					"times": {"lua": 6.0, "jai": 5.17}
+				},
+				{
+					"id": "branch",
+					"name": "if and else",
+					"what": "One test, one of two additions.",
+					"log": "p:branch",
+					"source": {"jai": "statements/statements.jai#branch", "lua": "statements/statements.lua#branch"},
+					"times": {"lua": 5.5, "jai": 4.42}
+				},
+				{
+					"id": "arith_int",
+					"name": "Integer arithmetic",
+					"what": "A product, a sum and a bit mask, on int.",
+					"log": "p:arith_int",
+					"source": {"jai": "statements/statements.jai#arith_int", "lua": "statements/statements.lua#arith_int"},
+					"times": {"lua": 4.0, "jai": 3.56},
+					"first": true
+				},
+				{
+					"id": "arith_var",
+					"name": "Integer arithmetic, untyped",
+					"what": "The same on var.",
+					"log": "p:arith_var",
+					"source": {"jai": "statements/statements.jai#arith_var", "lua": "statements/statements.lua#arith_var"},
+					"times": {"lua": 4.0, "jai": 3.58}
+				},
+				{
+					"id": "strcat",
+					"name": "Join two strings",
+					"what": "Two short strings into a new one.",
+					"log": "p:strcat",
+					"source": {"jai": "statements/statements.jai#strcat", "lua": "statements/statements.lua#strcat"},
+					"times": {"lua": 16.5, "jai": 15.17},
+					"first": true
+				},
+				{
+					"id": "global",
+					"name": "Read a global",
+					"what": "A global int added to a sum.",
+					"log": "p:global",
+					"source": {"jai": "statements/statements.jai#global", "lua": "statements/statements.lua#global"},
+					"times": {"lua": 4.0, "jai": 3.68}
+				},
+				{
+					"id": "virtual",
+					"name": "Call a virtual method",
+					"what": "An override called through its base class.",
+					"log": "p:virtual",
+					"source": {"jai": "statements/statements.jai#virtual", "lua": "statements/statements.lua#virtual"},
+					"times": {"lua": 21.0, "jai": 18.93},
+					"first": true
+				},
+				{
+					"id": "field_read",
+					"name": "Read a field",
+					"what": "An int field of an object.",
+					"log": "p:field_read",
+					"source": {"jai": "statements/statements.jai#field_read", "lua": "statements/statements.lua#field_read"},
+					"times": {"lua": 4.0, "jai": 3.88},
+					"first": true
+				},
+				{
+					"id": "hfield_read",
+					"name": "Read a field, shared",
+					"what": "The same through a shared_ptr.",
+					"log": "p:hfield_read",
+					"source": {"jai": "statements/statements.jai#hfield_read", "lua": "statements/statements.lua#hfield_read"},
+					"times": {"lua": 3.5, "jai": 3.87}
+				},
+				{
+					"id": "arr_write",
+					"name": "Write an array element",
+					"what": "Into an array<int>.",
+					"log": "p:arr_write",
+					"source": {"jai": "statements/statements.jai#arr_write", "lua": "statements/statements.lua#arr_write"},
+					"times": {"lua": 5.0, "jai": 3.66}
+				},
+				{
+					"id": "add_int",
+					"name": "Add",
+					"what": "A sum of ints.",
+					"log": "p:add_int",
+					"source": {"jai": "statements/statements.jai#add_int", "lua": "statements/statements.lua#add_int"},
+					"times": {"lua": 2.0, "jai": 2.14}
+				},
+				{
+					"id": "add_var",
+					"name": "Add, untyped",
+					"what": "The same on var.",
+					"log": "p:add_var",
+					"source": {"jai": "statements/statements.jai#add_var", "lua": "statements/statements.lua#add_var"},
+					"times": {"lua": 2.0, "jai": 2.15}
+				},
+				{
+					"id": "float",
+					"name": "Float arithmetic",
+					"what": "A product and a sum, on float.",
+					"log": "p:float",
+					"source": {"jai": "statements/statements.jai#float", "lua": "statements/statements.lua#float"},
+					"times": {"lua": 3.5, "jai": 2.76}
+				},
+				{
+					"id": "objarr_field",
+					"name": "Read a field of an array's object",
+					"what": "From an array that holds its objects by value.",
+					"log": "p:objarr_field",
+					"source": {"jai": "statements/statements.jai#objarr_field", "lua": "statements/statements.lua#objarr_field"},
+					"times": {"lua": 8.5, "jai": 7.76}
+				},
+				{
+					"id": "harr_field",
+					"name": "Read a field of an array's shared object",
+					"what": "From an array of shared_ptr.",
+					"log": "p:harr_field",
+					"source": {"jai": "statements/statements.jai#harr_field", "lua": "statements/statements.lua#harr_field"},
+					"times": {"lua": 8.0, "jai": 9.08}
+				},
+				{
+					"id": "harr_load",
+					"name": "Hold an array's shared object, then read",
+					"what": "The same through a const auto&.",
+					"log": "p:harr_load",
+					"source": {"jai": "statements/statements.jai#harr_load", "lua": "statements/statements.lua#harr_load"},
+					"times": {"lua": 8.5, "jai": 12.26}
+				},
+				{
+					"id": "empty",
+					"name": "Empty loop",
+					"what": "Counting alone. Every row here includes it.",
+					"log": "p:empty",
+					"source": {"jai": "statements/statements.jai#empty", "lua": "statements/statements.lua#empty"},
+					"times": {"lua": 1.5, "jai": 1.96}
+				},
+				{
+					"id": "fib27",
+					"name": "One call of a recursion",
+					"what": "fib(27), divided by its calls.",
+					"log": "p:fib27",
+					"source": {"jai": "statements/statements.jai#fib(27)", "lua": "statements/statements.lua#fib(27)"},
+					"times": {"lua": 8.41, "jai": 9.64},
+					"first": true
+				},
+				{
+					"id": "streq",
+					"name": "Compare strings",
+					"what": "An array's string with a constant, eight different strings.",
+					"log": "p:streq",
+					"source": {"jai": "statements/statements.jai#streq", "lua": "statements/statements.lua#streq"},
+					"times": {"lua": 7.0, "jai": 11.95}
+				},
+				{
+					"id": "list_walk",
+					"name": "Follow a linked list",
+					"what": "One step: read a value, go to the next node.",
+					"log": "p:list_walk",
+					"source": {"jai": "statements/statements.jai#list_walk", "lua": "statements/statements.lua#list_walk"},
+					"times": {"lua": 7.5, "jai": 14.11},
+					"first": true
+				},
+				{
+					"id": "field_write",
+					"name": "Write a field",
+					"what": "An int field of an object.",
+					"log": "p:field_write",
+					"source": {"jai": "statements/statements.jai#field_write", "lua": "statements/statements.lua#field_write"},
+					"times": {"lua": 3.0, "jai": 4.55},
+					"first": true
+				},
+				{
+					"id": "hfield_write",
+					"name": "Write a field, shared",
+					"what": "The same through a shared_ptr.",
+					"log": "p:hfield_write",
+					"source": {"jai": "statements/statements.jai#hfield_write", "lua": "statements/statements.lua#hfield_write"},
+					"times": {"lua": 3.0, "jai": 4.53}
+				},
+				{
+					"id": "closure",
+					"name": "Call a lambda in a variable",
+					"what": "A lambda of one line, kept in a local variable.",
+					"log": "p:closure",
+					"source": {"jai": "statements/statements.jai#closure", "lua": "statements/statements.lua#closure"},
+					"times": {"lua": 11.0, "jai": 17.49},
+					"first": true
+				},
+				{
+					"id": "map_int",
+					"name": "Read a map by number",
+					"what": "From a map<int, int> of 1,024 entries.",
+					"log": "p:map_int",
+					"source": {"jai": "statements/statements.jai#map_int", "lua": "statements/statements.lua#map_int"},
+					"times": {"lua": 8.5, "jai": 8.33},
+					"first": true
+				},
+				{
+					"id": "vararr_write",
+					"name": "Write an element of any type",
+					"what": "Into an array<var>.",
+					"log": "p:vararr_write",
+					"source": {"jai": "statements/statements.jai#vararr_write", "lua": "statements/statements.lua#vararr_write"},
+					"times": {"lua": 5.0, "jai": 6.71}
+				},
+				{
+					"id": "map_str",
+					"name": "Read a map by name",
+					"what": "From a map<string, int> of 1,024 entries.",
+					"log": "p:map_str",
+					"source": {"jai": "statements/statements.jai#map_str", "lua": "statements/statements.lua#map_str"},
+					"times": {"lua": 12.0, "jai": 16.74},
+					"first": true
+				},
+				{
+					"id": "map_int_set",
+					"name": "Write a map by number",
+					"what": "Into a map<int, int> of 1,024 entries.",
+					"log": "p:map_int_set",
+					"source": {"jai": "statements/statements.jai#map_int_set", "lua": "statements/statements.lua#map_int_set"},
+					"times": {"lua": 7.5, "jai": 8.78},
+					"first": true
+				}
+			],
+			"first_column": "Operation"
+		},
+		{
+			"id": "embedding",
+			"tab": "embedding",
+			"heading": "What a host pays",
+			"note": "JaiScript loads slower because it checks the whole program. An engine takes more memory to start with, an array of objects less.",
+			"unit": "ms",
+			"columns": ["lua", "jai"],
+			"average": false,
+			"rows": [
+				{
+					"id": "host_call",
+					"name": "C++ runs a line of script",
+					"unit": "µs",
+					"what": "add(5, 3), compiled once and run from C++: a jaibite in JaiScript, a loaded chunk through sol2 in Lua.",
+					"log": "host:Function Calls",
+					"source": {"lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/benchmarks/sol2_comparison.cpp"},
+					"times": {"jai": 0.376, "lua": 0.035}
+				},
+				{
+					"id": "bound_tree",
+					"name": "Script works on C++ objects",
+					"unit": "µs",
+					"what": "A script builds a tree of 15 bound C++ nodes, turns and sums it: about 60 calls to C++ and as many reads of C++ fields.",
+					"log": "host:Binary Search Tree, C++ Bound (15 nodes)",
+					"source": {"lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/benchmarks/sol2_comparison.cpp"},
+					"times": {"jai": 7.875, "lua": 2.92}
+				},
+				{
+					"id": "load",
+					"name": "Load twelve programs",
+					"unit": "ms",
+					"what": "The twelve benchmark programs, 55 KB of source, made ready to run: JaiScript from its .jaibite files, Lua from the text.",
+					"log": "embedding:load",
+					"source": {"jai": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding"},
+					"times": {"lua": 1.12, "jai": 29.01}
+				},
+				{
+					"id": "load_first",
+					"name": "Load them the first time",
+					"unit": "ms",
+					"what": "The same from the source text, which JaiScript checks and compiles.",
+					"log": "embedding:load_first",
+					"source": {"jai": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding"},
+					"times": {"jai": 51.94}
+				},
+				{
+					"id": "start",
+					"name": "Start and stop",
+					"unit": "ms",
+					"what": "The stand-alone program with an empty script, from start to exit.",
+					"log": "embedding:start",
+					"source": {"jai": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding"},
+					"times": {"lua": 3.633, "jai": 5.809}
+				},
+				{
+					"id": "memory_empty",
+					"name": "Memory, empty script",
+					"unit": "MB",
+					"what": "Private memory at its highest, with the standard library loaded.",
+					"log": "embedding:memory_empty",
+					"source": {"jai": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding"},
+					"times": {"lua": 0.6758, "jai": 2.449},
+					"words": [
+						"less",
+						"more"
+					]
+				},
+				{
+					"id": "memory_json",
+					"name": "Memory, JSON in script",
+					"unit": "MB",
+					"what": "The highest private memory of the JSON program.",
+					"log": "embedding:memory_json",
+					"source": {"jai": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding"},
+					"times": {"lua": 4.605, "jai": 10.2},
+					"words": [
+						"less",
+						"more"
+					]
+				},
+				{
+					"id": "memory_spatial",
+					"name": "Memory, crowd of 100,000",
+					"unit": "MB",
+					"what": "The highest private memory of the crowd: JaiScript keeps the objects side by side in one array.",
+					"log": "embedding:memory_spatial",
+					"source": {"jai": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding", "lua": "https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding"},
+					"times": {"lua": 49.41, "jai": 26.79},
+					"words": [
+						"less",
+						"more"
+					]
+				}
+			],
+			"first_column": "Cost"
+		}
+	],
+	"samples": {
+		"types_fast": 1.32,
+		"types_slow": 2.13,
+		"records_fast": 0.23,
+		"records_slow": 0.67,
+		"copies_fast": 0.1,
+		"copies_slow": 1.96,
+		"text_fast": 0.59,
+		"text_slow": 2.46,
+		"cores_fast": 0.49,
+		"cores_slow": 4.52
+	}
+}

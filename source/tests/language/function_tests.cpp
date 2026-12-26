@@ -16,6 +16,55 @@ public:
     function_tests() : suite("Function Tests") {}
     
     void forge_tests() override {
+        // C++ gives a function's, a class's and a host function's name no lvalue: assigning one or binding a non-const reference to
+        // one is a load error (an error in a warn region too), a reference argument a dynamic callee takes raises, and a function
+        // variable stays rebindable
+        test("a_function_or_class_name_is_not_an_lvalue", [this]() {
+            auto e = make_engine();
+            jai::stdlib::register_all(e);
+            auto load = [&](const std::string& a_source) {
+                try { e->execute(a_source); } catch (const std::exception& ex) { return std::string(ex.what()); }
+                return std::string("loaded");
+            };
+            const std::tuple<const char*, const char*> refused[] = {
+                {"int sq(int x) { return x * x; } sq = function(int x) { return 0; };",
+                 "'sq' is a function (declared at 1:5): it cannot be assigned; assign a function variable (function g = sq;)"},
+                {"class A { int x = 1; } class B { int x = 2; } A = B;", "'A' is a class (declared at 1:7): it cannot be assigned"},
+                {"to_string = function(var x) { return \"h\"; };",
+                 "'to_string' is a function the host registers: it cannot be assigned; assign a function variable (function g = to_string;)"},
+                {"void rb(var& r) { r = 1; } int f() { return 1; } rb(f);",
+                 "'f' is a function (declared at 1:32): it cannot bind to a reference; pass a function variable (function g = f;)"},
+                {"int f() { return 1; } var& r = f;",
+                 "'f' is a function (declared at 1:5): it cannot bind to a reference; pass a function variable (function g = f;)"},
+                {"namespace ns { int f() { return 1; } } ns::f = function() { return 2; };",
+                 "'ns::f' is a function (declared at 1:20): it cannot be assigned; assign a function variable (function g = ns::f;)"},
+                {"namespace ns { int f() { return 1; } void use() { f = function() { return 2; }; } }",
+                 "'f' is a function (declared at 1:20): it cannot be assigned; assign a function variable (function g = f;)"},
+                {"namespace ns { int f() { return 1; } void use() { var& r = f; } }",
+                 "'f' is a function (declared at 1:20): it cannot bind to a reference; pass a function variable (function g = f;)"},
+                {"namespace ns { int f() { return 1; } } var& r = ns::f;",
+                 "'ns::f' is a function (declared at 1:20): it cannot bind to a reference; pass a function variable (function g = ns::f;)"},
+                {"[[warn_mode]]; int f() { return 1; } f += 1;",
+                 "'f' is a function (declared at 1:20): it cannot be assigned; assign a function variable (function g = f;)"},
+            };
+            for (const auto& [source, text] : refused) {
+                const std::string got = load(source);
+                check_true(got.find(text) != std::string::npos, std::string(source) + " -> " + got);
+            }
+            check_eq(std::string("'f' is a function: it cannot bind to a reference; pass a function variable (function g = f;)|'space::f' is a function: it cannot bind to a reference; pass a function variable (function g = space::f;)|1|3|5"), e->execute(R"(
+int f() { return 1; }
+void rb(var& r) { r = function() { return 9; }; }
+var g = rb;
+string out = "";
+try { g(f); } catch (e) { out = e; }
+namespace space { int f() { return 2; } }
+try { g(space::f); } catch (e) { out += "|" + e; }
+function h = f; h = function() { return 3; };
+var v = f; v = 5;
+out + "|" + to_string(f()) + "|" + to_string(h()) + "|" + to_string(v);
+)").as_string());
+        });
+
         // A named function declared in a function body captures nothing: an enclosing frame local is
         // a parse error on both backends; globals stay visible, and function(...) / => keep their [&] lambda semantics
         test("nested_named_function_captures_nothing", [this]() {
@@ -114,7 +163,7 @@ public:
                 enum Level { low = -2, mid, high = Level::mid + 10, letter = 'A', twin = letter }
                 to_string([Flag.none, Flag.read, Flag.write, Flag.exec, Flag.all, Flag.next]) + " " + to_string([Level.low, Level.mid, Level.high, Level.letter, Level.twin]);
             )");
-            check_eq(std::string("[0, 1, 2, 4, 7, 8] [-2, -1, 9, 65, 65]"), values.as<std::string>());
+            check_eq(std::string("[none, read, write, exec, all, next] [low, mid, high, letter, letter]"), values.as<std::string>());
         });
 
         test("enum_comparison", [this]() {
@@ -239,7 +288,6 @@ public:
         // clone. engine::parameter_alias_binds() counts the binds; the semantics are the
         // clone's either way (every row below runs on both backends).
         test("readonly_parameter_alias_proven_shapes", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto eng = make_engine();
             jai::stdlib::register_all(eng);
             auto r = eng->execute(R"(
@@ -260,7 +308,8 @@ public:
             check_near(50.0 * (8.0 + 7 + 15 + 2 + 4.0), v[0].as<double>(), 1e-9);
             check_near(2.0, v[1].as<double>(), 1e-12);
             check_eq((int64_t)3, v[2].as_int());
-            check_eq((int64_t)250, (int64_t)detail::engine_access::parameter_alias_binds(*eng));   // five proven binds per iteration
+            if (vm_reference_run()) { return; }   // the reference mode makes every copy
+            check_eq((int64_t)250, (int64_t)detail::engine_access::parameter_alias_binds(*eng), "alias binds: five proven parameters per iteration");
         });
 
         test("readonly_parameter_alias_refused_shapes_keep_the_copy", [this]() {
@@ -307,8 +356,41 @@ public:
             check_eq((int64_t)0, (int64_t)detail::engine_access::parameter_alias_binds(*eng));
         });
 
+        // A parameter passed whole to a callee's const T& or same-class by-value parameter is read-only when the callee's is, through any
+        // number of calls and around a cycle (assumed, then confirmed when no function of the cycle finds an escape); a writer anywhere on
+        // the way, or in the cycle, keeps every copy before it
+        test("readonly_parameter_alias_follows_a_parameter_passed_on", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            auto r = eng->execute(R"(
+                class Box { int w = 3; int h = 4; Box() {} }
+                int r6(const Box& b) { return b.w; }
+                int r5(const Box& b) { return r6(b) + b.h; }
+                int r4(Box b) { return r5(b); }
+                int r3(const Box& b) { return r4(b); }
+                int r2(Box b) { return r3(b); }
+                int r1(Box b) { return r2(b) + b.w; }
+                int rec(Box b, int n) { return n == 0 ? b.w : b.h + rec(b, n - 1); }
+                int even(Box b, int n) { return n == 0 ? b.w : odd(b, n - 1); }
+                int odd(Box b, int n) { return n == 0 ? b.h : even(b, n - 1); }
+                int w2(Box b) { b.w = 9; return b.w; }
+                int w1(Box b) { return w2(b) + b.w; }
+                int cyc_w(Box b, int n) { if (n == 0) { b.w = 1; return b.w; } return cyc_w(b, n - 1); }
+                Box box = Box();
+                int total = 0;
+                for (int i = 0; i < 10; i++) { total += r1(box) + rec(box, 3) + even(box, 4) + w1(box) + cyc_w(box, 2); }
+                return [total, box.w];
+            )");
+            const auto& v = r.as_array();
+            check_eq((int64_t)410, v[0].as_int());
+            check_eq((int64_t)3, v[1].as_int());
+            if (eng->get_backend_type() == backend_type::interpreter) {
+                // r1, r2, r4 (three a call), rec's four calls, even and odd's five: proven; w1, w2 and cyc_w copy
+                check_eq((int64_t)120, (int64_t)detail::engine_access::parameter_alias_binds(*eng));
+            }
+        });
+
         test("readonly_parameter_alias_revoked_by_redefinition", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             // The proof is transitive (a callee that writes enclosing state revokes it) and
             // cached against the definition epoch: redefining the helper re-proves on the next call
             auto eng = make_engine();
@@ -320,12 +402,14 @@ public:
                 int reads(P p) { int h = helper(); return p.a + h; }
             )");
             check_eq((int64_t)2, eng->execute("reads(g);").as_int());
-            check_eq((int64_t)1, (int64_t)detail::engine_access::parameter_alias_binds(*eng));
+            const uint64_t proven = detail::engine_access::parameter_alias_binds(*eng);
             eng->execute("int helper() { g.a = 50; return 1; }");
             // copy semantics: the helper's write lands on g, the parameter still holds the pre-call value
             check_eq((int64_t)2, eng->execute("g.a = 1; reads(g);").as_int());
             check_eq((int64_t)50, eng->execute("g.a;").as_int());
-            check_eq((int64_t)1, (int64_t)detail::engine_access::parameter_alias_binds(*eng));
+            if (vm_reference_run()) { return; }   // the reference mode makes every copy
+            check_eq((uint64_t)1, proven, "alias binds: the parameter is proven");
+            check_eq((uint64_t)1, detail::engine_access::parameter_alias_binds(*eng), "alias binds: the redefined helper revokes the proof");
         });
 
         test("readonly_parameter_alias_skips_nocopy_and_host_objects", [this]() {
@@ -346,7 +430,6 @@ public:
         // mutate, alias or compare x or write the source. engine::local_alias_binds() counts the binds; the results are the
         // copy's either way (every row runs on both backends).
         test("readonly_local_alias_proven_shapes", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto eng = make_engine();
             jai::stdlib::register_all(eng);
             auto r = eng->execute(R"(
@@ -380,7 +463,8 @@ public:
             check_eq((int64_t)2, v[1].as_int());
             check_eq((int64_t)7, v[2].as_int());
             check_eq((int64_t)3, v[3].as_int());
-            check_eq((int64_t)140, (int64_t)detail::engine_access::local_alias_binds(*eng));   // fourteen proven declarations per iteration
+            if (vm_reference_run()) { return; }   // the reference mode makes every copy
+            check_eq((int64_t)140, (int64_t)detail::engine_access::local_alias_binds(*eng), "alias binds: fourteen proven declarations per iteration");
         });
 
         test("readonly_local_alias_refused_shapes_keep_the_copy", [this]() {
@@ -440,7 +524,6 @@ public:
         });
 
         test("readonly_local_alias_revoked_by_redefinition_and_switch", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto eng = make_engine();
             jai::stdlib::register_all(eng);
             eng->execute(R"(
@@ -450,15 +533,18 @@ public:
                 int reads() { P p = g; int h = helper(); return p.a + h; }
             )");
             check_eq((int64_t)2, eng->execute("reads();").as_int());
-            check_eq((int64_t)1, (int64_t)detail::engine_access::local_alias_binds(*eng));
+            const uint64_t proven = detail::engine_access::local_alias_binds(*eng);
             eng->execute("int helper() { g.a = 50; return 1; }");
             check_eq((int64_t)2, eng->execute("g.a = 1; reads();").as_int());   // the copy keeps the pre-call value
             check_eq((int64_t)50, eng->execute("g.a;").as_int());
-            check_eq((int64_t)1, (int64_t)detail::engine_access::local_alias_binds(*eng));
+            const uint64_t revoked = detail::engine_access::local_alias_binds(*eng);
             eng->local_alias(false);
             eng->execute("int helper() { return 1; }");
             check_eq((int64_t)2, eng->execute("g.a = 1; reads();").as_int());
-            check_eq((int64_t)1, (int64_t)detail::engine_access::local_alias_binds(*eng));   // the kill switch keeps every copy
+            if (vm_reference_run()) { return; }   // the reference mode makes every copy
+            check_eq((uint64_t)1, proven, "alias binds: the local is proven");
+            check_eq((uint64_t)1, revoked, "alias binds: the redefined helper revokes the proof");
+            check_eq((uint64_t)1, detail::engine_access::local_alias_binds(*eng), "alias binds: the kill switch keeps every copy");
         });
 
         test("a_method_redefined_while_it_runs_finishes_its_old_body", [this]() {
@@ -518,11 +604,16 @@ public:
         test("readonly_local_alias_skips_nocopy_and_destructors", [this]() {
             auto eng = make_engine();
             jai::stdlib::register_all(eng);
+            // the copy the checker sees in one unit is a load error; a later unit's copy of the global is the run time's to refuse
+            std::string refused;
+            try { eng->execute("nocopy class Seen { int total = 1; } auto seen = Seen(); int look() { Seen s = seen; return s.total; }"); }
+            catch (const std::exception& e) { refused = e.what(); }
+            check(refused.find("cannot copy 'seen': it is an instance of nocopy class 'Seen'") != std::string::npos, "a copy the checker sees: " + refused);
             eng->execute(R"(
                 nocopy class Ledger { int total = 1; }
                 auto ledger = Ledger();
-                int peek() { Ledger l = ledger; return l.total; }
             )");
+            eng->execute("int peek() { Ledger l = ledger; return l.total; }");
             std::string message;
             try { eng->execute("peek();"); } catch (const std::exception& e) { message = e.what(); }
             check(message.find("nocopy class 'Ledger'") != std::string::npos, "a nocopy local copy still raises: " + message);
@@ -583,7 +674,6 @@ public:
         // field, a reference parameter's element) without running code, so it no longer refuses the parameter's proof; a call the
         // vm grafts binds by the same verdict and counts the same binds
         test("readonly_parameter_alias_declared_chains_and_grafts", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto eng = make_engine();
             jai::stdlib::register_all(eng);
             auto r = eng->execute(R"(
@@ -612,7 +702,11 @@ public:
             check_eq((int64_t)1, v[2].as_int());
             check_eq((int64_t)2, v[3].as_int());
             check_eq((int64_t)3, v[4].as_int());
-            check_eq((int64_t)15, (int64_t)detail::engine_access::parameter_alias_binds(*eng), "three proven parameters per call, called directly and from a loop");
+            if (vm_reference_run()) { return; }   // the reference mode makes every copy
+            const auto binds = (int64_t)detail::engine_access::parameter_alias_binds(*eng);
+            const std::string what = "alias binds: three proven parameters per call, called directly and from a loop: " + std::to_string(binds);
+            // the vm counts Item again where the Bag& beside it turns the first entry away and the arguments are bound anew
+            check_true(eng->get_backend_type() == backend_type::interpreter ? binds == 15 : binds >= 15, what);
         });
 
         test("readonly_parameter_alias_declared_chains_refuse_open_types", [this]() {
@@ -649,7 +743,6 @@ public:
         });
 
         test("graft_parameter_binds_take_the_calls_elisions", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             // a prvalue argument of a grafted call moves into the parameter; a mutating callee keeps the copy semantics
             auto eng = make_engine();
             jai::stdlib::register_all(eng);
@@ -667,13 +760,13 @@ public:
             check_eq((int64_t)((102 + 112 + 122) + 3 * 112 + (0 + 1 + 2) + 3 * 1), v[0].as_int());
             check_eq((int64_t)1, v[1].as_int());
             check_eq((int64_t)1, v[2].as_int());
-            check_eq((int64_t)6, (int64_t)detail::engine_access::parameter_alias_binds(*eng), "peek's two parameters per iteration");
+            if (vm_reference_run()) { return; }   // the reference mode makes every copy
+            check_eq((int64_t)6, (int64_t)detail::engine_access::parameter_alias_binds(*eng), "alias binds: peek's two parameters per iteration");
         });
 
         // The destructor gate is per type: an elision is refused when the elided value's tree can hold an instance whose chain
         // declares a script destructor, or when such an instance can die while the elided value lives
         test("alias_destructor_gate_is_per_type", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto eng = make_engine();
             jai::stdlib::register_all(eng);
             auto r = eng->execute(R"(
@@ -705,8 +798,9 @@ public:
             check_eq((int64_t)1, v[2].as_int());
             check_eq((int64_t)1, v[3].as_int(), "the copied Holder's Tracked field runs its destructor");
             check_eq((int64_t)3, v[4].as_int(), "the copy keeps its value when a destructor in the range writes the source");
-            check_eq((int64_t)1, (int64_t)detail::engine_access::local_alias_binds(*eng), "an unrelated local still elides");
-            check_eq((int64_t)1, (int64_t)detail::engine_access::parameter_alias_binds(*eng), "an unrelated parameter still elides");
+            if (vm_reference_run()) { return; }   // the reference mode makes every copy
+            check_eq((int64_t)1, (int64_t)detail::engine_access::local_alias_binds(*eng), "alias binds: an unrelated local still elides");
+            check_eq((int64_t)1, (int64_t)detail::engine_access::parameter_alias_binds(*eng), "alias binds: an unrelated parameter still elides");
         });
 
         test("destructuring_basic", [this]() {
@@ -1309,6 +1403,32 @@ public:
             fs::remove_all(dir);
         });
 
+        test("an_overload_that_takes_a_value_and_one_that_takes_its_handle_rank_at_load_as_at_run_time", [this, error_of]() {
+            const std::string prelude = R"(
+                class A { int y = 2; } class E : A { int e = 1; } class F : E { }
+                int f(const A& a) { return 1; } int f(shared_ptr<A> a) { return 2; }
+                int g(const E& a) { return 1; } int g(shared_ptr<A> a) { return 2; }
+                int m(A a, E b) { return 1; } int m(E a, A b) { return 2; }
+                int z(A a) { return 1; } int z(shared_ptr<A> a) { return 2; } int z(var v) { return 3; }
+                class B { int got = 0; B(const A& a) { got = 1; } B(shared_ptr<A> a) { got = 2; } int w(const A& a) { return 1; } int w(shared_ptr<A> a) { return 2; } }
+                class W { shared_ptr<A> h = new A(); A v; array<A> vs = [A()]; A mk() { return v; } A& rf() { return v; } shared_ptr<A> hh() { return h; }
+                          int own() { return q(this); } int q(const W& o) { return 1; } int q(shared_ptr<W> o) { return 2; } }
+                A a; E e; auto h = make_shared<A>(); shared_ptr<E> he = new E(); W w; auto wh = new W();
+            )";
+            for (const std::string mode : {"", "[[warn_mode]]; "}) {   // ranked at load, and by the run time alone
+                const auto prints = [&](const std::string& source, const std::string& expected) {
+                    check_eq(expected, make_engine()->execute(mode + prelude + source).as<std::string>(), mode + source);
+                };
+                prints("`${f(a)}${f(e)}${f(A())}${f(E())} ${f(h)}${f(new A())}${f(make_shared<A>())}`", "1111 222");
+                prints("`${f(w.v)}${f(w.vs[0])}${f(w.mk())}${f(w.rf())} ${f(w.h)}${f(w.hh())} ${w.own()}${wh.own()}`", "1111 22 12");
+                prints("`${m(he, e)}${m(e, he)}${m(E(), new E())} ${z(a)}${z(e)}${z(h)}${z(4)} ${B(a).got}${B(e).got}${B(h).got} ${B(a).w(e)}${B(a).w(h)}`", "122 1123 112 12");
+                // a handle to a derived class: the handle parameter settles what ties otherwise, and a nearer base still comes first (C++ takes g's handle)
+                prints("`${f(he)}${f(new E())} ${z(he)} ${B(he).got}${B(a).w(he)} ${g(he)}${g(new F())}`", "22 2 22 11");
+                const std::string tie = error_of([&] { make_engine()->execute(mode + prelude + "m(e, e);"); });
+                check_true(tie.find("mbiguous call to 'm' with (E, E): 'm(A, E)' and 'm(E, A)' match equally") != std::string::npos, "a tie stays one: " + tie);
+            }
+        });
+
         test("overloads_that_differ_in_a_type_too_coexist_and_a_reload_is_no_second_definition", [this, error_of]() {
             namespace fs = std::filesystem;
             auto engine = make_engine();
@@ -1336,6 +1456,90 @@ public:
             check_eq(std::string(), error_of([&] { reloading->execute("import \"" + path + "\";"); }), "the reload replaces the unit's own definition");
             check_eq(int64_t(2), reloading->execute("g(5);").as_int(), "the reloaded definition runs");
             fs::remove_all(dir);
+        });
+
+        // A call site of an overload set selects per call by what its arguments are: arguments of every kind through one site, a program
+        // scope's set and a namespace's, the ties and misses among them, a reference parameter beside a value one, and a later unit's
+        // overload joining the set a running site called
+        test("an_overload_set_site_selects_by_each_calls_arguments", [this]() {
+            check_stdlib_results<std::string>({
+                {R"(
+                [[warn_mode]];
+                class Base { int v = 1; }
+                class Derived : Base { int w = 2; }
+                enum E { a, b }
+                string f(int x) { return "int"; }
+                string f(float x) { return "float"; }
+                string f(string x) { return "string"; }
+                string f(Base x) { return "Base"; }
+                string f(Derived x) { return "Derived"; }
+                string f(E x) { return "E"; }
+                string f(var x, var y) { return "two"; }
+                string err(function fn) { try { return fn(); } catch (e) { return e; } }
+                shared_ptr<Base> nothing = null;
+                array<var> items = [1, 2.5, "s", new Base(), new Derived(), E::b, 'c', true, nothing, [1]];
+                string out = "";
+                for (int r = 0; r < 2; ++r) { for (var it : items) { out += err([it]() { return f(it); }) + ";"; } out += f(1, 2) + "|"; }
+                namespace ns { string f(int x) { return "ns int"; } string f(Base x) { return "ns Base"; } }
+                for (int r = 0; r < 2; ++r) { for (var it : items) { out += err([it]() { return ns::f(it); }) + ";"; } out += "|"; }
+                out
+            )", std::string("int;float;string;Base;Derived;E;string;Ambiguous call to 'f' with (bool): 'f(int)' and 'f(float)' match equally;"
+                            "No overload of 'f' takes (null);No overload of 'f' takes (array);two|") +
+                "int;float;string;Base;Derived;E;string;Ambiguous call to 'f' with (bool): 'f(int)' and 'f(float)' match equally;"
+                "No overload of 'f' takes (null);No overload of 'f' takes (array);two|" +
+                "ns int;No overload of 'f' takes (float);No overload of 'f' takes (string);ns Base;ns Base;ns int;No overload of 'f' takes (char);ns int;"
+                "No overload of 'f' takes (null);No overload of 'f' takes (array);|" +
+                "ns int;No overload of 'f' takes (float);No overload of 'f' takes (string);ns Base;ns Base;ns int;No overload of 'f' takes (char);ns int;"
+                "No overload of 'f' takes (null);No overload of 'f' takes (array);|"},
+                {R"(
+                [[warn_mode]];
+                string f(int x) { return "i"; }
+                string f(string x) { return "s"; }
+                string f(float x) { return "f"; }
+                namespace ns { string f(int x) { return "I"; } string f(string x) { return "S"; } string f(float x) { return "F"; } }
+                string run() { string out = ""; for (int i = 0; i < 6; ++i) { var v = i % 3 == 0 ? i : (i % 3 == 1 ? "s" : 1.5); out += f(v); out += ns::f(v); } return out; }
+                string run2() { string out = ""; for (int i = 0; i < 4; ++i) { int k = i; out += f(k); out += ns::f(k); } string s = "x"; out += f(s) + ns::f(s); return out; }
+                run() + run() + run2()
+            )", "iIsSfFiIsSfFiIsSfFiIsSfFiIiIiIiIsS"},
+                {R"(
+                void h(int& x) { x += 1; }
+                void h(string s) { }
+                namespace ns { void h(int& x) { x += 10; } void h(string s) { } }
+                int k = 0;
+                for (int i = 0; i < 3; ++i) { h(k); h("x"); ns::h(k); ns::h("y"); }
+                to_string(k)
+            )", "33"},
+                {R"(
+                [[warn_mode]];
+                enum E { a, b }
+                class B { int v = 1; }
+                class D : B { int w = 2; }
+                string g(int x) { return "i"; }
+                string g(E x) { return "e"; }
+                string g(B x) { return "B"; }
+                string g(D x) { return "D"; }
+                string g(char x) { return "c"; }
+                namespace ns { string g(int x) { return "I"; } string g(E x) { return "E"; } }
+                string run() { string out = ""; for (int i = 0; i < 6; ++i) { var v = 1; if (i % 2 == 0) { v = E::b; } out += g(v); out += ns::g(v); } return out; }
+                string run2(int& r) { string out = ""; for (int i = 0; i < 3; ++i) { out += g(r); out += ns::g(r); r += 1; } return out; }
+                string run3() { string out = ""; for (int i = 0; i < 6; ++i) { var v = i % 3 == 0 ? new B() : (i % 3 == 1 ? new D() : 'x'); out += g(v); } return out; }
+                string run4() { string out = ""; for (int i = 0; i < 4; ++i) { int k = i; E e = E::a; out += g(k) + g(e); } return out; }
+                int k = 1;
+                run() + "|" + run() + "|" + run2(k) + "|" + to_string(k) + "|" + run3() + "|" + run3() + "|" + run4()
+            )", "eEiIeEiIeEiI|eEiIeEiIeEiI|iIiIiI|4|BDcBDc|BDcBDc|ieieieie"},
+            });
+            auto engine = make_engine();
+            jai::stdlib::register_all(*engine);
+            engine->execute(R"(
+                string g(float x) { return "float"; }
+                string g(string x) { return "string"; }
+                namespace ns { string g(float x) { return "float"; } string g(string x) { return "string"; } }
+                string run(var v) { string out = ""; for (int i = 0; i < 3; ++i) { out += g(v) + " " + ns::g(v) + " "; } return out; }
+            )");
+            check_eq(std::string("float float float float float float string string string string string string "), engine->execute("run(1) + run(\"s\");").as<std::string>());
+            engine->execute("string g(int x) { return \"int\"; } namespace ns { string g(int x) { return \"ns int\"; } }");
+            check_eq(std::string("int ns int int ns int int ns int string string string string string string "), engine->execute("run(1) + run(\"s\");").as<std::string>(),
+                     "a later unit's overload is what the running site selects");
         });
 
         test("a_single_declaration_stays_a_plain_function_value", [this]() {

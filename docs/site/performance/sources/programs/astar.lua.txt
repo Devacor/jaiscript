@@ -1,0 +1,259 @@
+-- astar: A* over a weighted grid with walls. A binary heap class holds the open
+-- set, a boolean table is the closed set, and each path is rebuilt from parents.
+
+local W <const> = 96
+local H <const> = 96
+local QUERIES <const> = 60
+local INF <const> = 1000000000
+local HASH_MOD <const> = 1000000007
+
+local DX = { 1, 0, -1, 0 }
+local DY = { 0, 1, 0, -1 }
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+  return setmetatable({ state = seed }, Rng)
+end
+
+function Rng:next()
+  self.state = (self.state * 1103515245 + 12345) % 2147483648
+  return self.state
+end
+
+function Rng:below(n)
+  return (self:next() // 65536) % n
+end
+
+------------------------------------------------------------------ grid
+
+local Grid = {}
+Grid.__index = Grid
+
+-- cells are numbered from 0; cost[cell + 1] is 0 for a wall, else 1..9
+function Grid.new(w, h)
+  local self = setmetatable({ w = w, h = h, cost = {} }, Grid)
+  for i = 1, w * h do
+    self.cost[i] = 1
+  end
+  return self
+end
+
+function Grid:passable(cell)
+  return self.cost[cell + 1] > 0
+end
+
+function Grid:heuristic(a, b)
+  local w = self.w
+  return math.abs(a % w - b % w) + math.abs(a // w - b // w)
+end
+
+function Grid:generate(rng)
+  for i = 1, self.w * self.h do
+    local roll = rng:below(10)
+    self.cost[i] = roll < 6 and 1 or (roll < 9 and 3 or 9)
+  end
+  for _ = 1, 70 do
+    local x = rng:below(self.w)
+    local y = rng:below(self.h)
+    local len = 5 + rng:below(20)
+    local horizontal = rng:below(2) == 0
+    for k = 0, len - 1 do
+      local cx = horizontal and x + k or x
+      local cy = horizontal and y or y + k
+      if cx >= self.w or cy >= self.h then
+        break
+      end
+      if k % 7 ~= 3 then
+        self.cost[cy * self.w + cx + 1] = 0
+      end
+    end
+  end
+end
+
+function Grid:random_open_cell(rng)
+  while true do
+    local cell = rng:below(self.w * self.h)
+    if self:passable(cell) then
+      return cell
+    end
+  end
+end
+
+------------------------------------------------------------------ heap
+
+local MinHeap = {}
+MinHeap.__index = MinHeap
+
+function MinHeap.new()
+  return setmetatable({ data = {}, n = 0 }, MinHeap)
+end
+
+local function before(a, b)
+  if a.f ~= b.f then
+    return a.f < b.f
+  end
+  if a.g ~= b.g then
+    return a.g > b.g
+  end
+  return a.cell < b.cell
+end
+
+function MinHeap:push(e)
+  local data = self.data
+  self.n = self.n + 1
+  data[self.n] = e
+  local i = self.n
+  while i > 1 do
+    local parent = i // 2
+    if not before(data[i], data[parent]) then
+      break
+    end
+    data[i], data[parent] = data[parent], data[i]
+    i = parent
+  end
+end
+
+function MinHeap:pop()
+  local data = self.data
+  local top = data[1]
+  local last = data[self.n]
+  data[self.n] = nil
+  self.n = self.n - 1
+  local n = self.n
+  if n > 0 then
+    data[1] = last
+    local i = 1
+    while true do
+      local left = 2 * i
+      local right = left + 1
+      local best = i
+      if left <= n and before(data[left], data[best]) then
+        best = left
+      end
+      if right <= n and before(data[right], data[best]) then
+        best = right
+      end
+      if best == i then
+        break
+      end
+      data[i], data[best] = data[best], data[i]
+      i = best
+    end
+  end
+  return top
+end
+
+------------------------------------------------------------------ search
+
+local function find_path(grid, start, goal)
+  local result = { cost = -1, expanded = 0, max_open = 0, path = {} }
+  local best, parent, closed = {}, {}, {}
+  local open = MinHeap.new()
+  best[start] = 0
+  open:push({ f = grid:heuristic(start, goal), g = 0, cell = start })
+  while open.n > 0 do
+    if open.n > result.max_open then
+      result.max_open = open.n
+    end
+    local cur = open:pop()
+    if not closed[cur.cell] then
+      closed[cur.cell] = true
+      result.expanded = result.expanded + 1
+      if cur.cell == goal then
+        break
+      end
+      local cx = cur.cell % grid.w
+      local cy = cur.cell // grid.w
+      for d = 1, 4 do
+        local nx = cx + DX[d]
+        local ny = cy + DY[d]
+        if nx >= 0 and ny >= 0 and nx < grid.w and ny < grid.h then
+          local nxt = ny * grid.w + nx
+          if grid:passable(nxt) and not closed[nxt] then
+            local g = cur.g + grid.cost[nxt + 1]
+            if g < (best[nxt] or INF) then
+              best[nxt] = g
+              parent[nxt] = cur.cell
+              open:push({ f = g + grid:heuristic(nxt, goal), g = g, cell = nxt })
+            end
+          end
+        end
+      end
+    end
+  end
+  if not best[goal] then
+    return result
+  end
+  result.cost = best[goal]
+  local reversed = {}
+  local cell = goal
+  while cell ~= start do
+    reversed[#reversed + 1] = cell
+    cell = parent[cell]
+  end
+  reversed[#reversed + 1] = start
+  for i = #reversed, 1, -1 do
+    result.path[#result.path + 1] = reversed[i]
+  end
+  return result
+end
+
+local function path_cost(grid, path)
+  local result = 0
+  for i = 2, #path do
+    result = result + grid.cost[path[i] + 1]
+  end
+  return result
+end
+
+------------------------------------------------------------------ main
+
+local rng = Rng.new(9001)
+local grid = Grid.new(W, H)
+grid:generate(rng)
+local walls = 0
+for _, c in ipairs(grid.cost) do
+  if c == 0 then
+    walls = walls + 1
+  end
+end
+local queries = {}
+for _ = 1, QUERIES do
+  local start = grid:random_open_cell(rng)
+  local goal = grid:random_open_cell(rng)
+  queries[#queries + 1] = { start, goal }
+end
+print(string.format("astar: %dx%d grid, %d walls, %d queries", W, H, walls, #queries))
+
+print("begin")
+local checksum = 0
+local found = 0
+local total_cost = 0
+local total_steps = 0
+local total_expanded = 0
+local peak_open = 0
+for _, q in ipairs(queries) do
+  local r = find_path(grid, q[1], q[2])
+  total_expanded = total_expanded + r.expanded
+  if r.max_open > peak_open then
+    peak_open = r.max_open
+  end
+  if r.cost < 0 then
+    checksum = (checksum * 7 + 1) % HASH_MOD
+  else
+    if path_cost(grid, r.path) ~= r.cost then
+      error("path cost mismatch")
+    end
+    found = found + 1
+    total_cost = total_cost + r.cost
+    total_steps = total_steps + #r.path
+    for _, cell in ipairs(r.path) do
+      checksum = (checksum * 31 + cell) % HASH_MOD
+    end
+  end
+end
+print("end")
+print(string.format("found %d cost %d steps %d expanded %d peak_open %d", found, total_cost, total_steps, total_expanded, peak_open))
+print(string.format("checksum %d", checksum))

@@ -1,0 +1,331 @@
+// JSON round trip: a document of nested objects, arrays, escaped strings, ints, floats and bools is written to JSON text,
+// read back and walked to a hash, once per round. The encoder and decoder are written in the script, as in the Lua and
+// Squirrel ports; json_builtin times the built-in to_json and from_json.
+const int RECORDS = 400;
+const int ROUNDS = 12;
+
+class Rng {
+	int state = 0;
+
+	Rng(int seed) {
+		state = seed;
+	}
+
+	int next() {
+		state = (state * 1103515245 + 12345) & 0x7FFFFFFF;
+		return state >> 16;
+	}
+}
+
+var make_record(Rng& rng, int id) {
+	var tags = [];
+	int tag_count = 2 + rng.next() % 4;
+	for (int t = 0; t < tag_count; ++t) {
+		tags.push(`tag${rng.next() % 50}`);
+	}
+	var inventory = [];
+	int item_count = rng.next() % 5;
+	for (int k = 0; k < item_count; ++k) {
+		int item = rng.next() % 200;
+		int count = rng.next() % 100;
+		float weight = (rng.next() % 400 * 2 + 1) / 8.0;
+		inventory.push({"item": `item_${item}`, "count": count, "weight": weight});
+	}
+	int grade = rng.next() % 7;
+	bool active = rng.next() % 3 == 0;
+	float score = (rng.next() % 8000 * 2 + 1) / 8.0;
+	int x = rng.next() % 10000;
+	int y = rng.next() % 10000;
+	float z = (rng.next() % 800 * 2 + 1) / 8.0;
+	var record = {
+		"id": id,
+		"name": `Unit "${id}"\tgrade\\${grade}\nreserve`,
+		"active": active,
+		"score": score,
+		"tags": tags,
+		"pos": {"x": x, "y": y, "z": z},
+		"inventory": inventory
+	};
+	return record;
+}
+
+string escape_char(char c) {
+	switch (c) {
+		case '"': return "\\\"";
+		case '\\': return "\\\\";
+		case '\n': return "\\n";
+		case '\r': return "\\r";
+		case '\t': return "\\t";
+		case '\x08': return "\\b";
+		case '\x0C': return "\\f";
+		default: return format("\\u{:04x}", cast<int>(c));
+	}
+}
+
+string escaped_characters() {
+	string result = "\"\\";
+	for (int code = 0; code < 32; ++code) {
+		result += cast<char>(code);
+	}
+	return result;
+}
+
+const string ESCAPED = escaped_characters();
+
+void encode_string(const string& text, string& out) {
+	out += '"';
+	int from = 0;
+	int at = text.find_first_of(ESCAPED);
+	while (at >= 0) {
+		out += text.substr(from, at - from);
+		out += escape_char(text[at]);
+		from = at + 1;
+		at = text.find_first_of(ESCAPED, from);
+	}
+	out += from == 0 ? text : text.substr(from);
+	out += '"';
+}
+
+void encode_value(const var& value, string& out) {
+	string kind = reflect::type_of(value);
+	if (kind == "map") {
+		out += '{';
+		bool first = true;
+		for (auto& [key, item] : value) {
+			if (!first) {
+				out += ',';
+			}
+			first = false;
+			encode_string(key, out);
+			out += ':';
+			encode_value(item, out);
+		}
+		out += '}';
+	} else if (kind == "array") {
+		out += '[';
+		bool first = true;
+		for (auto& item : value) {
+			if (!first) {
+				out += ',';
+			}
+			first = false;
+			encode_value(item, out);
+		}
+		out += ']';
+	} else if (kind == "string") {
+		encode_string(value, out);
+	} else if (kind == "null") {
+		out += "null";
+	} else {
+		out += to_string(value);
+	}
+}
+
+string write_json(const var& value) {
+	string out = "";
+	encode_value(value, out);
+	return out;
+}
+
+class Decoder {
+	string text;
+	int at = 0;
+
+	Decoder(const string& a_text) {
+		text = a_text;
+	}
+
+	void skip_space() {
+		at = text.find_first_not_of(" \t\r\n", at);
+		if (at < 0) {
+			at = text.size();
+		}
+	}
+
+	string decode_string() {
+		string result = "";
+		int from = at + 1;
+		while (true) {
+			int k = text.find_first_of("\"\\", from);
+			if (k < 0) {
+				throw `unterminated string at ${at}`;
+			}
+			if (text[k] == '"') {
+				at = k + 1;
+				if (result.empty()) {
+					return text.substr(from, k - from);
+				}
+				result += text.substr(from, k - from);
+				return result;
+			}
+			result += text.substr(from, k - from);
+			char c = text[k + 1];
+			from = k + 2;
+			switch (c) {
+				case 'n': result += '\n';
+				case 'r': result += '\r';
+				case 't': result += '\t';
+				case 'b': result += '\x08';
+				case 'f': result += '\x0C';
+				case 'u':
+					result += string::from_code(text.substr(k + 2, 4).to_int(0, 16));
+					from = k + 6;
+				default: result += c;
+			}
+		}
+	}
+
+	var decode_array() {
+		var result = [];
+		++at;
+		skip_space();
+		if (text[at] == ']') {
+			++at;
+			return result;
+		}
+		while (true) {
+			result.push(decode_value());
+			skip_space();
+			char c = text[at];
+			++at;
+			if (c == ']') {
+				return result;
+			}
+			if (c != ',') {
+				throw `expected ',' or ']' at ${at}`;
+			}
+			skip_space();
+		}
+	}
+
+	var decode_object() {
+		var result = {};
+		++at;
+		skip_space();
+		if (text[at] == '}') {
+			++at;
+			return result;
+		}
+		while (true) {
+			if (text[at] != '"') {
+				throw `expected a key at ${at}`;
+			}
+			string key = decode_string();
+			skip_space();
+			if (text[at] != ':') {
+				throw `expected ':' at ${at}`;
+			}
+			++at;
+			skip_space();
+			result[key] = decode_value();
+			skip_space();
+			char c = text[at];
+			++at;
+			if (c == '}') {
+				return result;
+			}
+			if (c != ',') {
+				throw `expected ',' or '}' at ${at}`;
+			}
+			skip_space();
+		}
+	}
+
+	var decode_value() {
+		char c = text[at];
+		if (c == '{') {
+			return decode_object();
+		}
+		if (c == '[') {
+			return decode_array();
+		}
+		if (c == '"') {
+			return decode_string();
+		}
+		int end = text.find_first_of(",]} \t\r\n", at);
+		if (end < 0) {
+			end = text.size();
+		}
+		string word = text.substr(at, end - at);
+		at = end;
+		if (word == "true") {
+			return true;
+		}
+		if (word == "false") {
+			return false;
+		}
+		if (word == "null") {
+			return null;
+		}
+		if (word.find_first_of(".eE") >= 0) {
+			return word.to_float() ?? throw `unexpected text at ${at}`;
+		}
+		return word.to_int() ?? throw `unexpected text at ${at}`;
+	}
+}
+
+var read_json(const string& text) {
+	Decoder decoder = Decoder(text);
+	decoder.skip_space();
+	var value = decoder.decode_value();
+	decoder.skip_space();
+	if (decoder.at < text.size()) {
+		throw `trailing text at ${decoder.at}`;
+	}
+	return value;
+}
+
+int hash_string(const string& text) {
+	int h = 17;
+	for (char c : text) {
+		h = (h * 31 + c) & 0xFFFFFFFF;
+	}
+	return h;
+}
+
+int hash_value(const var& value) {
+	string kind = reflect::type_of(value);
+	if (kind == "map") {
+		int h = 7;
+		for (auto& [key, item] : value) {
+			h = (h + hash_string(key) * 31 + hash_value(item)) & 0xFFFFFFFF;
+		}
+		return h;
+	}
+	if (kind == "array") {
+		int h = 3;
+		for (auto& item : value) {
+			h = (h * 31 + hash_value(item)) & 0xFFFFFFFF;
+		}
+		return h;
+	}
+	if (kind == "string") {
+		return hash_string(value);
+	}
+	if (kind == "float") {
+		return cast<int>(value * 8.0 + 0.5);
+	}
+	if (kind == "bool") {
+		return value ? 2 : 1;
+	}
+	return value;
+}
+
+time::stopwatch clock;
+clock.start();
+Rng rng = Rng(20261126);
+var records = [];
+for (int i = 0; i < RECORDS; ++i) {
+	records.push(make_record(rng, i));
+}
+var doc = {"format": "bench", "version": 3, "round": 0, "records": records};
+int result = 0;
+for (int round = 0; round < ROUNDS; ++round) {
+	doc["round"] = round;
+	string text = write_json(doc);
+	var back = read_json(text);
+	result = (result * 31 + hash_value(back)) & 0xFFFFFFFF;
+}
+float elapsed = clock.elapsed() * 1000.0;
+print("result {}", result);
+print("time_ms {:.3f}", elapsed);

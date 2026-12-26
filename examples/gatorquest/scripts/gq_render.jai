@@ -16,7 +16,10 @@ int prand(int n) {
 float prandf() { return prand(10000) / 10000.0; }
 
 // ---- per-world night tints
-array<int> WORLD_TINT = [22, 30, 66, 18, 36, 44, 8, 26, 50, 22, 32, 20, 30, 42, 64, 64, 16, 8, 60, 70, 104, 26, 26, 12, 34, 22, 10];
+array<math::ivec3> WORLD_TINT = [
+	math::ivec3(22, 30, 66), math::ivec3(18, 36, 44), math::ivec3(8, 26, 50), math::ivec3(22, 32, 20), math::ivec3(30, 42, 64), math::ivec3(64, 16, 8),
+	math::ivec3(60, 70, 104), math::ivec3(26, 26, 12), math::ivec3(34, 22, 10)
+];
 // how warm torchlight, dawn and dusk run in each realm (percent): ice and the deep stay cooler, the sky not at all
 array<int> WORLD_WARM = [100, 100, 60, 100, 45, 100, 0, 100, 100];
 
@@ -25,14 +28,15 @@ void ensure_shade(ClientView& v) {
 	if (SHADE_WORLD == v.world && SHADE_GHOST == ghost) { return; }
 	SHADE_WORLD = v.world;
 	SHADE_GHOST = ghost;
+	GHOST_GLOW = rgb(214, 232, 255);
 	int w = v.world;
 	// the day/night realms get warm sunlight
-	shade_build(WORLD_TINT[w * 3], WORLD_TINT[w * 3 + 1], WORLD_TINT[w * 3 + 2], ghost != 0, WORLD_WARM[w], WORLDS[w].ambient == 0 ? 22 : 0);
+	shade_build(WORLD_TINT[w], ghost != 0, WORLD_WARM[w], WORLDS[w].ambient == 0 ? 22 : 0);
 }
 
 // 0..15 ambient light for the view
 int ambient_level(ClientView& v) {
-	WorldDef wd = WORLDS[v.world];
+	const WorldDef& wd = WORLDS[v.world];
 	int lvl = 15;
 	if (wd.ambient > 0) { lvl = wd.ambient; }
 	else {
@@ -49,7 +53,7 @@ int ambient_level(ClientView& v) {
 	if (v.buff_night > 0) { lvl = lvl + 7; }
 	if (v.ghost != 0) { lvl = lvl + 4; }
 	if (LIGHTNING_F > 0) { lvl = 15; }
-	return iclamp(lvl, 1, 15);
+	return math::clamp(lvl, 1, 15);
 }
 
 string time_label(ClientView& v) {
@@ -68,10 +72,10 @@ int LG_X0;
 int LG_Y0;
 
 void light_emit(float ex, float ey, float r, int strength) {
-	int x0 = imax(0, math::itrunc(ex - r) - LG_X0);
-	int x1 = imin(LG_W - 1, math::itrunc(ex + r) + 1 - LG_X0);
-	int y0 = imax(0, math::itrunc(ey - r) - LG_Y0);
-	int y1 = imin(LG_H - 1, math::itrunc(ey + r) + 1 - LG_Y0);
+	int x0 = math::max(0, math::itrunc(ex - r) - LG_X0);
+	int x1 = math::min(LG_W - 1, math::itrunc(ex + r) + 1 - LG_X0);
+	int y0 = math::max(0, math::itrunc(ey - r) - LG_Y0);
+	int y1 = math::min(LG_H - 1, math::itrunc(ey + r) + 1 - LG_Y0);
 	float r2 = r * r;
 	for (int y = y0; y <= y1; ++y) {
 		float dy = (y + LG_Y0) + 0.5 - ey;
@@ -81,7 +85,7 @@ void light_emit(float ex, float ey, float r, int strength) {
 			if (d2 >= r2) { continue; }
 			int lvl = math::itrunc(strength * 16 * (1.0 - d2 / r2));
 			int i = y * LG_W + x;
-			if (lvl > LG[i]) { LG[i] = lvl; }
+			LG[i] = math::max(LG[i], lvl);
 		}
 	}
 }
@@ -90,11 +94,8 @@ void light_emit(float ex, float ey, float r, int strength) {
 // one before when the tick is earlier (others are drawn a little behind the clock); the local
 // gator is drawn where the prediction has it
 float move_lerp(int from, int to, float vtick, int mt, int md) {
-	if (iabs(to - from) > 2) { return to * 1.0; }
-	float t = (vtick - mt) / md;
-	if (t < 0.0) { t = 0.0; }
-	if (t > 1.0) { t = 1.0; }
-	return from + (to - from) * t;
+	if (math::abs(to - from) > 2) { return to * 1.0; }
+	return math::lerp(from, to, math::saturate((vtick - mt) / md));
 }
 
 float mob_vx(ClientView& v, int i, float vtick) {
@@ -110,10 +111,7 @@ float mob_vy(ClientView& v, int i, float vtick) {
 }
 
 float view_tick(ClientView& v) {
-	float f = (NOW_MS - v.rx_ms) / (TICK_MS * 1.0);
-	if (f < 0.0) { f = 0.0; }
-	if (f > 1.0) { f = 1.0; }
-	return v.tick + f;
+	return v.tick + math::saturate((NOW_MS - v.rx_ms) / (TICK_MS * 1.0));
 }
 
 // ---- drawing
@@ -179,8 +177,8 @@ void draw_tiles(ClientView& v, int camx, int camy, int amb) {
 			for (int lx = 0; lx < LG_W; ++lx) {
 				int wx = LG_X0 + lx;
 				int ox = wx < 0 ? -wx : (wx >= W_W[w] ? wx - W_W[w] + 1 : 0);
-				int out = imax(ox, oy);
-				if (out > 0) { LG[ly * LG_W + lx] = LG[ly * LG_W + lx] * imax(0, 4 - out) / 5; }
+				int out = math::max(ox, oy);
+				if (out > 0) { LG[ly * LG_W + lx] = LG[ly * LG_W + lx] * math::max(0, 4 - out) / 5; }
 			}
 		}
 	}
@@ -209,10 +207,10 @@ void draw_tiles(ClientView& v, int camx, int camy, int amb) {
 			int c10 = (LG[(ly - 1) * LG_W + lx] + LG[(ly - 1) * LG_W + lx + 1] + LG[ly * LG_W + lx] + LG[ly * LG_W + lx + 1]) / 4;
 			int c01 = (LG[ly * LG_W + lx - 1] + LG[ly * LG_W + lx] + LG[(ly + 1) * LG_W + lx - 1] + LG[(ly + 1) * LG_W + lx]) / 4;
 			int c11 = (LG[ly * LG_W + lx] + LG[ly * LG_W + lx + 1] + LG[(ly + 1) * LG_W + lx] + LG[(ly + 1) * LG_W + lx + 1]) / 4;
-			int ya = imax(0, -sy0);
-			int yb = imin(S, VH - sy0);
-			int xa = imax(0, -sx0);
-			int xb = imin(S, VW - sx0);
+			int ya = math::max(0, -sy0);
+			int yb = math::min(S, VH - sy0);
+			int xa = math::max(0, -sx0);
+			int xb = math::min(S, VW - sx0);
 			// a cloud's shadow over the tile: none, whole (the shadowed rows), or its dithered edge
 			int k00 = 0;
 			int k10 = 0;
@@ -314,7 +312,7 @@ int light_at(int tx, int ty) {
 	int lx = tx - LG_X0;
 	int ly = ty - LG_Y0;
 	if (lx < 0 || ly < 0 || lx >= LG_W || ly >= LG_H) { return 15; }
-	return imin(15, LG[ly * LG_W + lx] / 16);
+	return math::min(15, LG[ly * LG_W + lx] / 16);
 }
 
 int rarity_color(int r) {
@@ -341,7 +339,7 @@ void draw_items(ClientView& v, int camx, int camy) {
 		int sx = x * S - camx + VW / 2;
 		int sy = y * S - camy + VH / 2;
 		if (sx < -S || sy < -S || sx >= VW || sy >= VH) { continue; }
-		ItemDef d = ITEMS[v.i_base[i]];
+		const ItemDef& d = ITEMS[v.i_base[i]];
 		int icon = ICON_ID.get(d.spr, ICON_ID.get("bag", 0));
 		string bits = ICON_BITS[icon];
 		int lev = light_at(x, y);
@@ -373,11 +371,12 @@ void draw_items(ClientView& v, int camx, int camy) {
 }
 
 // what a player gator looks like wearing its gear
-int worn_color(Item it, int fallback) {
+int worn_color(const Item& it, int fallback) {
 	if (it.base < 0) { return fallback; }
 	return crgb(ITEMS[it.base].col);
 }
 
+int GHOST_GLOW = 0;
 void draw_sprite(int off, int sx, int sy, bool flip, int lev, int mode, int cut) {
 	int S = TS;
 	int nb = NBASE;
@@ -394,7 +393,9 @@ void draw_sprite(int off, int sx, int sy, bool flip, int lev, int mode, int cut)
 			if (x < 0 || x >= VW) { continue; }
 			if (mode == 1) { PIX[y * VW + x] = COL_WHITE; }
 			else if (mode == 2) {
+				// among the living a ghost is half there; to its own eyes it glows
 				if ((x + y + FRAME / 4) % 2 == 0) { PIX[y * VW + x] = SHADE_GHOST != 0 ? SHADE[15 * nb + c] : c; }
+				else if (SHADE_GHOST != 0) { PIX[y * VW + x] = GHOST_GLOW; }
 			} else { PIX[y * VW + x] = SHADE[sh + c]; }
 		}
 	}
@@ -458,7 +459,7 @@ void draw_mobiles(ClientView& v, int camx, int camy) {
 		}
 		if (sx < -S * 2 || sy < -S * 2 || sx >= VW + S || sy >= VH + S) { continue; }
 		int kind = v.m_kind[i];
-		MonDef md = MONS[kind];
+		const MonDef& md = MONS[kind];
 		int flags = v.m_flags[i];
 		bool predicted = v.m_ser[i] == v.my_ser && pred_active(v);
 		int dir = predicted ? PRED_DIR : v.m_dir[i];
@@ -488,7 +489,7 @@ void draw_mobiles(ClientView& v, int camx, int camy) {
 		int off = sprite_compiled(spr, tint, armor_c, hat_c, weapon_c);
 		// walking bob and the swim cut
 		bool moving = predicted ? NOW_MS < PRED_T0 + PRED_DUR && (PRED_X != PRED_FX || PRED_Y != PRED_FY) : vt - v.m_mt[i] < v.m_md[i] && (v.m_x[i] != v.m_px[i] || v.m_y[i] != v.m_py[i]);
-		int stride = predicted ? PRED_STEPS : v.m_mt[i] / imax(1, v.m_md[i]);
+		int stride = predicted ? PRED_STEPS : v.m_mt[i] / math::max(1, v.m_md[i]);
 		int bob = moving && stride % 2 == 0 ? -1 : 0;
 		if (!moving && (FRAME + ser * 7) % 48 < 16) { bob = -1; }
 		int tile_x = math::itrunc(fx + 0.5);
@@ -501,7 +502,7 @@ void draw_mobiles(ClientView& v, int camx, int camy) {
 		int cut = swim ? S * 5 / 8 : 0;
 		if ((flags & MF_BOSS) != 0) {
 			// shadow, then the boss at double size
-			for (int k = 0; k < S * 2 - 2; ++k) { pset(sx - S / 2 + 1 + k, sy + S, shade_px(imax(0, lev - 6), crgb("black"))); }
+			for (int k = 0; k < S * 2 - 2; ++k) { pset(sx - S / 2 + 1 + k, sy + S, shade_px(math::max(0, lev - 6), crgb("black"))); }
 			draw_sprite2x(off, sx - S / 2, sy - S, flip, lev, mode);
 		} else {
 			draw_sprite(off, sx, sy + bob + (swim ? S * 3 / 8 : 0), flip, lev, mode, cut);
@@ -713,13 +714,13 @@ void projectile(float x0, float y0, float x1, float y1, int kind) {
 		PR_DUR.push(1);
 		PR_KIND.push(0);
 	}
-	float d = math::sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+	float d = math::distance(x0, y0, x1, y1);
 	PR_X0[slot] = x0;
 	PR_Y0[slot] = y0;
 	PR_X1[slot] = x1;
 	PR_Y1[slot] = y1;
 	PR_T[slot] = 0;
-	PR_DUR[slot] = imax(2, math::itrunc(d * 1.3));
+	PR_DUR[slot] = math::max(2, math::itrunc(d * 1.3));
 	PR_KIND[slot] = kind;
 }
 
@@ -730,8 +731,8 @@ void draw_projectiles(int camx, int camy) {
 		if (PR_T[i] >= PR_DUR[i]) { continue; }
 		PR_T[i] = PR_T[i] + 1;
 		float t = PR_T[i] / (PR_DUR[i] * 1.0);
-		float x = PR_X0[i] + (PR_X1[i] - PR_X0[i]) * t + 0.5;
-		float y = PR_Y0[i] + (PR_Y1[i] - PR_Y0[i]) * t + 0.5;
+		float x = math::lerp(PR_X0[i], PR_X1[i], t) + 0.5;
+		float y = math::lerp(PR_Y0[i], PR_Y1[i], t) + 0.5;
 		int kind = PR_KIND[i];
 		if (kind == 7) { y = y - math::sin(t * 3.14159) * 1.5; }
 		int sx = math::itrunc(x * S) - camx + VW / 2;
@@ -748,7 +749,7 @@ void draw_projectiles(int camx, int camy) {
 				px = qx;
 				py = qy;
 			}
-			if (PR_T[i] == 1) { LIGHTNING_F = imax(LIGHTNING_F, 2); }
+			if (PR_T[i] == 1) { LIGHTNING_F = math::max(LIGHTNING_F, 2); }
 			continue;
 		}
 		int col = rgb(230, 200, 150);
@@ -761,7 +762,7 @@ void draw_projectiles(int camx, int camy) {
 		pset(sx, sy, col);
 		int tx = math::itrunc((PR_X1[i] - PR_X0[i]) * 2.0);
 		int ty = math::itrunc((PR_Y1[i] - PR_Y0[i]) * 2.0);
-		pset(sx - isign(tx), sy - isign(ty), kind == 0 ? rgb(130, 90, 50) : col);
+		pset(sx - math::sign(tx), sy - math::sign(ty), kind == 0 ? rgb(130, 90, 50) : col);
 		if (kind >= 1 && kind <= 3 || kind == 5) {
 			pset(sx + 1, sy, col);
 			pset(sx, sy + 1, col);
@@ -774,8 +775,8 @@ void draw_projectiles(int camx, int camy) {
 }
 
 void draw_line_px(int x0, int y0, int x1, int y1, int c) {
-	int dx = iabs(x1 - x0);
-	int dy = iabs(y1 - y0);
+	int dx = math::abs(x1 - x0);
+	int dy = math::abs(y1 - y0);
 	int sx = x0 < x1 ? 1 : -1;
 	int sy = y0 < y1 ? 1 : -1;
 	int err = dx - dy;
@@ -892,7 +893,7 @@ void process_events(ClientView& v) {
 			if (crit) { col = rgb(255, 230, 60); }
 			float_text(x * 1.0, y * 1.0, crit ? to_string(b) + "!" : to_string(b), col, crit ? 34 : 26, crit && VW >= 120 ? 2 : 1);
 			FLASH[a] = FRAME + 3;
-			if (crit) { SHAKE_F = imax(SHAKE_F, 5); SHAKE_P = imax(SHAKE_P, 2); }
+			if (crit) { SHAKE_F = math::max(SHAKE_F, 5); SHAKE_P = math::max(SHAKE_P, 2); }
 			if (who >= 0 && a != v.my_ser) { sfx(crit ? "crit" : "hit"); }
 		} else if (kind == Ev.heal) {
 			float_text(x * 1.0, y * 1.0, "+" + to_string(b), rgb(90, 255, 110), 26, 1);
@@ -912,12 +913,12 @@ void process_events(ClientView& v) {
 			sfx(c == 0 ? "bow" : (c == 2 ? "fire" : (c == 4 ? "thunder" : "zap")));
 		} else if (kind == Ev.fx) {
 			if (a == Fx.loot) { loot_burst(x + 0.5, y + 0.5, b); }
-			else { burst(a, x + 0.5, y + 0.5, imin(40, b)); }
+			else { burst(a, x + 0.5, y + 0.5, math::min(40, b)); }
 		} else if (kind == Ev.sound) {
 			sfx_at(v, v.e_text[e], x, y);
 		} else if (kind == Ev.shake) {
-			SHAKE_F = imax(SHAKE_F, 4 + a * 2);
-			SHAKE_P = imax(SHAKE_P, imin(4, 1 + a / 2));
+			SHAKE_F = math::max(SHAKE_F, 4 + a * 2);
+			SHAKE_P = math::max(SHAKE_P, math::min(4, 1 + a / 2));
 		} else if (kind == Ev.banner) {
 			if (a == -1) { show_banner(v.e_text[e], rgb(230, 40, 40), "walk to a healer or a shrine"); music_play(-2); }
 			else if (a == -2) { show_banner(v.e_text[e], rgb(120, 255, 140), ""); music_play(v.world); }
@@ -1027,7 +1028,7 @@ void boss_bar(ClientView& v) {
 	for (int i = 0; i < v.m_ser.size(); ++i) {
 		if ((v.m_flags[i] & MF_BOSS) == 0) { continue; }
 		string name = MONS[v.m_kind[i]].name;
-		int bw = imax(40, VW * 3 / 5);
+		int bw = math::max(40, VW * 3 / 5);
 		int bx = (VW - bw) / 2;
 		int by = 9;
 		int filled = bw * v.m_hp[i] / 100;
@@ -1074,6 +1075,45 @@ void low_health(ClientView& v) {
 	}
 }
 
+// an arrow with its tip at (x, y), pointing along (dx, dy)
+void draw_arrow_px(float x, float y, float dx, float dy) {
+	for (int rim = 1; rim >= 0; --rim) {
+		for (float back = -1.0 * rim; back <= 12.0 + rim; back += 0.5) {
+			float half = (back <= 6.0 + rim ? math::max(0.0, back) * 0.75 : 1.0) + rim;
+			for (float side = -half; side <= half; side += 0.5) {
+				pset(math::itrunc(0.5 + x - dx * back - dy * side), math::itrunc(0.5 + y - dy * back + dx * side), rim == 1 ? COL_BLACK : rgb(255, 226, 110));
+			}
+		}
+	}
+}
+
+// a ghost's way back: an arrow beside it, or over the healer once they are in sight, and what to do
+void draw_ghost_guide(ClientView& v, int me, int camx, int camy) {
+	if (v.ghost == 0 || !v.guided || me < 0) { return; }
+	float vt = render_tick(v);
+	float gx = mob_vx(v, me, vt);
+	float gy = mob_vy(v, me, vt);
+	float half = TS / 2.0;
+	float dx = v.guide_x - gx;
+	float dy = v.guide_y - gy;
+	float far = math::sqrt(dx * dx + dy * dy);
+	float tx = v.guide_x * TS + half - camx + VW / 2;
+	float ty = v.guide_y * TS - camy + VH / 2;
+	int bob = FRAME % 16 < 8 ? 0 : 1;
+	if (tx > 6.0 && tx < VW - 6.0 && ty > 10.0 && ty < VH - 16.0) {
+		draw_arrow_px(tx, ty - 2.0 - bob, 0.0, 1.0);
+	} else if (far > 0.0) {
+		float reach = TS + 14.0 + bob;
+		draw_arrow_px(gx * TS + half - camx + VW / 2 + dx / far * reach, gy * TS + half - camy + VH / 2 + dy / far * reach, dx / far, dy / far);
+	}
+	string what = v.guide_heals ? "REACH THE HEALER TO LIVE" : "THIS WAY TO A HEALER";
+	if (text_px_width(what, 1) > VW - 4) { what = v.guide_heals ? "TO THE HEALER" : "THE WAY OUT"; }
+	int left = cheb(math::itrunc(0.5 + gx), math::itrunc(0.5 + gy), v.guide_x, v.guide_y);
+	string steps = `${left} ${left == 1 ? "STEP" : "STEPS"}`;
+	draw_text_px(what, (VW - text_px_width(what, 1)) / 2, VH - 14, rgb(255, 226, 110), COL_BLACK, 1);
+	draw_text_px(steps, (VW - text_px_width(steps, 1)) / 2, VH - 7, rgb(200, 220, 255), COL_BLACK, 1);
+}
+
 // ------------------------------------------------------------- the frame ---
 void render_world(ClientView& v) {
 	ensure_shade(v);
@@ -1095,8 +1135,8 @@ void render_world(ClientView& v) {
 		CAM_Y = want_y;
 		CAM_SNAP = false;
 	} else {
-		CAM_X = CAM_X + (want_x - CAM_X) * 0.35;
-		CAM_Y = CAM_Y + (want_y - CAM_Y) * 0.35;
+		CAM_X = math::lerp(CAM_X, want_x, 0.35);
+		CAM_Y = math::lerp(CAM_Y, want_y, 0.35);
 	}
 	int camx = math::itrunc(CAM_X);
 	int camy = math::itrunc(CAM_Y);
@@ -1128,6 +1168,7 @@ void render_world(ClientView& v) {
 	draw_alerts(v, camx, camy);
 	draw_barks(v, camx, camy);
 	draw_float_text(camx, camy);
+	draw_ghost_guide(v, me, camx, camy);
 	boss_bar(v);
 	low_health(v);
 	draw_hurt();

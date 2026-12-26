@@ -1,0 +1,13 @@
+int run(int n) {
+	array<var> a = [];
+	for (int i = 0; i < 1024; ++i) {
+		a.push(i);
+	}
+	int s = 0;
+	for (int i = 0; i < n; ++i) {
+		s += a[i & 1023];
+	}
+	return s;
+}
+
+print(run(10000000));

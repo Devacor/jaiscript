@@ -36,6 +36,7 @@ namespace jai {
     // Forward declarations
     class class_decl;
     class class_definition;
+    class script_class_definition;
     class class_instance;
     class class_registry;
     class coroutine_handle;
@@ -44,18 +45,84 @@ namespace jai {
     class http_transport;
     class script_run;
     class string_symbolizer;
+    class variable_decl;
     struct import_site;
+    struct include_names;
     namespace vm { class vm_backend; struct coverage_tables; }
     namespace debug { class controller; class transport; }
-    namespace detail { struct release_machine; struct run_record; struct run_entry_state; struct run_registry; struct engine_access; class pending_binder; class load_collector; }
+    namespace detail { struct release_machine; struct run_record; struct run_entry_state; struct run_registry; struct engine_access; class pending_binder; class load_collector; class declared_names; struct profile_state; struct profile_frame_key; struct profile_section_methods; struct host_enum; struct sandbox_scope_state; struct sandbox_root_lists; struct sandbox_signal_undo; struct clone_context; class block_pool_set; }
+    namespace sandbox_detail { struct sandbox_frame; }
+    class profile_report;
     struct load_report_summary;
     struct script_namespace_data;
 
-    // engine::vm_coverage_summary: the report's class totals as numbers, for a harness that aggregates many runs
+    namespace detail {
+        // What a load does once its document is read: self.post_load(version), or, with a field named, that field of self takes its own
+        // copies of the saved objects it shows
+        struct load_step {
+            script_value self;
+            script_int version = 0;
+            uint64_t copied_field = 0;
+            script_value shown;
+        };
+    }
+
+    // engine::vm_coverage_summary: the report's totals as numbers, for a harness that aggregates many runs
     struct vm_coverage_totals {
-        uint64_t operations = 0, cells = 0, cells_closed = 0, cells_straight = 0, cells_frame = 0, block_entry = 0, typed = 0, untyped = 0;
-        uint64_t closed_entered = 0;   // closed loops (not straight regions or frame programs) entered at least once
-        std::vector<std::pair<std::string, uint64_t>> reasons;   // the general form's operations by the report's reason, most first
+        uint64_t operations = 0;
+        std::vector<std::pair<std::string, uint64_t>> families;   // the operations by instruction family, most first
+    };
+
+    enum class snapshot_status : uint8_t {
+        active,                  // open checkpoint; destructor or rollback() restores program state
+        rolled_back,             // restored program state (explicit rollback(), destructor, or outer rollback)
+        discarded,               // disarmed via discard(); mutations kept and checkpoint dropped
+        expired_program_changed  // program changed structurally while script frames were live; cannot rewind
+    };
+
+    class [[nodiscard]] snapshot_scope {
+    public:
+        snapshot_scope() noexcept = default;
+        snapshot_scope(snapshot_scope&& other) noexcept
+            : engine_(std::exchange(other.engine_, nullptr)),
+              id_(std::exchange(other.id_, 0)),
+              engine_lifetime_(std::move(other.engine_lifetime_)),
+              state_(std::move(other.state_)) {}
+        snapshot_scope& operator=(snapshot_scope&& other) noexcept {
+            if (this != &other) {
+                rollback();
+                engine_ = std::exchange(other.engine_, nullptr);
+                id_ = std::exchange(other.id_, 0);
+                engine_lifetime_ = std::move(other.engine_lifetime_);
+                state_ = std::move(other.state_);
+            }
+            return *this;
+        }
+        snapshot_scope(const snapshot_scope&) = delete;
+        snapshot_scope& operator=(const snapshot_scope&) = delete;
+        ~snapshot_scope() { rollback(); }
+
+        void rollback() noexcept;
+        void discard() noexcept;
+        bool active() const noexcept;
+        bool expired() const noexcept { return status() == snapshot_status::expired_program_changed; }
+        snapshot_status status() const noexcept;
+        size_t hook_error_count() const noexcept;
+        std::string last_hook_error() const;
+
+    private:
+        friend class engine;
+        friend struct detail::engine_access;
+        snapshot_scope(engine* eng, uint64_t id, std::weak_ptr<const void> life, std::shared_ptr<detail::sandbox_scope_state> st) noexcept
+            : engine_(eng), id_(id), engine_lifetime_(std::move(life)), state_(std::move(st)) {}
+        uint64_t id() const noexcept { return id_; }
+        engine* raw_engine() const noexcept { return engine_; }
+        bool engine_alive() const noexcept { return engine_ != nullptr && !engine_lifetime_.expired(); }
+        void disarm_local() noexcept { engine_ = nullptr; id_ = 0; engine_lifetime_.reset(); }
+        engine* engine_ = nullptr;
+        uint64_t id_ = 0;
+        std::weak_ptr<const void> engine_lifetime_;
+        std::shared_ptr<detail::sandbox_scope_state> state_;
     };
 
     namespace detail {
@@ -89,6 +156,7 @@ namespace jai {
         std::type_index cpp_type{typeid(void)};  // For object types, used to lookup class def
         // a std::function<R(A...)> parameter's R and A..., which the checker reads as function<R(A...)>
         const host_signature* signature = nullptr;
+        bool written = false;   // a non-const T& (written back, or a bound class's live object), which a const is not given to; no part of the signature's identity
 
         param_type_info() : base_type(script_value_type::jai_null_type) {}
         param_type_info(script_value_type t) : base_type(t), cpp_type(typeid(void)) {}
@@ -167,6 +235,12 @@ namespace jai {
         static std::shared_ptr<engine> make() {
             auto eng = std::shared_ptr<engine>(new engine());
             eng->initialize_engine_reference();
+            return eng;
+        }
+        // jai::strict_parallel: a parallel body calls only the host bindings marked jai::parallel. The library's keep their own marks
+        static std::shared_ptr<engine> make(strict_parallel_option) {
+            auto eng = make();
+            eng->strict_parallel_ = true;
             return eng;
         }
 
@@ -317,29 +391,20 @@ namespace jai {
         // differential. Set before the first execute, like the backend; the getter answers the effective setting.
         void aggregate_lowering(bool on);
         bool aggregate_lowering() const;
-        // === THE MIDDLE END'S SWITCH (the pinned forms onward) ===
-        // On by default. The VM's proof-based elisions and passes over closed regions (the forms
-        // that skip a check the region analysis proved redundant, the passes that rewrite a region)
-        // follow this switch; off, the region runs its checked canonical form, observationally
-        // identical (the differential gate is `jaiscript_fuzz --no-passes`). Takes effect at the
-        // next compile; a chunk already compiled keeps its form.
-        void ir_passes(bool on);
-        bool ir_passes() const;
         // === THE VM REFERENCE MODE (docs/site/embedding/03-backends.html) ===
-        // Off by default. On, the VM compiles and runs its plain general path: type_proofs, ir_passes, parameter_alias,
-        // local_alias and aggregate_lowering answer off whatever they were set to, and the compiler emits no superinstruction,
-        // typed or dynamic slot row, closed region, graft, counted loop, return or tail-call fusion, builtin dispatch index or
-        // compile-time builtin lane; the VM fills no inline cache (member, call, method, lookup fast heads) and folds no scoped
-        // const. Every program gives the optimized VM's values, output and error text (the differential gate is
+        // Off by default. On, every body runs its general form, no register form: type_proofs, parameter_alias, local_alias and
+        // aggregate_lowering answer off whatever they were set to, and the compiler emits no superinstruction, tail call, builtin
+        // dispatch index or compile-time builtin lane; the VM fills no inline cache (member, call, method, lookup fast heads) and
+        // folds no scoped const. Every program gives the optimized VM's values, output and error text (the differential gate is
         // `jaiscript_fuzz --vm-reference`); a deep self tail call raises where the optimized VM reuses its frame. Every choice
         // is made when a chunk compiles or the backend is built, so the optimized VM pays nothing for the mode. Set before the
         // first execute, like the backend.
         void vm_reference_mode(bool on);
         bool vm_reference_mode() const;
-        // === MISS INJECTION (a testing lever for the cell blocks) ===
-        // Built only when JAISCRIPT_MISS_INJECTION is defined (the fuzz's MISS configuration): every nth cell
-        // instruction whose own miss re-runs its original instruction misses before it runs, as a failed guard
-        // would, so the flush and the continuation contract run against the interpreter at every such position
+        // === MISS INJECTION (a testing lever) ===
+        // Built only when JAISCRIPT_MISS_INJECTION is defined (the fuzz's MISS configuration): every nth guarded
+        // fast row misses before it runs, as a failed guard would, so the general path behind each runs against
+        // the interpreter at every such position
         // (`jaiscript_fuzz --miss-every n`, the runner's `--miss-every=<n>`). 0 = off, the default. A build
         // without the lever throws std::logic_error on a nonzero n, so a gate never runs without the misses it
         // asked for; miss_injection_available() says which build this is.
@@ -355,10 +420,9 @@ namespace jai {
         void disassembly_sink(disassembly_sink_fn sink);
         const disassembly_sink_fn& disassembly_sink() const;
         // === EXECUTION COVERAGE (a diagnostic build: JAISCRIPT_VM_COVERAGE; vm/coverage.hpp) ===
-        // The vm counts every instruction where it runs (a cell block, the general form typed or untyped) and, for the
-        // general form, the reason the compiler left it there, attributed to the function and the source line; the
-        // parallel workers' backends count too. vm_coverage_report ranks the reasons by executed operations with their top
-        // sites (top rows per table); vm_coverage_reset zeroes the counters (a warm-up drops out). A build without the
+        // The vm's stack loop counts every instruction, attributed to the function and the source line; the
+        // parallel workers' backends count too, a register body's words do not. vm_coverage_report ranks the instruction families with
+        // their top sites (top rows per table); vm_coverage_reset zeroes the counters (a warm-up drops out). A build without the
         // define reports vm_coverage_available() false and throws std::logic_error from the other two.
         static bool vm_coverage_available();
         void vm_coverage_reset();
@@ -393,10 +457,17 @@ namespace jai {
         void add_global(const std::string& name, script_value value, bool is_serializable = true);
         void add_global(const std::string& name, const held_value& value, bool is_serializable = true) { add_global(name, make_value(value), is_serializable); }
         
-        // Convenience overload for add_global that automatically wraps values
+        // Copies the value in (a temporary moves); add_global_ref binds an object the host keeps
         template<typename T>
-        void add_global(const std::string& name, const T& value, bool is_serializable = true) {
-            add_global(name, make_value(value), is_serializable);
+        void add_global(const std::string& name, T&& value, bool is_serializable = true) {
+            using value_type = std::remove_cvref_t<T>;
+            if constexpr (std::is_class_v<value_type>) {
+                static_assert(std::is_constructible_v<value_type, T> && std::is_move_constructible_v<value_type>,
+                    "add_global copies its value, and this class can be neither copied nor moved: bind an object the host keeps with add_global_ref, or give a std::shared_ptr to it");
+                add_global(name, make_value(value_type(std::forward<T>(value))), is_serializable);
+            } else {
+                add_global(name, make_value(std::as_const(value)), is_serializable);
+            }
         }
         
         // Add a global reference that binds to a C++ variable
@@ -440,6 +511,21 @@ namespace jai {
         // backend and program; zero (the default) disables it.
         void execution_step_budget(uint64_t checks);
         uint64_t execution_step_budget() const;
+        // After a budget overrun, the destructor bodies the unwind runs share one cleanup allowance: this share of each armed budget
+        // (its seconds, its checks), from the overrun on. Default 0.1, in [0, 1]; 0 runs no destructor body after an overrun. Spent,
+        // the running body reports the cleanup text and the objects still to die go without their bodies; the entry's error stays
+        // the budget's. A parallel worker's allowance is its own, as its budget is
+        void cleanup_budget_fraction(double fraction);
+        double cleanup_budget_fraction() const;
+
+        // === THE SCRIPT PROFILER (core/profile_report.hpp) ===
+        // profile(true) clears the last profile and starts one: the vm samples where its script spends time (a stack each
+        // millisecond of script time, taken where it already checks the budget) and times every host function and builtin the
+        // script calls; profile(false) stops and keeps the report. profile_report() is a snapshot, also while profiling. Off,
+        // the profiler costs nothing measurable. The interpreter accepts the switch and takes no samples.
+        void profile(bool on);
+        bool profile() const;
+        jai::profile_report profile_report() const;
 
         // Maximum active call depth for each built-in backend: interpreter 256,
         // VM 250000 by default. Configure between executions; depth must be in
@@ -462,14 +548,18 @@ namespace jai {
         // current one. One connector per engine is the norm;
         void set_debug_connector(std::shared_ptr<debug::transport> connector);
 
-        // Approximate script memory cap in bytes for one top-level execute()/next()
-        // call. Accounting is a HIGH-WATER MARK charged at the heavy-value chokepoints
-        // (container growth, string concat, clone, environment growth); frees are not
-        // credited back. An allocation that would exceed the cap is DENIED and raises a
-        // memory_cap error: the FIRST raise per execute is an ordinary catchable script
-        // error (the counter re-arms so the script can free caches and continue); the
-        // SECOND raise in the same execute is TERMINAL like a budget overrun. Reentrant
-        // executes share the outer call's allowance. Zero disables the cap. Default 0.
+        // Approximate script memory cap in bytes: what the engine's script values hold at once. A string, utf8_string, array,
+        // map, function value or heap script object is charged where it is made and where it grows (its text, an array's room at
+        // its element's size, an entry per key, a block; what the elements hold counts with them) and gives its charge back when
+        // it is released, so the count is live: a value made and dropped in a loop holds its share only while it lives. A started
+        // coroutine's state counts while its handle lives, and the VM's frames in a deep recursion while its entry runs. The count
+        // lasts across executes, and a value made while no cap is set counts once it next grows under one. The count is compared
+        // with the cap at loop back-edges, calls, string concatenations and inside long builtins, and a request sized by an
+        // argument is refused before it allocates, so a script passes the cap by at most one step and raises a memory_cap error.
+        // The FIRST raise per execute is an ordinary catchable script error and lifts the execute's allowance to one cap past
+        // its count, so a catch has room to report and let go; the SECOND raise in the same execute is TERMINAL like a budget
+        // overrun. Reentrant executes share the outer call's allowance. Host objects are not counted. Zero disables the cap.
+        // Default 0.
         void memory_cap(size_t bytes);
         size_t memory_cap() const;
 
@@ -495,6 +585,11 @@ namespace jai {
         size_t template_output_limit() const;
         void untrusted_template_output_limit(size_t bytes);
         size_t untrusted_template_output_limit() const;
+        // The most evaluation steps one untrusted_template or untrusted_template_text render takes (default 10000000), whether or not
+        // an execution budget is set, so no template text loops the host for long; past it the render raises a catchable error
+        // naming the limit. Zero is no limit. Read with reflect::untrusted_template_step_limit(); a change follows the permission rules.
+        void untrusted_template_step_limit(size_t steps);
+        size_t untrusted_template_step_limit() const;
         // The folders a untrusted_template(path, map) file is read from, under the untrusted_template permission alone. The path is
         // relative with no .. segment; it is tried in each folder in list order, and the first file that exists and canonically lies
         // inside its folder (links resolved) is the template. A relative folder is relative to the directory of the script that
@@ -511,6 +606,17 @@ namespace jai {
         // supplies the rest.
         void parallel_thread_count(size_t workers);
         size_t parallel_thread_count() const;
+        // Spindown: how long a pool worker (and the joining thread) spins for the next region after one ends before parking on the
+        // kernel, when regions arrive at least that densely (a frame's worth of fork-joins). 0 = park at once. Default 1000 us.
+        void parallel_spindown_us(size_t microseconds);
+        size_t parallel_spindown_us() const;
+        // Spinup: the window parallel_spinup() opens, in which no pool worker parks (each region in it is followed by spinning until
+        // the window ends or the spindown does, whichever is later). 0 = the call does nothing. Default 17000 us (a 60 fps frame).
+        void parallel_spinup_us(size_t microseconds);
+        size_t parallel_spinup_us() const;
+        // Opens the spinup window from now, or extends it, and wakes the parked pool workers, so the regions in it find them awake
+        // (also the script builtin parallel_spinup()). No pool, one thread, or a call inside a region: nothing. Never changes a result.
+        void parallel_spinup();
 
         // Hot-reload migration reports (off by default): with reporting on, every automatic field operation a
         // reload performs aggregates into hot_reload_reports() until cleared; off, migration records nothing.
@@ -527,6 +633,16 @@ namespace jai {
         static constexpr size_t host_direct_any_arity = SIZE_MAX;   // a variadic function's row: any call of 1 to 8 arguments
         void add_host_direct(std::string_view name, size_t arity, host_direct_invoke invoke, const void* target);
         void add_host_direct(const script_value& function, size_t arity, host_direct_invoke invoke, const void* target);   // a function value (a namespace's)
+        // A by-value binding whose parameters are ints, floats, bools and strings and whose result is an int, a float, a bool or nothing: the
+        // same call over payload words (an int's value, a float's bits, a bool's 0 or 1, a string's address), no value built on either side.
+        // false: an int its parameter's type cannot hold, and nothing ran. `kinds` holds each parameter's storage index, four bits a
+        // parameter (detail::host_scalar_int_widens set: an int argument converts as a double does); `result` the result's (TYPEID_NULL: none)
+        using host_scalar_invoke = bool (*)(const void* target, const int64_t* args, int64_t* result);
+        struct host_scalar_entry {
+            host_scalar_invoke invoke = nullptr;
+            uint32_t kinds = 0;
+            uint8_t result = 0;
+        };
 
         using stack_frame = ::jai::stack_frame;
         std::vector<stack_frame> last_stack_trace() const;
@@ -577,10 +693,12 @@ namespace jai {
         double engine_elapsed();
         double execute_elapsed();
 
-        // Object creation through registered class system
+        // Object creation through registered class system: the object is new, so in a parallel body it is the body's own
         template<typename T, typename... Args>
         script_value make_object(Args&&... args) {
-            return make_value_object(std::make_shared<T>(std::forward<Args>(args)...));
+            script_value result = make_value_object(std::make_shared<T>(std::forward<Args>(args)...));
+            if (parallel_region_active_) [[unlikely]] { detail::note_region_made(result, this); }
+            return result;
         }
 
         // A host std::shared_ptr<T> is a handle, as add_global and a host shared_ptr result make one: copies share the object
@@ -673,20 +791,20 @@ namespace jai {
         // typed binding returns, a script_value or a checked_result<script_value>; alone under its name, the VM runs it on the
         // arguments where they are. The vector form returns a checked_result<script_value>.
         // Example: engine.add_variadic_function("sum_all", [](jai::engine&, std::span<const jai::script_value> args) { ... });
-        // The trailing options (core/permission.hpp) are any number of permissions, jai::nodiscard and jai::serial
+        // The trailing options (core/permission.hpp) are any number of permissions, jai::nodiscard and jai::serial or jai::parallel
         template<detail::engine_first_variadic Func, detail::function_option... Options>
         void add_variadic_function(const std::string& name, Func&& func, const Options&... options) {
             using call_t = detail::engine_variadic_call<std::decay_t<Func>>;
             const function_options folded = detail::fold_function_options(options...);
-            add_engine_variadic_function(name, bound_function<detail::excludes_execution_time<Options...>>(call_t{std::forward<Func>(func), this}, folded.required), {&call_t::invoke, &call_t::locate},
-                                         host_result_kind<typename call_t::result_type>());
+            add_engine_variadic_function(name, bound_function<detail::excludes_execution_time<Options...>>(call_t{std::forward<Func>(func), this}, folded.required),
+                                         {host_result_kind<typename call_t::result_type>(), folded.mark, {&call_t::invoke, &call_t::locate, {}}});
             apply_function_options(name, folded);
         }
         void add_variadic_function(const std::string& name, script_function func);
         template<detail::function_option... Options>
         void add_variadic_function(const std::string& name, script_function func, const Options&... options) {
             const function_options folded = detail::fold_function_options(options...);
-            add_variadic_function(name, bound_function<detail::excludes_execution_time<Options...>>(std::move(func), folded.required));
+            register_variadic(name, bound_function<detail::excludes_execution_time<Options...>>(std::move(func), folded.required), {script_value_type::jai_null_type, folded.mark, {}});
             apply_function_options(name, folded);
         }
         void add_function_with_arity(const std::string& name, script_function func, size_t arity);
@@ -704,11 +822,16 @@ namespace jai {
             
             auto binder = make_function_binder(std::forward<Func>(func), this);
             script_function bound_func = binder.bind();
-            stage_host_result(host_result_kind<return_type>());
+            host_registration says{host_result_kind<return_type>(), folded.mark, {}};
             if constexpr (!detail::excludes_execution_time<Options...> && detail::host_lane_params<typename traits::argument_types>()) {
                 if (folded.required.empty()) {
                     using call_t = typename decltype(binder)::by_value_call;
-                    stage_host_direct({&call_t::invoke, &call_t::locate});
+                    says.direct = {&call_t::invoke, &call_t::locate, {}};
+                    if constexpr (detail::host_scalar_signature<return_type, typename traits::argument_types>()) {
+                        if (!detail::host_enum_signature<return_type, typename traits::argument_types>()) {
+                            says.direct.scalar = {&call_t::invoke_scalar, detail::host_scalar_kinds<typename traits::argument_types>(), detail::host_scalar_result_kind<return_type>()};
+                        }
+                    }
                 }
             }
             
@@ -717,16 +840,7 @@ namespace jai {
                 wrapped_func = host_writeback_function{ std::move(wrapped_func), writeback };
             }
             
-            std::vector<param_type_info> param_types = extract_parameter_types_with_info<Func>();
-
-            // Check if this should be registered as an overload
-            if (has_function(name)) {
-                // Automatically convert to overloaded function with type info
-                add_overloaded_function_with_full_types(name, arity, wrapped_func, param_types);
-            } else {
-                // Register normally but store arity info for future overloading
-                add_function_with_arity_and_full_types(name, wrapped_func, arity, param_types);
-            }
+            register_overload_impl(name, arity, std::move(wrapped_func), extract_parameter_types_with_info<Func>(), /*create_set_on_first=*/false, says);
             apply_function_options(name, folded);
         }
 
@@ -783,11 +897,17 @@ namespace jai {
             manager.add_map_conversion<K, V>();
         }
         
-        // Register custom conversion for any type
+        // Register custom conversion for any type. A strict_parallel engine runs it in a parallel body only when it is marked
         template<typename T>
         void add_custom_conversion(
             std::function<T(const script_value&)> from_func,
             std::function<script_value(const T&)> to_func
+        );
+        template<typename T>
+        void add_custom_conversion(
+            std::function<T(const script_value&)> from_func,
+            std::function<script_value(const T&)> to_func,
+            parallel_option
         );
 
         // Variable access
@@ -908,6 +1028,11 @@ namespace jai {
         // clock), so an import reads no clock itself; a host engine_time::source never moves it.
         void import_recheck_interval(double seconds);
         double import_recheck_interval() const;
+
+        // The most code a small function may bring where the VM's register form runs its body in place of a call, in words of that form (default 60;
+        // 0: none is). It never changes what a program does. Read where a function is translated: a change holds for those translated from then on.
+        void inline_word_cutoff(uint32_t words) noexcept { inline_word_cutoff_ = words; }
+        uint32_t inline_word_cutoff() const noexcept { return inline_word_cutoff_; }
         
         // Import management
         void reset_imports();
@@ -916,9 +1041,113 @@ namespace jai {
         std::vector<std::string> get_imported_files() const;
         bool loading() const noexcept { return load_depth_ > 0; }
 
+        // === SNAPSHOT (CHECKPOINT / ROLLBACK) ===
+        // Opens a mutable-state checkpoint on this engine. When the returned guard dies (or rollback() is called),
+        // script globals, namespace variables, class statics, reachable script containers/instances/closures,
+        // host signal receivers, and coroutines/runs/held_values created inside the scope are rolled back/retired.
+        // Call discard() to keep mutations and drop the checkpoint. External side effects (files, databases, network)
+        // are not undone.
+        [[nodiscard]] snapshot_scope snapshot();
+        // Runs script_content inside a snapshot scope, copies out the return value safely, and rolls back before returning.
+        held_value snapshot_execute(const std::string& script_content);
+        // True while a snapshot rollback is executing (destroy hooks, state restore / displaced C++ destructors, create/update hooks).
+        bool rolling_back() const noexcept;
+
+        // === ENGINE CLONING ===
+        // Deep-clones this engine's loaded program, types, namespaces, classes, and mutable state into a fresh
+        // independent engine (e.g., for spawning per-worker engines from a preloaded template engine).
+        // Calls host_initializer (or the callback registered with on_clone()) to register host bindings on the target.
+        std::shared_ptr<engine> clone() const;
+        std::shared_ptr<engine> clone(const std::function<void(engine&)>& host_initializer) const;
+        void on_clone(std::function<void(engine&)> initializer);
+        // Registers a custom cross-engine cloner for a bound host class by name (invoked by engine::clone()).
+        void set_clone_function(std::string_view class_name,
+                                std::function<std::shared_ptr<void>(const void*, engine*)> fn);
+        template<typename T>
+        void set_clone_function(std::string_view class_name,
+                                std::function<std::shared_ptr<T>(const T&, engine&)> fn) {
+            if (!fn) {
+                set_clone_function(class_name, std::function<std::shared_ptr<void>(const void*, engine*)>{});
+                return;
+            }
+            set_clone_function(class_name,
+                [fn = std::move(fn)](const void* raw, engine* target_eng) -> std::shared_ptr<void> {
+                    return fn(*static_cast<const T*>(raw), *target_eng);
+                });
+        }
+
     private:
         friend struct detail::engine_access;
         friend class caught_error_scope;
+        friend class snapshot_scope;
+        friend struct sandbox_detail::sandbox_frame;
+        bool in_sandbox() const noexcept { return sandbox_depth_ > 0; }
+        bool suppress_script_destructors() const noexcept;
+        bool is_script_executing() const noexcept;
+        void sandbox_register_signal_undo(detail::sandbox_signal_undo undo);
+        static bool sandbox_extract_weak_signal_fn(const script_value& cb, detail::sandbox_signal_undo& undo) noexcept;
+        void sandbox_rollback(uint64_t id) noexcept;
+        void sandbox_rollback_checked(uint64_t id);
+        void sandbox_release(uint64_t id) noexcept;
+        bool sandbox_frame_program_changed(uint64_t id) const noexcept;
+        void sandbox_note_held_created(held_value* held) noexcept;
+        void sandbox_note_held_copied(const held_value* from, held_value* to) noexcept;
+        void sandbox_note_held_moved(held_value* from, held_value* to) noexcept;
+        void sandbox_note_held_destroyed(held_value* held) noexcept;
+        void sandbox_note_coroutine_created(coroutine_handle* c) noexcept;
+        void sandbox_note_coroutine_destroyed(coroutine_handle* c) noexcept;
+        void sandbox_note_run_created(detail::run_record* run) noexcept;
+        void sandbox_note_run_destroyed(detail::run_record* run) noexcept;
+        void cancel_sandbox_run_list(const std::vector<detail::run_record*>& targets, std::string* out_error = nullptr) noexcept;
+        void sandbox_invalidate_held_list(const std::vector<held_value*>& helds) noexcept;
+        void set_class_clone_function(class_definition* cls, std::function<std::shared_ptr<void>(const void*, engine*)> fn);
+        bool has_class_clone_function(const class_definition* cls) const noexcept;
+        std::shared_ptr<void> invoke_class_clone_function(const class_definition* cls, const void* original, engine* target_eng) const;
+        void erase_class_clone_function(const class_definition* cls) noexcept;
+        void register_host_object_result(const std::string& name, size_t arity, type_info_ptr ti);
+        void set_local_only_type(type_info* ti) noexcept { local_only_type_ = ti; }
+        const type_info* local_only_type() const noexcept { return local_only_type_; }
+        bool is_rollback_hook_id(uint64_t id) const noexcept;
+        bool has_rollback_hooks() const noexcept { return has_rollback_hooks_; }
+        void note_rollback_hook(std::string_view name, uint64_t name_id) noexcept;
+        void rollback_hook_ids(uint64_t& destroy_id, uint64_t& create_id, uint64_t& update_id) const noexcept;
+        // Private structural bridge between engine.cpp (which owns engine::implementation) and engine_sandbox.cpp
+        std::shared_ptr<void>& sandbox_state_slot() const noexcept;
+        std::shared_ptr<const void> sandbox_capture_baseline(bool& cache_hit) const;
+        uint32_t sandbox_structural_mask(const std::shared_ptr<const void>& baseline) const noexcept;
+        void sandbox_restore_structural(const std::shared_ptr<const void>& baseline, std::string* out_error = nullptr) noexcept;
+        void sandbox_prune_layers(const std::shared_ptr<const void>& baseline) noexcept;
+        detail::sandbox_root_lists sandbox_collect_roots() const;
+        std::vector<class_definition*> sandbox_uncreatable_classes() const;   // a rollback un-creates their in-scope objects
+        const std::unordered_set<std::string>* sandbox_script_class_names(const std::shared_ptr<const void>& baseline) const noexcept;
+        bool sandbox_is_scope_holder(const script_value::object_holder* holder) const noexcept;
+        std::pair<size_t, size_t> sandbox_hot_reload_marks() const noexcept;
+        void sandbox_restore_hot_reload_marks(size_t migrations, size_t reports_size) noexcept;
+        size_t sandbox_program_scope_births_size() const noexcept;
+        void sandbox_restore_program_scope_births(size_t births_size) noexcept;
+        // Private clone bridge between engine.cpp (which owns engine::implementation) and engine_clone.cpp
+        void clone_setup_target(engine& target, const std::function<void(engine&)>& host_initializer) const;
+        void clone_remap_types_and_asts(engine& target, detail::clone_context& ctx) const;
+        type_info* clone_remap_type(engine& target, detail::clone_context& ctx, const type_info* src) const;
+        uint64_t clone_class_definition_type_id() const noexcept;
+        std::vector<std::pair<std::string, std::shared_ptr<class_definition>>> clone_host_classes() const;
+        std::vector<std::pair<std::string, std::shared_ptr<script_class_definition>>> clone_script_classes() const;
+        void clone_register_script_class(const std::string& name, uint64_t tid, std::shared_ptr<script_class_definition> cls);
+        bool clone_is_host_function(std::string_view name) const;
+        bool clone_is_host_global(std::string_view name) const;
+        bool clone_is_const_cell(const script_value* cell) const noexcept;
+        bool clone_is_function_cell(const script_value* cell) const noexcept;
+        void clone_mark_const_cell(const script_value* cell);
+        void clone_mark_function_cell(const script_value* cell);
+        void clone_finish_target(engine& target) const;
+
+        // The VM's normal form: on, the default, the VM compiles each body's normal form; off, the program as
+        // written (jaiscript_fuzz --no-normalize, the runner's --no-normalize). Takes effect at the next compile
+        void normalize(bool on);
+        bool normalize() const;
+        // The VM's sizes and where its run state starts (jaiscript --vm-layout, the ratchet's form.backend_layout); empty on another backend
+        std::string vm_layout() const;
+        std::string leaf_exits() const;
         // [[nodiscard]] for a host function ("name") or a bound method ("Class.method"): what jai::nodiscard records.
         void nodiscard_function(const std::string& callable);
         // What jai::returns<jai::type_arg> and its siblings record
@@ -943,12 +1172,17 @@ namespace jai {
         // every generic definition and instance record goes: a host that checks unrelated programs on one engine (the language
         // server) pools only the next program's, which its units then register
         void forget_generics();
-        // A host function a parallel body may not call: what jai::serial records. Every other registered host function, the
-        // library's own included, is taken to be safe on any thread. A namespace entry is marked by its qualified name.
+        // Marks every registration of the name jai::serial. A namespace entry is marked by its qualified name.
         void serial_function(const std::string& name);
+        // The mark a registration leaves: one that says nothing is parallel, but for the host's in a strict_parallel engine
+        parallel_mark settled_mark(parallel_mark mark) const;
+        void settle_function_mark(const std::string& name, parallel_mark mark);
+        // A bound name answers parallel bodies otherwise from here on: nothing admitted under the earlier marks is used again
+        void forget_parallel_admissions();
+        // A host callback with no mark, met by a parallel body of a strict_parallel engine, raises
+        void refuse_in_strict_region(std::string_view callback) const;
         void apply_function_options(const std::string& name, function_options options) {
             if (options.nodiscard) { nodiscard_function(name); }
-            if (options.serial) { serial_function(name); }
             if (options.type_result) { type_result_function(name, options.type_result); }
         }
 
@@ -970,8 +1204,11 @@ namespace jai {
         }
         // include: the file runs at the include site, in the current scope and under the running unit, so
         // its declarations are the includer's. scope names the function or block the
-        // include runs in (empty at program scope): an enum the file declares there stays local to it.
-        script_value execute_include_source(const std::string& resolved_path, const detail::loaded_source& content, std::string_view scope = {});
+        // include runs in (empty at program scope). Its text stands in the scope `in`: in a block it declares no class, generic or
+        // namespace (the error names the path as `written`) and none of the variables that block declares, an enum it declares is that scope's,
+        // and it reads what stands `around` it as code written there does.
+        script_value execute_include_source(const std::string& resolved_path, const detail::loaded_source& content, std::string_view scope,
+                                            environment& in, std::string_view written, const include_names& around);
         // An include's file loaded for the backends (missing = it cannot be opened, unsettled = it never read whole). Inside a
         // running import the file joins the module's closure under the stamp its text was loaded with, so a later change to
         // it re-runs the module.
@@ -1001,11 +1238,12 @@ namespace jai {
         const format_literal_row* format_literal_for(const void* function) const noexcept;
         // Native code running script inside a run (a host callback, a destructor, a signal receiver, an import, a builtin's
         // callback): while one is on the stack a sleep blocks instead of suspending the run
-        void pin_run() noexcept { if (active_run_pins_) { ++*active_run_pins_; } }
-        void unpin_run() noexcept { if (active_run_pins_) { --*active_run_pins_; } }
+        // A parallel region's chunks leave the count alone: it is one plain int of the run, and a sleep in a region never suspends
+        void pin_run() noexcept { if (active_run_pins_ && !parallel_region_active_) { ++*active_run_pins_; } }
+        void unpin_run() noexcept { if (active_run_pins_ && !parallel_region_active_) { --*active_run_pins_; } }
         class run_pin {
         public:
-            explicit run_pin(engine* a_engine) noexcept : pins_(a_engine ? a_engine->active_run_pins_ : nullptr) { if (pins_) { ++*pins_; } }
+            explicit run_pin(engine* a_engine) noexcept : pins_(a_engine && !a_engine->parallel_region_active_ ? a_engine->active_run_pins_ : nullptr) { if (pins_) { ++*pins_; } }
             ~run_pin() { if (pins_) { --*pins_; } }
             run_pin(const run_pin&) = delete;
             run_pin& operator=(const run_pin&) = delete;
@@ -1018,33 +1256,63 @@ namespace jai {
         // A debug sync point (sleep with no duration): pending breakpoint edits apply and a pending pause parks here; one
         // pointer test while no debugger exists
         void debug_sync_point();
+        // The step debugger a host asked for (engine::debugger() builds it), else null: asking builds nothing
+        const debug::controller* constructed_debugger() const noexcept;
         // Internal (script_run.cpp): the run machinery's registry, the exchange of the engine's own per-entry state with a run's
         detail::run_registry& run_registry();
         void swap_run_entry_state(detail::run_entry_state& state) noexcept;
         uint64_t aggregate_lowered_locals() const;   // the typed locals and parameters lowered so far (a coverage count for the gates)
-        uint64_t aggregate_lowered_sites() const;    // the function and lambda bodies the lowering rewrote so far (vector buffer statements included)
-        // The vm's cell block counters since the engine was made (block entries, boundary operations, resumed blocks, misses): a
-        // testing lever, counted on those paths only; zeros on the interpreter
+        uint64_t aggregate_lowered_sites() const;    // the function and lambda bodies the lowering rewrote so far (vector buffer statements and the bodies left to their compile included)
+        // How often the vm's rows and fast paths answered since the engine was made: a testing lever, counted on those paths only;
+        // zeros on the interpreter
         cell_counters cells_counters() const;
 #ifdef JAISCRIPT_VM_COVERAGE
         void vm_coverage_adopt(std::shared_ptr<vm::coverage_tables> tables);   // a vm backend's tables, kept past the backend
+        std::string vm_coverage_rows() const;   // the path census by source line (vm/coverage.hpp, coverage_lines_text)
 #endif
-        bool host_function_serial(const std::string& name) const;
+        // The profiler's levers (tests): each due poll a sample of weight 1 with no jitter, and the interval (1 ms); both apply to
+        // the next profile(true)
+        void profile_every_poll(bool on);
+        void profile_interval_ns(int64_t nanoseconds);
+        // A parallel region while profiling (parallel_transform.cpp): a worker's state for this session rooted under the region's
+        // calling path (or none once the session ended), and the region's wall time and the calling thread's join booked on the
+        // engine's state
+        uint64_t profile_generation() const;
+        void profile_worker(execution_backend& worker, std::shared_ptr<detail::profile_state>& state, uint64_t& generation,
+                            const std::vector<detail::profile_frame_key>& path);
+        void profile_region_done(int64_t region_ns, int64_t join_ns, const std::vector<detail::profile_frame_key>& path);
+        // The one section profile::scoped returns while the engine is not profiling (detail/profile_markers.hpp)
+        const script_value& profile_inert_section() const;
+        void profile_inert_section(script_value section);
+        detail::profile_section_methods& profile_section_methods() const;   // stop and start, both backends' (detail/profile_markers.hpp)
+        // parallel: a parallel body may call the function. serial or unmarked: why it may not, by any of its overloads
+        parallel_mark host_function_mark(const std::string& name) const;
         // A free function the host (or the library) registered by name, as opposed to a function value script made
         bool host_function_registered(const std::string& name) const;
         // A global the host (or the library) registered with add_global, as opposed to a variable script declared
         bool host_global_registered(const std::string& name) const;
         // The argument positions any registration of `name` writes back through (non-const T& parameters), a bit each
         uint64_t host_function_writeback(const std::string& name) const;
+        // The arguments (bit i) C++ overloads of one count write through a T& that is no class's: of those the arguments' declared kinds
+        // pick, or of all that may take them where one is not known (jai_null_type) or a class's. mask: an untyped overload's
+        struct host_written_overload {
+            const std::vector<param_type_info>* params;
+            uint64_t mask;
+        };
+        uint64_t host_written_arguments(const std::vector<host_written_overload>& overloads, const std::vector<script_value_type>& kinds) const;
         // Every entry of a namespace the library owns whole (reflect::, spider::, time::) is serial
         void serial_namespace(const std::string& space);
+        // A class the library registered: the checker holds its methods to the catalog's (BUILTIN_RESULT_ONLY_METHODS)
+        void library_class(const std::string& name);
+        bool is_library_class(const std::string& name) const;
         // Every free function registered by name (host_function_registered's set)
         std::vector<std::string> host_function_names() const;
         // The running parallel region's number (0 outside one): what a chunk makes carries it (class_instance::region_tag)
         uint32_t parallel_region_serial() const;
         // The scalar result every registration of `name` declares by its C++ return type (int, float, bool, char,
         // string; jai_invalid_type for void); false when a registration returns anything else or registrations disagree
-        bool host_function_result(const std::string& name, script_value_type& out) const;
+        // arity: the call's argument count, which picks the overload an object result belongs to (SIZE_MAX: the name alone)
+        bool host_function_result(const std::string& name, script_value_type& out, const type_info** object = nullptr, size_t arity = SIZE_MAX) const;
         // the indexes and refusals registered for a callable (empty for most): what the checker asks at a call
         std::vector<std::pair<size_t, const std::string*>> constant_argument_indexes(const std::string& callable) const;
         bool has_constant_arguments() const;
@@ -1058,22 +1326,22 @@ namespace jai {
         // engine instance with one never-taken null test.
         detail::execution_limits& execution_limits() noexcept;
 
-        // How long a pool worker (and the joining thread) spins for the next region before
-        // parking on the kernel, when regions arrive at least that densely (a frame's worth of
-        // fork-joins); sparse regions park at once. 0 = always park. Default 1000 us.
-        void parallel_spin_wait_us(size_t microseconds);
-        size_t parallel_spin_wait_us() const;
-
         // Hot-reload work counter: per-instance field migrations performed since engine
         // construction. Tests assert DELTAS of this instead of wall-clock ratios (a
         // fields-unchanged reload proves itself by migrating zero instances).
         size_t hot_reload_field_migrations() const { return hot_reload_field_migrations_; }
         void count_hot_reload_field_migration() { ++hot_reload_field_migrations_; }
-        // Frames a trace capture reads to count the grafts in the frames past the ones it shows (the trace-cost tests' work counter)
-        uint64_t trace_graft_frame_reads() const { return trace_graft_frame_reads_; }
-        void count_trace_graft_frame_reads(uint64_t frames) { trace_graft_frame_reads_ += frames; }
+        // Frames a trace capture reads to count the inlined leaves in the frames past the ones it shows (the trace-cost tests' work counter)
+        uint64_t trace_leaf_frame_reads() const { return trace_leaf_frame_reads_; }
+        void count_trace_leaf_frame_reads(uint64_t frames) { trace_leaf_frame_reads_ += frames; }
         void record_field_migration(std::string_view class_name, uint64_t field_id, field_migration_outcome outcome,
                                     const script_value* before, const script_value* after);
+        // The migration counter and the report rows as they stand: a rejected redefinition puts them back
+        std::pair<size_t, std::vector<field_migration_report>> hot_reload_record() const { return {hot_reload_field_migrations_, hot_reload_reports_}; }
+        void restore_hot_reload_record(std::pair<size_t, std::vector<field_migration_report>>&& record) {
+            hot_reload_field_migrations_ = record.first;
+            hot_reload_reports_ = std::move(record.second);
+        }
 
         // Serializes IN-REGION chunk compiles engine-wide (a constructor lazily compiles on worker
         // threads; compilation copies AST literal strong_ptrs whose counts are non-atomic).
@@ -1100,18 +1368,9 @@ namespace jai {
         script_value make_parallel_host_function_copy(const std::string& name);
         size_t interned_type_count() const;   // internal: the type interner's size (a region's prewarm repeats nothing while it holds)
 
-        // Stdlib math builtins the VM evaluates through the math:: kernel while the name still binds the function registered
-        // here (compared per call; any rebinding or re-registration takes the real call). The name must hold exactly one
-        // registration and `intrinsic` must name a kernel whose result equals it for int and float arguments
-        // (detail::math_alias_kernel); anything else registers nothing.
-        struct math_alias_row {
-            const void* identity = nullptr;   // &value.unchecked_as_function()
-            script_value value{std::monostate{}, nullptr};   // pins the node: a freed function's address never matches later
-        };
-        static constexpr size_t k_math_alias_rows = 64;
-        void register_math_alias(std::string_view name, std::string_view intrinsic);
-        uint8_t math_alias_fn(uint64_t symbol) const;   // 0xFF: not an alias
-        const math_alias_row* math_alias_rows() const;
+        // The program-scope name binds `function`, the value its host registrations left there, and every registration of the name
+        // returns one scalar kind (out): a proof the checker rests on a host function's result holds
+        bool host_result_binding(uint64_t symbol, const void* function, script_value_type& out) const;
         struct host_direct_row {
             const void* identity = nullptr;   // &value.unchecked_as_function()
             script_value value{std::monostate{}, nullptr};   // pins the node: a freed function's address never matches later
@@ -1177,10 +1436,6 @@ namespace jai {
         script_value make_empty_weak_ptr(type_info_ptr weak_ptr_type) {
             return script_value::make_empty_weak_ptr(weak_ptr_type, this);
         }
-        void add_overloaded_function_with_full_types(const std::string& name, size_t arg_count, script_function func, const std::vector<param_type_info>& param_types);
-        void add_function_with_arity_and_full_types(const std::string& name, script_function func, size_t arity, const std::vector<param_type_info>& param_types);
-        // the same, declaring the scalar result the checker sees (add_function reads it from the C++ return type)
-        void add_function_with_arity_and_full_types(const std::string& name, script_function func, size_t arity, const std::vector<param_type_info>& param_types, script_value_type result);
         
         // Get all registered template types for parser
         std::unordered_set<std::string> get_registered_template_types() const;
@@ -1191,6 +1446,7 @@ namespace jai {
 
         // Get class definition by type_id (faster than string lookup)
         std::shared_ptr<class_definition> get_class_definition(uint64_t type_id) const;
+        class_definition* registered_class(uint64_t type_id) const;   // the same class, uncounted: the registry holds it
 
         // Get registered script name for a C++ type
         template<typename T>
@@ -1220,42 +1476,60 @@ namespace jai {
         // host's writes (add_global / add_global_ref refuse a const)
         void mark_const_cell(const script_value* cell, bool is_const);
         bool const_cell(const script_value* cell) const;
+        // program-scope cells a function declaration or a host registration binds: no lvalue, so no reference binds them (a variable
+        // declared under the name clears the mark, as it marks its cell's constness)
+        void mark_function_cell(const script_value* cell, bool is_function);
+        bool function_cell(const script_value* cell) const;
         // the counters a value read once from a program-scope const validates against, read in place on a hot path: the first moves
-        // at every program-scope declaration (each marks its cell), the second is definition_epoch's
+        // at every program-scope declaration (each marks its cell), the second is definition_epoch's; the third, class_definition_epoch's
         const uint64_t* const_epoch_counter() const;
         const uint64_t* definition_epoch_counter() const;
+        const uint64_t* class_definition_epoch_counter() const;
         bool is_const_global(const std::string& name) const;
         bool is_type_name(const std::string& name) const;
         
         // Get the global environment (for internal use)
         std::shared_ptr<environment> get_global_environment() const;
         
-        // Performance optimization
-        void set_has_custom_numeric_operators(bool value);
         execution_backend* get_execution_backend() const;
         // The backend running script on the calling thread: a parallel region's chunk runs on its own
         execution_backend* calling_backend() const {
             return parallel_region_active_ ? region_chunk_backend() : get_execution_backend();
         }
         execution_backend* region_chunk_backend() const;
+        // A parallel region's chunk runs on the calling thread: what print writes waits in the chunk for the join (deferred_output)
+        bool region_defers_output() const;
+        void defer_region_output(std::string text) const;
         // A parallel chunk's call of a class operator through its region pin, on the chunk's backend; nullopt outside a region or for an
         // operator the region did not pin
         std::optional<checked_result<script_value>> parallel_operator_call(const script_value& self, uint64_t id, std::vector<script_value> args) const;
         bool backend_unwinding() const;
-        std::string backend_exception_text() const;   // the text of the exception the backend is unwinding with
+        [[noreturn]] void throw_backend_unwind() const;   // the unwind the backend ended a host's call into script with, to the host
+        // set around the library's own registrations: they may bind '#' names (a desugaring's builtins), which a host's may not, and
+        // a strict_parallel engine reads their marks as every engine does
+        bool& library_names_open();
 
         // Engine-owned script namespace registry (namespace_id -> data); survives across backends
         std::unordered_map<uint64_t, std::shared_ptr<script_namespace_data>>& script_namespaces();
         // Whether "ns::Name" is a class of that namespace, or a bare "Name" a class of any namespace: one an earlier run defined or
         // a unit of the program declares
         bool namespace_class_known(std::string_view query) const;
+        // detail::class_member over the program's classes: those its units declare, then those an earlier run defined
+        std::string class_member(std::string_view cls, std::string_view name) const;
         // A tool that keeps its own program tables (tools/lsp) hands a program's classes over before it parses one of its units
         void pool_program_classes(const detail::program_class_map& classes, const detail::program_enum_map& enums, const std::unordered_set<std::string>& names,
                                   const detail::program_function_map& functions = {}, const detail::program_global_map& globals = {});
         // Names an enum declaration defined (both backends note them): `E::v` reads the value through the enum's variable
         // marks the enum's types (type_info::is_enum) and returns the int type its values are stamped with
-        type_info* note_enum(uint64_t name_id, std::string_view name, const std::vector<int64_t>& numbers);
+        type_info* note_enum(uint64_t name_id, std::string_view name, const std::vector<int64_t>& numbers, const std::vector<std::string>& names, bool flags);
         bool is_enum_name(uint64_t name_id) const;
+        // A C++ enum its registrar declares (detail::declare_host_enum): note_enum, and its value table the const global of its name;
+        // a second declaration of one type does nothing
+        void declare_host_enum(std::type_index type, const detail::host_enum& host);
+        // the type of a C++ enum this engine declared from its registrar, null for any other
+        type_info* host_enum_type(std::type_index type) const noexcept;
+        // a host enum's name, which no script declaration takes
+        bool is_host_enum_name(uint64_t name_id) const;
 
         // Get string symbolizer for interning identifiers
         string_symbolizer* get_symbolizer();
@@ -1289,10 +1563,16 @@ namespace jai {
         // The node of a running unit that holds an instance's declaration (the declaration itself, or the namespace around it):
         // what keeps it alive while the instance waits to be defined
         std::shared_ptr<void> instance_owner(const class_decl* a_declaration) const;
+        // the top-level declarations that run as `unit` now: its text and the includes it is running
+        std::vector<const std::vector<declaration_ptr>*> running_declarations_of(unit_stamp unit) const;
 
         // Map path for types without the slot, keyed by the native object's pointer.
         // note_script_layer is called from class_instance::set_native.
         void note_script_layer(const void* cpp_object, const weaker_ptr<class_instance>& owner);
+        // `owner` is over another object now
+        void forget_script_layer(const void* cpp_object, const weaker_ptr<class_instance>& owner);
+        // A host extended the object: the layer only refers to it, or this engine keeps the layer for it
+        bool host_owns_object_of(const class_instance& layer) const;
         strong_ptr<class_instance> script_layer_of(const void* cpp_object) const;
         // The instance script already holds for a native object: its layer, or the plain wrapper make_object handed out
         // (one identity per object, so extend re-classes the object every holder sees)
@@ -1330,12 +1610,17 @@ namespace jai {
         // per-class epochs cannot see containment.
         uint64_t class_definition_epoch() const;
         void bump_class_definition_epoch();
+        void register_vm(bool on);
+        void register_loops(uint8_t tier);
+        void note_const_writer();   // the first class that can run a writing operator or conversion: the backend drops what it compiled without guards
+        const detail::declared_names& declared_names() const noexcept;
+        void note_names_moved(const std::vector<uint64_t>& ids);   // what they name is another thing now: the backend drops the code that rests on one
         // moves whenever any class's methods or field shape change: a frame that addresses its receiver's fields by slot (the vm's
         // member-class bodies) took its receiver's layout under one value and drops back to the general reads under any other
         const uint64_t* layout_generation() const noexcept;
         void bump_layout_generation() noexcept;
         // Monotonic counter bumped whenever the set of definitions a call could resolve
-        // against changes (every top-level run, every function/class/global (re)definition,
+        // against changes (every run of a text that declares something, every function/class/global (re)definition,
         // every host registration). Cross-function proofs cache against it.
         uint64_t definition_epoch() const;
         void bump_definition_epoch();
@@ -1351,7 +1636,7 @@ namespace jai {
         // (main thread; a test observable for the elision)
         uint64_t parameter_alias_binds() const;
         void note_parameter_alias_bind();
-        // The release stack (detail/release_machine.hpp); _here is null while a parallel region runs (workers release natively)
+        // The release stack (detail/release_machine.hpp); in a parallel region _here is the worker's own, null until its native stack is low
         detail::release_machine& release_machine();
         detail::release_machine* release_machine_here();
         // Native destruction levels before a dying object's members move to the release stack (default 64; 0: always)
@@ -1373,7 +1658,8 @@ namespace jai {
         type_info* get_type_info_float();
         type_info* get_type_info_string();
         type_info* get_type_info_utf8_string();
-        type_info* get_type_info_math(script_value_type kind);   // the canonical stamp of math::vec2/vec3/ivec2/ivec3
+        type_info* get_type_info_math(script_value_type kind);
+        type_info* get_type_info_profile_section();   // profile::section's canonical stamp   // the canonical stamp of math::vec2/vec3/ivec2/ivec3
         type_info* get_type_info_bool();
         type_info* get_type_info_char();
         type_info* get_type_info_uint8();   // array<uint8>'s element type
@@ -1387,12 +1673,9 @@ namespace jai {
         type_info* get_type_info_map(type_info* key_type, type_info* value_type);
         type_info* get_type_info_weak_ptr(type_info* pointee_type);
         type_info* get_type_info_shared_ptr(type_info* pointee_type);
-        // var-held-handle twin of get_type_info_shared_ptr: identical shape/name/id but
-        // dynamic_pointee=true, so '=' with a handle rhs rebinds unchecked
-        type_info* get_type_info_shared_ptr_dynamic(type_info* pointee_type);
-        // A var slot's twin of a typed array's tag: dynamic_slot=true
-        type_info* get_type_info_array_dynamic(type_info* array_type);
-		type_info* get_type_info_map_dynamic(type_info* a_mapType);
+        // The twin a var holds a value of `type` as (an enum's value type, a handle, a typed container): the same name, id and parts, and
+        // the slot stays a var (dynamic_pointee on a handle's, whose '=' rebinds unchecked, dynamic_slot on the others')
+        type_info* get_type_info_var(type_info* type);
         type_info* get_type_info_reference(type_info* referenced_type);
         type_info* get_type_info_declared_reference(type_info* referenced_type);
         type_info* get_type_info_function(type_info* return_type, const std::vector<type_info*>& arg_types);
@@ -1425,39 +1708,55 @@ namespace jai {
             return get_type_info(temp);
         }
 
-        // INTERNAL (value.cpp): per-engine reference_holder block pool, held type-erased so
-        // the private holder type never crosses this header. value.cpp lazily creates the
-        // pool into the slot and registers the teardown; the engine dtor invokes it.
-        void*& reference_holder_pool_slot();
-        void set_reference_holder_pool_teardown(void (*teardown)(void*));
-        // The same for the math vector node pool and the object_holder pool
-        void*& vec_node_pool_slot();
-        void set_vec_node_pool_teardown(void (*teardown)(void*));
-        void*& object_holder_pool_slot();
-        void set_object_holder_pool_teardown(void (*teardown)(void*));
-        void*& array_node_pool_slot();
-        void set_array_node_pool_teardown(void (*teardown)(void*));
-        // The weak list of cells an escaped closure kept past a frame-exit cycle check (script_value::release_cell_cycles)
+        // INTERNAL (value.cpp): the block pools the asking thread mints from: the engine's own, while a parallel region runs its
+        // chunk's, null on a thread that is none of the region's
+        detail::block_pool_set* block_pools_here() noexcept;
+        detail::block_pool_set& block_pools() noexcept;
+        // The engine's own belong to one thread, their home: where the last top-level entry began (the constructing thread before
+        // the first). An entry on another thread takes the pools with it: one compare an entry, the move itself out of line
+        bool pools_home_here() const noexcept;
+        void enter_on_this_thread();
+        void home_pools_here();
+        // The weak list of cells in a cycle an escaped closure kept past their scope (script_value::end_shared_slot)
         void*& cell_cycle_registry_slot();
         void set_cell_cycle_registry_teardown(void (*teardown)(void*));
-        // True while a parallel region's workers run (main thread parked). Worker-side
-        // mints must not touch the single-threaded pool.
+        // True while a parallel region's workers run (the calling thread runs a chunk of its own)
         bool parallel_region_active() const noexcept { return parallel_region_active_; }
+        // True while engine::memory_cap is set: a counted payload's birth and growth charge it (detail/execution_limits.hpp)
+        bool memory_cap_armed() const noexcept { return memory_cap_armed_; }
+        // Arrays of an inline-eligible class made from now on keep their elements inline (a VM engine's
+        // layout); off, every one is boxed: a test's boxed twin
+        bool inline_elements() const noexcept { return inline_elements_; }
+        void inline_elements(bool a_on) noexcept { inline_elements_ = a_on; }
         // the region guard's record of its region (on while workers run, back to the enclosing region's state after)
-        void note_parallel_region(bool active) noexcept { parallel_region_active_ = active; }
+        void note_parallel_region(bool active) noexcept;
         // A destructor class's instance takes its place among the engine's when it is made; one a region makes takes it at the join
         uint64_t next_destructor_instance_birth() noexcept { return parallel_region_active_ ? 0 : ++destructor_instance_births_; }
         uint64_t next_destructor_instance_birth_after_region() noexcept { return ++destructor_instance_births_; }
+        // An object with a script destructor was ever made; a parallel region's are counted at its join
+        bool destructor_instances_made() const noexcept { return destructor_instance_births_ != 0 || parallel_region_active_; }
+        // Where a class's epochs start: a number no other class of the engine had, so what a site cached of a class a sandbox restore freed
+        // never answers for the class made at its address
+        uint64_t first_class_epoch() noexcept { return ++classes_made_ << 32; }
         bool callbacks_released() const noexcept { return callbacks_released_; }
         // Workers copy and construct class instances (by-value bindings, whole reads): the
         // class-definition instance registry they register into is engine-shared, so its
         // mutations serialize on this lock while a region runs (unlocked otherwise).
         std::unique_lock<std::mutex> parallel_instance_registry_lock();
         // While a region runs, a chunk's thread parks an instance it constructed or copied with the element it is running (false
-        // outside a region's chunk): class_definition::register_instance parks there, the join registers the survivors.
-        bool park_parallel_registration(weaker_ptr<class_instance>& instance);
+        // outside a region's chunk); the join registers the survivors (detail::region_list).
+        bool park_parallel_registration(class_instance& instance);
         // Cold class-reload boundary: recover surviving worker copies after a failed join.
         void recover_parallel_registrations();
+        // A retype of a program variable or a field (detail/redeclaration.hpp): refused while code that relied on its declared type runs
+        // (a frame of any run, an outer program, a suspended coroutine); once applied, what the backend compiled against it compiles again
+        checked_result<void> refuse_retype(uint64_t id, uint8_t origin, std::string_view shown, const type_info* before, const type_info* after, std::string_view after_shown = {},
+                                           std::string_view before_shown = {});
+        void note_retyped(uint64_t id, uint8_t origin, const type_info* before, const type_info* after);
+        // A re-run's declaration that changes whether a program variable is const, over the cell it writes in place: every loaded unit's
+        // writes are judged again under the new mark; code running now whose verdicts that moves refuses it (the declaration declares
+        // nothing), else what was compiled under the old verdicts compiles again
+        checked_result<void> change_const(uint64_t id, std::string_view shown, const script_value* cell, bool is_const);
         void report_script_error(const std::string& a_message, std::error_code a_code = {});
         void report_script_warning(const std::string& a_message);
 
@@ -1491,6 +1790,7 @@ namespace jai {
                 script_value owner{std::monostate{}, nullptr};
                 const uint64_t* generation = nullptr;   // the set's mutation count, read where it lives: the overload holds while it reads at
                 uint64_t at = 0;
+                host_scalar_entry scalar;   // the binding's entry over payload words, when its signature has one
             };
             bool direct_entry(direct_snapshot& out) const;
             // how the overloads taking argc arguments bind argument i (detail::arg_binding bits)
@@ -1585,6 +1885,8 @@ namespace jai {
         static std::string reflected_operator_name(std::string_view op) { return "reflected " + std::string(op); }
         // The reflected binding's name id for a binary operator's id (0: not a binary operator)
         uint64_t reflected_operator_id(uint64_t op_id) const noexcept;
+        // A registered global + takes these operands
+        bool global_plus_takes(const script_value& left, const script_value& right) const;
         // The compound form's name id for a binary operator's id ("+" -> "+="; 0: none)
         uint64_t compound_operator_id(uint64_t op_id) const noexcept;
         // The names a class value map key's class orders, compares and hashes through (core/script_map.hpp)
@@ -1595,7 +1897,7 @@ namespace jai {
 
         // Expires when this engine is destroyed: script callbacks a host keeps (signal receivers, converted std::functions)
         // check it before they run, so a destroy order that leaves them behind never reaches the dead engine
-        std::weak_ptr<const void> lifetime_token() const noexcept { return lifetime_; }
+        std::weak_ptr<const void> lifetime_token() const noexcept;
 
         // An archive load constructs a class through its constructor whatever the constructor's access (as reads see
         // private state): held around the load's constructor call, taken by the first constructor dispatch inside it
@@ -1613,8 +1915,8 @@ namespace jai {
         // A load in progress (from_json, from_binary, a C++ archive read, extend with saved fields): its writes do not
         // notify (observable properties write silently, script receivers skip), and each loaded object's post_load waits
         // until the outermost load completes, then runs once per object in completion order (children before parents).
-        // complete() runs them and may throw (a post_load's error fails the load); a session left without complete()
-        // (the load threw) drops what it queued.
+        // A static local a loaded coroutine fills takes its value just before them. complete() runs them and may throw (a
+        // post_load's error fails the load); a session left without complete() (the load threw) drops what it queued.
         class load_session {
         public:
             explicit load_session(engine* a_engine);
@@ -1623,6 +1925,8 @@ namespace jai {
             load_session(const load_session&) = delete;
             load_session& operator=(const load_session&) = delete;
         private:
+            struct suspended_load;
+            std::unique_ptr<suspended_load> suspended;
             engine* eng;
             bool completed = false;
         };
@@ -1644,8 +1948,13 @@ namespace jai {
         // turn starts from the archive's rule, and the load's own rule holds again when the code returns
         class load_callout : public load_rule {
         public:
-            explicit load_callout(engine* a_engine) : load_rule(a_engine, {}) {}
+            explicit load_callout(engine* e) : load_rule(e, {}), boundary(e->load_boundary_), outer(std::exchange(boundary, e->load_depth_)) {}
+            ~load_callout() { boundary = outer; }
+        private:
+            int& boundary;
+            int outer;
         };
+        bool restoring_data() const noexcept { return load_depth_ > load_boundary_; }
         std::string_view typed_load_who() const noexcept { return typed_load_who_; }
         // A class's properties in the order a load restores them (its declaration order, base first), kept for the
         // load in progress
@@ -1657,10 +1966,25 @@ namespace jai {
         const std::vector<load_field>& load_field_order(const class_definition& cls);
         // Queues self.post_load(version) for the outermost load, or runs it now when no load is in progress
         void defer_post_load(const script_value& self, script_int version);
+        void defer_field_copy(const script_value& self, uint64_t field_id, const script_value& shown);
         // Program-scope storage in the order it came to be (a global's or a namespace variable's cell, a class static): the
         // engine's teardown releases it in reverse while destructors still run
         void note_program_scope_cell(environment* scope, size_t slot);
         void note_static_field(class_definition* cls, uint64_t id);
+        // Static locals: a unit's run gives each declaration its place's storage (a parse that saw one says so: only then does a run
+        // look). At a reach, the storage's cell when the declaration binds its slot to it without running (static_local_cell:
+        // whenever the static holds a value), else null; once the declaration ran, the slot's value becomes the storage's
+        void note_static_local_use() noexcept;
+        void note_static_local_site(variable_decl& decl, const std::string& place);
+        const script_value* static_local_cell(const variable_decl& decl);
+        const script_value* static_local_bound(const variable_decl& decl);
+        void static_local_initialized(const variable_decl& decl, script_value& slot);
+        // A loaded coroutine's binding for a static: the engine's cell when it holds a value, else the cell an earlier record
+        // of this load made, else one made of a_value (when given), which the static takes when the outermost load
+        // completes; null when none
+        script_value static_local_loading(const variable_decl& decl, script_value* a_value);
+        // The program scope bound a name (a declaration, a re-run's, another unit's version): the backend's folds of it go back
+        void note_program_binding(const environment* scope, uint64_t id);
         // Map C++ types to param_type_info (with type_index for object types). Public so the
         // binding layer (dynamic_binder) can build per-overload C++ parameter signatures.
         template<typename T>
@@ -1673,8 +1997,9 @@ namespace jai {
                 // C++ binding parameter is genuinely null-typed — and the overload scorer gives it a
                 // small fixed cost so a concrete-typed overload still ranks ahead.
                 return param_type_info(script_value_type::jai_null_type);
-            } else if constexpr (std::is_same_v<decay_t, int> || std::is_same_v<decay_t, int64_t> ||
-                          std::is_same_v<decay_t, script_int> || std::is_enum_v<decay_t>) {
+            } else if constexpr (std::is_enum_v<decay_t>) {
+                return param_type_info(script_value_type::jai_int_type, std::type_index(typeid(decay_t)));   // a registered enum's type to the checker
+            } else if constexpr (std::is_same_v<decay_t, int> || std::is_same_v<decay_t, int64_t> || std::is_same_v<decay_t, script_int>) {
                 return param_type_info(script_value_type::jai_int_type);
             } else if constexpr (is_specialization_v<decay_t, std::function>) {
                 return param_type_info(script_value_type::jai_function_type, &host_signature_of(static_cast<decay_t*>(nullptr)));
@@ -1687,7 +2012,7 @@ namespace jai {
                 return param_type_info(script_value_type::jai_char_type);
             } else if constexpr (std::is_same_v<decay_t, std::string> || std::is_same_v<decay_t, script_string>) {
                 return param_type_info(script_value_type::jai_string_type);
-            } else if constexpr (is_specialization_v<decay_t, std::vector>) {
+            } else if constexpr (is_specialization_v<decay_t, std::vector> || is_host_tuple_v<decay_t>) {
                 return param_type_info(script_value_type::jai_array_type);
             } else if constexpr (is_specialization_v<decay_t, bound_array>) {
                 return param_type_info(script_value_type::jai_array_type);
@@ -1706,6 +2031,16 @@ namespace jai {
             } else {
                 return param_type_info(script_value_type::jai_object_type, std::type_index(typeid(decay_t)));
             }
+        }
+        // A bound parameter's, declared as P
+        template<typename P>
+        static param_type_info host_parameter_info() {
+            param_type_info result = map_cpp_type_to_param_info<std::decay_t<P>>();
+            if constexpr (std::is_lvalue_reference_v<P> && !std::is_const_v<std::remove_reference_t<P>>) {
+                result.written = detail::host_writes_back<P>() || result.base_type == script_value_type::jai_object_type ||
+                                 is_specialization_v<std::decay_t<P>, bound_array> || is_specialization_v<std::decay_t<P>, bound_map>;
+            }
+            return result;
         }
         // One descriptor per C++ signature, made on first use: engine-independent and never written again (a void R is jai_invalid_type)
         template <typename R, typename... A>
@@ -1727,23 +2062,31 @@ namespace jai {
             else if constexpr (std::is_same_v<D, std::string>) { return script_value_type::jai_string_type; }
             else { return script_value_type::jai_null_type; }
         }
-        // the result kind of the registration about to be made (register_overload_impl consumes it; unstaged = unknown)
-        void stage_host_result(script_value_type kind);
-        // the registration about to be made is a by-value binding: its callable's own entry, found inside the stored function
+        // a by-value binding's callable's own entry, found inside the stored function
         struct host_direct_entry {
             checked_result<script_value> (*invoke)(const void*, const script_value*, size_t) = nullptr;
             const void* (*locate)(const script_function&) = nullptr;
+            host_scalar_entry scalar;
         };
-        void stage_host_direct(host_direct_entry entry);
-        void add_engine_variadic_function(const std::string& name, script_function func, host_direct_entry direct, script_value_type result);
+        // What a binding says beside its signature. It arrives with the finished callable, never ahead of it: copying a host's
+        // callable may throw, or register another function
+        struct host_registration {
+            script_value_type result = script_value_type::jai_null_type;   // what the checker sees a call give (null: unknown)
+            parallel_mark mark = parallel_mark::unmarked;
+            host_direct_entry direct;
+        };
+        void register_variadic(const std::string& name, script_function func, const host_registration& says);
+        void add_engine_variadic_function(const std::string& name, script_function func, const host_registration& says);
 
         // The single overloaded-function registration algorithm shared by every public entry point
         // (add_function*, add_overloaded_function*, add_variadic_function). create_set_on_first is the
         // only policy difference between the entry points.
         void register_overload_impl(const std::string& name, size_t arity, script_function func,
-                                    const std::vector<param_type_info>& param_types, bool create_set_on_first);
+                                    const std::vector<param_type_info>& param_types, bool create_set_on_first, const host_registration& says);
         // a qualified registration ("game::tick") is also a host entry of its namespace, as the library's namespaces register theirs
         void publish_namespace_entry(const std::string& name);
+        // every host entry of a namespace is written here (script_namespace_data::variables)
+        void set_namespace_entry(uint64_t space_id, uint64_t member_id, script_value value);
         friend class held_value;
         void register_held(held_value* held);
         void unregister_held(held_value* held) noexcept;
@@ -1761,6 +2104,8 @@ namespace jai {
         void register_coroutine(coroutine_handle* a_coroutine) noexcept;
         void unregister_coroutine(coroutine_handle* a_coroutine) noexcept;
         void retire_coroutines() noexcept;
+        // Whether a suspended coroutine is one the predicate takes (a backend asks whether a parked frame stands in code it would change)
+        bool suspended_coroutine_where(const std::function<bool(const coroutine_handle&)>& a_picks) const;
         void release_program_scope_in_reverse() noexcept;
         // declared ahead of impl: alive through the whole teardown, expired once the engine is gone
         std::shared_ptr<const void> lifetime_ = std::make_shared<char>('\0');
@@ -1768,14 +2113,25 @@ namespace jai {
         std::unique_ptr<implementation> impl;
 
         size_t hot_reload_field_migrations_ = 0;
-        uint64_t trace_graft_frame_reads_ = 0;
+        uint64_t trace_leaf_frame_reads_ = 0;
         bool hot_reload_reporting_ = false;
         bool skip_unknown_receivers_ = false;
         bool parallel_region_active_ = false;
+        bool strict_parallel_ = false;   // engine::make(jai::strict_parallel)
+        bool memory_cap_armed_ = false;
+        bool inline_elements_ = true;
         bool callbacks_released_ = false;   // the teardown released the callbacks' holds: no script receiver of this engine fires
         bool construction_access_waived_ = false;
+        bool explicit_conversions_declared_ = false;   // a class declared an explicit constructor or conversion: until then no conversion asks
+        bool const_writers_possible_ = false;   // a class can run a writing operator or conversion: until then no const use stamp is honored
+        bool register_vm_ = true;   // the VM translates function bodies to register form, but in its reference mode; set before the first execute
+        uint32_t inline_word_cutoff_ = 60;
+        uint32_t register_slot_limit_ = 0;   // a test's: a body of more slots keeps the rest below its registers, 0 for as many as fit (detail::engine_access::register_slot_limit)
+        uint32_t leaf_exit_every_ = 0;   // each word an inlined function's number divides by it leaves the function to its own code (detail::engine_access::leaf_exit_every): a test's switch
+        uint8_t inline_forms_ = 3;   // detail::engine_access::inline_forms
+        uint8_t loop_tier_ = 0;   // detail::engine_access::loops: a test's switch, set with it
         uint64_t destructor_instance_births_ = 0;   // the last stamp a destructor class's instance took (next_destructor_instance_birth)
-        type_info* handle_construction_ = nullptr;   // the handle type a new / make_shared construction about to start yields
+        uint64_t classes_made_ = 0;   // first_class_epoch's; a sandbox restore leaves it
         int* active_run_pins_ = nullptr;
         std::vector<field_migration_report> hot_reload_reports_;
         void register_location_builtins();   // engine-core script builtins: root/current_script_dir, resolve_path, app dirs
@@ -1789,9 +2145,13 @@ namespace jai {
         void name_permission(std::int32_t id, std::string_view name);
         std::unique_ptr<std::mutex> parallel_compile_mutex_ = std::make_unique<std::mutex>();
         int load_depth_ = 0;
+        int load_boundary_ = 0;   // User code inside a load keeps observers quiet but uses ordinary script conversions.
         std::string_view typed_load_who_;
-        std::vector<std::pair<script_value, script_int>> deferred_post_loads_;
+        std::vector<detail::load_step> deferred_post_loads_;
         std::unordered_map<const class_definition*, std::vector<load_field>> load_field_orders_;
+        uint32_t sandbox_depth_ = 0;   // 0 whenever no sandbox is open
+        bool has_rollback_hooks_ = false;   // true once any class binds on_rollback_destroy/create/update
+        type_info* local_only_type_ = nullptr;   // cached snapshot_scope type_info* (0 hash lookups in type_checker ctor)
 
         // Single post-parse execution pipeline shared by execute(string) and
         // execute(jaibite&): every string execute exercises the same machinery a
@@ -1823,6 +2183,8 @@ namespace jai {
         // Static-check a jaibite once (creation/load/first checked execute) and gate
         // under strict; source is only available at creation time.
         void check_bite(jai::jaibite& bite, const std::string* source);
+        // A bite holds its engine's symbol ids: another engine refuses it (save_bytes and jaibite_load_bytes carry it across)
+        void refuse_foreign_bite(const jai::jaibite& bite) const;
 
         void initialize_engine_reference();
         void wire_backend();
@@ -1862,7 +2224,7 @@ namespace jai {
 
         template<typename ArgsTuple, size_t... Is>
         std::vector<param_type_info> extract_parameter_types_with_info_impl(std::index_sequence<Is...>) {
-            return {map_cpp_type_to_param_info<std::tuple_element_t<Is, ArgsTuple>>()...};
+            return {host_parameter_info<std::tuple_element_t<Is, ArgsTuple>>()...};
         }
     };
 
@@ -1882,17 +2244,21 @@ namespace jai {
         checked_result<std::string> resolve_on_import_ladder(const std::string& path, engine* engine_ptr, const std::string& from_file);
     }
 
-    // A bound catch variable's handler, ended when this dies (both backends hold one per handler that bound a variable)
+    // A running handler, ended when this dies (both backends hold one per handler: a bound catch variable's caught error, and the
+    // exception the handler took, which a host's catch of a callback's throw inside the handler hands back to it)
     class caught_error_scope {
     public:
         caught_error_scope() = default;
         caught_error_scope(engine* a_engine, script_value a_caught) : engine_(a_engine), caught_(std::move(a_caught)) {}
-        caught_error_scope(caught_error_scope&& other) noexcept : engine_(std::exchange(other.engine_, nullptr)), caught_(std::move(other.caught_)) {}
+        caught_error_scope(caught_error_scope&& other) noexcept
+            : engine_(std::exchange(other.engine_, nullptr)), caught_(std::move(other.caught_)), handled_(std::move(other.handled_)), handled_value_(std::move(other.handled_value_)) {}
         caught_error_scope& operator=(caught_error_scope&& other) noexcept {
             if (this != &other) {
                 end();
                 engine_ = std::exchange(other.engine_, nullptr);
                 caught_ = std::move(other.caught_);
+                handled_ = std::move(other.handled_);
+                handled_value_ = std::move(other.handled_value_);
             }
             return *this;
         }
@@ -1904,12 +2270,22 @@ namespace jai {
                 eng->end_caught_error(*caught_);
                 caught_.reset();
             }
+            handled_.reset();
+            handled_value_.reset();
         }
-        void dismiss() noexcept { engine_ = nullptr; caught_.reset(); }
+        void dismiss() noexcept { engine_ = nullptr; caught_.reset(); handled_.reset(); handled_value_.reset(); }
         const script_value* caught() const noexcept { return engine_ && caught_ ? &*caught_ : nullptr; }
+        void keep_handled(const std::optional<script_exception>& a_exception, const std::optional<script_value>& a_value) {
+            handled_ = a_exception;
+            handled_value_ = a_value;
+        }
+        const std::optional<script_exception>& handled() const noexcept { return handled_; }
+        const std::optional<script_value>& handled_value() const noexcept { return handled_value_; }
     private:
         engine* engine_ = nullptr;
         std::optional<script_value> caught_;
+        std::optional<script_exception> handled_;
+        std::optional<script_value> handled_value_;
     };
 
     // typeid(engine) taken where engine is complete; archives compare context requests against it.

@@ -1,0 +1,59 @@
+// dasProfile's sampling model: one call calibrates, each batch under the budget regrows the
+// count (1.2x the projection, at most 100x); the batch that meets the budget is reported.
+float PROFILE_BUDGET_MS = 500.0;
+
+function profile_it(string name, function fn) -> float {
+	int n = 1;
+	float total = 0.0;
+	time::stopwatch batch;
+	while (true) {
+		batch.start();
+		for (int i = 0; i < n; ++i) { fn(); }
+		total = batch.elapsed() * 1000.0;
+		if (total >= PROFILE_BUDGET_MS || n >= 1000000000) { break; }
+		float per = math::max(total / n, 0.000001);
+		int next = cast<int>(PROFILE_BUDGET_MS / per * 1.2);
+		next = math::min(next, 100 * n);
+		next = math::max(next, n + 1);
+		n = math::min(next, 1000000000);
+	}
+	float seconds = total / 1000.0 / n;
+	print("\"{}\", {:.8f}, {}", name, seconds, n);
+	return seconds;
+}
+
+class Rng {
+	array<int> m = [];
+	int j = 1;
+	Rng(int seed) {
+		for (int i = 0; i <= 17; ++i) { m.push(0); }
+		for (int i = 17; i >= 1; --i) {
+			seed = (seed * 9069) % 2147483648;
+			m[i] = seed;
+		}
+	}
+	int next() {
+		int h = j - 5;
+		if (h < 1) { h = h + 17; }
+		int k = m[h] - m[j];
+		if (k < 0) { k = k + 2147483647; }
+		m[j] = k;
+		if (j < 17) { j = j + 1; } else { j = 1; }
+		return k;
+	}
+}
+
+int n = 100000;
+Rng rng = Rng(12345);
+array<int> t = [];
+for (int i = 0; i < n; ++i) { t.push(rng.next()); }
+
+array<int> sorted_copy() {
+	array<int> c = t;
+	c.sort([](int lhs, int rhs) -> bool { return lhs > rhs; });
+	return c;
+}
+
+array<int> check = sorted_copy();
+profile_it("sort", []() { sorted_copy(); });
+print("checksum {} {} {}", check[0], check[n / 2], check[n - 1]);

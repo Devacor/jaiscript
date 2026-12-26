@@ -140,8 +140,11 @@ private:
     // so its keys keep their kind; from_json reads the tag back
     static bool map_needs_tag(const script_value& value);
 
-    // Scalars and non-instance objects; write_value handles containers, handles and instances
-    void write_leaf(const script_value& val);
+    // Scalars and non-instance objects; write_value handles containers, handles and instances. parent: the frame the value is a
+    // child of (null: the root, or a handle's object)
+    void write_leaf(const script_value& val, const write_frame* parent = nullptr);
+    // Whether the frame's child being written sits in a slot declared the enum `value` is one of (an element, a key or value, a field)
+    bool declares_enum(const write_frame& f, const script_value& value) const;
 
     int indent_;
     bool charges_indentation_ = false;
@@ -189,6 +192,7 @@ public:
     std::string read_string();
 
     bool peek_null();
+    bool peek_string();
 
     void read_null();
 

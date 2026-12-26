@@ -388,11 +388,6 @@ JAI_FORCEINLINE double log1p_tail(double r) noexcept {
 	const double r2 = r * r;
 	return r2 * (((c[0] + r * c[1]) + r2 * (c[2] + r * c[3])) + (r2 * r2) * (c[4] + r * c[5]));
 }
-// log(m) = -log c + log1p(r) as a pair
-JAI_FORCEINLINE dd log_mantissa(const log_parts& p) noexcept {
-	const dd s = fast_two_sum(p.row[1], p.r.hi);
-	return fast_two_sum(s.hi, ((s.lo + p.row[2]) + p.r.lo) + log1p_tail(p.r.hi));
-}
 // (r.hi + r.lo) c for a constant c = c26 + c26t (c26 with 26 bits) as a pair: r.hi's top 26 bits times c26 is exact
 JAI_FORCEINLINE dd scaled_by_constant(dd r, double c26, double c26t, double c) noexcept {
 	const double rh = from_bits(bits_of(r.hi) & ~((std::uint64_t{1} << 27) - 1));

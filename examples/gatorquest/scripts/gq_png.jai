@@ -39,7 +39,7 @@ bool png_write_canvas(string path, int scale) {
 		string row = "" + to_char(0);
 		for (int x = 0; x < VW; ++x) {
 			int c = PIX[y * VW + x];
-			string px = "" + to_char(PAL_R[c]) + to_char(PAL_G[c]) + to_char(PAL_B[c]);
+			string px = "" + to_char(PAL_RGB[c].x) + to_char(PAL_RGB[c].y) + to_char(PAL_RGB[c].z);
 			for (int s = 0; s < scale; ++s) { row += px; }
 		}
 		for (int s = 0; s < scale; ++s) { raw += row; }
@@ -49,7 +49,7 @@ bool png_write_canvas(string path, int scale) {
 	int pos = 0;
 	int n = raw.size();
 	while (pos < n) {
-		int len = imin(65535, n - pos);
+		int len = math::min(65535, n - pos);
 		bool last = pos + len >= n;
 		z += "" + to_char(last ? 1 : 0) + to_char(len & 255) + to_char((len >> 8) & 255) + to_char((~len) & 255) + to_char(((~len) >> 8) & 255);
 		z += raw.substr(pos, len);

@@ -49,6 +49,7 @@ namespace {
 	// web::html: text a template made, spliced as it is
 	struct html_text {
 		std::string text;
+		bool untrusted_safe = false;   // web::attr's text an untrusted render made: its own splice writes it as it is
 		std::string to_string() const { return text; }
 	};
 
@@ -92,8 +93,8 @@ namespace {
 			if (!instance || instance->get_class_definition() != html_class) { return nullptr; }
 			return extract_cpp_object_ptr<html_text>(v, html_type);
 		}
-		script_value make_html(std::string a_text) const {
-			return value_converter<html_text>::to(html_text{std::move(a_text)}, eng);
+		script_value make_html(std::string a_text, bool a_untrusted_safe = false) const {
+			return value_converter<html_text>::to(html_text{std::move(a_text), a_untrusted_safe}, eng);
 		}
 		R refused(std::string_view a_text) const {
 			return R(make_error_code(runtime_error_code::invalid_operation), "{0}", engine_access::park_error_text(*eng, a_text));
@@ -176,7 +177,7 @@ namespace {
 				format_spec spec;
 				if (parse_format_spec(*a_spec, spec)) { text = format_value_with_spec(script_value(std::move(text), a_lib.eng), spec, *a_spec); }
 			}
-			if (a_escape_html) { stdlib::web_text_detail::append_html_escaped(text, a_out); } else { a_out += text; }
+			if (a_escape_html && !h->untrusted_safe) { stdlib::web_text_detail::append_html_escaped(text, a_out); } else { a_out += text; }
 			return {};
 		}
 		if (v.raw_storage_index() == script_value::TYPEID_ARRAY) {
@@ -196,22 +197,64 @@ namespace {
 
 	// The ids the rules name
 	struct library_view_ids {
-		uint64_t joiner = 0, splice = 0, format_value = 0, args = 0, raw = 0;
-		uint64_t string_ns = 0, array_ns = 0, map_ns = 0;
+		uint64_t joiner = 0, splice = 0, format_value = 0, splice_formatter = 0, args = 0, raw = 0;
+		uint64_t string_ns = 0, array_ns = 0, map_ns = 0, web_ns = 0;
+		uint64_t text = 0, finish = 0, buffer = 0;   // a code template's text run, its result (raw over its buffer) and its buffer (parser::template_code_body)
 		explicit library_view_ids(string_symbolizer& a_symbols)
 			: joiner(a_symbols.intern(k_joiner)), splice(a_symbols.intern(k_splice)), format_value(a_symbols.intern("format_value")),
+			  splice_formatter(a_symbols.intern(detail::k_splice_formatter)),
 			  args(a_symbols.intern("args")), raw(a_symbols.intern("raw")), string_ns(a_symbols.intern("string")), array_ns(a_symbols.intern("array")),
-			  map_ns(a_symbols.intern("map")) {}
-		// string::f, array::f, map::f: the engine's builtins over copies, the only names past args an untrusted template reaches
+			  map_ns(a_symbols.intern("map")), web_ns(a_symbols.intern("web")), text(a_symbols.intern(k_text)), finish(a_symbols.intern(k_raw)), buffer(a_symbols.intern("template_text#")) {}
+		// string::f, array::f, map::f, web::attr and web::classes: the engine's builtins over copies, the only names past args an
+		// untrusted template reaches
 		bool builtin_namespace(const member_expr* a_member) const {
 			if (!a_member->is_static || !a_member->object || a_member->object->get_type() != node_type::identifier_expr) { return false; }
 			const auto* base = static_cast<const identifier_expr*>(a_member->object.get());
-			return base->global_qualified && (base->symbol_id == string_ns || base->symbol_id == array_ns || base->symbol_id == map_ns);
+			if (!base->binding.global_qualified) { return false; }
+			if (base->symbol_id == web_ns) { return a_member->member == "attr" || a_member->member == "classes"; }
+			return base->symbol_id == string_ns || base->symbol_id == array_ns || base->symbol_id == map_ns;
 		}
 	};
 
 	bool internal_callee(const library_view_ids& a_ids, uint64_t a_id) {
-		return a_id == a_ids.joiner || a_id == a_ids.splice || a_id == a_ids.format_value;
+		return a_id == a_ids.joiner || a_id == a_ids.splice || a_id == a_ids.format_value || a_id == a_ids.splice_formatter || a_id == a_ids.text;
+	}
+
+	// A template with code lines: the immediately called lambda the parser made, whose body declares the text buffer first (a name
+	// no template spells)
+	const block_stmt* code_body(const library_view_ids& a_ids, const expression* a_body) {
+		if (!a_body || a_body->get_type() != node_type::call_expr) { return nullptr; }
+		const auto* call = static_cast<const call_expr*>(a_body);
+		if (!call->arguments.empty() || !call->callee || call->callee->get_type() != node_type::lambda_expr) { return nullptr; }
+		const auto* lambda = static_cast<const lambda_expr*>(call->callee.get());
+		if (!lambda->parameters.empty() || !lambda->body || lambda->body->get_type() != node_type::block_stmt) { return nullptr; }
+		const auto* block = static_cast<const block_stmt*>(lambda->body.get());
+		if (block->declarations.empty() || !block->declarations[0] || block->declarations[0]->get_type() != node_type::variable_decl) { return nullptr; }
+		return static_cast<const variable_decl&>(*block->declarations[0]).name_id == a_ids.buffer ? block : nullptr;
+	}
+
+	// `buffer += text(buffer, parts...)`: the run of text a code template writes; its call, or null
+	const call_expr* text_run(const library_view_ids& a_ids, const statement* a_statement) {
+		if (!a_statement || a_statement->get_type() != node_type::expression_stmt) { return nullptr; }
+		const expression* e = static_cast<const expression_stmt*>(a_statement)->expression.get();
+		if (!e || e->get_type() != node_type::assignment_expr) { return nullptr; }
+		const auto* a = static_cast<const assignment_expr*>(e);
+		if (a->op.type != token_type::plus_equal || !a->target || a->target->get_type() != node_type::identifier_expr ||
+			static_cast<const identifier_expr*>(a->target.get())->symbol_id != a_ids.buffer) { return nullptr; }
+		if (!a->value || a->value->get_type() != node_type::call_expr) { return nullptr; }
+		const auto* call = static_cast<const call_expr*>(a->value.get());
+		if (!call->callee || call->callee->get_type() != node_type::identifier_expr || static_cast<const identifier_expr*>(call->callee.get())->symbol_id != a_ids.text ||
+			call->arguments.empty()) { return nullptr; }
+		return call;
+	}
+
+	// `return finish(buffer);`: a code template's last statement
+	bool finish_return(const library_view_ids& a_ids, const statement* a_statement) {
+		if (!a_statement || a_statement->get_type() != node_type::return_stmt) { return false; }
+		const expression* v = static_cast<const return_stmt*>(a_statement)->value.get();
+		if (!v || v->get_type() != node_type::call_expr) { return false; }
+		const expression* callee = static_cast<const call_expr*>(v)->callee.get();
+		return callee && callee->get_type() == node_type::identifier_expr && static_cast<const identifier_expr*>(callee)->symbol_id == a_ids.finish;
 	}
 
 	// A lambda's one-expression body (an arrow function's, or a block holding one return): null when the body is more
@@ -222,6 +265,12 @@ namespace {
 		const auto& stmt = static_cast<const statement_decl&>(*block.declarations[0]).statement;
 		if (!stmt || stmt->get_type() != node_type::return_stmt) { return nullptr; }
 		return static_cast<const return_stmt&>(*stmt).value.get();
+	}
+
+	// var or auto, a reference to either included: the declarations an untrusted template's code may make
+	bool untyped_declaration(const type_info* a_type) {
+		if (a_type && a_type->is_reference()) { a_type = a_type->type_params.empty() ? nullptr : a_type->type_params[0].get(); }
+		return !a_type || a_type->base_type == script_value_type::jai_any_type;
 	}
 
 	class rule_walk {
@@ -236,7 +285,7 @@ namespace {
 					return;
 				case node_type::identifier_expr: {
 					const auto* id = static_cast<const identifier_expr*>(e);
-					if (id->global_qualified) {
+					if (id->binding.global_qualified) {
 						if (id->symbol_id == ids_.raw) { refuse(e, "raw() is not allowed in an untrusted template: its output is always escaped"); }
 						else { refuse(e, "an untrusted template sees only args: '" + std::string(id->name) + "' is not available"); }
 					}
@@ -277,7 +326,7 @@ namespace {
 					if (m->is_static) { refuse(e, "an untrusted template sees only args: '::" + std::string(m->member) + "' is not available"); return; }
 					if (m->object && m->object->get_type() == node_type::identifier_expr && args_shadowed_ == 0) {
 						const auto* base = static_cast<const identifier_expr*>(m->object.get());
-						if (!base->global_qualified && base->symbol_id == ids_.args) { refuse(e, map_member_text(m->member)); return; }
+						if (!base->binding.global_qualified && base->symbol_id == ids_.args) { refuse(e, map_member_text(m->member)); return; }
 					}
 					walk(m->object.get());
 					return;
@@ -287,7 +336,7 @@ namespace {
 					const expression* callee = c->callee.get();
 					if (callee->get_type() == node_type::identifier_expr) {
 						const auto* id = static_cast<const identifier_expr*>(callee);
-						if (id->global_qualified && internal_callee(ids_, id->symbol_id)) {
+						if (id->binding.global_qualified && internal_callee(ids_, id->symbol_id)) {
 							if (id->symbol_id == ids_.splice && c->arguments.size() == 3 && c->arguments[0]->get_type() == node_type::literal_expr &&
 								static_cast<const literal_expr*>(c->arguments[0].get())->value.raw_storage_index() == script_value::TYPEID_NULL &&
 								c->arguments[2]->get_type() == node_type::literal_expr) {
@@ -297,9 +346,9 @@ namespace {
 							for (const auto& a : c->arguments) { walk(a.get()); }
 							return;
 						}
-						if (id->symbol_id == ids_.raw && id->global_qualified) { refuse(e, "raw() is not allowed in an untrusted template: its output is always escaped"); return; }
-						if (id->global_qualified) {
-							refuse(e, "an untrusted template calls only built-in methods and the string::, array:: and map:: functions: '" + std::string(id->name) + "(...)' is not allowed");
+						if (id->symbol_id == ids_.raw && id->binding.global_qualified) { refuse(e, "raw() is not allowed in an untrusted template: its output is always escaped"); return; }
+						if (id->binding.global_qualified) {
+							refuse(e, "an untrusted template calls only built-in methods and the string::, array::, map::, web::attr and web::classes functions: '" + std::string(id->name) + "(...)' is not allowed");
 							return;
 						}
 						refuse(e, "an untrusted template does not call function values: '" + std::string(id->name) + "(...)' is not allowed");
@@ -315,7 +364,11 @@ namespace {
 						return;
 					}
 					if (callee->get_type() == node_type::member_expr) {
-						refuse(e, "an untrusted template calls only built-in methods and the string::, array:: and map:: functions: '" + std::string(static_cast<const member_expr*>(callee)->member) + "(...)' is not allowed");
+						refuse(e, "an untrusted template calls only built-in methods and the string::, array::, map::, web::attr and web::classes functions: '" + std::string(static_cast<const member_expr*>(callee)->member) + "(...)' is not allowed");
+						return;
+					}
+					if (const block_stmt* body = code_body(ids_, e)) {
+						walk_code(*body);
 						return;
 					}
 					refuse(e, "an untrusted template does not call function values");
@@ -344,6 +397,96 @@ namespace {
 			}
 		}
 
+		// A code template's statements: declarations, if / else and for over a value, and its text runs
+		void walk_code(const block_stmt& a_block) {
+			stack_.guard(a_block.location);
+			for (const auto& d : a_block.declarations) {
+				if (!d) { continue; }
+				switch (d->get_type()) {
+					case node_type::variable_decl: {
+						const auto& v = static_cast<const variable_decl&>(*d);
+						if (v.name_id == ids_.buffer) { continue; }
+						if (v.name_id == ids_.args) { refuse_at(v.location, "an untrusted template's code cannot declare 'args'"); continue; }
+						if (!untyped_declaration(v.type.get())) {
+							refuse_at(v.location, "an untrusted template declares with var or auto: '" + std::string(v.name) + "' is not allowed");
+							continue;
+						}
+						if (!v.initializer || v.default_initialized) {
+							refuse_at(v.location, "an untrusted template's declaration takes a value: '" + std::string(v.name) + "' is not allowed");
+							continue;
+						}
+						walk(v.initializer.get());
+						continue;
+					}
+					case node_type::statement_decl:
+						walk_statement(static_cast<const statement_decl&>(*d).statement.get());
+						continue;
+					case node_type::function_decl:
+						refuse_at(d->location, "an untrusted template declares no function: '" + std::string(static_cast<const function_decl&>(*d).name) + "' is not allowed");
+						continue;
+					case node_type::expression_decl: {
+						const expression* e = static_cast<const expression_decl&>(*d).expression.get();
+						refuse_at(d->location, e && e->get_type() == node_type::assignment_expr ? "an untrusted template does not assign"
+						                                                                      : "an untrusted template's code is declarations, if, else and for over a value");
+						continue;
+					}
+					default:
+						refuse_at(d->location, "an untrusted template's code is declarations, if, else and for over a value");
+						continue;
+				}
+			}
+		}
+
+		void walk_statement(const statement* s) {
+			if (!s) { return; }
+			stack_.guard(s->location);
+			if (const call_expr* run = text_run(ids_, s)) {
+				for (size_t i = 1; i < run->arguments.size(); ++i) { walk(run->arguments[i].get()); }
+				return;
+			}
+			switch (s->get_type()) {
+				case node_type::block_stmt:
+					walk_code(static_cast<const block_stmt&>(*s));
+					return;
+				case node_type::if_stmt: {
+					const auto* i = static_cast<const if_stmt*>(s);
+					walk(i->condition.get());
+					walk_statement(i->then_statement.get());
+					walk_statement(i->else_statement.get());
+					return;
+				}
+				case node_type::range_for_stmt: {
+					const auto* r = static_cast<const range_for_stmt*>(s);
+					if (r->variable_name_id == ids_.args) { refuse_at(r->location, "an untrusted template's code cannot declare 'args'"); return; }
+					if (!untyped_declaration(r->element_type.get())) {
+						refuse_at(r->location, "an untrusted template declares with var or auto: '" + std::string(r->variable_name) + "' is not allowed");
+						return;
+					}
+					walk(r->container.get());
+					walk_statement(r->body.get());
+					return;
+				}
+				case node_type::return_stmt:
+					if (!finish_return(ids_, s)) { refuse_at(s->location, "an untrusted template's code does not return"); }
+					return;
+				case node_type::while_stmt:
+					refuse_at(s->location, "an untrusted template loops only with a for over a value: 'while' is not allowed");
+					return;
+				case node_type::for_stmt:
+					refuse_at(s->location, "an untrusted template loops only with a for over a value: a C-style 'for' is not allowed");
+					return;
+				case node_type::expression_stmt: {
+					const expression* e = static_cast<const expression_stmt*>(s)->expression.get();
+					if (e && e->get_type() == node_type::assignment_expr) { refuse_at(s->location, "an untrusted template does not assign"); return; }
+					refuse_at(s->location, "an untrusted template's code is declarations, if, else and for over a value");
+					return;
+				}
+				default:
+					refuse_at(s->location, "an untrusted template's code is declarations, if, else and for over a value");
+					return;
+			}
+		}
+
 	private:
 		library_view_ids ids_;
 		int args_shadowed_ = 0;   // inside a lambda with a parameter named args: that name is not the template's map
@@ -365,6 +508,7 @@ namespace {
 			}
 		}
 		void refuse(const expression* e, std::string a_message) { out_.push_back({e->location, std::move(a_message)}); }
+		void refuse_at(const source_location& a_at, std::string a_message) { out_.push_back({a_at, std::move(a_message)}); }
 	};
 
 	// ------------------------------------------------------------------ the untrusted evaluator
@@ -375,7 +519,7 @@ namespace {
 	public:
 		untrusted_render(library& a_lib, const std::shared_ptr<const untrusted_program>& a_program)
 			: lib_(a_lib), eng_(a_lib.eng), program_(a_program), limits_(engine_access::execution_limits(*a_lib.eng)),
-			  ids_(*engine_access::get_symbolizer(*a_lib.eng)), limit_(limits_.untrusted_template_output_limit) {}
+			  ids_(*engine_access::get_symbolizer(*a_lib.eng)), limit_(limits_.untrusted_template_output_limit), step_limit_(limits_.untrusted_template_step_limit) {}
 		~untrusted_render() { *alive_ = false; }
 		untrusted_render(const untrusted_render&) = delete;
 		untrusted_render& operator=(const untrusted_render&) = delete;
@@ -385,6 +529,7 @@ namespace {
 			data_has_objects_ = holds_object(a_args);
 			names_.push_back({ids_.args, std::move(a_args)});
 			try {
+				if (const block_stmt* code = code_body(ids_, program_->body.get())) { return run_code(*code); }
 				return eval(program_->body.get());
 			} catch (const nesting_exhausted&) {
 				return lib_.refused(k_nesting_too_deep);
@@ -416,6 +561,9 @@ namespace {
 		std::vector<std::pair<uint64_t, script_value>> names_;
 		size_t output_ = 0;
 		size_t limit_ = 0;   // the limit when the render started: a host change applies to the next render
+		size_t step_limit_ = 0;
+		size_t steps_ = 0;
+		std::string code_out_;   // a code template's text, written run by run
 		uint32_t ticks_ = 0;
 		bool data_has_objects_ = false;
 		native_stack_mark stack_;
@@ -443,8 +591,10 @@ namespace {
 
 		checked_result<void> budget() {
 			if (++ticks_ < 1024 && !limits_.memory_tripped()) [[likely]] { return {}; }
+			steps_ += ticks_;
 			ticks_ = 0;
 			if (limits_.memory_tripped()) { return raise_memory_cap(limits_); }
+			if (step_limit_ != 0 && steps_ > step_limit_) { return step_limit().error_value(); }
 			const auto now = std::chrono::steady_clock::now();
 			limits_.note_clock_sample(now);
 			if (limits_.step_budget_spent()) { limits_.terminal_error = true; return raise_execution_budget(limits_); }
@@ -475,6 +625,10 @@ namespace {
 		}
 
 		R eval(const expression* e);
+		R run_code(const block_stmt& a_body);
+		checked_result<void> exec_block(const block_stmt& a_block, std::optional<script_value>& a_result);
+		checked_result<void> exec_statement(const statement* s, std::optional<script_value>& a_result);
+		R step_limit() const;
 		R eval_call(const call_expr* c);
 		R eval_member(const member_expr* m);
 		R eval_index(const script_value& a_container, const script_value& a_key);
@@ -564,7 +718,7 @@ namespace {
 				auto condition = eval(t->condition.get());
 				if (!condition) { return condition; }
 				if (object_like(condition.value().deref())) { return refuse_object("test"); }
-				const bool holds = truthy_of(condition.value(), [](const script_value&) { return true; });
+				const bool holds = template_truthy_of(condition.value());
 				return eval(holds ? t->then_expression.get() : t->else_expression.get());
 			}
 			case node_type::array_literal_expr: {
@@ -610,7 +764,7 @@ namespace {
 		const script_value v = operand.value().deref();
 		if (object_like(v)) { return refuse_object("apply an operator to"); }
 		switch (u->op.type) {
-			case token_type::bang: return script_value(!truthy_of(v, [](const script_value&) { return true; }), eng_);
+			case token_type::bang: return script_value(!template_truthy_of(v), eng_);
 			case token_type::plus: return v;
 			case token_type::minus:
 				if (v.raw_storage_index() == script_value::TYPEID_INT) {
@@ -633,13 +787,13 @@ namespace {
 		if (op == token_type::ampersand_ampersand || op == token_type::pipe_pipe) {
 			const script_value l = left.value().deref();
 			if (object_like(l)) { return refuse_object("test"); }
-			const bool lt = truthy_of(l, [](const script_value&) { return true; });
+			const bool lt = template_truthy_of(l);
 			if (op == token_type::ampersand_ampersand ? !lt : lt) { return script_value(lt, eng_); }
 			auto right = eval(b->right.get());
 			if (!right) { return right; }
 			const script_value r = right.value().deref();
 			if (object_like(r)) { return refuse_object("test"); }
-			return script_value(truthy_of(r, [](const script_value&) { return true; }), eng_);
+			return script_value(template_truthy_of(r), eng_);
 		}
 		if (op == token_type::question_question) {
 			if (!left.value().deref().is_null()) { return left; }
@@ -680,14 +834,16 @@ namespace {
 			return script_value(out, eng_);
 		}
 		if (a_op == token_type::plus && (li == script_value::TYPEID_STRING || ri == script_value::TYPEID_STRING)) {
-			if (!a_joins_text && string_beside_scalar(li, ri)) { return string_plus_refused(li, ri); }
+			if (!a_joins_text && li != ri) {
+				if (auto refused = string_join_refused(l, r, eng_)) { return *refused; }
+			}
 			auto lt = plain_text(l, nullptr);
 			if (!lt) { return lt.error_value(); }
 			auto rt = plain_text(r, nullptr);
 			if (!rt) { return rt.error_value(); }
 			std::string joined = std::move(lt.value());
 			joined += rt.value();
-			if (!limits_.memory_charge(sizeof(script_value) + joined.size())) [[unlikely]] { return raise_memory_cap(limits_); }
+			if (!limits_.memory_admits(sizeof(script_value) + joined.size())) [[unlikely]] { return raise_memory_cap(limits_); }
 			script_value result(std::move(joined), eng_);
 			return utf8_operands(a_left.raw_storage_index(), a_right.raw_storage_index()) ? utf8_rewrapped(R(std::move(result)), eng_) : R(std::move(result));
 		}
@@ -747,6 +903,7 @@ namespace {
 				const auto& map = a_container.as_map();
 				auto found = map.find(a_key);
 				if (found == map.end()) { return map_key_missing_error(&symbols(), a_container.type_info_raw(), a_key); }
+				if (auto refused = map_hit_key_refusal(&symbols(), a_container.type_info_raw(), found->first, a_key)) { return *refused; }
 				return script_value(found->second.deref());
 			}
 			case script_value::TYPEID_STRING: {
@@ -813,12 +970,259 @@ namespace {
 		return lib_.make_html(std::move(out));
 	}
 
+	JAI_NOINLINE R untrusted_render::step_limit() const {
+		return refusal(lib_, "an untrusted template ran past its " + std::to_string(step_limit_) + "-step limit: the host raises it with engine::untrusted_template_step_limit");
+	}
+
+	// A code template's statements (rule_walk::walk_code admitted them): its text runs write code_out_, its last statement returns it
+	R untrusted_render::run_code(const block_stmt& a_body) {
+		std::optional<script_value> result;
+		code_out_.clear();
+		if (auto ran = exec_block(a_body, result); !ran) { return ran.error_value(); }
+		if (!result) { return lib_.make_html(std::move(code_out_)); }
+		return std::move(*result);
+	}
+
+	checked_result<void> untrusted_render::exec_block(const block_stmt& a_block, std::optional<script_value>& a_result) {
+		const size_t mark = names_.size();
+		auto unwind = [&] { while (names_.size() > mark) { names_.pop_back(); } };
+		for (const auto& d : a_block.declarations) {
+			if (a_result) { break; }
+			if (!d) { continue; }
+			if (d->get_type() == node_type::variable_decl) {
+				const auto& v = static_cast<const variable_decl&>(*d);
+				if (v.name_id == ids_.buffer) { continue; }
+				script_value value = null_value();
+				if (v.initializer) {
+					auto evaluated = eval(v.initializer.get());
+					if (!evaluated) { unwind(); return evaluated.error_value(); }
+					value = evaluated.value().deref();
+				}
+				names_.push_back({v.name_id, std::move(value)});
+				continue;
+			}
+			if (d->get_type() != node_type::statement_decl) { unwind(); return refusal(lib_, "an untrusted template's code is declarations, if, else and for over a value").error_value(); }
+			if (auto ran = exec_statement(static_cast<const statement_decl&>(*d).statement.get(), a_result); !ran) { unwind(); return ran; }
+		}
+		unwind();
+		return {};
+	}
+
+	checked_result<void> untrusted_render::exec_statement(const statement* s, std::optional<script_value>& a_result) {
+		if (!s) { return {}; }
+		stack_.guard(s->location);
+		if (auto spent = budget(); !spent) { return spent; }
+		if (const call_expr* run = text_run(ids_, s)) {
+			for (size_t i = 1; i < run->arguments.size(); ++i) {
+				auto part = eval(run->arguments[i].get());
+				if (!part) { return part.error_value(); }
+				const script_value& text = part.value().deref();
+				if (text.raw_storage_index() != script_value::TYPEID_STRING) { return refusal(lib_, "a template part is not text").error_value(); }
+				const std::string& bytes = text.unchecked_as_string();
+				if (run->arguments[i]->get_type() == node_type::literal_expr && !counts(bytes.size())) { return output_limit().error_value(); }
+				if (!limits_.memory_admits(bytes.size())) [[unlikely]] { return raise_memory_cap(limits_); }
+				code_out_ += bytes;
+			}
+			return {};
+		}
+		switch (s->get_type()) {
+			case node_type::block_stmt:
+				return exec_block(static_cast<const block_stmt&>(*s), a_result);
+			case node_type::if_stmt: {
+				const auto* i = static_cast<const if_stmt*>(s);
+				auto condition = eval(i->condition.get());
+				if (!condition) { return condition.error_value(); }
+				if (object_like(condition.value().deref())) { return refuse_object("test").error_value(); }
+				return exec_statement(template_truthy_of(condition.value()) ? i->then_statement.get() : i->else_statement.get(), a_result);
+			}
+			case node_type::range_for_stmt: {
+				const auto* r = static_cast<const range_for_stmt*>(s);
+				auto container = eval(r->container.get());
+				if (!container) { return container.error_value(); }
+				const script_value values = container.value().deref();
+				if (values.raw_storage_index() != script_value::TYPEID_ARRAY) {
+					if (object_like(values)) { return refuse_object("iterate").error_value(); }
+					return refusal(lib_, "an untrusted template's for iterates an array").error_value();
+				}
+				for (const script_value& element : values.unchecked_array_node()->materialize_values(eng_)) {
+					if (auto spent = budget(); !spent) { return spent; }
+					names_.push_back({r->variable_name_id, element.deref()});
+					auto ran = exec_statement(r->body.get(), a_result);
+					names_.pop_back();
+					if (!ran) { return ran; }
+					if (a_result) { break; }
+				}
+				return {};
+			}
+			case node_type::return_stmt:
+				a_result = lib_.make_html(std::move(code_out_));
+				return {};
+			default:
+				return refusal(lib_, "an untrusted template's code is declarations, if, else and for over a value").error_value();
+		}
+	}
+
 	JAI_NOINLINE R untrusted_render::output_limit() const {
 		return refusal(lib_, "an untrusted template's output passed its " + std::to_string(limit_) + "-byte limit: the host raises it with engine::untrusted_template_output_limit");
 	}
 
 	JAI_NOINLINE R trusted_output_limit(const library& a_lib, size_t a_limit) {
 		return refusal(a_lib, "template()'s output passed its " + std::to_string(a_limit) + "-byte limit: the host raises it with engine::template_output_limit");
+	}
+
+	// ------------------------------------------------------------------ web::attr and web::classes
+
+	std::string lowered(std::string_view a_text) {
+		std::string result(a_text);
+		for (char& c : result) { if (c >= 'A' && c <= 'Z') { c = static_cast<char>(c - 'A' + 'a'); } }
+		return result;
+	}
+
+	bool attribute_name(std::string_view a_name) {
+		if (a_name.empty() || !std::isalpha(static_cast<unsigned char>(a_name[0]))) { return false; }
+		return std::all_of(a_name.begin() + 1, a_name.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == ':'; });
+	}
+
+	// The attributes a browser follows as a URL
+	bool url_attribute(std::string_view a_lower) {
+		static constexpr std::string_view k_urls[] = {"href", "src", "action", "formaction", "xlink:href", "poster", "cite", "background", "codebase",
+			"data", "manifest", "ping", "longdesc", "usemap", "srcset", "lowsrc", "dynsrc", "profile"};
+		return std::find(std::begin(k_urls), std::end(k_urls), a_lower) != std::end(k_urls);
+	}
+
+	// A URL's scheme as a browser reads it, past leading blanks and controls and the tabs and line breaks it drops, lowercased; empty
+	// when no ':' ends one (a relative path such as "javascript")
+	std::string url_scheme(std::string_view a_url, std::string_view* a_rest = nullptr) {
+		std::string scheme;
+		for (size_t i = 0; i < a_url.size(); ++i) {
+			const char c = a_url[i];
+			if (static_cast<unsigned char>(c) <= 0x20 && scheme.empty()) { continue; }
+			if (c == '\t' || c == '\n' || c == '\r') { continue; }
+			if (c == ':') {
+				if (a_rest) { *a_rest = a_url.substr(i + 1); }
+				return scheme;
+			}
+			if (scheme.size() > 16 || c == '/' || c == '?' || c == '#') { return {}; }
+			scheme += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+		}
+		return {};
+	}
+
+	// What a URL attribute refuses in one URL: a script scheme anywhere, a data: URL but an image other than SVG in src or srcset
+	std::string refused_url(std::string_view a_url, std::string_view a_lower, std::string_view a_name) {
+		std::string_view rest;
+		const std::string scheme = url_scheme(a_url, &rest);
+		if (scheme == "javascript" || scheme == "vbscript") {
+			return "web::attr refuses a " + scheme + ": URL in '" + std::string(a_name) + "': the browser runs it as script";
+		}
+		if (scheme == "data") {
+			std::string media;   // the type as a browser reads it: tabs and line breaks dropped, the spaces around it trimmed
+			for (char c : rest.substr(0, rest.find_first_of(";,"))) {
+				if (c != '\t' && c != '\n' && c != '\r') { media += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); }
+			}
+			const size_t first = media.find_first_not_of(" \f");
+			media = first == std::string::npos ? std::string() : media.substr(first, media.find_last_not_of(" \f") - first + 1);
+			const bool image = media.compare(0, 6, "image/") == 0 && media != "image/svg+xml";
+			if (!image || (a_lower != "src" && a_lower != "srcset")) {
+				return "web::attr refuses a data: URL in '" + std::string(a_name) + "': only an image other than SVG, in src or srcset";
+			}
+		}
+		return {};
+	}
+
+	// srcset's candidates: each a URL up to a blank (its trailing commas dropped), then descriptors up to a ','
+	std::string refused_srcset(std::string_view a_value, std::string_view a_name) {
+		size_t i = 0;
+		while (i < a_value.size()) {
+			while (i < a_value.size() && (a_value[i] == ',' || std::isspace(static_cast<unsigned char>(a_value[i])))) { ++i; }
+			size_t end = i;
+			while (end < a_value.size() && !std::isspace(static_cast<unsigned char>(a_value[end]))) { ++end; }
+			std::string_view url = a_value.substr(i, end - i);
+			const bool ends_candidate = !url.empty() && url.back() == ',';
+			while (!url.empty() && url.back() == ',') { url.remove_suffix(1); }
+			if (!url.empty()) {
+				if (std::string refused = refused_url(url, "srcset", a_name); !refused.empty()) { return refused; }
+			}
+			i = end;
+			if (!ends_candidate) { while (i < a_value.size() && a_value[i] != ',') { ++i; } }
+		}
+		return {};
+	}
+
+	JAI_NOINLINE R attr_refused(const library& a_lib, std::string a_text) { return refusal(a_lib, a_text); }
+
+	checked_result<void> append_classes(const library& a_lib, const script_value& a_value, std::string& a_out) {
+		const script_value& v = a_value.deref();
+		auto word = [&](std::string_view a_word) {
+			const size_t start = a_word.find_first_not_of(" \t\r\n");
+			if (start == std::string_view::npos) { return; }
+			const size_t end = a_word.find_last_not_of(" \t\r\n");
+			if (!a_out.empty()) { a_out += ' '; }
+			a_out.append(a_word.substr(start, end - start + 1));
+		};
+		if (v.is_text()) { word(v.unchecked_text()); return {}; }
+		if (v.raw_storage_index() == script_value::TYPEID_ARRAY) {
+			for (const script_value& element : v.unchecked_array_node()->materialize_values(a_lib.eng)) {
+				const script_value& e = element.deref();
+				if (!e.is_text()) { return attr_refused(a_lib, "web::classes takes text, arrays of text and maps of class names to bools").error_value(); }
+				word(e.unchecked_text());
+			}
+			return {};
+		}
+		if (v.raw_storage_index() == script_value::TYPEID_MAP) {
+			for (const auto& [key, on] : v.as_map()) {
+				if (!key.deref().is_text() || on.deref().raw_storage_index() != script_value::TYPEID_BOOL) {
+					return attr_refused(a_lib, "web::classes takes text, arrays of text and maps of class names to bools").error_value();
+				}
+				if (on.deref().unchecked_as_bool()) { word(key.deref().unchecked_text()); }
+			}
+			return {};
+		}
+		return attr_refused(a_lib, "web::classes takes text, arrays of text and maps of class names to bools").error_value();
+	}
+
+	// web::attr(name, value): ` name="value"` escaped, ` name` for true, nothing for false or null, a class list joined. It refuses
+	// what escaping cannot protect: an event handler, a style, a srcdoc and a script URL
+	R attr_html(const library& a_lib, const std::vector<script_value>& a_args, bool a_untrusted = false) {
+		if (a_args.size() != 2) { return R(make_error_code(runtime_error_code::argument_count_mismatch), "web::attr takes 2 arguments (name, value)"); }
+		const script_value& name_value = a_args[0].deref();
+		if (!name_value.is_text() || !attribute_name(name_value.unchecked_text())) {
+			return attr_refused(a_lib, "web::attr: '" + (name_value.is_text() ? name_value.unchecked_text() : std::string("?")) + "' is not an attribute name");
+		}
+		const std::string name = name_value.unchecked_text();
+		const std::string lower = lowered(name);
+		if (lower.size() > 2 && lower.compare(0, 2, "on") == 0) {
+			return attr_refused(a_lib, "web::attr refuses event attribute '" + name + "': the browser runs its value as script, which escaping does not protect; write it in the template's text");
+		}
+		if (lower == "style" || lower == "srcdoc") {
+			return attr_refused(a_lib, "web::attr refuses '" + name + "': its value is " + (lower == "style" ? "CSS" : "a whole HTML document") +
+				", which escaping does not protect; write it in the template's text");
+		}
+		const script_value& v = a_args[1].deref();
+		if (v.is_null() || (v.raw_storage_index() == script_value::TYPEID_BOOL && !v.unchecked_as_bool())) { return a_lib.make_html("", a_untrusted); }
+		if (v.raw_storage_index() == script_value::TYPEID_BOOL) { return a_lib.make_html(" " + name, a_untrusted); }
+		std::string text;
+		if (lower == "class" && (v.raw_storage_index() == script_value::TYPEID_ARRAY || v.raw_storage_index() == script_value::TYPEID_MAP)) {
+			if (auto joined = append_classes(a_lib, v, text); !joined) { return joined.error_value(); }
+			if (text.empty()) { return a_lib.make_html("", a_untrusted); }
+		} else {
+			auto plain = trusted_text(a_lib, v, nullptr);
+			if (!plain) { return plain.error_value(); }
+			text = std::move(plain.value());
+		}
+		if (url_attribute(lower)) {
+			if (std::string refused = lower == "srcset" ? refused_srcset(text, name) : refused_url(text, lower, name); !refused.empty()) {
+				return attr_refused(a_lib, std::move(refused));
+			}
+		}
+		std::string out = " " + name + "=\"";
+		stdlib::web_text_detail::append_html_escaped(text, out);
+		out += '"';
+		if (const size_t limit = a_untrusted ? 0 : engine_access::execution_limits(*a_lib.eng).template_output_limit; limit != 0 && out.size() > limit) {
+			return trusted_output_limit(a_lib, limit);   // an untrusted render answers to its own limit (untrusted_render::namespace_call)
+		}
+		if (!builtin_memory_admits(a_lib.eng, out.size())) [[unlikely]] { return builtin_memory_cap(a_lib.eng); }
+		return a_lib.make_html(std::move(out), a_untrusted);
 	}
 
 	R untrusted_render::splice(const call_expr* c) {
@@ -837,7 +1241,7 @@ namespace {
 		auto appended = append_splice(lib_, v.value(), spec, true, out, description, [this](const script_value& a_value, const std::string* a_spec) { return plain_text(a_value, a_spec); });
 		if (!appended) { return appended.error_value(); }
 		if (!counts(out.size())) { return output_limit(); }
-		if (!limits_.memory_charge(out.size())) [[unlikely]] { return raise_memory_cap(limits_); }
+		if (!limits_.memory_admits(out.size())) [[unlikely]] { return raise_memory_cap(limits_); }
 		return script_value(std::move(out), eng_);
 	}
 
@@ -850,7 +1254,7 @@ namespace {
 				return result;
 			}
 			if (id == ids_.splice) { return splice(c); }
-			if (id == ids_.format_value && c->arguments.size() == 2) {
+			if ((id == ids_.format_value || id == ids_.splice_formatter) && c->arguments.size() == 2) {
 				auto v = eval(c->arguments[0].get());
 				if (!v) { return v; }
 				auto s = eval(c->arguments[1].get());
@@ -861,7 +1265,7 @@ namespace {
 				if (!text) { return text.error_value(); }
 				return script_value(std::move(text.value()), eng_);
 			}
-			return refusal(lib_, "an untrusted template calls only built-in methods and the string::, array:: and map:: functions");
+			return refusal(lib_, "an untrusted template calls only built-in methods and the string::, array::, map::, web::attr and web::classes functions");
 		}
 		if (callee->get_type() == node_type::member_expr && static_cast<const member_expr*>(callee)->is_static) {
 			return namespace_call(c, static_cast<const member_expr*>(callee));
@@ -904,7 +1308,7 @@ namespace {
 	R untrusted_render::namespace_call(const call_expr* c, const member_expr* a_callee) {
 		const script_value* held = builtin_namespace_value(a_callee);
 		if (!held || !held->is_function()) {
-			return refusal(lib_, "an untrusted template calls only built-in methods and the string::, array:: and map:: functions: '" + std::string(a_callee->member) + "(...)' is not allowed");
+			return refusal(lib_, "an untrusted template calls only built-in methods and the string::, array::, map::, web::attr and web::classes functions: '" + std::string(a_callee->member) + "(...)' is not allowed");
 		}
 		const script_value fn = *held;
 		std::vector<script_value> args;
@@ -916,6 +1320,13 @@ namespace {
 		}
 		for (const auto& a : args) {
 			if (object_like(a) || (data_has_objects_ && holds_object(a))) { return refuse_object("pass a built-in function"); }
+		}
+		if (a_callee->member == "attr" && static_cast<const identifier_expr*>(a_callee->object.get())->symbol_id == ids_.web_ns) {
+			R made = attr_html(lib_, args, true);
+			if (made && limit_ != 0) {
+				if (const html_text* h = lib_.as_html(made.value()); h && h->text.size() > limit_) { return output_limit(); }
+			}
+			return made;
 		}
 		R result = fn.unchecked_as_function()(args);
 		if (result && limit_ != 0) {
@@ -983,12 +1394,14 @@ namespace {
 		load_phase_scope reporting(engine_access::load_report_collector(*a_lib.eng), a_label, load_phase::template_compile);
 		string_symbolizer* symbols = engine_access::get_symbolizer(*a_lib.eng);
 		auto program = std::make_shared<untrusted_program>();
+		const bool code = lexer::template_has_code_lines(a_content);
 		lexer lex(a_content, symbols, a_label);
-		const std::vector<token> tokens = lex.tokenize_template(a_lib.joiner, a_lib.splice);
+		const std::vector<token> tokens = code ? std::vector<token>{token(token_type::eof, std::string_view(), source_location{a_label, 1, 1})}
+		                                       : lex.tokenize_template(a_lib.joiner, a_lib.splice);
 		static const std::unordered_set<std::string> no_template_types;
 		parser prs(tokens, symbols, a_lib.eng, no_template_types, a_label);
 		prs.source_text(a_content);
-		auto body = prs.parse_untrusted_template_body();
+		auto body = code ? prs.parse_untrusted_template_code(a_content, a_label) : prs.parse_untrusted_template_body();
 		if (!body) {
 			a_error = format_error(body, *symbols);
 			return nullptr;
@@ -1058,10 +1471,13 @@ untrusted_file resolve_untrusted_file(engine& eng, const std::string& path, cons
 }
 
 void register_library(engine& eng) {
+	engine_access::library_names own_names(eng);
 	dynamic_binder<html_text>(eng, "web::html")
 		.constructor<>()
 		.method("to_string", &html_text::to_string)
+		.clone_by_copy()
 		.build();
+	engine_access::library_class(eng, "web::html");
 	const auto html_class = engine_access::get_class_definition(eng, "web::html");
 	auto lib = std::make_shared<library>();
 	lib->eng = &eng;
@@ -1073,14 +1489,15 @@ void register_library(engine& eng) {
 	lib->format_value = engine_access::symbolize(eng, "format_value");
 	lib->args = engine_access::symbolize(eng, "args");
 
-	auto& reflect_space = engine_access::script_namespaces(eng)[engine_access::symbolize(eng, "reflect")];
+	const uint64_t reflect_id = engine_access::symbolize(eng, "reflect");
+	auto& reflect_space = engine_access::script_namespaces(eng)[reflect_id];
 	if (!reflect_space) { reflect_space = std::make_shared<script_namespace_data>(); }
-	reflect_space->variables[engine_access::symbolize(eng, "untrusted_template_dirs")] = script_value::make_function([lib](const std::vector<script_value>& a_args) -> R {
+	engine_access::set_namespace_entry(eng, reflect_id, engine_access::symbolize(eng, "untrusted_template_dirs"), script_value::make_function([lib](const std::vector<script_value>& a_args) -> R {
 		if (!a_args.empty()) { return R(make_error_code(runtime_error_code::argument_count_mismatch), "reflect::untrusted_template_dirs takes no arguments"); }
 		script_value dirs = script_value::make_array(engine_access::get_type_info_string(*lib->eng), lib->eng);
 		for (const auto& dir : lib->eng->untrusted_template_dirs()) { dirs.unchecked_get_array_storage()->push(script_value(dir, lib->eng)); }
 		return dirs;
-	}, &eng);
+	}, &eng));
 
 	eng.add_variadic_function(std::string(k_joiner), [lib](const std::vector<script_value>& a_args) -> R {
 		size_t total = 0;
@@ -1090,7 +1507,7 @@ void register_library(engine& eng) {
 			total += text.unchecked_as_string().size();
 		}
 		if (const size_t limit = engine_access::execution_limits(*lib->eng).template_output_limit; limit != 0 && total > limit) { return trusted_output_limit(*lib, limit); }
-		if (!builtin_memory_charge(lib->eng, total)) [[unlikely]] { return builtin_memory_cap(lib->eng); }
+		if (!builtin_memory_admits(lib->eng, total)) [[unlikely]] { return builtin_memory_cap(lib->eng); }
 		std::string out;
 		out.reserve(total);
 		for (const auto& part : a_args) { out += part.deref().unchecked_as_string(); }
@@ -1107,9 +1524,56 @@ void register_library(engine& eng) {
 		if (!appended) { return appended.error_value(); }
 		if (engine_access::backend_unwinding(*lib->eng)) { return script_value(std::monostate{}, lib->eng); }
 		if (const size_t limit = engine_access::execution_limits(*lib->eng).template_output_limit; limit != 0 && out.size() > limit) { return trusted_output_limit(*lib, limit); }
-		if (!builtin_memory_charge(lib->eng, out.size())) [[unlikely]] { return builtin_memory_cap(lib->eng); }
+		if (!builtin_memory_admits(lib->eng, out.size())) [[unlikely]] { return builtin_memory_cap(lib->eng); }
 		return script_value(std::move(out), lib->eng);
 	}, serial);
+
+	eng.add_variadic_function(std::string(k_text), [lib](const std::vector<script_value>& a_args) -> R {
+		if (a_args.empty() || a_args[0].deref().raw_storage_index() != script_value::TYPEID_STRING) { return lib->refused("a template part is not text"); }
+		const size_t written = a_args[0].deref().unchecked_as_string().size();
+		size_t total = written;
+		for (size_t i = 1; i < a_args.size(); ++i) {
+			const script_value& text = a_args[i].deref();
+			if (text.raw_storage_index() != script_value::TYPEID_STRING) { return lib->refused("a template part is not text"); }
+			total += text.unchecked_as_string().size();
+		}
+		if (const size_t limit = engine_access::execution_limits(*lib->eng).template_output_limit; limit != 0 && total > limit) { return trusted_output_limit(*lib, limit); }
+		if (!builtin_memory_admits(lib->eng, total - written)) [[unlikely]] { return builtin_memory_cap(lib->eng); }
+		std::string out;
+		out.reserve(total - written);
+		for (size_t i = 1; i < a_args.size(); ++i) { out += a_args[i].deref().unchecked_as_string(); }
+		return script_value(std::move(out), lib->eng);
+	}, serial);
+
+	const uint64_t web_id = engine_access::symbolize(eng, "web");
+	auto& web_space = engine_access::script_namespaces(eng)[web_id];
+	if (!web_space) { web_space = std::make_shared<script_namespace_data>(); }
+	const uint64_t attr_id = engine_access::symbolize(eng, "attr");
+	engine_access::set_namespace_entry(eng, web_id, attr_id, script_value::make_function([lib](const std::vector<script_value>& a_args) -> R {
+		return attr_html(*lib, a_args);
+	}, &eng));
+	host_entry_signature attr_signature;
+	attr_signature.min_args = 2;
+	attr_signature.max_args = 2;
+	attr_signature.params = {script_value_type::jai_string_type, script_value_type::jai_any_type};
+	attr_signature.result = script_value_type::jai_object_type;
+	attr_signature.result_class = "web::html";
+	web_space->signatures[attr_id] = std::move(attr_signature);
+	engine_access::serial_function(eng, "web::attr");   // a value's text may run its class's to_string, as a splice's does
+	const uint64_t classes_id = engine_access::symbolize(eng, "classes");
+	engine_access::set_namespace_entry(eng, web_id, classes_id, script_value::make_function([lib](const std::vector<script_value>& a_args) -> R {
+		std::string joined;
+		for (const auto& value : a_args) {
+			if (auto appended = append_classes(*lib, value, joined); !appended) { return appended.error_value(); }
+		}
+		if (!builtin_memory_admits(lib->eng, joined.size())) [[unlikely]] { return builtin_memory_cap(lib->eng); }
+		return script_value(std::move(joined), lib->eng);
+	}, &eng));
+	host_entry_signature classes_signature;
+	classes_signature.min_args = 0;
+	classes_signature.max_args = 64;
+	classes_signature.result = script_value_type::jai_string_type;
+	web_space->signatures[classes_id] = std::move(classes_signature);
 
 	eng.add_variadic_function(std::string(k_raw), [lib](const std::vector<script_value>& a_args) -> R {
 		if (a_args.size() != 1) { return R(make_error_code(runtime_error_code::argument_count_mismatch), "raw() takes 1 argument"); }

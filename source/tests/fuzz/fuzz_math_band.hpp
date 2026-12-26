@@ -5,12 +5,16 @@
 // (component stores and compounds, whole-value compounds, reference parameters, range-for aliases and copies, [&] and
 // [=] captures, a function writing a global) inside counted loops, so a lane that takes a math value for a scalar or a
 // store that lands in a copy diverges; values flow through the operators, the component-wise and color libraries and the
-// geometry library and its methods. Its own RNG stream and name prefix `u`: the main program's draws are unchanged.
+// geometry library and its methods. An operand is at times read from an object no name holds (a constructor's, a call's, a handle's, a
+// conditional's), whose destructor prints what the band's static and its namespace variable hold when it runs; functions of their own
+// store expressions of several operations over such operands there. Its own RNG stream and name prefix `u`: the main program's draws
+// are unchanged.
 // Operands pair the same kind and ivec scalars are ints, so the band raises only on its rare deliberate errors, and
 // those must raise alike. The result is [uout, every value].
 
 #include "fuzz_harness.hpp"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -62,7 +66,9 @@ namespace jai::fuzz {
 		std::vector<std::string> classes_, head_, funcs_, main_;
 		std::vector<value> values_;
 		std::vector<int> by_value_fn_, by_ref_fn_;
-		std::string array_name_, map_name_;
+		std::string array_name_, map_name_, seen_;
+		std::vector<int> object_class_;
+		value static_, space_;   // what seen_ names, each a place a function can store to
 		int array_kind_ = 0, array_size_ = 0;
 
 		std::string fresh(const char* prefix) { return prefix + std::to_string(names_++); }
@@ -137,6 +143,9 @@ namespace jai::fuzz {
 			values_.push_back({obj + ".q", kq, false, true});
 			values_.push_back({cls + "::s", ks, false, true});
 			values_.push_back({ns + "::w", kn, false, true});
+			seen_ = cls + "::s, \" \", " + ns + "::w";
+			static_ = {cls + "::s", ks};
+			space_ = {ns + "::w", kn};
 		}
 
 		const value* pick_value(int k) {
@@ -155,13 +164,75 @@ namespace jai::fuzz {
 			return c.empty() ? nullptr : c[rng_.below(static_cast<uint32_t>(c.size()))];
 		}
 
+		// a value of kind k read from an object that lives to the end of the statement it stands in; tested: what its conditional may name
+		std::string unnamed(int k, const value* tested = nullptr) {
+			const std::string c = "uD" + std::to_string(k), t = type_name(k);
+			if (std::find(object_class_.begin(), object_class_.end(), k) == object_class_.end()) {
+				object_class_.push_back(k);
+				classes_.push_back("class " + c + " { int n; " + t + " p; " + c + "(int a, " + t + " b) { n = a; p = b; print(\"+\", n); } ~" + c + "() { print(\"~\", n, \" \", " + seen_ + "); } " +
+				                   t + " at() { return p; } " + t + "& ref() { return p; } " + c + "& self() { return this; } }");
+				classes_.push_back(c + " m" + c + "(int a, " + t + " b) { return " + c + "(a, b); }");
+				classes_.push_back("shared_ptr<" + c + "> h" + c + "(int a, " + t + " b) { return make_shared<" + c + ">(a, b); }");
+			}
+			static constexpr const char* const maker[] = {"", "m", "h"};
+			static constexpr const char* const part[] = {".at()", ".ref()", ".p", ".self().p"};
+			const auto made = [&](uint32_t how) { const std::string id = std::to_string(names_++); return maker[how] + c + "(" + id + ", " + ctor(k) + ")"; };
+			std::string object = made(rng_.below(3));
+			if (rng_.chance(25)) {
+				const value& v = tested ? *tested : any_value();
+				const std::string read = component(v.k), bound = int_literal(), other = made(rng_.below(2));
+				object = "(" + v.text + "." + read + " > " + bound + " ? " + made(rng_.below(2)) + " : " + other + ")";
+			}
+			return object + part[rng_.below(4)];
+		}
+
+		// calls a function that computes over objects no name holds and stores the result, also where their destructors look
+		std::string unnamed_call() {
+			const value& stored = rng_.chance(50) ? static_ : space_;
+			const int k = stored.k;
+			const value given{"a", k};
+			const std::string name = fresh("un"), t = type_name(k);
+			const auto operand = [&]() -> std::string {
+				switch (rng_.below(6)) {
+					case 0: return "a";
+					case 1: return "r";
+					case 2: return stored.text;
+					case 3: return by_value_call(k) + "(a)";
+					default: return unnamed(k, &given);
+				}
+			};
+			const auto rows = [&]() {
+				std::string text = unnamed(k, &given);
+				for (int64_t n = rng_.range(1, 3); n > 0; --n) {
+					const char* const op = rng_.chance(60) ? " + " : " - ";
+					const std::string other = operand();
+					text = rng_.chance(50) ? "(" + text + op + other + ")" : "(" + other + op + text + ")";
+				}
+				return rng_.chance(40) ? text + " * " + (integral(k) ? std::to_string(rng_.range(-1, 2)) : float_literal()) : text;
+			};
+			std::string body = t + " r = a;";
+			for (int64_t n = rng_.range(2, 4); n > 0; --n) {
+				const std::string value_of = rows();
+				switch (rng_.below(5)) {
+					case 0: body += " r = " + value_of + ";"; break;
+					case 1: body += std::string(rng_.chance(50) ? " r += " : " r -= ") + value_of + ";"; break;
+					case 2: { const std::string l = fresh("ut"); body += " " + t + " " + l + " = " + value_of + "; r = " + l + ";"; break; }
+					default: body += " " + stored.text + (rng_.chance(70) ? " = " : " += ") + value_of + ";"; break;
+				}
+			}
+			body += " return " + rows() + ";";
+			funcs_.push_back("function " + name + "(" + t + " a) -> " + t + " { " + body + " }");
+			const value* v = pick_value(k);
+			return name + "(" + (v ? v->text : ctor(k)) + ")";
+		}
+
 		std::string scalar(int k, const std::string& ivar) {
 			switch (rng_.below(integral(k) ? 5 : 7)) {
 				case 0: case 1: return int_literal();
 				case 2: if (!ivar.empty()) return ivar; return int_literal();
 				case 3: {
 					const value* v = pick_value(integral(k) ? (rng_.chance(50) ? i2 : i3) : random_kind());
-					return v ? v->text + "." + component(v->k) : int_literal();
+					return v ? (rng_.chance(15) ? unnamed(v->k) : v->text) + "." + component(v->k) : int_literal();
 				}
 				case 4: return geometry_scalar(integral(k));
 				default: return float_literal();
@@ -173,7 +244,7 @@ namespace jai::fuzz {
 		}
 		std::string mexpr(int k, const std::string& ivar, int depth = 0) {
 			const value* v = pick_value(k);
-			const std::string self = v ? v->text : ctor(k);
+			const std::string self = rng_.chance(10) ? unnamed(k) : v ? v->text : ctor(k);
 			switch (depth > 1 ? 0 : rng_.below(10)) {
 				case 0: return self;
 				case 1: return ctor(k);
@@ -273,10 +344,12 @@ namespace jai::fuzz {
 			return "ug" + std::to_string(id);
 		}
 
+		static std::string refused(const std::string& a_statement) { return "try { " + a_statement + " } catch (ue) { uout = uout + `!${ue};`; }"; }
+
 		std::string statement(const std::string& ivar) {
 			const value& t = any_value();
 			const int k = t.k;
-			switch (pick({18, 16, 12, 10, 14, 8, 8, 6, 6, 5, 5, 3, 3, 3, 2, 4})) {
+			switch (pick({18, 16, 12, 10, 14, 8, 8, 6, 6, 5, 5, 3, 3, 3, 2, 4, 6})) {
 				case 0: return t.text + "." + component(k) + " = " + scalar(k, ivar) + ";";
 				case 1: {
 					switch (rng_.below(4)) {
@@ -302,8 +375,8 @@ namespace jai::fuzz {
 					const std::string rhs = o ? o->text : ctor(k);
 					switch (rng_.below(4)) {
 						case 0: return "if (" + t.text + " == " + rhs + ") { uout = uout + \"=\"; } else { uout = uout + \"!\"; }";
-						case 1: return "if (" + t.text + ") { uout = uout + \"t\"; }";
-						case 2: return "if (!" + t.text + ") { uout = uout + \"f\"; }";
+						case 1: return refused("if (" + t.text + ") { uout = uout + \"t\"; }");
+						case 2: return refused("if (!" + t.text + ") { uout = uout + \"f\"; }");
 						default: return "uout = uout + `${(" + t.text + " != " + rhs + ")};`;";
 					}
 				}
@@ -323,8 +396,8 @@ namespace jai::fuzz {
 				case 10: {
 					const int o = other_precision(k);
 					const std::string f = fresh("ut");
-					return std::string(type_name(o)) + " " + f + " = " + (rng_.chance(50) ? t.text : std::string(type_name(o)) + "(" + t.text + ")") +
-					       "; uout = uout + `${" + f + "};`;";
+					return refused(std::string(type_name(o)) + " " + f + " = " + (rng_.chance(50) ? t.text : std::string(type_name(o)) + "(" + t.text + ")") +
+					               "; uout = uout + `${" + f + "};`;");
 				}
 				case 11: {
 					const std::string m = fresh("uk"), key = mexpr(k, ivar);
@@ -339,12 +412,13 @@ namespace jai::fuzz {
 					return h + "();";
 				}
 				case 15: return "uout = uout + `${" + geometry_scalar(false) + "};`;";
+				case 16: return "uout = uout + `${" + unnamed_call() + "};`;";
 				default: {
 					switch (rng_.below(4)) {
-						case 0: return "uout = uout + `${" + t.text + ".w}`;";
-						case 1: return "uout = uout + (" + t.text + " + " + ctor(dims(k) == 3 ? v2 : v3) + ");";
-						case 2: return "uout = uout + (" + t.text + " * 0.5);";
-						default: return by_value_call(k) + "(" + t.text + ")." + component(k) + " = 1;";
+						case 0: return refused("uout = uout + `${" + t.text + ".w}`;");
+						case 1: return refused("uout = uout + (" + t.text + " + " + ctor(dims(k) == 3 ? v2 : v3) + ");");
+						case 2: return refused("uout = uout + (" + t.text + " * 0.5);");
+						default: return refused(by_value_call(k) + "(" + t.text + ")." + component(k) + " = 1;");
 					}
 				}
 			}

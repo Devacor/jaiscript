@@ -911,6 +911,7 @@ namespace web_text_detail {
 } // namespace web_text_detail
 
 	void register_web(engine& eng_ref) {
+		detail::engine_access::library_names own_names(eng_ref);
 		using namespace web_text_detail;
 		using svt = script_value_type;
 		engine* eng = &eng_ref;
@@ -926,16 +927,19 @@ namespace web_text_detail {
 			.property("query", &url_record::query)
 			.property("fragment", &url_record::fragment)
 			.method("to_string", &url_record::to_string)
+			.clone_by_copy()
 			.build();
+		detail::engine_access::library_class(eng_ref, "web::url");
 
-		auto& ns = detail::engine_access::script_namespaces(eng_ref)[detail::engine_access::symbolize(eng_ref, "web")];
+		const uint64_t space_id = detail::engine_access::symbolize(eng_ref, "web");
+		auto& ns = detail::engine_access::script_namespaces(eng_ref)[space_id];
 		if (!ns) { ns = std::make_shared<script_namespace_data>(); }
 		auto def = [&](const char* name, const char* count_refusal, svt param, svt result, bool follows_first, auto fn, const char* result_class = "") {
 			const uint64_t id = detail::engine_access::symbolize(eng_ref, name);
-			ns->variables[id] = script_value::make_function([fn, count_refusal](const std::vector<script_value>& a_args) -> function_result {
+			detail::engine_access::set_namespace_entry(eng_ref, space_id, id, script_value::make_function([fn, count_refusal](const std::vector<script_value>& a_args) -> function_result {
 				if (a_args.size() != 1) { return function_result(make_error_code(runtime_error_code::argument_count_mismatch), count_refusal); }
 				return fn(a_args[0].deref());
-			}, &eng_ref);
+			}, &eng_ref));
 			host_entry_signature signature;
 			signature.min_args = 1;
 			signature.max_args = 1;
@@ -952,7 +956,7 @@ namespace web_text_detail {
 			const std::string& bytes = a_text.unchecked_text();
 			const size_t growth = html_escape_growth(bytes);
 			if (growth == 0) { return unchanged_text(a_text, eng); }
-			if (!detail::builtin_memory_charge(eng, bytes.size() + growth)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+			if (!detail::builtin_memory_admits(eng, bytes.size() + growth)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
 			return text_like(a_text, html_escape_text(bytes, growth), eng);
 		});
 
@@ -960,7 +964,7 @@ namespace web_text_detail {
 			if (!a_text.is_text()) { return text_error("web::html_unescape expects a string"); }
 			const std::string& bytes = a_text.unchecked_text();
 			if (bytes.find('&') == std::string::npos) { return unchanged_text(a_text, eng); }
-			if (!detail::builtin_memory_charge(eng, html_unescape_bound(bytes))) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+			if (!detail::builtin_memory_admits(eng, html_unescape_bound(bytes))) [[unlikely]] { return detail::builtin_memory_cap(eng); }
 			return text_like(a_text, html_unescape_text(bytes), eng);
 		});
 
@@ -968,7 +972,7 @@ namespace web_text_detail {
 			return [eng, text_error, a_form, a_refusal](const script_value& a_text) -> function_result {
 				if (!a_text.is_text()) { return text_error(a_refusal); }
 				const std::string& bytes = a_text.unchecked_text();
-				if (!detail::builtin_memory_charge(eng, bytes.size() * 3)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+				if (!detail::builtin_memory_admits(eng, bytes.size() * 3)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
 				std::string encoded;
 				encoded.reserve(bytes.size());
 				append_percent_encoded(bytes, a_form, encoded);
@@ -980,7 +984,7 @@ namespace web_text_detail {
 				if (!a_text.is_text()) { return text_error(a_refusal); }
 				const std::string& bytes = a_text.unchecked_text();
 				if (bytes.find('%') == std::string::npos && (!a_form || bytes.find('+') == std::string::npos)) { return script_value(bytes, eng); }
-				if (!detail::builtin_memory_charge(eng, bytes.size())) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+				if (!detail::builtin_memory_admits(eng, bytes.size())) [[unlikely]] { return detail::builtin_memory_cap(eng); }
 				return script_value(percent_decoded(bytes, a_form), eng);
 			};
 		};
@@ -991,7 +995,7 @@ namespace web_text_detail {
 
 		def("parse_query", "web::parse_query expects 1 argument", svt::jai_string_type, svt::jai_map_type, false, [eng, text_error](const script_value& a_text) -> function_result {
 			if (!a_text.is_text()) { return text_error("web::parse_query expects a string"); }
-			if (!detail::builtin_memory_charge(eng, a_text.unchecked_text().size())) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+			if (!detail::builtin_memory_admits(eng, a_text.unchecked_text().size())) [[unlikely]] { return detail::builtin_memory_cap(eng); }
 			script_value fields = script_value::make_map(detail::engine_access::get_type_info_string(*eng), detail::engine_access::get_type_info_string(*eng), eng);
 			auto& out = fields.as_map();
 			for_each_query_pair(a_text.unchecked_text(), [&](std::string&& a_key, std::string&& a_value) {
@@ -1002,7 +1006,7 @@ namespace web_text_detail {
 
 		def("parse_query_all", "web::parse_query_all expects 1 argument", svt::jai_string_type, svt::jai_map_type, false, [eng, text_error](const script_value& a_text) -> function_result {
 			if (!a_text.is_text()) { return text_error("web::parse_query_all expects a string"); }
-			if (!detail::builtin_memory_charge(eng, a_text.unchecked_text().size() * 2)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+			if (!detail::builtin_memory_admits(eng, a_text.unchecked_text().size() * 2)) [[unlikely]] { return detail::builtin_memory_cap(eng); }
 			std::map<std::string, std::vector<std::string>> grouped;
 			for_each_query_pair(a_text.unchecked_text(), [&](std::string&& a_key, std::string&& a_value) { grouped[std::move(a_key)].push_back(std::move(a_value)); });
 			script_value fields = script_value::make_map(detail::engine_access::get_type_info_string(*eng), nullptr, eng);
@@ -1042,7 +1046,7 @@ namespace web_text_detail {
 				if (!query_value_text(item, text, eng)) { return build_query_refusal(eng, &key_text, item); }
 				append_pair(key_text, text);
 			}
-			if (!detail::builtin_memory_charge(eng, query.size())) [[unlikely]] { return detail::builtin_memory_cap(eng); }
+			if (!detail::builtin_memory_admits(eng, query.size())) [[unlikely]] { return detail::builtin_memory_cap(eng); }
 			return script_value(std::move(query), eng);
 		});
 

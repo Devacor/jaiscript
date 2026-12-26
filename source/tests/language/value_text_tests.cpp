@@ -278,11 +278,15 @@ public:
 			e->add_global("gauge", e->make_object(std::make_shared<Gauge>()));
 			e->execute(R"JAI(
 				class Shelf : Crate { int label = 4; }
-				print(Lamp(), " ", [Crate()], " ", "c: " + Crate());
+				print(Lamp(), " ", [Crate()], " ", `c: ${Crate()}`, " ", "l: " + Lamp());
 				print(Shelf());
 				print(gauge.level, " ", [gauge.level]);
 			)JAI");
-			check_eq(std::string("lamp(60) [<Crate>] c: <Crate>\nShelf{label: 4}\n7 [7]\n"), out->str());
+			check_eq(std::string("lamp(60) [<Crate>] c: <Crate> l: lamp(60)\nShelf{label: 4}\n7 [7]\n"), out->str());
+			// beside a string only the class that binds to_string joins
+			std::string refused;
+			try { e->execute("var c = Crate(); \"c: \" + c"); } catch (const std::exception& error) { refused = error.what(); }
+			check_true(refused.find("cannot apply '+' to 'string' and 'Crate': stringify it with to_string(x) or `${x}`") != std::string::npos, refused);
 		});
 
 		test("to_string_is_byte_identical_to_print_for_every_kind", [this]() {

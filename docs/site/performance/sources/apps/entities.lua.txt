@@ -1,0 +1,141 @@
+-- Entity update loop: a game frame over thousands of objects of three kinds (wanderers, chasers that steer toward the
+-- player, turrets that fire on a cooldown), damage near the player, the dead removed and replacements spawned.
+local START_ENTITIES <const> = 4000
+local FRAMES <const> = 75
+local WORLD <const> = 1 << 16
+local MAX_SPEED <const> = 96
+local HURT_RADIUS <const> = 2048
+local FIRE_RADIUS <const> = 12000
+local WANDERER <const> = 0
+local CHASER <const> = 1
+local TURRET <const> = 2
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+	return setmetatable({state = seed}, Rng)
+end
+
+function Rng:next()
+	self.state = (self.state * 1103515245 + 12345) & 0x7FFFFFFF
+	return self.state >> 16
+end
+
+local function clamp_speed(value)
+	return math.max(-MAX_SPEED, math.min(MAX_SPEED, value))
+end
+
+local function sign(value)
+	if value > 0 then
+		return 1
+	elseif value < 0 then
+		return -1
+	end
+	return 0
+end
+
+local Entity = {}
+Entity.__index = Entity
+
+function Entity.new(rng)
+	local kind = rng:next() % 3
+	local x = rng:next() % WORLD
+	local y = rng:next() % WORLD
+	local vx = rng:next() % (2 * MAX_SPEED + 1) - MAX_SPEED
+	local vy = rng:next() % (2 * MAX_SPEED + 1) - MAX_SPEED
+	local hp = 20 + rng:next() % 40
+	return setmetatable({kind = kind, x = x, y = y, vx = vx, vy = vy, hp = hp, cooldown = 0}, Entity)
+end
+
+function Entity:bounce()
+	if self.x < 0 or self.x >= WORLD then
+		self.vx = -self.vx
+		self.x = math.max(0, math.min(WORLD - 1, self.x))
+	end
+	if self.y < 0 or self.y >= WORLD then
+		self.vy = -self.vy
+		self.y = math.max(0, math.min(WORLD - 1, self.y))
+	end
+end
+
+function Entity:update(rng, frame, player_x, player_y)
+	local shots = 0
+	local dx = player_x - self.x
+	local dy = player_y - self.y
+	local distance_squared = dx * dx + dy * dy
+	local kind = self.kind
+	if kind == WANDERER then
+		if (frame + self.hp) % 16 == 0 then
+			self.vx = clamp_speed(self.vx + rng:next() % 33 - 16)
+			self.vy = clamp_speed(self.vy + rng:next() % 33 - 16)
+		end
+		self.x = self.x + self.vx
+		self.y = self.y + self.vy
+		self:bounce()
+	elseif kind == CHASER then
+		self.vx = clamp_speed(self.vx + 4 * sign(dx))
+		self.vy = clamp_speed(self.vy + 4 * sign(dy))
+		self.x = self.x + self.vx
+		self.y = self.y + self.vy
+		self:bounce()
+	elseif kind == TURRET then
+		if self.cooldown > 0 then
+			self.cooldown = self.cooldown - 1
+		elseif distance_squared < FIRE_RADIUS * FIRE_RADIUS then
+			shots = 1
+			self.cooldown = 30
+		end
+	end
+	if distance_squared < HURT_RADIUS * HURT_RADIUS then
+		self.hp = self.hp - 3
+	elseif frame % 10 == 0 then
+		self.hp = self.hp - 1
+	end
+	return shots
+end
+
+local start = os.clock()
+local rng = Rng.new(20261126)
+local entities = {}
+for i = 1, START_ENTITIES do
+	entities[i] = Entity.new(rng)
+end
+local shots = 0
+local deaths = 0
+for frame = 0, FRAMES - 1 do
+	local player_x = (frame * 431) % WORLD
+	local player_y = WORLD // 2 + (frame * 977) % (WORLD // 2)
+	for i = 1, #entities do
+		shots = shots + entities[i]:update(rng, frame, player_x, player_y)
+	end
+	local count = #entities
+	local kept = 0
+	for i = 1, count do
+		local e = entities[i]
+		if e.hp > 0 then
+			kept = kept + 1
+			entities[kept] = e
+		end
+	end
+	for i = count, kept + 1, -1 do
+		entities[i] = nil
+	end
+	local dead = count - kept
+	deaths = deaths + dead
+	for _ = 1, dead + dead // 2 do
+		entities[#entities + 1] = Entity.new(rng)
+	end
+end
+local result = #entities
+result = (result * 31 + shots) & 0xFFFFFFFF
+result = (result * 31 + deaths) & 0xFFFFFFFF
+for i = 1, #entities do
+	local e = entities[i]
+	result = (result * 31 + e.x) & 0xFFFFFFFF
+	result = (result * 31 + e.y) & 0xFFFFFFFF
+	result = (result * 31 + e.hp) & 0xFFFFFFFF
+end
+local elapsed = (os.clock() - start) * 1000.0
+print(string.format("result %d", result))
+print(string.format("time_ms %.3f", elapsed))

@@ -62,7 +62,7 @@ public:
 		weapon = entry_weapon;
 		array<int> least = [48, 16, 40];
 		for (int t = 0; t < 3; ++t) {
-			ammo[t] = have[t] == 1 ? imax(entry_ammo[t], least[t]) : entry_ammo[t];
+			ammo[t] = have[t] == 1 ? math::max(entry_ammo[t], least[t]) : entry_ammo[t];
 		}
 	}
 
@@ -158,8 +158,7 @@ public:
 				float ry = e.y - py;
 				float t = rx * dx + ry * dy;
 				if (t >= 0.2 && t <= wd + e.radius && t < best_t) {
-					float perp = rx * dy - ry * dx;
-					if (perp < 0.0) { perp = 0.0 - perp; }
+					float perp = math::abs(rx * dy - ry * dx);
 					if (perp < e.radius + 0.12) {
 						best = i;
 						best_t = t;
@@ -180,7 +179,7 @@ public:
 	void damage(int dmg, string src) {
 		if (G.mode != 1 || dmg <= 0) { return; }
 		if (host_god) { return; }
-		int absorbed = imin(armor, dmg * 2 / 3);
+		int absorbed = math::min(armor, dmg * 2 / 3);
 		armor = armor - absorbed;
 		int taken = dmg - absorbed;
 		hp = hp - taken;
@@ -235,14 +234,14 @@ private:
 	void open_door(int tx, int ty, string msg) {
 		G.world.clear_tile(tx, ty);
 		G.fx.door_puff(tx + 0.5, ty + 0.5);
-		G.noise = imax(G.noise, 10);
+		G.noise = math::max(G.noise, 10);
 		G.hud.show(msg, "97");
 	}
 
 	// -------------------------------------------------------- pickups -------
 	bool give_ammo(int t, int n) {
 		if (ammo[t] >= AMMO_MAX[t]) { return false; }
-		ammo[t] = imin(AMMO_MAX[t], ammo[t] + n);
+		ammo[t] = math::min(AMMO_MAX[t], ammo[t] + n);
 		return true;
 	}
 
@@ -250,11 +249,11 @@ private:
 		for (auto& it : G.items) {
 			if (it.taken) { continue; }
 			int kind = it.kind;
-			if (dist2(px, py, it.x, it.y) > 0.36) { continue; }
+			if (math::distance_squared(px, py, it.x, it.y) > 0.36) { continue; }
 			bool got = false;
-			if (kind == 0) { if (hp < 100) { hp = imin(100, hp + 10); got = true; } }
-			else if (kind == 1) { if (hp < 100) { hp = imin(100, hp + 25); got = true; } }
-			else if (kind == 2) { if (armor < 100) { armor = imin(100, armor + 50); got = true; } }
+			if (kind == 0) { if (hp < 100) { hp = math::min(100, hp + 10); got = true; } }
+			else if (kind == 1) { if (hp < 100) { hp = math::min(100, hp + 25); got = true; } }
+			else if (kind == 2) { if (armor < 100) { armor = math::min(100, armor + 50); got = true; } }
 			else if (kind == 3) { got = give_ammo(0, 20); }
 			else if (kind == 4) { got = give_ammo(1, 8); }
 			else if (kind == 5) { got = give_ammo(2, 30); }
@@ -276,7 +275,7 @@ private:
 				got = true;
 				face_grin = 30;
 			}
-			else if (kind == 10) { hp = imin(150, hp + 40); got = true; face_grin = 20; }
+			else if (kind == 10) { hp = math::min(150, hp + 40); got = true; face_grin = 20; }
 			if (got) {
 				it.taken = true;
 				G.hud.show(`picked up ${ITEM_DEFS[kind].name}`, "93");

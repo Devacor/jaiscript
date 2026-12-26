@@ -58,6 +58,31 @@ typename detail::signal_state<T, Sync>::shared_receiver_type detail::signal_stat
 	return connect_named(a_id, std::move(recv), a_joinsRunningEmits);
 }
 
+template<typename T, typename Sync>
+const script_value* detail::signal_state<T, Sync>::extract_sandbox_script_callback(
+	const std::shared_ptr<void>& a_recv, bool& out_is_source) noexcept {
+	if (!a_recv) { return nullptr; }
+	const auto& r = *static_cast<const receiver<T>*>(a_recv.get());
+	if (!r.script_callback_.empty()) { return nullptr; }
+	const auto* wrapped = r.callback_.template target<typename detail::script_function_wrapper<T>::callable>();
+	if (!wrapped || !wrapped->fn.valid()) { return nullptr; }
+	out_is_source = r.save_form_ && r.save_form_->kind == detail::receiver_save::kind_type::source;
+	return &static_cast<const script_value&>(wrapped->fn);
+}
+
+template<typename T, typename Sync>
+void detail::signal_state<T, Sync>::reconnect_sandbox_script_callback(
+	const std::shared_ptr<void>& a_state, const std::string& a_id,
+	const script_value& a_fn, bool a_is_source) noexcept {
+	if (!a_state) { return; }
+	auto& state = *static_cast<signal_state*>(a_state.get());
+	if (state.retired()) { return; }
+	try {
+		if (a_is_source) { state.connect_source(a_id, a_fn, false); }
+		else { state.connect(a_id, a_fn, false); }
+	} catch (...) {}
+}
+
 // A text receiver's failure throws out of the emit as a direct execute() of its text would (a function receiver's throws as
 // its converted std::function does); the receivers after it do not run
 template<typename T>

@@ -125,6 +125,40 @@ public:
             check_eq(outputs[0], outputs[1], "alias ladder parity (calibrated offsets hold)");
         });
 
+        // a var, and an auto the checker cannot type, holds a weak pointer under its own type: what it locks is a handle to the object all the same, never a value
+        test("a_weak_pointer_a_var_holds_locks_to_a_handle", [this]() {
+            const char* src = R"(
+                class A { int v = 1; A(int n) { v = n; } string who() { return "A"; } }
+                class B : A { B(int n) : A(n) {} string who() override { return "B"; } }
+                string kind(shared_ptr<A> h) { return "a handle"; } string kind(A& h) { return "a value"; }
+                auto a = make_shared<A>(1); weak_ptr<A> w = a;
+                string of(var l) { return `${l == a} ${l.use_count() > 1} ${kind(l)}; `; }
+                string locked(var g) { return of(g.lock()); }
+                auto ret() { return w; }
+                class H { var held; H(weak_ptr<A> p) { held = p; } }
+                map<string, weak_ptr<A>> m = {"w": w}; map<string, var> vm = {"w": w}; array<var> va = [w]; H h = H(w);
+                string all() {
+                    string s = locked(w); auto g = m.get("w"); s += of(g.lock()); auto n = vm.get("w"); s += of(n.lock()); auto e = va[0]; s += of(e.lock()); auto r = ret(); s += of(r.lock());
+                    auto f = h.held; s += of(f.lock()); for (auto& [k, v] : m) { auto c = v; s += of(c.lock()); } var d = 1; d = w; s += of(d.lock()); return s;
+                }
+                string used() {
+                    auto g = m.get("w"); string s = ""; if (auto l = g.lock()) { s += "taken "; }
+                    shared_ptr<A> t = g.lock(); array<shared_ptr<A>> xs = [g.lock()]; xs.push(g.lock()); auto l = g.lock(); auto k = l; k.v = 7; s += `${t == a} ${xs[1] == a} ${a.v} ${t.v} `;
+                    shared_ptr<B> b = make_shared<B>(2); weak_ptr<A> base = b; var u = base; shared_ptr<B> back = u.lock(); s += `${back == b} ${u.lock() == b} ${u.lock().who()} `;
+                    l = null; k = null; t = null; back = null; b = null; s += `${u.expired()} ${u.lock() == null}`; return s;
+                }
+                string result = ""; for (int i = 0; i < 3; ++i) { result = all() + used(); } result;
+            )";
+            std::string row;
+            for (int i = 0; i < 8; ++i) { row += "true true a handle; "; }
+            for (const backend_type backend : { backend_type::interpreter, backend_type::vm }) {
+                auto e = jai::foundry::make_default_engine();
+                e->set_backend(backend);
+                stdlib::register_all(*e);
+                check_eq(row + "taken true true 7 7 true true B true true", e->execute(src).as<std::string>(), backend == backend_type::vm ? "the vm" : "the interpreter");
+            }
+        });
+
         test("use_count_correlates_with_weak_ptr_expiry", [this]() {
             // The count use_count() now reports is the SAME layer weak_ptr expiry
             // follows: while any alias keeps the count >= 1 the weak_ptr stays alive
@@ -156,12 +190,13 @@ public:
         //   UPWARD (more copies) = a copy regression — justify or treat as a defect.
         // Counts at this pin (transient_k: interp 2 / vm 3, use_count builtin):
         //   top-level a.use_count(): 1 alias + builtin transients - k = 1 (both).
-        //   inside probe(a): interp = outer(1) + args-vector copy(1) + param slot(1)
-        //   + builtin transients(2) - k(2) = 3; vm = outer(1) + param slot(1)
-        //   [stack arg copy erased before the body runs] + builtin transients(3)
-        //   - k(3) = 2. The cross-backend DIFFERENCE is the interp's live args
-        //   vector, absorbed deliberately by design (the ladder itself stays
-        //   byte-identical — see the pins above).
+        //   inside probe(a): interp = outer(1) + param slot(1) [the call's argument
+        //   list lets go of its copy once the parameters are bound] + builtin
+        //   transients(2) - k(2) = 2; vm = outer(1) + param slot(1) [stack arg copy
+        //   erased before the body runs] + builtin transients(3) - k(3) = 2. A
+        //   by-value argument is its parameter alone on both backends (suite
+        //   Argument Lifetime; the ladder itself stays byte-identical — see the pins
+        //   above).
         test("transient_count_audit_canonical_call", [this]() {
             const char* src = R"(
                 class T { int x = 1; }
@@ -171,7 +206,7 @@ public:
                 var top = a.use_count();
                 to_string(inside) + ":" + to_string(top);
             )";
-            std::string expected[2] = {"3:1", "2:1"};   // interp, vm
+            std::string expected[2] = {"2:1", "2:1"};   // interp, vm
             for (bool use_vm : {false, true}) {
                 auto e = jai::foundry::make_default_engine();
                 e->set_backend(use_vm ? jai::backend_type::vm : jai::backend_type::interpreter);
@@ -678,6 +713,77 @@ public:
             });
         });
 
+        test("a_shared_handle_downgraded_into_a_weak_ptr_slot_is_stamped_weak_ptr_of_its_class", [this]() {
+            // a shared_ptr<P> stored into a weak_ptr<P> field, element or map value is a weak_ptr<P>, never weak_ptr<shared_ptr<P>>,
+            // and reads back into a typed weak_ptr<P> as it was stored
+            const std::string decls = R"(
+                class P { int v = 7; }
+                class H { weak_ptr<P> w; }
+                shared_ptr<P> sp = make_shared<P>();
+                H h; h.w = sp;
+                array<weak_ptr<P>> pushed; pushed.push(sp);
+                array<weak_ptr<P>> assigned; assigned.resize(1); assigned[0] = sp;
+                map<string, weak_ptr<P>> m; m["a"] = sp;
+            )";
+            for (int which = 0; which < 3; ++which) {
+                const std::string tag = which == 0 ? "interpreter" : which == 1 ? "vm" : "vm-reference";
+                auto e = jai::foundry::make_default_engine();
+                e->set_backend(which == 0 ? jai::backend_type::interpreter : jai::backend_type::vm);
+                e->vm_reference_mode(which == 2);
+                stdlib::register_all(*e);
+                e->execute(decls);
+                for (const char* read : { "h.w;", "pushed[0];", "assigned[0];", "m[\"a\"];" }) {
+                    script_value held = e->execute(read);
+                    const type_info_ptr stamp = held.deref().get_type_info();
+                    check_eq(std::string("weak_ptr<P>"), stamp ? stamp->canonical_name() : std::string("none"), tag + ": " + read);
+                }
+                check_eq((int64_t)28, e->execute(R"(
+                    weak_ptr<P> a = h.w; weak_ptr<P> b = pushed[0]; weak_ptr<P> c = assigned[0]; weak_ptr<P> d = m["a"];
+                    a.lock().v + b.lock().v + c.lock().v + d.lock().v;
+                )").as_int(), tag + ": the typed reads");
+            }
+        });
+
+        // C++: a weak_ptr never given an object is an empty one, on a field, an element and a map's value as on a local; and a ?? b takes b
+        // wherever a == null holds, so for an empty weak_ptr and for one whose object is gone
+        test("a_weak_ptr_never_given_an_object_is_an_empty_one_wherever_it_is_kept", [this]() {
+            const std::string decls = R"(
+                class V { int n = 1; }
+                class A { weak_ptr<V> w; weak_ptr<V> z = null; shared_ptr<V> h = null; static weak_ptr<V> st; array<int> ws; }
+                namespace N { weak_ptr<V> held; }
+                weak_ptr<V> none() { return null; }
+                string state(const weak_ptr<V>& w) { return `${w.expired()} ${w.lock() == null} ${w == null}`; }
+                string given(weak_ptr<V> w) { return `${w.expired()} ${w.lock() == null} ${w == null}`; }
+                class T { bool gone = false; T() { } T(const weak_ptr<V>& w) { gone = w.expired(); } bool m(const weak_ptr<V>& w) { return w.expired(); } static bool s(const weak_ptr<V>& w) { return w.expired(); } }
+                bool dflt(const weak_ptr<V>& w = null) { return w.expired(); }
+                T taker; var nothing = null; shared_ptr<V> no_handle; auto lambda = [](const weak_ptr<V>& w) { return w.expired(); };
+                A a; weak_ptr<V> l; array<weak_ptr<V>> xs = [null]; xs.push(null); xs.resize(3); map<string, weak_ptr<V>> m = {"k": null};
+                auto copied = a.w; var loose = a.w; auto result = none();
+                shared_ptr<V> s = make_shared<V>(); weak_ptr<V> ws = s;
+            )";
+            const std::vector<std::pair<std::string, std::string>> rows = {
+                {"`${a.w.expired()} ${a.w.lock() == null} ${a.z.expired()} ${a.z.lock() == null} ${A::st.expired()} ${N::held.expired()} ${l.expired()}`;", "true true true true true true true"},
+                {"`${xs[0].expired()} ${xs[1].lock() == null} ${xs[2].expired()} ${xs.back().expired()} ${m[\"k\"].expired()} ${m[\"k\"].lock() == null}`;", "true true true true true true"},
+                {"`${copied.expired()} ${loose.expired()} ${result.expired()} ${none().expired()} ${none().lock() == null}`;", "true true true true true"},
+                {"`${state(a.w)}, ${state(null)}, ${state(l)}, ${given(a.w)}, ${given(null)}, ${given(xs[1])}`;", "true true true, true true true, true true true, true true true, true true true, true true true"},
+                {"`${state(nothing)}, ${state(no_handle)}, ${taker.m(null)} ${T::s(null)} ${T(null).gone} ${lambda(null)} ${dflt()}`;", "true true true, true true true, true true true true true"},
+                {"string each = \"\"; for (auto& w : xs) { each += `${w.expired()} `; } for (weak_ptr<V> w : xs) { each += `${w.lock() == null} `; } each;", "true true true true true true "},
+                {"`${l?.expired()} ${a.w?.expired()} ${a.z?.lock()} ${l?.lock()}`;", "true true null null"},
+                {"a.z.reset(); a.h.reset(); `${a.z.expired()} ${a.h}`;", "true null"},
+                {"`${(l ?? ws).expired()} ${(a.w ?? ws).lock().n} ${(xs[0] ?? ws).lock().n} ${(m[\"k\"] ?? ws).lock().n} ${(loose ?? ws).lock().n} ${(ws ?? l).lock().n}`;", "false 1 1 1 1 1"},
+                {"l ??= ws; a.w ??= ws; a.z = s; a.z.reset(); a.z ??= ws; xs[1] ??= ws; `${l.lock().n} ${a.w.lock().n} ${a.z.lock().n} ${xs[1].lock().n}`;", "1 1 1 1"},
+                {"var before = ws ?? 5; s.reset(); `${before == null} ${ws.expired()} ${ws == null} ${ws ?? 5} ${a.w ?? 6} ${l ?? 7}`;", "true true true 5 6 7"},
+            };
+            for (int which = 0; which < 3; ++which) {
+                const std::string tag = which == 0 ? "interpreter" : which == 1 ? "vm" : "vm-reference";
+                auto e = jai::foundry::make_default_engine();
+                e->set_backend(which == 0 ? jai::backend_type::interpreter : jai::backend_type::vm);
+                e->vm_reference_mode(which == 2);
+                stdlib::register_all(*e);
+                e->execute(decls);
+                for (const auto& [program, expected] : rows) { check_eq(expected, e->execute(program).as_string(), tag + ": " + program); }
+            }
+        });
         test("a_weak_ptr_slot_takes_a_weak_pointer_to_its_class_only", [this]() {
             // a weak pointer is judged as a var's shared handle is, on every route a value takes into a weak_ptr<T> slot: the
             // object it still reaches is a T or of a class derived from T. An expired pointer reaches none and stores as empty,
@@ -796,6 +902,85 @@ public:
                 if (got != type) { wrong += std::string("a $ref to a ") + type + ": '" + got + "'\n"; }
             }
             check_eq(std::string(), wrong, "every route into a weak_ptr<T> slot judges a weak pointer by its class");
+        });
+
+        test("a_weak_ptr_slot_takes_a_shared_handle_to_its_class_on_every_route", [this]() {
+            // C++'s weak = shared on every route a handle takes into a weak_ptr<T> slot, a by-value or const& parameter and a return
+            // included: a handle to a T or a subclass downgrades to a weak pointer to its object, one to another class is refused
+            struct route { const char* name; const char* body; const char* refusal; };
+            static const route routes[] = {
+                {"a field", "Outer o; o.w = src; return what(o.w);", "Cannot assign Other to field 'w' of Outer (declared weak_ptr<Base>)"},
+                {"a static", "Outer::sw = src; return what(Outer::sw);", "Cannot assign Other to static 'sw' of Outer (declared weak_ptr<Base>)"},
+                {"a namespace variable", "space::nw = src; return what(space::nw);", "Cannot assign Other to 'nw' (declared weak_ptr<Base>)"},
+                {"a global", "gw = src; return what(gw);", "Cannot assign Other to 'gw' (declared weak_ptr<Base>)"},
+                {"a local's declaration", "weak_ptr<Base> lw = src; return what(lw);", "Cannot initialize 'lw' (declared weak_ptr<Base>) with Other"},
+                {"a local's assignment", "weak_ptr<Base> lw; lw = src; return what(lw);", "Cannot assign Other to 'lw' (declared weak_ptr<Base>)"},
+                {"a parameter", "return taken(src);", "Cannot pass Other to parameter 'p' of 'taken' (declared weak_ptr<Base>)"},
+                {"a const reference parameter", "return taken_cref(src);", "Cannot pass Other to parameter 'p' of 'taken_cref' (declared weak_ptr<Base>&)"},
+                {"a method parameter", "Outer o; return o.take(src);", "Cannot pass Other to parameter 'p' of 'take' (declared weak_ptr<Base>)"},
+                {"a return", "return what(give(src));", "Cannot return Other from 'give' (declared -> weak_ptr<Base>)"},
+                {"a pushed element", "array<weak_ptr<Base>> xs; xs.push(src); return what(xs[0]);", "Cannot push 'shared_ptr<Other>' to array<weak_ptr<Base>>"},
+                {"an assigned element", "array<weak_ptr<Base>> xs; xs.resize(1); xs[0] = src; return what(xs[0]);", "Cannot assign 'shared_ptr<Other>' to element of type 'weak_ptr<Base>'"},
+                {"an array literal", "array<weak_ptr<Base>> xs = [src]; return what(xs[0]);", "Cannot store shared_ptr<Other> in array<weak_ptr<Base>>"},
+                {"an assignment through a reference parameter", "weak_ptr<Base> lw; set_through(lw, src); return what(lw);", "Cannot assign Other to 'r' (declared weak_ptr<Base>&)"},
+                {"a constructor's store", "Keeper k = Keeper(src); return what(k.w);", "Cannot assign Other to field 'w' of Keeper (declared weak_ptr<Base>)"},
+            };
+            struct source { const char* name; const char* value; const char* taken; };
+            static const source sources[] = {
+                {"a var handle to the class", "var_base", "Base"},
+                {"a var handle to a derived class", "var_derived", "Derived"},
+                {"a typed handle to the class", "typed_base", "Base"},
+                {"a typed handle to a derived class", "typed_derived", "Derived"},
+                {"a call's handle result", "make_shared<Derived>()", "Derived"},
+                {"a var handle to another class", "var_other", nullptr},
+            };
+            std::string program = R"JAI(
+                class Base { string tag = "base"; }
+                class Derived : Base { }
+                class Other { string tag = "other"; }
+                class Outer { weak_ptr<Base> w; static weak_ptr<Base> sw; string take(weak_ptr<Base> p) { return what(p); } }
+                class Keeper { weak_ptr<Base> w; Keeper(var v) { w = v; } }
+                namespace space { weak_ptr<Base> nw; }
+                weak_ptr<Base> gw;
+                string what(var w) { if (w == null) { return "empty"; } return reflect::type_of(w.lock()); }
+                string taken(weak_ptr<Base> p) { return what(p); }
+                string taken_cref(const weak_ptr<Base>& p) { return what(p); }
+                weak_ptr<Base> give(var x) { return x; }
+                void set_through(weak_ptr<Base>& r, var v) { r = v; }
+                var var_base = new Base();
+                var var_derived = new Derived();
+                var var_other = new Other();
+                shared_ptr<Base> typed_base = new Base();
+                shared_ptr<Derived> typed_derived = new Derived();
+            )JAI";
+            for (size_t i = 0; i < std::size(routes); ++i) {
+                program += "string route" + std::to_string(i) + "(var src) { try { " + routes[i].body + " } catch (e) { return e; } }\n";
+            }
+            std::string wrong;
+            auto eng = make_engine();
+            jai::stdlib::register_all(*eng);
+            eng->execute(program);
+            for (const source& s : sources) {
+                for (size_t i = 0; i < std::size(routes); ++i) {
+                    const std::string want = s.taken ? s.taken : routes[i].refusal;
+                    std::string got;
+                    try {
+                        got = eng->execute("route" + std::to_string(i) + "(" + s.value + ");").as_string();
+                    } catch (const std::exception& e) {
+                        got = std::string("threw: ") + e.what();
+                    }
+                    if (got != want) { wrong += std::string(s.name) + " into " + routes[i].name + ": '" + got + "', expected '" + want + "'\n"; }
+                }
+            }
+            // a typed handle passed straight to a typed parameter and returned from a typed function: the checker allows both
+            const std::string typed_calls = eng->execute(R"JAI(
+                weak_ptr<Base> give_typed(shared_ptr<Derived> d) { return d; }
+                string typed_out = taken(typed_derived) + " " + what(give_typed(typed_derived)) + " " + taken(typed_base);
+                weak_ptr<Base> kept = give_typed(typed_derived);
+                typed_out + " " + what(kept) + " " + to_string(typed_derived.use_count());
+            )JAI").as_string();
+            if (typed_calls != "Derived Derived Base Derived 1") { wrong += "typed calls: '" + typed_calls + "'\n"; }
+            check_eq(std::string(), wrong, "every route into a weak_ptr<T> slot downgrades a shared handle to its class");
         });
 
         test("a_weak_ptr_or_shared_ptr_rejects_what_it_cannot_hold", [this]() {

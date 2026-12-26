@@ -30,6 +30,19 @@ inline bool arity_accepts(const std::vector<parameter>& params, size_t argc) {
     return argc >= required_parameter_count(params) && argc <= params.size();
 }
 
+// The pure method (R m(params) = 0;) a super::m(...) of argc arguments names among one class's overloads of m; null where an overload
+// with a body takes that count, or none does
+template <typename Overloads>
+const function_decl* pure_overload(const Overloads& overloads, size_t argc) {
+    const function_decl* pure = nullptr;
+    for (const auto& fn : overloads) {
+        if (!arity_accepts(fn->parameters, argc)) { continue; }
+        if (!fn->is_pure) { return nullptr; }
+        if (!pure) { pure = &*fn; }
+    }
+    return pure;
+}
+
 // A unary operator the class chain declares: a script overload of the name that takes no argument
 // (the class or a base), or a host class's method of that name (its binding decides the arity)
 inline bool declares_unary_operator(const class_definition* def, uint64_t name_id) {
@@ -50,7 +63,7 @@ inline bool parameter_admits(const parameter& p, const script_value& raw) {
     if (!p.type || p.type->type_name.empty() || p.type->type_name == "any" || p.type->base_type == script_value_type::jai_any_type) { return true; }
     const script_value& arg = raw.deref();
     const auto kind = arg.type();
-    if (p.type->is_enum) { return arg.type_info_raw() == p.type->enum_value_type; }
+    if (p.type->is_enum) { const type_info* tag = arg.type_info_raw(); return tag && tag->is_enum && tag->enum_value_type == p.type->enum_value_type; }
     if (kind == script_value_type::jai_object_type || kind == script_value_type::jai_shared_ptr_type) {
         auto instance = const_cast<script_value&>(arg).get_class_instance();
         auto def = instance ? instance->get_class_definition() : nullptr;
@@ -181,13 +194,24 @@ inline std::optional<bool> spaceship_rewritten(token_type op, const script_value
     }
 }
 
+// The argument's class converts implicitly through the method (an explicit operator int() answers only cast<int>)
 inline bool object_declares_method(const script_value& arg, std::string_view name) {
     auto instance = const_cast<script_value&>(arg).get_class_instance();
     auto def = instance ? instance->get_class_definition() : nullptr;
     engine* eng = def ? def->get_engine() : nullptr;
     if (!eng) { return false; }
     const auto id = detail::engine_access::get_symbolizer(*eng)->find(name);
-    return id && def->defines_method(*id);
+    return id && def->defines_method(*id) && !(detail::engine_access::explicit_conversions_declared(*eng) && def->conversion_is_explicit(*id));
+}
+
+// The argument's class declares its bool conversion explicit: a bool parameter does not take it
+inline bool object_bool_conversion_explicit(const script_value& arg) {
+    auto instance = const_cast<script_value&>(arg).get_class_instance();
+    auto def = instance ? instance->get_class_definition() : nullptr;
+    engine* eng = def ? def->get_engine() : nullptr;
+    if (!eng || !detail::engine_access::explicit_conversions_declared(*eng)) { return false; }
+    const auto id = detail::engine_access::get_symbolizer(*eng)->find("to_bool");
+    return id && def->conversion_is_explicit(*id);
 }
 
 // A one-parameter script constructor of the parameter's class takes the argument (the table's converting row, no chaining;
@@ -214,6 +238,7 @@ inline size_t table_conversion_cost(const script_value& arg, const parameter& pa
             if (from == t::jai_string_type) { return 2; }
             return from == t::jai_object_type && object_declares_method(arg, "to_char") ? 2 : 0;
         case t::jai_bool_type:
+            if (from == t::jai_object_type && object_bool_conversion_explicit(arg)) { return 0; }
             return in_set && (from == t::jai_string_type || from == t::jai_utf8_string_type) ? 0 : 2;
         case t::jai_string_type:
         case t::jai_utf8_string_type:
@@ -236,6 +261,22 @@ inline size_t base_distance(const class_definition* def, std::string_view name) 
     return SIZE_MAX;
 }
 
+// A null argument's cost to a handle or function parameter, which takes it as C++'s takes nullptr: none for null itself and for an empty handle declared
+// as the parameter is, one (with the steps up) for one declared of a derived class, two for any other; nullopt where the parameter takes no null
+inline std::optional<size_t> null_conversion_cost(const script_value& arg, const parameter& param, engine* eng, size_t& distance) {
+    using t = script_value_type;
+    const type_info* const declared = arg.type_info_raw();
+    const t held = declared ? declared->base_type : t::jai_null_type, to = param.type->base_type;
+    if (held == t::jai_weak_ptr_type && to != held) { return std::nullopt; }
+    if (held != t::jai_shared_ptr_type || (to != t::jai_function_type && declared->type_name == param.type->type_name)) { return 0; }
+    if (param.is_reference && !param.is_const) { return std::nullopt; }
+    const auto cls = to == t::jai_function_type ? nullptr : detail::engine_access::get_class_definition(eng, declared->type_name);
+    const size_t steps = base_distance(cls.get(), param.type->type_name);
+    if (steps == SIZE_MAX) { return 2; }
+    distance += steps;
+    return 1;
+}
+
 // The scorer's verdict over a set of candidates: the best one, and a rival that ties it on every key (an ambiguous call)
 template <typename Candidate>
 struct overload_verdict {
@@ -249,7 +290,8 @@ struct overload_verdict {
 //           match ranks the candidate below every one it matches, then fewer var
 //           parameters win: typed exact > conversion > var)
 // Same-score tie: the candidate using FEWER defaults wins (an exact-arity overload
-// beats one that must fill trailing defaults), then fewest conversions, then the nearest base a class argument converts to.
+// beats one that must fill trailing defaults), then fewest conversions, then the nearest base a class argument converts to,
+// then the fewest handles unwrapped: a handle to a derived class takes f(shared_ptr<A>) before f(const A&).
 // Candidates equal on every key are an ambiguous call: the verdict names the rival.
 // Returns a null best when no overload is viable for these arguments.
 // Span core (call-arg windows: the vm resolves against the caller's stack slice without collecting a vector).
@@ -263,6 +305,7 @@ inline auto score_overloads(const Range& overloads, Params&& params_of, const sc
     size_t best_defaults_used = SIZE_MAX;
     size_t best_conversion_count = SIZE_MAX;
     size_t best_distance = SIZE_MAX;
+    size_t best_unwraps = SIZE_MAX;
 
     for (const auto& overload : overloads) {
         const std::vector<parameter>& parameters = params_of(overload);
@@ -279,6 +322,7 @@ inline auto score_overloads(const Range& overloads, Params&& params_of, const sc
         size_t var_count = 0;        // var/any parameters
         size_t mismatches = 0;       // typed parameters the argument matches neither exactly nor by conversion
         size_t distance = 0;         // steps from the class arguments up to the bases their parameters name
+        size_t unwraps = 0;          // handles a class parameter takes the object of
         bool loose = false;          // a conversion that ranks after a var parameter
 
         for (size_t i = 0; i < argc; ++i) {
@@ -303,13 +347,23 @@ inline auto score_overloads(const Range& overloads, Params&& params_of, const sc
                     }
                 };
 
-                if (param.type->is_enum) {
-                    // an enum parameter takes its own enum's values; an unstamped int that is one of them converts
+                const auto to = param.type->base_type;
+                if ((to == script_value_type::jai_shared_ptr_type || to == script_value_type::jai_weak_ptr_type || to == script_value_type::jai_function_type) && arg.is_null()) {
+                    if (const std::optional<size_t> cost = null_conversion_cost(arg, param, eng, distance)) {
+                        all_exact = all_exact && *cost == 0;
+                        conversion_count += *cost;
+                        loose = loose || *cost >= k_loose_conversion;
+                    } else {
+                        all_exact = all_convertible = false;
+                        ++mismatches;
+                    }
+                } else if (param.type->is_enum) {
+                    // an enum parameter takes its own enum's values (a var's twin too)
                     const type_info* tag = arg.type_info_raw();
-                    if (tag != param.type->enum_value_type) {
+                    if (!(tag && tag->is_enum && tag->enum_value_type == param.type->enum_value_type)) {
                         all_exact = false;
-                        if (arg.raw_storage_index() == script_value::TYPEID_INT && !(tag && tag->is_enum) && param.type->enum_holds(arg.unchecked_as_int())) { ++conversion_count; }
-                        else { all_convertible = false; ++mismatches; }
+                        all_convertible = false;
+                        ++mismatches;
                     }
                 } else if (arg_type == script_value_type::jai_int_type && arg_type == param.type->base_type && arg.type_info_raw() && arg.type_info_raw()->is_enum) {
                     all_exact = false;   // an enum's value into an int parameter converts
@@ -330,12 +384,14 @@ inline auto score_overloads(const Range& overloads, Params&& params_of, const sc
                                     // shared_ptr<T> -> T requires unwrapping, count as conversion
                                     all_exact = false;
                                     conversion_count++;
+                                    ++unwraps;
                                 }
                             } else if (const size_t steps = base_distance(arg_class_def, param.type->type_name); steps != SIZE_MAX) {
                                 // Derived type - allow but rank as an implicit conversion, nearer bases first
                                 all_exact = false;
                                 conversion_count++;
                                 distance += steps;
+                                unwraps += arg_type == script_value_type::jai_shared_ptr_type && param.type->base_type == script_value_type::jai_object_type;
                             } else {
                                 convert_or_mismatch();
                             }
@@ -387,6 +443,8 @@ inline auto score_overloads(const Range& overloads, Params&& params_of, const sc
             order = conversion_count < best_conversion_count ? -1 : 1;
         } else if (distance != best_distance) {
             order = distance < best_distance ? -1 : 1;
+        } else if (unwraps != best_unwraps) {
+            order = unwraps < best_unwraps ? -1 : 1;
         } else {
             order = 0;
         }
@@ -399,6 +457,7 @@ inline auto score_overloads(const Range& overloads, Params&& params_of, const sc
             best_defaults_used = defaults_used;
             best_conversion_count = conversion_count;
             best_distance = distance;
+            best_unwraps = unwraps;
         } else if (order == 0 && !verdict.rival) {
             verdict.rival = &overload;
         }
@@ -602,13 +661,19 @@ inline const std::shared_ptr<function_decl>* class_definition::resolve_method_ov
     return best_ast;
 }
 
-inline bool class_definition::method_arity_decides(uint64_t name_id, size_t argc) const {
-    auto it = method_overloads_.find(name_id);
-    if (it == method_overloads_.end()) { return false; }
-    size_t takes = 0;
-    for (const auto& o : it->second) { takes += arity_accepts(o->parameters, argc) ? 1 : 0; }
-    return takes == 1;
+inline std::shared_ptr<function_decl> class_definition::method_of_count(uint64_t name_id, size_t argc) const {
+    std::shared_ptr<function_decl> result;
+    if (auto it = method_overloads_.find(name_id); it != method_overloads_.end()) {
+        for (const auto& o : it->second) {
+            if (!arity_accepts(o->parameters, argc)) { continue; }
+            if (result) { return nullptr; }
+            result = o;
+        }
+    }
+    return result;
 }
+
+inline bool class_definition::method_arity_decides(uint64_t name_id, size_t argc) const { return method_of_count(name_id, argc) != nullptr; }
 
 inline checked_result<const std::shared_ptr<function_decl>*> class_definition::resolve_method_overload_ref(
     uint64_t name_id, const script_value* args, size_t argc) const {

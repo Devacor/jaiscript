@@ -18,16 +18,19 @@
 //   object_comparison_reversed(l, r, id), object_spaceship_reversed(l, r), object_spaceship_equality(l, r)   // <=> answers
 //   std::optional<checked_result<script_value>> object_reflected(l, r, id)   // r's bound reflected operator taking l (C++'s op(L, const R&))
 //   const class_definition* operand_class(const script_value&); uint64_t equality_id()   // an operand's class (null: no object)
+//   bool truthy(const script_value&)   // a comparison operator's result, read as a condition reads it
 //   bool unwinding(); bool parallel_worker(); size_t& equality_depth()   // memberwise ==/<=> levels nested natively
 //   checked_result<script_value> equal(l, r)   // the backend's == entry
 //   checked_result<script_value> spaceship_member(l, r, order_walk*)   // the backend's <=> on a member pair of a walk
 // and the class-operator hooks listed above object_equality_via_method below.
 
 #include <jaiscript/core/value.hpp>
+#include <jaiscript/detail/arg_capture.hpp>
 #include <jaiscript/detail/structural_ordering.hpp>
 #include <jaiscript/detail/lexer.hpp>
 #include <jaiscript/detail/scalar_ops.hpp>
 #include <jaiscript/detail/char_promotion.hpp>
+#include <jaiscript/detail/enum_flags.hpp>
 #include <jaiscript/detail/string_join.hpp>
 #include <jaiscript/detail/utf8_operands.hpp>
 #include <jaiscript/detail/structural_equality.hpp>
@@ -100,7 +103,11 @@ namespace jai::detail {
 		}
 		if constexpr (Op == arith_op::add) {
 			if (li == script_value::TYPEID_STRING || ri == script_value::TYPEID_STRING) {
-				if (!h.joins_text && string_beside_scalar(li, ri)) [[unlikely]] { return string_plus_refused(li, ri); }
+				// a string or a char beside the string joins as it stands; any other operand asks the join's rule
+				if (const size_t other = li == script_value::TYPEID_STRING ? ri : li;
+				    !h.joins_text && other != script_value::TYPEID_STRING && other != script_value::TYPEID_CHAR) [[unlikely]] {
+					if (auto refused = string_join_refused(l, r, h.engine())) { return *refused; }
+				}
 				return h.concat(l, r);
 			}
 		}
@@ -110,7 +117,7 @@ namespace jai::detail {
 
 	// a worker reads only the instance's class (no method-value copy); the operator call that follows raises the parallel verdict
 	inline bool worker_operator_takes(const script_value& l, const script_value& r, uint64_t id) {
-		const class_definition* cd = operand_instance_class(l);
+		const class_definition* cd = worker_operand_class(l);
 		return cd && binary_operator_accepts(cd, id, r);
 	}
 
@@ -209,6 +216,7 @@ namespace jai::detail {
 		if (numeric_storage(li) && numeric_storage(ri)) { return h.make_bool(ordered<Op>(as_script_float(l, li), as_script_float(r, ri))); }
 		if (li == script_value::TYPEID_STRING && ri == script_value::TYPEID_STRING) { return h.make_bool(ordered<Op>(l.unchecked_as_string(), r.unchecked_as_string())); }
 		if (li == script_value::TYPEID_BOOL && ri == script_value::TYPEID_BOOL) { return h.make_bool(ordered<Op>(l.unchecked_as_bool(), r.unchecked_as_bool())); }
+		if (bool_beside_int(li, ri)) { return h.make_bool(ordered<Op>(bool_promoted_int(l), bool_promoted_int(r))); }
 		return std::nullopt;
 	}
 
@@ -235,6 +243,10 @@ namespace jai::detail {
 		if (!object_storage(li) && !object_storage(ri)) {
 			if (auto result = ordering_on_values<Op>(h, left, right, li, ri)) { return std::move(*result); }
 			if (math::owns_comparison(li, ri)) [[unlikely]] { return math::ordering_error(left, right); }
+			if (li == script_value::TYPEID_PROFILE_SECTION && ri == script_value::TYPEID_PROFILE_SECTION) {   // sections order by identity
+				return h.make_bool(ordered<Op>(std::less<const void*>{}(left.unchecked_profile_section(), right.unchecked_profile_section()) ? -1
+				                               : std::less<const void*>{}(right.unchecked_profile_section(), left.unchecked_profile_section()) ? 1 : 0, 0));
+			}
 			return type_mismatch_error(order_invalid_text<Op>());
 		}
 		const auto wrapped_left = left.try_unwrap_transparent_wrapper(), wrapped_right = right.try_unwrap_transparent_wrapper();
@@ -251,8 +263,7 @@ namespace jai::detail {
 		if (h.unwinding()) { return h.make_bool(false); }
 		if (auto reflected = h.object_reflected(left, right, method_id)) {
 			if (!*reflected) { return reflected->error_value(); }
-			const script_value& answer = reflected->value().deref();
-			return h.make_bool(answer.is_bool() ? answer.unchecked_as_bool() : true);
+			return h.make_bool(h.truthy(reflected->value()));
 		}
 		if (h.unwinding()) { return h.make_bool(false); }
 		if (auto reversed = h.object_comparison_reversed(left, right, method_id)) {
@@ -278,12 +289,19 @@ namespace jai::detail {
 		if (h.unwinding()) { return checked_result<bool>(false); }
 		if (auto reflected = h.object_reflected(left, right, h.equality_id())) {
 			if (!*reflected) { return checked_result<bool>(reflected->error_value()); }
-			const script_value& answer = reflected->value().deref();
-			return checked_result<bool>(answer.is_bool() ? answer.unchecked_as_bool() : true);
+			return checked_result<bool>(h.truthy(reflected->value()));
 		}
 		if (h.unwinding()) { return checked_result<bool>(false); }
 		if (h.operand_class(left) == h.operand_class(right)) { return std::nullopt; }
 		return h.object_equality(right, left);
+	}
+
+	// How two values of a class answer ==: an operator== that takes the other operand (either side), else <=> as (a <=> b) == 0;
+	// nullopt when the class declares neither
+	template <class Host>
+	inline std::optional<checked_result<bool>> declared_equality(Host& h, const script_value& left, const script_value& right) {
+		if (auto custom = equality_candidates(h, left, right)) { return custom; }
+		return h.object_spaceship_equality(left, right);
 	}
 
 	template <class Host>
@@ -342,15 +360,12 @@ namespace jai::detail {
 		// null-ness is a storage property: a typed-but-uninitialized slot compares like null
 		if (unwrapped_left.is_null() || unwrapped_right.is_null()) { return h.make_bool(unwrapped_left.is_null() && unwrapped_right.is_null()); }
 		if (math::owns_comparison(left.raw_storage_index(), right.raw_storage_index())) [[unlikely]] { return h.make_bool(math::equal(left, right)); }
+		if (bool_beside_int(unwrapped_left.raw_storage_index(), unwrapped_right.raw_storage_index())) { return h.make_bool(bool_promoted_int(unwrapped_left) == bool_promoted_int(unwrapped_right)); }
 		if (unwrapped_left.type() != unwrapped_right.type()) {
 			if (unwrapped_left.is_object() || unwrapped_right.is_object()) {   // a class's ==, or its <=>, may take the other kind (either side, C++20)
-				if (auto custom = equality_candidates(h, left, right)) {
-					if (!*custom) { return custom->error_value(); }
-					return h.make_bool(custom->value());
-				}
-				if (auto mixed = h.object_spaceship_equality(left, right)) {
-					if (!*mixed) { return mixed->error_value(); }
-					return h.make_bool(mixed->value());
+				if (auto declared = declared_equality(h, left, right)) {
+					if (!*declared) { return declared->error_value(); }
+					return h.make_bool(declared->value());
 				}
 			}
 			return h.make_bool(false);
@@ -380,14 +395,12 @@ namespace jai::detail {
 				return parallel_operator_refused<script_value>(h, h.worker_equality_refused(left) ? left : right, { h.ids().equal_equal, h.ids().spaceship });
 			}
 		}
-		if (auto custom = equality_candidates(h, left, right)) {
-			if (!*custom) { return custom->error_value(); }
-			return h.make_bool(custom->value());
+		if (auto declared = declared_equality(h, left, right)) {
+			if (!*declared) { return declared->error_value(); }
+			return h.make_bool(declared->value());
 		}
-		if (auto from_spaceship = h.object_spaceship_equality(left, right)) {
-			if (!*from_spaceship) { return from_spaceship->error_value(); }
-			return h.make_bool(from_spaceship->value());
-		}
+		// two handles to different objects whose class declares no equality are distinct
+		if (left.deref().is_shared_ptr_type() && right.deref().is_shared_ptr_type()) { return h.make_bool(false); }
 		// script class instances: same class, fieldwise
 		if (auto instances = script_instance_pair(left, right)) {
 			if (native) { return instances_equal(h, left, right, instances->first, instances->second); }
@@ -397,6 +410,10 @@ namespace jai::detail {
 		auto left_holder = const_cast<script_value&>(left).get_object_holder();
 		auto right_holder = const_cast<script_value&>(right).get_object_holder();
 		if (left_holder && right_holder) { return h.make_bool(left_holder == right_holder); }
+		// a section is its node: copies are one section, and every inert section is one
+		if (left.deref().raw_storage_index() == script_value::TYPEID_PROFILE_SECTION && right.deref().raw_storage_index() == script_value::TYPEID_PROFILE_SECTION) {
+			return h.make_bool(left.deref().unchecked_profile_section() == right.deref().unchecked_profile_section());
+		}
 		return h.make_bool(false);
 	}
 
@@ -408,6 +425,7 @@ namespace jai::detail {
 	template <class Host>
 	checked_result<script_value> binary_not_equal(Host& h, const script_value& left, const script_value& right) {
 		if (auto expired = weak_equals_null(left, right)) { return h.make_bool(!*expired); }
+		if (same_handle_object(left, right)) { return h.make_bool(false); }
 		if (auto custom = h.object_inequality(left, right)) {
 			if (!*custom) { return custom->error_value(); }
 			return h.make_bool(custom->value());
@@ -458,6 +476,13 @@ namespace jai::detail {
 	}
 
 	template <bit_op Op>
+	constexpr const char* bit_flags_mixed_text() {
+		if constexpr (Op == bit_op::bit_and) { return "Cannot apply & to '{0}' and '{1}': an enum_flags value combines only with its own type"; }
+		else if constexpr (Op == bit_op::bit_or) { return "Cannot apply | to '{0}' and '{1}': an enum_flags value combines only with its own type"; }
+		else { return "Cannot apply ^ to '{0}' and '{1}': an enum_flags value combines only with its own type"; }
+	}
+
+	template <bit_op Op>
 	constexpr const char* bit_invalid_text() {
 		if constexpr (Op == bit_op::bit_and) { return "Bitwise & requires integer operands"; }
 		else if constexpr (Op == bit_op::bit_or) { return "Bitwise | requires integer operands"; }
@@ -483,19 +508,22 @@ namespace jai::detail {
 			return type_mismatch_error(bit_invalid_text<Op>());
 		}
 		const script_int a = left.unchecked_as_int(), b = right.unchecked_as_int();
-		if constexpr (Op == bit_op::bit_and) { return h.make_int(a & b); }
-		else if constexpr (Op == bit_op::bit_or) { return h.make_int(a | b); }
-		else if constexpr (Op == bit_op::bit_xor) { return h.make_int(a ^ b); }
-		else {
-			if (b < 0 || b > 63) { return type_mismatch_error("Shift amount must be between 0 and 63"); }
-			if constexpr (Op == bit_op::shift_left) { return h.make_int(a << b); }
-			else { return h.make_int(a >> b); }
+		if constexpr (Op == bit_op::bit_and || Op == bit_op::bit_or || Op == bit_op::bit_xor) {
+			const script_int bits = Op == bit_op::bit_and ? (a & b) : Op == bit_op::bit_or ? (a | b) : (a ^ b);
+			if (enum_pair(left, right)) [[unlikely]] { return enum_bitwise_result(left, right, bits, bit_flags_mixed_text<Op>(), h.engine()); }
+			return h.make_int(bits);
+		} else {
+			script_int shifted = 0;
+			const bool ok = Op == bit_op::shift_left ? ints::try_shl(a, b, shifted) : ints::try_shr(a, b, shifted);
+			if (!ok) { return type_mismatch_error(ints::k_shift_range_text); }
+			return h.make_int(shifted);
 		}
 	}
 
 	// ---- A class operand's operator methods, one body for both backends. Beyond the hooks above the host supplies
 	//   member_target resolve_member_target(v); script_value operator_value(target, id)   // a worker reads only its pins
-	//   checked_result<script_value> operator_call(self, method, id, std::vector<script_value> args)
+	//   checked_result<script_value> operator_call(self, method, id, std::vector<script_value>&& args)   // the list is the call's own
+	//   script_value* given   // the right operand where it is the operation's own (its caller's local, not a variable or an element)
 	//   bool worker_operators_pinned(v, {ids}); const parallel_method_pin* worker_operator_pin(v, id)
 	//   std::string_view worker_operator_refusal(v, {ids})   // what a worker raises for v's unpinned operator
 	//   bool comparison_free(v)   // v's class answers none of ==, != and <=> (a memo; false where the host keeps none)
@@ -503,6 +531,24 @@ namespace jai::detail {
 
 	inline token_type comparison_token(const operator_ids& ids, uint64_t id) noexcept {
 		return id == ids.less ? token_type::less : id == ids.less_equal ? token_type::less_equal : id == ids.greater ? token_type::greater : token_type::greater_equal;
+	}
+
+	// An operator's argument: the operand, the operation's own with the place it is held with (hold_operand), of which operator_call binds one
+	template <class Host>
+	const script_value& operand_argument(const Host& h, const script_value& operand) { return h.given && deferred_argument(*h.given) && &operand == &h.given->deref() ? *h.given : operand; }
+
+	// An operator's call with its operand. The operation's own (h.given) is the argument itself, as a method call's is: a temporary is a
+	// by-value parameter without a copy. What the call leaves of it goes back, to die after the result
+	template <class Host>
+	checked_result<script_value> operator_call_with(Host& h, const script_value& self, const script_value& method_val, uint64_t id, const script_value& operand) {
+		std::vector<script_value> args;
+		const script_value& argument = operand_argument(h, operand);
+		const bool given = &argument == h.given, held = given && &operand != h.given;
+		if (held) { deferred_argument(argument)->argument_source->lent = true; }
+		if (given && !held) { args.push_back(std::move(*h.given)); } else { args.push_back(argument); }
+		auto result = h.operator_call(self, method_val, id, std::move(args));
+		if (given && !args.empty()) { const_cast<script_value&>(operand) = std::move(args[0]); }   // a worker's call keeps the list
+		return result;
 	}
 
 	// a == b through the left operand's operator== (a transparent wrapper's, unwrapped); nullopt when none takes b
@@ -524,10 +570,10 @@ namespace jai::detail {
 			return std::nullopt;
 		}
 		if (!equality_operator_candidate(target.class_def, ids.equal_equal, ids.spaceship, right)) { return std::nullopt; }
-		auto result = h.operator_call(left, method_val, ids.equal_equal, { right });
+		auto result = operator_call_with(h, left, method_val, ids.equal_equal, right);
 		// the method's runtime error is the comparison's (a script throw in flight keeps travelling on its own)
 		if (!result && !h.unwinding()) { return checked_result<bool>(result.error_value()); }
-		if (result.has_value() && result.value().is_bool()) { return checked_result<bool>(result.value().unchecked_as_bool()); }
+		if (result.has_value() && !h.unwinding()) { return checked_result<bool>(h.truthy(result.value())); }
 		return std::nullopt;
 	}
 
@@ -545,13 +591,12 @@ namespace jai::detail {
 		if (!target) { return std::nullopt; }
 		script_value method_val = h.operator_value(target, ids.bang_equal);
 		if (!method_val.is_function() || !equality_operator_candidate(target.class_def, ids.bang_equal, ids.spaceship, right)) { return std::nullopt; }
-		auto result = h.operator_call(left, method_val, ids.bang_equal, { right });
+		auto result = operator_call_with(h, left, method_val, ids.bang_equal, right);
 		if (!result) {
 			if (h.unwinding()) { return checked_result<bool>(false); }
 			return checked_result<bool>(result.error_value());
 		}
-		if (result.value().is_bool()) { return checked_result<bool>(result.value().unchecked_as_bool()); }
-		return std::nullopt;
+		return checked_result<bool>(h.truthy(result.value()));
 	}
 
 	// The right operand's <=> where the left operand has no operator: 5 < v is (v <=> 5) > 0, a candidate only when its parameter
@@ -600,13 +645,14 @@ namespace jai::detail {
 		if (left.is_null() || right.is_null()) { return std::nullopt; }
 		const operator_ids& ids = h.ids();
 		const auto call = [&h, &ids](const script_value& self, const script_value& method_val, const script_value& arg, bool spaceship) -> std::optional<checked_result<bool>> {
-			auto result = h.operator_call(self, method_val, spaceship ? ids.spaceship : ids.equal_equal, { arg });
+			// a <=> that gives no number leaves both operands to be compared, so it takes a copy
+			auto result = spaceship ? h.operator_call(self, method_val, ids.spaceship, { operand_argument(h, arg) }) : operator_call_with(h, self, method_val, ids.equal_equal, arg);
 			if (!result) {
 				if (h.unwinding()) { return checked_result<bool>(false); }
 				return checked_result<bool>(result.error_value());
 			}
 			const script_value& r = result.value().deref();
-			if (!spaceship) { return r.is_bool() ? std::optional<checked_result<bool>>(checked_result<bool>(r.unchecked_as_bool())) : std::nullopt; }
+			if (!spaceship) { return checked_result<bool>(h.truthy(r)); }
 			if (r.is_int()) { return checked_result<bool>(r.as_int() == 0); }
 			if (r.is_float()) { return checked_result<bool>(r.as_float() == 0.0); }
 			return std::nullopt;
@@ -647,7 +693,7 @@ namespace jai::detail {
 		const bool host_refuses = declared && host_operator_dispatch(method_val) && !host_operator_accepts(method_val, right);
 		if (!declared || host_refuses || (h.operator_value(target, ids.spaceship).is_function() && !binary_operator_accepts(target.class_def, op_symbol_id, right))) {
 			if (script_value spaceship = h.operator_value(target, ids.spaceship); spaceship.is_function() && binary_operator_accepts(target.class_def, ids.spaceship, right)) {
-				auto result = h.operator_call(left, spaceship, ids.spaceship, { right });
+				auto result = operator_call_with(h, left, spaceship, ids.spaceship, right);
 				if (!result) {
 					if (h.unwinding()) { return std::nullopt; }
 					return checked_result<bool>(result.error_value());
@@ -662,9 +708,9 @@ namespace jai::detail {
 			}
 			if (!declared || host_refuses) { return std::nullopt; }
 		}
-		auto result = h.operator_call(left, method_val, op_symbol_id, { right });
+		auto result = operator_call_with(h, left, method_val, op_symbol_id, right);
 		if (!result && !h.unwinding()) { return checked_result<bool>(result.error_value()); }
-		if (result.has_value() && result.value().is_bool()) { return checked_result<bool>(result.value().unchecked_as_bool()); }
+		if (result.has_value() && !h.unwinding()) { return checked_result<bool>(h.truthy(result.value())); }
 		return std::nullopt;
 	}
 
@@ -686,7 +732,7 @@ namespace jai::detail {
 			return std::nullopt;
 		}
 		if (host_operator_dispatch(method_val) && !host_operator_accepts(method_val, right)) { return std::nullopt; }
-		auto result = h.operator_call(left, method_val, op_symbol_id, { right });
+		auto result = operator_call_with(h, left, method_val, op_symbol_id, right);
 		if (!result && !h.unwinding()) { return checked_result<script_value>(result.error_value()); }
 		if (result.has_value()) { return checked_result<script_value>(std::move(result.value())); }
 		return std::nullopt;
@@ -728,10 +774,10 @@ namespace jai::detail {
 		if (!owner) { return std::nullopt; }
 		script_value method_val = h.operator_value(owner, id);
 		if (!method_val.is_function()) { return std::nullopt; }
-		std::vector<script_value> args;
-		if (form != incdec_form::prefix) { args.push_back(form == incdec_form::postfix ? h.make_int(0) : right); }
-		if (!in_place_operator_accepts(owner.class_def, id, args.empty() ? nullptr : &args.back())) { return std::nullopt; }
-		auto result = h.operator_call(target, method_val, id, std::move(args));
+		const script_value postfix_int = h.make_int(0);
+		const script_value* const operand = form == incdec_form::prefix ? nullptr : form == incdec_form::postfix ? &postfix_int : &right;
+		if (!in_place_operator_accepts(owner.class_def, id, operand)) { return std::nullopt; }
+		auto result = operand ? operator_call_with(h, target, method_val, id, *operand) : h.operator_call(target, method_val, id, {});
 		if (!result) {
 			if (h.unwinding()) { return checked_result<script_value>(h.make_null()); }
 			return checked_result<script_value>(result.error_value());
@@ -739,29 +785,69 @@ namespace jai::detail {
 		return checked_result<script_value>(std::move(result.value()));
 	}
 
-	// A compound whose target or operand is an object (an element's, a reference's, a map value's), past object_operator_in_place:
-	// the target class's binary operator, else the operand's reflected one; nullopt keeps the compound's text
+	// a op b by the host's global operator (add_function("+", ...)), asked ahead of the classes' own; nullopt when none takes the operands
+	template <class Host>
+	std::optional<checked_result<script_value>> global_operator(Host& h, const script_value& left, token_type op, const script_value& right) {
+		const engine_operator_table* const table = h.global_operators();
+		if (!table || !table->any()) { return std::nullopt; }
+		const script_value taker = table->overload(binary_op_slot(op), left, right);
+		if (!taker.is_function()) { return std::nullopt; }
+		return h.table_operator_call(taker, comparison_name(op) ? comparison_name(op) : binary_op_name(op), left, operand_argument(h, right));
+	}
+
+	// a op= b through a binary operator when a is a handle: the held object takes a result that is its to take
+	// (compound_into_held_object) and the compound's value is the handle, which the slot's own store keeps. The operator may have moved,
+	// re-pointed or removed what a reference names, so it is read again, and held apart from its storage while the object's operator= runs
+	template <class Host>
+	std::optional<checked_result<script_value>> compound_result_for_handle(Host& h, const script_value& left, std::optional<checked_result<script_value>> custom) {
+		if (!custom || !*custom || h.unwinding()) { return custom; }
+		auto now = ref_checked_deref(left);
+		if (!now) { return custom; }   // gone: the store tells it
+		auto taken = compound_into_held_object(now.value(), custom->value(), h.engine());
+		if (!taken) { return custom; }
+		if (!*taken) { return checked_result<script_value>(taken->error_value()); }
+		return now;
+	}
+
+	// a op= b on a named object whose class declares no op=: the class's binary operator (object_arithmetic_via_method)
+	template <class Host>
+	std::optional<checked_result<script_value>> object_compound_via_method(Host& h, const script_value& left, const script_value& right, uint64_t op_symbol_id) {
+		return compound_result_for_handle(h, left, object_arithmetic_via_method(h, left.deref(), right, op_symbol_id));
+	}
+
+	// what it answers a compound (compound < 0: none is running), ahead of the arithmetic's own rules
+	template <class Host>
+	JAI_NOINLINE std::optional<checked_result<script_value>> compound_by_global(Host& h, const script_value& left, token_type op, const script_value& right, int compound) {
+		return compound < 0 ? std::nullopt : compound_result_for_handle(h, left, global_operator(h, left, op, right));
+	}
+
+	// a compound's binary operator's id
+	inline uint64_t binary_operator_id(const operator_ids& ids, token_type op) noexcept {
+		switch (op) {
+			case token_type::plus: return ids.plus;
+			case token_type::minus: return ids.minus;
+			case token_type::star: return ids.star;
+			case token_type::slash: return ids.slash;
+			case token_type::percent: return ids.percent;
+			case token_type::ampersand: return ids.ampersand;
+			case token_type::pipe: return ids.pipe;
+			case token_type::caret: return ids.caret;
+			case token_type::left_shift: return ids.left_shift;
+			case token_type::right_shift: return ids.right_shift;
+			default: return 0;
+		}
+	}
+
+	// A compound whose target or operand is an object, past object_operator_in_place: the host's global operator, the target class's binary
+	// operator, else the operand's reflected one; nullopt keeps the compound's text
 	template <class Host>
 	std::optional<checked_result<script_value>> object_compound_operand(Host& h, const script_value& left, token_type op, const script_value& right) {
-		const operator_ids& ids = h.ids();
-		uint64_t id = 0;
-		switch (op) {
-			case token_type::plus: id = ids.plus; break;
-			case token_type::minus: id = ids.minus; break;
-			case token_type::star: id = ids.star; break;
-			case token_type::slash: id = ids.slash; break;
-			case token_type::percent: id = ids.percent; break;
-			case token_type::ampersand: id = ids.ampersand; break;
-			case token_type::pipe: id = ids.pipe; break;
-			case token_type::caret: id = ids.caret; break;
-			case token_type::left_shift: id = ids.left_shift; break;
-			case token_type::right_shift: id = ids.right_shift; break;
-			default: return std::nullopt;
+		if (auto taken = global_operator(h, left, op, right)) { return compound_result_for_handle(h, left, std::move(taken)); }
+		const uint64_t id = binary_operator_id(h.ids(), op);
+		if (left.deref().is_object()) {
+			if (auto custom = object_compound_via_method(h, left, right, id)) { return custom; }
 		}
-		if (left.is_object()) {
-			if (auto custom = object_arithmetic_via_method(h, left, right, id)) { return custom; }
-		}
-		if (right.is_object()) { return object_reflected_via_method(h, left, right, id); }
+		if (right.is_object()) { return compound_result_for_handle(h, left, object_reflected_via_method(h, left.deref(), right, id)); }
 		return std::nullopt;
 	}
 
@@ -772,7 +858,7 @@ namespace jai::detail {
 		const operator_ids& ids = h.ids();
 		const uint64_t id = op == token_type::minus ? ids.minus : op == token_type::plus ? ids.plus : ids.tilde;
 		if (h.parallel_worker() && !h.worker_operators_pinned(operand, { id })) [[unlikely]] {
-			if (declares_unary_operator(operand_instance_class(operand), id)) { return parallel_operator_refused<script_value>(h, operand, { id }); }
+			if (declares_unary_operator(worker_operand_class(operand), id)) { return parallel_operator_refused<script_value>(h, operand, { id }); }
 			return std::nullopt;
 		}
 		auto target = h.resolve_member_target(operand);
@@ -793,6 +879,9 @@ namespace jai::detail {
 		const script_value& v = callee.deref();
 		if (v.type() != script_value_type::jai_object_type && v.type() != script_value_type::jai_shared_ptr_type) { return h.make_null(); }
 		const uint64_t id = h.ids().call;
+		if (auto access = enforce_operator_access(operand_instance_class(v), id); !access) [[unlikely]] {   // the call it is asked for raises it
+			return script_value::make_function(script_function([refused = access.error_value()](const std::vector<script_value>&) -> checked_result<script_value> { return refused; }), h.engine());
+		}
 		if (h.parallel_worker()) [[unlikely]] {
 			// a worker calls the region's pin of operator() on this backend (the class's own method value is shared by every worker)
 			const parallel_method_pin* pin = h.worker_operator_pin(v, id);
@@ -818,14 +907,15 @@ namespace jai::detail {
 		const size_t li = left.raw_storage_index();
 		const size_t ri = right.raw_storage_index();
 		if (li == script_value::TYPEID_CPP_BOUND || ri == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
-			return evaluate_arithmetic(h, li == script_value::TYPEID_CPP_BOUND ? left.bound_decoded_temp() : left, op,
+			if (auto taken = compound_by_global(h, left_in, op, right, compound)) { return std::move(*taken); }
+			return evaluate_arithmetic(h, li == script_value::TYPEID_CPP_BOUND ? left.bound_decoded_temp() : left_in, op,
 			                           ri == script_value::TYPEID_CPP_BOUND ? right.bound_decoded_temp() : right, compound);
 		}
 		// &= |= ^= <<= >>=: an operand that is not an integer (a char promotes) takes the compound's text
 		if (bitwise_token(op)) [[unlikely]] {
 			const auto integral = [](size_t idx) { return idx == script_value::TYPEID_INT || idx == script_value::TYPEID_CHAR; };
 			if (compound >= 0 && (!integral(li) || !integral(ri))) {
-				if (auto custom = object_compound_operand(h, left, op, right)) { return std::move(*custom); }
+				if (auto custom = object_compound_operand(h, left_in, op, right)) { return std::move(*custom); }
 				return compound_mismatch(static_cast<size_t>(compound), left, right, h.engine());
 			}
 			const operator_ids& ids = h.ids();
@@ -838,14 +928,22 @@ namespace jai::detail {
 			}
 		}
 		if (utf8_operands(li, ri)) [[unlikely]] {
+			if (auto taken = compound_by_global(h, left_in, op, right, compound)) { return std::move(*taken); }
 			return utf8_rewrapped(evaluate_arithmetic(h, utf8_unwrapped(left, h.engine()), op, utf8_unwrapped(right, h.engine()), compound), h.engine());
 		}
 		if (char_operands_promote(li, ri)) [[unlikely]] {
 			return evaluate_arithmetic(h, char_promoted(left, h.engine()), op, char_promoted(right, h.engine()), compound);
 		}
 		if (op == token_type::plus && (li == script_value::TYPEID_STRING || ri == script_value::TYPEID_STRING)) {
-			if (!h.joins_text && string_beside_scalar(li, ri)) [[unlikely]] {
-				return compound >= 0 ? compound_mismatch(static_cast<size_t>(compound), left, right, h.engine()) : string_plus_refused(li, ri);
+			if (const size_t other = li == script_value::TYPEID_STRING ? ri : li;
+			    !h.joins_text && other != script_value::TYPEID_STRING && other != script_value::TYPEID_CHAR) [[unlikely]] {
+				if (auto taken = compound_by_global(h, left_in, op, right, compound)) { return std::move(*taken); }
+				if (compound >= 0 && li == script_value::TYPEID_OBJECT && object_adds(left, right, h.engine())) {
+					if (auto custom = object_compound_operand(h, left_in, op, right)) { return std::move(*custom); }
+				}
+				if (auto refused = string_join_refused(left, right, h.engine())) {
+					return compound >= 0 ? compound_mismatch(static_cast<size_t>(compound), left, right, h.engine()) : *refused;
+				}
 			}
 			return h.concat(left, right);
 		}
@@ -861,7 +959,7 @@ namespace jai::detail {
 		if (!left_numeric || !numeric_storage(ri)) {
 			if (math::owns_arithmetic(li, ri)) [[unlikely]] { return math::binary(math::bop_of(op), left, right, h.engine()); }
 			if (compound >= 0) {
-				if (auto custom = object_compound_operand(h, left, op, right)) { return std::move(*custom); }
+				if (auto custom = object_compound_operand(h, left_in, op, right)) { return std::move(*custom); }
 				return compound_mismatch(static_cast<size_t>(compound), left, right, h.engine());
 			}
 			return checked_result<script_value>(make_error_code(runtime_error_code::invalid_numeric_operand), left_numeric ? "Right operand must be numeric" : "Left operand must be numeric");
@@ -886,9 +984,9 @@ namespace jai::detail {
 		if (op == token_type::plus) {
 			const script_value c = current.raw_storage_index() == script_value::TYPEID_CPP_BOUND ? current.bound_decoded_temp() : current;
 			const script_value r = right.raw_storage_index() == script_value::TYPEID_CPP_BOUND ? right.bound_decoded_temp() : right;
-			if (compound_plus_text(c, r, text_slot) == compound_text::mismatch) { return compound_mismatch(0, c, r, h.engine()); }
+			if (compound_plus_text(c, r, text_slot) == compound_text::mismatch && !compound_text_joins(c, r, h.engine())) { return compound_mismatch(0, c, r, h.engine()); }
 		}
-		return evaluate_arithmetic(h, current, op, right, compound_index(op));
+		return evaluate_arithmetic(h, current_in, op, right, compound_index(op));
 	}
 
 }

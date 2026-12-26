@@ -92,7 +92,7 @@ public:
 			}
 		});
 
-		// The cap is a backstop: memory and time bound a runaway recursion first (frames are charged every 10000 levels)
+		// The cap is a backstop: memory and time bound a runaway recursion first (frames are charged every 1000 levels)
 		test("vm_runaway_recursion_trips_the_memory_cap", [this]() {
 			auto eng = jai::foundry::make_default_engine();
 			eng->set_backend(backend_type::vm);
@@ -116,6 +116,7 @@ public:
 			try { eng->execute("int forever(int n) { return forever(n + 1) + 1; } forever(0);"); }
 			catch (const std::exception& error) { message = error.what(); }
 			check_true(message.find("Script execution budget exceeded") != std::string::npos, "got: " + message);
+			eng->execution_budget(jai::foundry::k_test_budget_seconds);
 			check_eq(script_int(42), eng->execute("40 + 2;").as_int());
 		});
 
@@ -175,13 +176,13 @@ public:
 			auto eng = jai::foundry::make_default_engine();
 			eng->set_backend(backend_type::vm);
 			eng->execution_budget(0);
-			configure(*eng, backend_type::vm, size_t(std::numeric_limits<int>::max()));
+			configure(*eng, backend_type::vm, 100000);   // a default evaluated in registers may take no native stack: there the cap is what ends it, and without one the machine's memory
 			eng->execute("int left = 0; int f(int d = left > 0 ? g() : 0) { return d + 1; } int g() { left -= 1; return f(); }");
 			check_eq(script_int(11), eng->execute("left = 10; f();").as_int());
 			std::string message;
 			try { eng->execute("left = 100000000; f();"); }
 			catch (const std::exception& error) { message = error.what(); }
-			check_true(message.find("Native stack exhausted before the call-depth cap") != std::string::npos, "got: " + message);
+			check_true(message.find("Native stack exhausted before the call-depth cap") != std::string::npos || message.find("Maximum recursion depth exceeded") != std::string::npos, "got: " + message);
 			check_eq(script_int(11), eng->execute("left = 10; f();").as_int());
 		});
 
@@ -307,6 +308,71 @@ public:
 				eng->execute(std::string("var f = null; for (int i = 0; i < 100000; i++) { var g = f; f = [g]() { return g; }; } int length = 0; var at = f; "
 				                         "while (at != null && length < 3) { at = at(); length += 1; } ") + drop);
 				check_eq(script_int(3), eng->execute("length").as_int());
+			}
+		});
+
+		// The cap counts active calls whatever the VM grafts: a call grafted inside another graft (in a try or not, two, three and four
+		// deep) keeps its level, so a recursion meets the cap at the depth its calls written out meet it, at cap - 1, cap and cap + 1
+		test("the_cap_counts_every_active_call_through_grafts_and_try_frames", [this]() {
+			const std::string defs =
+				"int rec(int a, int d) { if (d > 0) { return rec(a, d - 1) + 1; } return a; }\n"
+				"int u1(int d) { return rec(0, d) + 0; }\n"
+				"int t1(int d) { int r = 0; try { r = rec(0, d); } catch (e) { r = -1; } return r; }\n"
+				"int t2(int d) { int r = 0; try { r = u1(d); } catch (e) { r = -1; } return r; }\n"
+				"int n2(int d) { int r = 0; r = u1(d); return r; }\n"
+				"int sum_rec(int n, int d) { int acc = 0; for (int i = 0; i < n; ++i) { acc += rec(i, d) * 5; } return acc; }\n"
+				"int capped(int n, int d) { int out = 0; try { out = sum_rec(n, d); } catch (e) { out = -1; } return out; }\n"
+				"int viaval(int d) { var f = u1; int r = 0; try { r = f(d); } catch (e) { r = -1; } return r; }\n"
+				"int u2(int d) { return u1(d) + 0; }\n"
+				"int u3(int d) { return u2(d) + 0; }\n"
+				"int n3(int d) { int r = 0; r = u2(d); return r; }\n"
+				"int t3(int d) { int r = 0; try { r = u2(d); } catch (e) { r = -1; } return r; }\n"
+				"int t4(int d) { int r = 0; try { r = u3(d); } catch (e) { r = -1; } return r; }\n"
+				"int n4(int d) { int r = 0; for (int i = 0; i < 2; ++i) { r = u3(d); } return r; }\n"
+				"bool pos(int d) { return rec(0, d) >= 0; }\n"
+				"int cg(int d) { if (pos(d)) { return d; } return -2; }\n"
+				"int cgt(int d) { int r = 0; try { if (pos(d)) { r = d; } } catch (e) { r = -1; } return r; }\n";
+			struct form { std::string call; int levels; bool catches; int scale; int offset; };
+			const std::vector<form> forms = {
+				{"rec(0, D)", 1, false, 1, 0}, {"u1(D)", 2, false, 1, 0}, {"t1(D)", 2, true, 1, 0}, {"t2(D)", 3, true, 1, 0}, {"n2(D)", 3, false, 1, 0},
+				{"sum_rec(4, D)", 2, false, 20, 30}, {"capped(4, D)", 3, true, 20, 30}, {"viaval(D)", 3, true, 1, 0},
+				{"u2(D)", 3, false, 1, 0}, {"n3(D)", 4, false, 1, 0}, {"t3(D)", 4, true, 1, 0}, {"t4(D)", 5, true, 1, 0}, {"n4(D)", 5, false, 1, 0},
+				{"cg(D)", 3, false, 1, 0}, {"cgt(D)", 3, true, 1, 0}};
+			const int cap = 40;
+			for (bool proofs : {true, false}) {
+				for (const auto& f : forms) {
+					for (int active = cap - 1; active <= cap + 1; ++active) {
+						const int d = active - f.levels;
+						auto eng = make_engine();
+						eng->type_proofs(proofs);
+						configure(*eng, eng->get_backend_type(), cap);
+						std::string call = f.call;
+						call.replace(call.find('D'), 1, std::to_string(d));
+						std::string got;
+						try { got = std::to_string(eng->execute(defs + call + ";").as_int()); }
+						catch (const std::exception& error) { got = error.what(); }
+						const std::string want = active <= cap ? std::to_string(f.scale * d + f.offset) : f.catches ? "-1" : "Maximum recursion depth exceeded - possible infinite recursion";
+						check_true(got.starts_with(want), call + " at " + std::to_string(active) + " active calls of " + std::to_string(cap) + (proofs ? "" : ", proofs off") + ": want " + want + ", got " + got);
+					}
+				}
+			}
+		});
+
+		// A leaf grafted inside a graft whose body keeps no call of its own takes its fallback once the leaf is redefined: the real call
+		// it makes runs below the outer graft's level too, so a recursion through it meets the cap where its calls written out meet it
+		test("a_nested_leafs_fallback_meets_the_cap_at_its_calls_depth", [this]() {
+			const int cap = 40, levels = 3;   // drive, outer, then the redefined leaf once a level of d and once more
+			for (int active = cap - 1; active <= cap + 1; ++active) {
+				auto eng = make_engine();
+				configure(*eng, eng->get_backend_type(), cap);
+				eng->execute("int leaf(int d) { return d; }\nint outer(int d) { return leaf(d) + 0; }\nint drive(int d) { int r = 0; for (int i = 0; i < 2; ++i) { r = outer(d); } return r; }\ndrive(5);");
+				eng->execute("int leaf(int d) { if (d > 0) { return leaf(d - 1) + 1; } return 0; }");
+				const int d = active - levels;
+				std::string got;
+				try { got = std::to_string(eng->execute("drive(" + std::to_string(d) + ");").as_int()); }
+				catch (const std::exception& error) { got = error.what(); }
+				const std::string want = active <= cap ? std::to_string(d) : "Maximum recursion depth exceeded - possible infinite recursion";
+				check_true(got.starts_with(want), "at " + std::to_string(active) + " active calls of " + std::to_string(cap) + ": want " + want + ", got " + got);
 			}
 		});
 	}

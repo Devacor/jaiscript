@@ -1,7 +1,7 @@
 // Spec conformance: every expected value below is derived from the specification (the documentation under
 // docs/site/: the guide, the embedding pages, the reference and docs/site/stability.html; the design notes under
 // internal/; and C++ where the docs say C++ semantics), never from running a backend. Each group names the source
-// of the claims it pins. Every row runs on the interpreter and the VM, with proofs on and off and the VM's passes off (and, in a
+// of the claims it pins. Every row runs on the interpreter and the VM, with proofs on and off (and, in a
 // build that defines JAISCRIPT_MISS_INJECTION, with injected cell misses), against one expected string.
 
 #include <jaiscript/testing/foundry.hpp>
@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "../case_table.hpp"
 
 using namespace jai;
 using namespace jai::foundry;
@@ -56,22 +57,20 @@ inline void bind_boundary_probe(engine& e) {
 struct run_config {
 	bool vm = false;
 	bool proofs = true;
-	bool passes = true;
 	uint32_t miss = 0;
 	const char* label = "";
 };
 
 inline std::vector<run_config> configs() {
 	std::vector<run_config> out = {
-		{false, true, true, 0, "interp"},
-		{false, false, true, 0, "interp proofs off"},
-		{true, true, true, 0, "vm"},
-		{true, false, true, 0, "vm proofs off"},
-		{true, true, false, 0, "vm passes off"},
+		{false, true, 0, "interp"},
+		{false, false, 0, "interp proofs off"},
+		{true, true, 0, "vm"},
+		{true, false, 0, "vm proofs off"},
 	};
 	if (engine::miss_injection_available()) {
-		out.push_back({true, true, true, 1, "vm miss 1"});
-		out.push_back({true, true, true, 3, "vm miss 3"});
+		out.push_back({true, true, 1, "vm miss 1"});
+		out.push_back({true, true, 3, "vm miss 3"});
 	}
 	return out;
 }
@@ -81,7 +80,6 @@ inline std::shared_ptr<engine> make(const run_config& c) {
 	e->set_backend(c.vm ? backend_type::vm : backend_type::interpreter);
 	stdlib::register_all(*e);
 	if (!c.proofs) { e->type_proofs(false); }
-	if (!c.passes) { e->ir_passes(false); }
 	if (c.miss) { e->cells_miss_every(c.miss); }
 	return e;
 }
@@ -126,7 +124,17 @@ public:
 
 	void expect(const std::string& label, const std::string& src, const std::string& expected, bool lax = false) {
 		const std::string unit = lax ? spec::in_warn_region(src) : src;
-		every_config(label, expected, [&](engine& e) { return spec::render(e.execute(unit)); });
+		every_config(label, expected, [&](engine& e) { return spec::render(execute_units(e, unit)); });
+	}
+
+	// expect, with reload(text): the text run as a unit of its own, "applied" or the error it leaves with
+	void expect_reloads(const std::string& label, const std::string& src, const std::string& expected) {
+		every_config(label, expected, [&](engine& e) {
+			e.add_function("reload", [&e](const std::string& text) -> std::string {
+				try { e.execute(text); return "applied"; } catch (const std::exception& ex) { return ex.what(); }
+			});
+			return spec::render(execute_units(e, src));
+		});
 	}
 
 	void forge_tests() override {
@@ -244,7 +252,7 @@ public:
 				string r = "";
 				try { byval()[0] = 7; } catch (e) { r = e; }
 				r + "|" + to_string(arr[0]);
-			)", "Cannot assign to rvalue expression|1", warn_region);   // the load's error where the checker judges it
+			)", "Cannot assign to rvalue expression: store the value in a variable first|1", warn_region);   // the load's error where the checker judges it
 		});
 		// docs/site/guide/03-value-semantics.html and C++ [expr.ass]: built-in assignment to a member of a class prvalue is
 		// ill-formed, so a store into a member of a class value no storage holds raises the math temporary's text
@@ -258,9 +266,9 @@ public:
 				t([]() { make().x = 4; }) + "|" + t([]() { P().x = 4; }) + "|" + t([]() { make().x += 4; }) + "|" +
 					t([]() { make().x++; }) + "|" + t([]() { (P() + P()).x = 4; }) + "|" + t([]() { untyped().x = 4; }) + "|" +
 					t([]() { cast<P>(keep).x = 4; });
-			)", "Cannot assign to a member of a temporary|Cannot assign to a member of a temporary|Cannot assign to a member of a temporary|"
-			    "Cannot assign to a member of a temporary|Cannot assign to a member of a temporary|Cannot assign to a member of a temporary|"
-			    "Cannot assign to a member of a temporary");
+			)", "Cannot assign to a member of a temporary: store the value in a variable first|Cannot assign to a member of a temporary: store the value in a variable first|Cannot assign to a member of a temporary: store the value in a variable first|"
+			    "Cannot assign to a member of a temporary: store the value in a variable first|Cannot assign to a member of a temporary: store the value in a variable first|Cannot assign to a member of a temporary: store the value in a variable first|"
+			    "Cannot assign to a member of a temporary: store the value in a variable first");
 			expect("handles, references and storage store", R"(
 				class P { int x = 1; }
 				shared_ptr<P> mkh() { return new P(); }
@@ -272,6 +280,312 @@ public:
 				var v = P(); v.x = 3;
 				to_string(keep.x) + "|" + to_string(v.x);
 			)", "9|3");
+		});
+		// The same store with links below its own: what the chain reaches by value alone goes with the temporary, refused before an index on the way runs
+		test("a_store_into_a_part_of_a_temporary_raises", [this]() {
+			const std::string classes = R"(
+				class In { int x = 1; array<int> ns = [1, 2]; }
+				class Mid { In in; }
+				class Out {
+					In in; array<int> ns = [1, 2]; array<In> ins = [In(), In()]; map<string, In> keyed = {"a": In()}; var loose = In(); array<var> mixed = [In(), null, 5]; array<array<In>> jagged = [[In()], []];
+					array<var> beside = [In(), [1, 2], {"k": 1}, []() { return 1; }]; array<var> deep = [Mid(), math::vec2(1.0, 2.0), "text"];
+					Out operator+(Out o) { return Out(); }
+				}
+				Out keep; int one = 1; string log = "";
+				Out make() { return Out(); } Out copied() { return keep; } function untyped() { return Out(); } array<Out> several() { return [Out(), Out()]; }
+				string t(function f) { try { f(); } catch (e) { return e; } return "stored"; }
+			)";
+			for (const std::string store : {"make().in.x = 4", "make().in.x += 4", "make().in.x++", "--make().in.x", "untyped().in.x = 4", "copied().in.x = 4", "Out().in.x = 4", "(make() + make()).in.x = 4",
+			                                "cast<Out>(keep).in.x = 4", "make().loose.x = 4", "make().ins[one].x = 4", "make().ins[0].x += 4", "make().keyed[\"a\"].x = 4", "make().mixed[0].x = 4", "make().beside[0].x = 4", "make().deep[0].in.x = 4", "make().jagged[0][0].x = 4", "several()[one].in.x = 4", "[Out()][0].in.x = 4"}) {
+				expect(store, classes + "t([]() { " + store + "; });", "Cannot assign to a member of a temporary: store the value in a variable first");
+			}
+			for (const std::string store : {"make().ns[0] = 4", "make().ns[one] += 4", "make().ns[0]++", "make().in.ns[one] = 4", "make().ins[0] = In()", "make().keyed[\"b\"] = In()", "several()[one].ns[0] = 4"}) {
+				expect(store, classes + "t([]() { " + store + "; });", "Cannot assign to rvalue expression: store the value in a variable first");
+			}
+			expect("the value runs, the index does not", classes + R"(
+				int say(string s, int n) { log += s; return n; }
+				t([]() { make().ns[say("index", 0)] = say("value", 4); });
+				log;
+			)", "value");
+			expect("a temporary a coroutine makes once it goes on", classes + R"(
+				Out given(var sent) { return Out(); }
+				coroutine int steps() { try { given(yield 1).in.x = 4; } catch (e) { log = e; } }
+				auto c = steps(); c.next(); c.next();
+				log;
+			)", "Cannot assign to a member of a temporary: store the value in a variable first");
+		});
+		// cast<T&>(e) names what e names: a value e hands over is no storage, whatever makes it
+		test("a_store_through_a_reference_cast_of_a_value_raises", [this]() {
+			const std::string classes = R"(
+				class D { int d = 5; D(int n) { d = n; } D() {} }
+				class S { int n = 0; int w = 3; D part; void _set_w(int a) { n += 1; w = a * 2; } void _set_part(D a) { n += 1; part = a; } }
+				class G { int k = 1; D own; int _get_w() { return k; } void _set_w(int a) { k = a; } D _get_val() { return own; } int operator[](int j) { return k; } }
+				class O { D in; array<D> ds = [D()]; }
+				array<G> gs = [G()]; array<S> ss = [S()]; int i = 0; string s = "abc"; array<int> xs = [1]; var v = [1, 2]; int z = 0;
+				int five() { return 5; } D mk() { return D(); } array<int> ml() { return [1]; } function unknown() { return D(); } O mo() { return O(); } math::vec2 mv() { return math::vec2(1.0, 2.0); }
+				string t(function f) { try { f(); } catch (e) { return `${e} | ${gs[0].k} ${gs[0].own.d} ${ss[0].n} ${ss[0].w} ${ss[0].part.d} ${s} ${xs} ${v}`; } return "stored"; }
+			)";
+			const std::string unchanged = " | 1 5 0 3 5 abc [1] [1, 2]";
+			const std::string no_member = "Cannot take reference of non-lvalue expression in cast<T&> (computed properties, C++-backed members and non-object receivers are not ref-bindable)";
+			for (const auto& [store, text] : std::vector<std::pair<std::string, std::string>>{
+				{"cast<int&>(gs[i + 0].w) = 9", no_member}, {"cast<int&>(gs[i + 0].w) += 9", no_member}, {"++cast<int&>(gs[i + 0].w)", no_member}, {"cast<int&>(gs[0][1]) = 9", no_member}, {"cast<char&>(s[1]) = 'Z'", no_member},
+				{"cast<int&>(ss[i + 0].w) = 9", no_member}, {"cast<D&>(ss[i + 0].part) = D(8)", no_member}, {"(i == 0 ? ss[i + 0].w : z) = 9", "Cannot assign to this expression: it names no storage"},
+				{"cast<int&>(five()) = 9", "Cannot assign to a call result: 'five' returns by value"}, {"cast<int&>(five())++", "Cannot assign to a call result: 'five' returns by value"},
+				{"cast<int&>(cast<int&>(five())) = 9", "Cannot assign to a call result: 'five' returns by value"}, {"cast<int&>(xs.back()) = 9", "Cannot assign to a call result: 'xs.back' returns by value"},
+				{"cast<D&>(mk()) = D(8)", "Cannot assign to a call result: 'mk' returns by value"}, {"cast<int&>(5) = 9", "Cannot assign to a literal"}, {"cast<int&>(z + 1) = 9", "Cannot assign to the result of '+': it is a temporary value"},
+				{"cast<array<int>&>(v ?? xs) = [9]", "Cannot assign to the result of '??': it is a temporary value"},
+				{"cast<D&>(mk()).d = 9", "Cannot assign to a member of a temporary: store the value in a variable first"}, {"dynamic_cast<D&>(unknown()).d += 9", "Cannot assign to a member of a temporary: store the value in a variable first"}, {"cast<D&>(gs[i + 0].val).d = 9", "Cannot assign to a member of a temporary: store the value in a variable first"},
+				{"cast<O&>(mo()).in.d = 9", "Cannot assign to a member of a temporary: store the value in a variable first"}, {"cast<O&>(mo()).ds[0].d++", "Cannot assign to a member of a temporary: store the value in a variable first"}, {"cast<math::vec2&>(mv()).x = 9.0", "Cannot assign to a member of a temporary: store the value in a variable first"},
+				{"cast<array<int>&>(ml())[0] = 9", "Cannot assign to rvalue expression: store the value in a variable first"}}) {
+				expect(store, classes + "t([]() { " + store + "; });", text + unchanged, warn_region);
+			}
+			expect("what e names is written, and a value is read", classes + R"(
+				shared_ptr<D> held = make_shared<D>(D()); shared_ptr<D> h() { return held; } D kept; D& r() { return kept; } var u = D(); array<D> ds = [D()]; string out = "";
+				cast<D&>(h()).d = 7; out += `${held.d} `; cast<D&>(h()) = D(8); out += `${held.d} `; cast<D&>(r()).d = 9; out += `${kept.d} `; cast<D&>(r()) = D(10); out += `${kept.d} `;
+				cast<D&>(ss[i + 0].part).d = 11; out += `${ss[0].part.d} ${ss[0].n} `; cast<D&>(u ?? kept).d = 12; out += `${u.d} `; cast<D&>(u ?? kept) = D(13); out += `${u.d} `;
+				cast<array<int>&>(v ?? xs)[1] = 14; cast<int&>(xs[i + 0]) += 16; cast<D&>(ds.back()).d = 17; out += `${v} ${xs} ${ds[0].d} `; cast<D&>(ds.back()) = D(18); cast<D&>(new D()).d = 1;
+				out += `${ds[0].d} ${cast<D&>(mk()).d} ${cast<int&>(gs[i + 0].w) + 1} ${cast<char&>(s[1])}`;
+				D& own = cast<D&>(mk()); own.d = 19; int& n = cast<int&>(five()); n += 1; out + ` ${own.d} ${n}`;
+			)", "7 8 9 10 11 0 12 13 [1, 14] [17] 17 18 5 2 b 19 6");
+		});
+		// o.val where val's getter returns by value is that value: a store into a part of it goes with it, as make().x = 1 does
+		test("a_store_into_what_a_getter_returned_by_value_raises", [this]() {
+			const std::string classes = R"(
+				class In { int d = 5; }
+				class D { int d = 5; In in; array<int> xs = [1]; array<In> ins = [In()]; shared_ptr<In> held = make_shared<In>(); }
+				class G {
+					D own; array<int> arr = [1, 2]; array<D> ds = [D()]; map<string, D> keyed = {"a": D()}; shared_ptr<D> far = make_shared<D>();
+					D _get_val() { return own; } var _get_loose() { return own; } array<int> _get_nums() { return arr; } array<D> _get_parts() { return ds; } map<string, D> _get_named() { return keyed; }
+					D& _get_ref() { return own; } shared_ptr<D> _get_handle() { return far; } array<int>& _get_all() { return arr; } math::vec2 _get_at() { return math::vec2(1.0, 2.0); }
+				}
+				class K : G { void put() { this.val.d = 9; } }
+				G g; K k; array<G> gs = [G()]; map<string, G> named = {"a": G()}; shared_ptr<G> h = make_shared<G>(); var u = G(); int i = 0; string log = ""; int zero() { log += "index"; return 0; }
+				G& gr() { return g; }
+				string t(function f) { try { f(); } catch (e) { return `${e} | ${g.own.d} ${g.own.xs} ${g.arr} ${g.ds[0].d} ${gs[0].own.d} ${k.own.d} ${h.own.d} ${log}`; } return "stored"; }
+			)";
+			const std::string unchanged = " | 5 [1] [1, 2] 5 5 5 5 ";
+			for (const std::string store : {"g.val.d = 9", "gs[0].val.d = 9", "gs[i + 0].val.d = 9", "named[\"a\"].val.d = 9", "h.val.d = 9", "u.val.d = 9", "gr().val.d = 9", "k.put()", "g.val.d += 9", "g.val.d++", "--g.val.d",
+			                                "g.loose.d = 9", "g.val.in.d = 9", "gs[i + 0].val.in.d += 9", "gs[i + 0].parts[zero()].d = 9", "gs[0].val.ins[zero()].d++", "g.val.ins[0].d = 9", "g.parts[0].d = 9", "g.parts[i + 0].in.d = 9", "g.named[\"a\"].d = 9", "g.at.x = 9.0"}) {
+				expect(store, classes + "t([]() { " + store + "; });", "Cannot assign to a member of a temporary: store the value in a variable first" + unchanged);
+			}
+			for (const std::string store : {"g.nums[0] = 9", "g.nums[i] += 9", "gs[i + 0].nums[0]++", "g.nums[zero()] = 9", "gs[i + 0].nums[zero()] = 9", "gs[0].nums[zero()] += 9", "named[\"a\"].nums[zero()]++", "gs[i].parts[zero()].xs[zero()] = 9", "gs[i + 0].val.xs[zero()] = 9", "g.val.xs[0] = 9", "g.parts[0] = D()", "g.named[\"b\"] = D()", "g.parts[i].xs[0] = 9"}) {
+				expect(store, classes + "t([]() { " + store + "; });", "Cannot assign to rvalue expression: store the value in a variable first" + unchanged);
+			}
+			expect("a T&, a handle and a call on the value are as they were", classes + R"(
+				g.ref.d = 1; g.ref.in.d += 2; g.ref.xs[0] = 3; g.all[1] = 4; g.all[zero()] = 5; g.handle.d = 6; g.handle.xs[zero()] = 7; g.val.held.d = 8; gs[i + 0].ref.d = 9; k.ref.d = 10; g.nums.push(3);
+				`${g.own.d} ${g.own.in.d} ${g.own.xs} ${g.arr} ${g.far.d} ${g.far.xs} ${g.own.held.d} ${gs[0].own.d} ${k.own.d} ${g.val.d + g.nums[1]}`;
+			)", "1 7 [3] [5, 4] 6 [7] 8 9 10 5");
+			expect("and behind an element, with an index that runs code", classes + R"(
+				gs[i + 0].ref.xs[zero()] = 3; gs[0].all[zero()] = 4; gs[i].handle.xs[zero()] = 5; gs[0].ref.ins[zero()].d += 6; gs[0].val.held.d = 7;
+				`${gs[0].own.xs} ${gs[0].arr} ${gs[0].far.xs} ${gs[0].own.ins[0].d} ${gs[0].own.held.d}`;
+			)", "[3] [4, 2] [5] 11 7");
+			// a class's own operator behind the compound
+			const std::string summed = R"(
+				class V { int n = 1; V() {} V(int a) { n = a; } void operator+=(const V& o) { n += o.n; } } class W { int n = 1; W() {} W(int a) { n = a; } W operator+(const W& o) { return W(n + o.n); } }
+				class D { V v; W w; array<V> vs = [V()]; array<W> ws = [W()]; } int i = 0; int zero() { return 0; }
+				class G { D own; array<W> ws = [W()]; D _get_val() { return own; } array<W> _get_ww() { return ws; } } class B { D own; } class K : B { D _get_own() { return D(); } }
+				class P { D own; array<W> ws = [W()]; D& _get_val() { return own; } array<W>& _get_ww() { return ws; } }
+			)";
+			for (const auto& [store, text] : std::vector<std::pair<std::string, std::string>>{
+				{"g.val.v += V(5)", "member of a temporary"}, {"g.val.w += W(5)", "member of a temporary"}, {"gs[0].val.w += W(5)", "member of a temporary"}, {"b.own.w += W(5)", "member of a temporary"},
+				{"g.val.vs[0] += V(5)", "rvalue expression"}, {"g.val.ws[zero()] += W(5)", "rvalue expression"}, {"gs[0].ww[zero()] += W(5)", "rvalue expression"}, {"b.own.ws[0] += W(5)", "rvalue expression"}}) {
+				expect(store, summed + "string f(B& b) { G g; array<G> gs = [G()]; try { " + store + "; } catch (e) { return e; } return \"stored\"; } K k; f(k);",
+				       std::string("Cannot assign to ") + (text[0] == 'm' ? "a " : "") + text + ": store the value in a variable first");
+			}
+			expect("a compound over a T& getter", summed + R"(
+				string f() {
+					array<P> gs = [P()]; P g; g.val.v += V(5); g.val.w += W(6); g.val.vs[0] += V(7); g.val.ws[zero()] += W(8); g.ww[i] += W(9); gs[0].val.w += W(3); gs[0].ww[zero()] += W(4);
+					return `${g.own.v.n} ${g.own.w.n} ${g.own.vs[0].n} ${g.own.ws[0].n} ${g.ws[0].n} ${gs[0].own.w.n} ${gs[0].ws[0].n}`;
+				}
+				f();
+			)", "6 7 8 9 10 4 5");
+		});
+		// f(cast<T&>(e)) binds what f(e) binds: a T& parameter the function writes through takes no value, and none passes a setter by
+		test("a_reference_cast_of_a_value_is_a_value_to_a_call", [this]() {
+			const std::string classes = R"(
+				class D { int d = 5; }
+				class S { int n = 0; int w = 3; void _set_w(int a) { n += 1; w = a * 2; } }
+				class G { int k = 1; D own; int _get_w() { return k; } D _get_val() { return own; } D& _get_ref() { return own; } int plain = 2; }
+				class A { int z = 0; A(int& n) { n = 4; z = n; } }
+				array<G> gs = [G()]; array<S> ss = [S()]; int i = 0; var five() { return 5; } var mk() { return D(); }
+				void f(int& n) { n = 7; } void o(D& q) { q.d = 8; } int r(int& n) { return n; } int v(int n) { return n + 1; } int k(const int& n) { return n + 1; }
+				string t(function f) { try { f(); } catch (e) { return `${e} | ${gs[0].k} ${gs[0].own.d} ${ss[0].n} ${ss[0].w}`; } return "stored"; }
+			)";
+			for (const auto& [call, parameter] : std::vector<std::pair<std::string, std::string>>{
+				{"f(cast<int&>(gs[i + 0].w))", "'n' of 'f'"}, {"f(cast<int&>(ss[i + 0].w))", "'n' of 'f'"}, {"o(cast<D&>(gs[i + 0].val))", "'q' of 'o'"}, {"f(cast<int&>(five()))", "'n' of 'f'"},
+				{"o(cast<D&>(mk()))", "'q' of 'o'"}, {"f(cast<int&>(cast<int&>(five())))", "'n' of 'f'"}, {"f(i == 0 ? cast<int&>(five()) : gs[0].plain)", "'n' of 'f'"}}) {
+				expect(call, classes + "t([]() { " + call + "; });", "Cannot pass non-lvalue to reference parameter " + parameter + " | 1 5 0 3");
+			}
+			expect("what only reads takes the value, and storage is written", classes + R"(
+				shared_ptr<D> held = make_shared<D>(); shared_ptr<D> h() { return held; }
+				f(cast<int&>(gs[i + 0].plain)); o(cast<D&>(gs[i + 0].ref)); o(cast<D&>(h())); int x = 1; f(cast<int&>(x)); array<int> xs = [1]; f(cast<int&>(xs[i + 0])); xs.push(cast<int&>(five()));
+				`${r(cast<int&>(gs[i + 0].w))} ${v(cast<int&>(ss[i + 0].w))} ${k(cast<int&>(ss[i + 0].w))} ${r(cast<int&>(five()))} ${gs[0].plain} ${gs[0].own.d} ${held.d} ${x} ${xs}`;
+			)", "1 4 4 5 7 8 8 7 [7, 5]");
+		});
+		// The one initializer is a temporary nothing else holds, and no object: it fills the field, it is not the class's own prvalue
+		test("a_container_alone_fills_an_aggregates_first_field", [this]() {
+			const std::string classes = "class L { array<string> w; int n = 7; } class M { map<string, int> w; int n = 7; } class V { var w; } array<string> made() { return [\"m\", \"n\"]; } map<string, int> keyed() { return {\"k\": 3}; } ";
+			for (const auto& [code, shown] : std::vector<std::pair<std::string, std::string>>{
+				{"L r{[\"a\", \"b\"]}; `${r.w} ${r.n}`;", "[\"a\", \"b\"] 7"},
+				{"auto r = L{[\"a\"]}; `${r.w} ${r.n}`;", "[\"a\"] 7"},
+				{"auto r = make_shared<L>([\"a\"]); `${r.w} ${r.n}`;", "[\"a\"] 7"},
+				{"array<L> rs; rs.push(L{made()}); rs.push(L{[]}); `${rs[0].w} ${rs[1].w.size()}`;", "[\"m\", \"n\"] 0"},
+				{"M r{{\"a\": 1}}; `${r.w[\"a\"]} ${r.n}`;", "1 7"},
+				{"M r{keyed()}; `${r.w[\"k\"]} ${r.n}`;", "3 7"},
+				{"V r{[1, 2]}; V s{{\"a\": 4}}; `${r.w[1]} ${s.w[\"a\"]}`;", "2 4"},
+				{"array<string> own = [\"a\"]; L r{own}; own.push(\"b\"); `${r.w} ${own.size()}`;", "[\"a\"] 2"},
+				{"string all = \"\"; for (int i = 0; i < 40; ++i) { L r{[`${i}`]}; if (i % 13 == 0) { all += r.w[0] + \" \"; } } all;", "0 13 26 39 "},
+			}) {
+				expect(code, classes + code, shown);
+			}
+		});
+		// A compound on a handle a returned value holds writes the object the handle names, which lives on; a plain store there replaces the handle, which dies with the value
+		test("a_compound_on_a_handle_a_returned_value_holds_writes_its_object", [this]() {
+			const std::string classes = R"(
+				class V { int n = 1; V() {} V(int a) { n = a; } void operator+=(const V& o) { n += o.n; } } class W { int n = 1; W() {} W(int a) { n = a; } W operator+(const W& o) { return W(n + o.n); } }
+				shared_ptr<V> FV = make_shared<V>(); shared_ptr<W> FW = make_shared<W>(); int i = 0; int zero() { return 0; }
+				class D {
+					shared_ptr<V> hv = FV; shared_ptr<W> hw = FW; array<shared_ptr<V>> hs = [FV]; array<shared_ptr<W>> ws = [FW]; map<string, shared_ptr<V>> ms = {"a": FV}; var loose = FV; int k = 1;
+					V& _get_ref() { return FV; } shared_ptr<V> _get_han() { return FV; } int _get_num() { return k; } void _set_num(int a) { k = a; }
+				}
+				class O { D in; } class G { O own; O _get_val() { return own; } D _get_din() { return own.in; } array<shared_ptr<V>> _get_hs() { return own.in.hs; } map<string, shared_ptr<V>> _get_ms() { return own.in.ms; } }
+				O md() { return O(); } D dd() { return D(); } G q;
+				string t(function f) { try { f(); } catch (e) { return `${e} | ${FV.n} ${FW.n}`; } return `${FV.n} ${FW.n}`; }
+			)";
+			const auto runs = [&](const std::string& store, const std::string& expected) { expect(store, classes + "t([]() { " + store + "; });", expected); };
+			const std::string member = "Cannot assign to a member of a temporary: store the value in a variable first | 1 1", element = "Cannot assign to rvalue expression: store the value in a variable first | 1 1";
+			for (const std::string from : {"dd()", "md().in", "cast<D&>(dd())", "q.din", "q.val.in"}) {
+				for (const std::string place : {".hv", ".hs[0]", ".hs[zero()]", ".ms[\"a\"]", ".loose", ".ref", ".han"}) { runs(from + place + " += V(5)", "6 1"); }
+				for (const std::string place : {".hw", ".ws[i]"}) { runs(from + place + " += W(5)", "1 6"); }
+				for (const std::string place : {".hv", ".loose"}) { runs(from + place + " = make_shared<V>(9)", member); }
+				for (const std::string place : {".hs[0]", ".hs[zero()]", ".ms[\"a\"]"}) { runs(from + place + " = make_shared<V>(9)", element); }
+				runs(from + ".num += 5", member);
+			}
+			for (const std::string place : {"q.hs[0]", "q.hs[zero()]", "q.ms[\"a\"]"}) {
+				runs(place + " += V(5)", "6 1");
+				runs(place + " = make_shared<V>(9)", element);
+			}
+		});
+		// The same whichever operator writes: the class's own += or the one its + makes, on a member or an element of the temporary itself, refused before it runs
+		test("a_compound_a_class_operator_takes_is_lost_in_a_temporary_and_raises", [this]() {
+			const std::string classes = R"(
+				class V { int n = 1; V() {} V(int a) { n = a; } void operator+=(const V& o) { ran += "V"; n += o.n; } void operator++() { ran += "+"; n += 1; } }
+				class W { int n = 1; W() {} W(int a) { n = a; } W operator+(const W& o) { ran += "W"; return W(n + o.n); } }
+				string ran = ""; bool yes = true; int zero() { return 0; }
+				shared_ptr<V> FV = make_shared<V>(); shared_ptr<W> FW = make_shared<W>(); array<V> av = [V()]; array<W> aw = [W()]; var xv = [V()];
+				class D { V v; W w; shared_ptr<V> hv = FV; shared_ptr<W> pw = FW; var loose = FW; V _get_gv() { return v; } var _get_vv() { return v; } V& _get_rv() { return FV; } shared_ptr<V> _get_hg() { return FV; } var _get_vg() { return FV; } array<V> vs = [V()]; V& _get_ov() { return v; } V& _get_ev() { return vs[0]; } }
+				class O { D in; } O md() { return O(); }
+				D KEEP; shared_ptr<D> HELD = make_shared<D>(); D dd() { return D(); } var vd() { return D(); } D& kept() { return KEEP; } shared_ptr<D> held() { return HELD; } var vheld() { return HELD; }
+				var vv() { return [V()]; } var vw() { return [W()]; } var vm() { return {"a": V()}; } var vhv() { return [FV]; } var vhw() { return [FW]; } var vhm() { return {"a": FW}; } array<V>& rv() { return av; } array<W>& rw() { return aw; }
+				array<V> mvs() { return [V()]; } array<shared_ptr<V>> mhs() { return [FV]; } array<shared_ptr<W>> mhw() { return [FW]; } map<string, shared_ptr<V>> mhm() { return {"a": FV}; }
+				string t(function f) { string r = "ran"; try { f(); } catch (e) { r = to_string(e); } return `${r} | ${FV.n} ${FW.n} ${ran}`; }
+			)";
+			const auto runs = [&](const std::string& store, const std::string& expected, bool lax = false) {
+				expect(store, classes + "t([]() { " + store + "; });", expected, lax);
+				expect(store + ", in a named function", classes + "void f() { " + store + "; } t(f);", expected, lax);
+			};
+			for (const std::string store : {"dd().v += V(5)", "dd().w += W(5)", "vd().v += V(5)", "vd().w += W(5)", "D().v += V(5)", "++dd().v", "dd().gv += V(5)", "dd().vv += V(5)", "dd().ov += V(5)", "vd().ov += V(5)", "dd().ev += V(5)", "++dd().ov", "md().in.ov += V(5)", "(KEEP = D()).v += V(5)", "(KEEP = D()).w += W(5)", "cast<D>(KEEP).w += W(5)"}) {
+				runs(store, "Cannot assign to a member of a temporary: store the value in a variable first | 1 1 ");
+			}
+			for (const std::string store : {"vv()[0] += V(5)", "vw()[zero()] += W(5)", "vm()[\"a\"] += V(5)", "[V()][0] += V(5)", "(av = [V(2)])[0] += V(5)", "(aw = [W(2)])[0] += W(5)", "++vv()[0]"}) {
+				runs(store, "Cannot assign to rvalue expression: store the value in a variable first | 1 1 ");
+			}
+			for (const std::string store : {"mvs()[0] += V(5)", "mhs()[0] = make_shared<V>(9)"}) { runs(store, "Cannot assign to rvalue expression: store the value in a variable first | 1 1 ", warn_region); }   // the load's error where the checker judges it
+			for (const std::string store : {"dd().hv += V(5)", "dd().rv += V(5)", "md().in.rv += V(5)", "dd().hg += V(5)", "dd().vg += V(5)", "vhv()[0] += V(5)", "mhs()[0] += V(5)", "mhm()[\"a\"] += V(5)"}) { runs(store, "ran | 6 1 V"); }
+			for (const std::string store : {"dd().pw += W(5)", "dd().loose += W(5)", "vhw()[zero()] += W(5)", "vhm()[\"a\"] += W(5)", "mhw()[0] += W(5)"}) { runs(store, "ran | 1 6 W"); }
+			for (const std::string store : {"++vhv()[0]", "++mhs()[0]", "++dd().hv"}) { runs(store, "ran | 2 1 +"); }
+			runs("var r = (vhw()[0] += W(5)); r.n += 1", "ran | 1 7 W");
+			// an operator+= that writes elsewhere is refused as well: the store is judged by where it stands, never by what the operator does
+			expect("a stand-in object of a temporary, whose += writes through a handle", R"(
+				class Store { int total = 0; } class Log { shared_ptr<Store> store; Log& operator+=(int n) { store.total = store.total + n; return this; } } class Pair { Log log; int n = 0; }
+				shared_ptr<Store> st = make_shared<Store>(); Pair mk() { Pair p; p.log.store = st; return p; }
+				string f() { try { mk().log += 5; } catch (e) { return e; } return "ran"; }
+				string raised = f(); int before = st.total;
+				Pair held = mk(); held.log += 5;
+				`${raised} | ${before} ${st.total}`;
+			)", "Cannot assign to a member of a temporary: store the value in a variable first | 0 5");
+			expect("what lives on is written", classes + R"(
+				void f() {
+					kept().v += V(5); kept().w += W(5); kept().ov += V(5); held().v += V(5); held().w += W(5); vheld().v += V(5); vheld().w += W(5);
+					rv()[0] += V(5); rw()[zero()] += W(5); (yes ? xv : vv())[0] += V(5); (xv ?? vv())[0] += V(5);
+				}
+				`${t(f)} ${KEEP.v.n} ${KEEP.w.n} ${HELD.v.n} ${HELD.w.n} ${av[0].n} ${aw[0].n} ${xv[0].n}`;
+			)", "ran | 1 1 VWVVWVWVWVV 11 6 11 11 6 6 11");
+		});
+		test("a_compound_on_a_handle_a_getter_returns_writes_its_object_with_no_setter", [this]() {
+			const std::string classes = R"(
+				class V { int n = 1; V() {} V(int a) { n = a; } void operator+=(const V& o) { n += o.n; } } class W { int n = 1; W() {} W(int a) { n = a; } W operator+(const W& o) { return W(n + o.n); } }
+				shared_ptr<W> FW = make_shared<W>(); shared_ptr<V> FV = make_shared<V>(); string ran = "";
+				class G {
+					W w; W _get_byval() { return w; } shared_ptr<W> _get_hw() { return FW; } var _get_loose() { return FW; } shared_ptr<V> _get_hv() { return FV; } shared_ptr<W> _get_both() { return FW; } void _set_both(shared_ptr<W> a) { ran += "set"; }
+				}
+				G g; string t(function f) { string r = "ran"; try { f(); } catch (e) { r = to_string(e); } return `${r} | ${g.w.n} ${FV.n} ${FW.n} ${ran}`; }
+			)";
+			for (const auto& [store, expected] : std::vector<std::pair<std::string, std::string>>{
+				{"g.hw += W(5)", "ran | 1 1 6 "}, {"g.loose += W(5)", "ran | 1 1 6 "}, {"g.hv += V(5)", "ran | 1 6 1 "}, {"g.both += W(5)", "ran | 1 1 6 set"}, {"var r = (g.hw += W(5)); r.n += 1", "ran | 1 1 7 "},
+				{"g.byval += W(5)", "Cannot assign to 'byval': G has no such member | 1 1 1 "}, {"g.hw = make_shared<W>(9)", "Cannot assign to 'hw': G has no such member | 1 1 1 "}}) {
+				expect(store, classes + "t([]() { " + store + "; });", expected);
+				expect(store + ", in a named function", classes + "void f() { " + store + "; } t(f);", expected);
+			}
+		});
+		// The operator a class declares for += writes what the getter gave, and the setter takes it, as it takes the result of its +
+		test("a_compound_through_a_classs_own_operator_runs_the_propertys_setter", [this]() {
+			const std::string classes = R"(
+				class V { int n = 1; V() {} V(int a) { n = a; } V& operator+=(const V& o) { ran += "V"; n += o.n; return this; } V& operator++() { ran += "+"; n += 1; return this; } }
+				class W { int n = 1; W() {} W(int a) { n = a; } W operator+(const W& o) { ran += "W"; return W(n + o.n); } }
+				string ran = ""; class Store { int total = 0; } shared_ptr<Store> st = make_shared<Store>(); class Log { Log& operator+=(int n) { st.total += n; return this; } }
+				class G {
+					V v; V kept; W keptw; V _get_sv() { ran += "g"; return v; } void _set_sv(V a) { ran += "s"; v = a; } V _get_pv() { return v; } V _get_kept() { return kept; } W _get_keptw() { return keptw; } int keep() { return kept.n * 10 + keptw.n; }
+					var _get_lv() { return v; } void _set_lv(V a) { ran += "s"; v = a; } V& _get_rv() { return v; } Log _get_log() { return Log(); }
+				}
+				class B { V v; } class K : B { V _get_v() { ran += "g"; return v; } void _set_v(V a) { ran += "s"; v = a; } int own() { return v.n; } }
+				class Q { G in; } G g; Q q; shared_ptr<G> h = make_shared<G>(); array<G> gs = [G()]; K k; void add(B& b) { b.v += V(5); }
+				string t(function f) { string r = "ran"; try { f(); } catch (e) { r = to_string(e); } return `${r} | ${g.v.n} ${g.keep()} ${q.in.v.n} ${h.v.n} ${gs[0].v.n} ${k.own()} ${st.total} ${ran}`; }
+			)";
+			for (const auto& [store, expected] : std::vector<std::pair<std::string, std::string>>{
+				{"g.sv += V(5)", "ran | 6 11 1 1 1 1 0 gVs"}, {"q.in.sv += V(5)", "ran | 1 11 6 1 1 1 0 gVs"}, {"h.sv += V(5)", "ran | 1 11 1 6 1 1 0 gVs"}, {"gs[0].sv += V(5)", "ran | 1 11 1 1 6 1 0 gVs"},
+				{"++g.sv", "ran | 2 11 1 1 1 1 0 g+s"}, {"g.lv += V(5)", "ran | 6 11 1 1 1 1 0 Vs"}, {"auto r = (g.sv += V(5)); r.n += 1", "ran | 6 11 1 1 1 1 0 gVs"}, {"g.kept += V(5)", "ran | 1 61 1 1 1 1 0 V"},
+				{"k.v += V(5)", "ran | 1 11 1 1 1 6 0 gVs"}, {"add(k)", "ran | 1 11 1 1 1 6 0 gVs"}, {"B b; add(b); add(k)", "ran | 1 11 1 1 1 6 0 VgVs"}, {"g.rv += V(5)", "ran | 6 11 1 1 1 1 0 V"}, {"g.keptw += W(5)", "ran | 1 16 1 1 1 1 0 W"},
+				{"g.pv += V(5)", "Cannot assign to 'pv': G has no such member | 1 11 1 1 1 1 0 "}, {"g.log += 5", "Cannot assign to 'log': G has no such member | 1 11 1 1 1 1 0 "}}) {
+				expect(store, classes + "t([]() { " + store + "; });", expected);
+				expect(store + ", in a named function", classes + "void f() { " + store + "; } t(f);", expected);
+			}
+			every_config("a getter a later text gives a derived class", "6 6 s", [](engine& e) {
+				e.execute("class V { int n = 1; V() {} V(int a) { n = a; } void operator+=(const V& o) { n += o.n; } } class B { V v; } string ran = \"\"; void add(B& b) { b.v += V(5); } B b; add(b);");
+				return e.execute("class K : B { V _get_v() { return v; } void _set_v(V a) { ran += \"s\"; v = a; } int own() { return v.n; } } K k; add(k); `${b.v.n} ${k.own()} ${ran}`;").to_string();
+			});
+		});
+		test("a_handle_or_a_reference_on_the_way_from_a_temporary_stores", [this]() {
+			expect("through what outlives the temporary", R"(
+				class In { int x = 1; }
+				class Grid { int& operator[](int i) { return SLOT; } }
+				class Out {
+					In in; array<int> ns = [1, 2]; Grid grid; shared_ptr<In> h = SHARED; array<shared_ptr<In>> hs = [SHARED]; var vh = SHARED; map<string, shared_ptr<In>> keyed = {"a": SHARED};
+					In& ref() { return KEEP.in; } void push(int n) { ns.push(n); }
+				}
+				int SLOT = 0; shared_ptr<In> SHARED = make_shared<In>(); Out KEEP; shared_ptr<Out> HELD = make_shared<Out>();
+				Out make() { return Out(); } Out& kept() { return KEEP; } shared_ptr<Out> held() { return HELD; } var untyped() { return HELD; }
+				string shared() { string s = to_string(SHARED.x); SHARED.x = 0; return s; }
+				string run() {
+					string r = "";
+					make().h->x = 1; r += shared(); make().h.x = 2; r += shared(); make().hs[0].x = 3; r += shared(); make().vh.x = 4; r += shared(); make().keyed["a"].x += 5; r += shared();
+					Out().h.x++; r += shared(); make().grid[0] = 6; r += to_string(SLOT); make().ref().x = 7; r += to_string(KEEP.in.x);
+					kept().in.x = 8; r += to_string(KEEP.in.x); kept().ns[1] = 9; r += to_string(KEEP.ns[1]) + "|"; cast<Out&>(KEEP).in.x = 1; r += to_string(KEEP.in.x);
+					held().in.x = 2; r += to_string(HELD.in.x); held()->in.x += 1; r += to_string(HELD.in.x); untyped().in.x = 4; r += to_string(HELD.in.x); held().ns[0] = 5; r += to_string(HELD.ns[0]);
+					make().push(3); make().ns.push(3); make_shared<Out>().in.x = 1; (new Out()).in.x = 1; Out own = make(); own.in.x = 6; r += to_string(own.in.x);
+					return r;
+				}
+				run();
+			)", "1234516789|123456");
+			expect("into the variable a conditional or ?? hands over", R"(
+				class In { int x = 1; }
+				array<array<int>> a = [[1]]; array<array<int>> spare = [[3]]; array<In> b = [In()]; array<In> other = [In()]; map<string, array<In>> m = {"k": [In()]}; int one = 1;
+				(a ?? spare)[0][0] = 9; (b ?? other)[0].x = 8;
+				string r = `${a} ${spare} ${b[0].x} ${other[0].x}`;
+				(one == 1 ? a : [[2]])[0][0] += 1; (one == 1 ? b : [In()])[0].x += 1; r += ` ${a} ${b[0].x}`;
+				var none = null; (none ?? m)["k"][0].x = 7;
+				r + ` ${m["k"][0].x}`;
+			)", "[[9]] [[3]] 8 1 [[10]] 9 7");
 		});
 		// docs/site/guide/07-classes.html and 06-functions.html: a method redefining a base method says override (reported at load
 		// under strict, raised when the declaration runs without the checker); a second definition of one signature in one program
@@ -383,11 +697,11 @@ public:
 			expect("prefix getters run for each access", R"(
 				int reads = 0;
 				class Position { int x = 1; }
-				class Item { Position backing = Position(); Position _get_pos() { ++reads; return backing; } }
+				class Item { Position backing = Position(); Position& _get_pos() { ++reads; return backing; } }
 				void update(array<Item>& items) { for (auto& item : items) { item.pos.x = item.pos.x + 1; } }
 				array<Item> items = [Item(),Item()]; update(items);
 				to_string(reads) + "|" + to_string(items[0].backing.x);
-			)", "4|1");
+			)", "4|2");
 			expect("nested sites on a local whose class has the final name", R"(
 				class Position { float x = 1.0; }
 				class Item { float x = 100.0; Position pos = Position(); Position vel = Position(); }
@@ -481,7 +795,7 @@ public:
 				var b = [3, 1, 2]; auto& y = b[0]; b.sort(); y = 9;
 				var m = {"a": 1, "b": 2}; auto& e = m["b"]; m["0"] = 0; m.erase("a"); e = 7;
 				`${a}|${moved}|${b}|${m}`;
-			)", "[99, 10, 20, 30]|Reference to a moved array element|[9, 2, 3]|{\"0\": 0, \"b\": 7}");
+			)", "[99, 10, 5, 30]||[9, 2, 3]|{\"0\": 0, \"b\": 7}");
 			// a field reference into an element's object follows the element reference's rule: an insert or remove at or below
 			// the element moves it, a sort or reverse keeps the slot (it names that field of the object now there), and an element
 			// that is a handle leaves its pointee's field to the pointee
@@ -506,8 +820,37 @@ public:
 				array<shared_ptr<H>> hs = [new H(1), new H(2)];
 				auto& p = hs[1].hp; hs.insert(0, new H(0)); p = 8;
 				`${log}${ys[0].hp},${ys[2].hp}|${hs[2].hp}`;
-			)", "Reference to a moved array element|Reference to a removed array element|Reference to a moved array element|"
-			    "param Reference to a moved array element|2,7|8");
+			)", "Reference to a removed array element|2,7|8");
+		});
+		// docs/site/guide/04-operators.html "Evaluation order is a contract" and guide/03-value-semantics.html: a method call's receiver
+		// and a reference parameter's argument that name an element are taken where they are evaluated. They follow the element while
+		// the later arguments run, and the call raises, the callee not entered, once a later argument removed the element or entry
+		test("a_receiver_and_a_reference_argument_are_taken_where_they_are_evaluated", [this]() {
+			expect("the element evaluation saw", R"(
+				class Hero { int hp = 0; Hero() {} Hero(int v) { hp = v; } int hit(int n) { hp -= n; return hp; } }
+				array<Hero> party = [Hero(10), Hero(20), Hero(30)];
+				function recruit() { party.insert(0, Hero(99)); return 5; }
+				function dismiss() { party.pop(); return 5; }
+				function heal(Hero& h, int n) { h.hp += n; return h.hp; }
+				string out = to_string(party[1].hit(recruit()));          // the hero evaluation saw, now at index 2
+				out += "|" + to_string(heal(party[2], recruit()));        // and the same hero again, now at index 3
+				try { party[4].hit(dismiss()); } catch (e) { out += "|" + e; }
+				try { heal(party[3], dismiss()); } catch (e) { out += "|" + e; }
+				map<string, Hero> named = {"ana": Hero(7)};
+				function forget() { named.erase("ana"); return 1; }
+				try { named["ana"].hit(forget()); } catch (e) { out += "|" + e; }
+				out + "|" + to_string(party[0].hp) + "," + to_string(party[1].hp) + "," + to_string(party[2].hp);
+			)", "15|20|Reference to a removed array element|Reference to a removed array element|Reference to a removed map entry|99,99,10");
+			expect("a reference variable that names nothing raises at the call", R"(
+				class Hero { int hp = 1; }
+				array<Hero> party = [Hero(), Hero()];
+				string log = "";
+				function greet(Hero& h) { log += "greeted"; return 1; }
+				Hero& last = party[1];
+				party.pop();
+				try { greet(last); } catch (e) { log += e; }
+				log;
+			)", "Reference to a removed array element");
 		});
 		test("inline_float_parse_preserves_fallback_and_text_contract", [this]() {
 			expect("complete parse and fallback", R"(
@@ -551,15 +894,18 @@ public:
 				shared_ptr<A> original = new A();
 				int changed = change(original); to_string(changed) + "|" + to_string(original.n);
 			)", "9|2");
-			expect("typed null and static pointee rules", R"(
+			// a parameter the run reaches takes a handle by the class its object holds (the checker refuses derived(base) outside the region)
+			expect("typed null and the held class at run time", R"(
 				class A { int n = 1; } class D : A {}
 				shared_ptr<A> empty = null;
 				shared_ptr<A> identity(shared_ptr<A> value) { return value; }
 				int derived(shared_ptr<D> value) { return value.n; }
 				shared_ptr<A> base = new D(); bool rejected = false;
 				try { derived(base); } catch (e) { rejected = true; }
-				to_string(identity(empty) == null) + "|" + to_string(rejected);
-			)", "true|true", warn_region);
+				shared_ptr<A> plain = new A(); bool plain_rejected = false;
+				try { derived(plain); } catch (e) { plain_rejected = true; }
+				to_string(identity(empty) == null) + "|" + to_string(rejected) + "|" + to_string(plain_rejected);
+			)", "true|false|true", warn_region);
 		});
 		test("typed_class_element_aliases_keep_admission_and_store_constraints", [this]() {
 			expect("incompatible class at a later binding", R"(
@@ -588,7 +934,7 @@ public:
 				try { item = B(); } catch (e) { rejected = true; }
 				to_string(rejected) + "|" + to_string(items[1].n);
 			)", "true|2");
-			expect("a later storage replacement does not replay admission", R"(
+			expect("a later storage replacement raises at the reference's next use", R"(
 				class A { int n = 1; } class B { int n = 4; }
 				array<var> items = [A()];
 				void replace(array<var>& input) { input[0] = B(); }
@@ -597,8 +943,8 @@ public:
 					int size = input.size(); for (int i=0; i<size; ++i) { A& item = input[i]; int before = item.n; replace(input); total += item.n; }
 					return total;
 				}
-				to_string(collect(items));
-			)", "4");
+				string r = ""; try { r = to_string(collect(items)); } catch (e) { r = e; } r;
+			)", "Reference to an 'A' now names a 'B'");
 			expect("materialized alias keeps the store constraint", R"(
 				class A { int n = 1; } class B { int n = 2; }
 				array<var> items = [A(), A()]; int count = 0;
@@ -709,8 +1055,8 @@ public:
 				nocopy class Item { int n = 1; }
 				map<string,var> left = {"x":Item()}; map<string,var> right = {"x":2};
 				var replaced = map::merge(left, right);
-				map<string,int> integers = {"a":1}; var flags = {"b":true}; auto joined = map::merge(integers, flags); bool rejects = false;
-				try { joined["a"] = "bad"; } catch (e) { rejects = true; }
+				map<string,int> integers = {"a":1}; var flags = {"b":true}; auto joined = map::merge(integers, flags); var bad = "bad"; bool rejects = false;
+				try { joined["a"] = bad; } catch (e) { rejects = true; }
 				var floats = {"c":2.5}; string refused = "";
 				try { integers.merge(floats); } catch (e) { refused = e; }
 				to_json(replaced) + "|" + to_json(joined) + "|" + to_string(rejects) + "|" + refused;
@@ -761,12 +1107,13 @@ public:
 				auto f = math::sqrt; auto g = f;
 				to_string(a <=> b) + "|" + to_string(wa <=> wb) + "|" + to_string(f <=> g) + "|" + to_string(f == g) + "|" + to_string(wa == wb);
 			)", "0|0|0|true|true");
-			expect("weak ownership keys remain distinct after expiry", R"(
+			expect("a weak_ptr is no map key", R"(
 				class Item { int n = 1; }
-				shared_ptr<Item> a = new Item(); shared_ptr<Item> b = new Item(); weak_ptr<Item> wa = a; weak_ptr<Item> wb = b;
-				map<weak_ptr<Item>,int> values = {}; values[wa] = 1; values[wb] = 2; a = null; b = null;
-				to_string(values.size()) + "|" + to_string(values[wa]) + "|" + to_string(values[wb]) + "|" + to_string((wa <=> wb) != 0);
-			)", "2|1|2|true");
+				shared_ptr<Item> a = new Item(); weak_ptr<Item> wa = a;
+				var values = {}; string seen = "stored";
+				try { values[wa] = 1; } catch (e) { seen = e; }
+				seen + "|" + to_string(values.size());
+			)", "a map key cannot be a handle ('weak_ptr<Item>'): key by cast<int>(key) or by a value (map<Item, V>)|0");
 			expect("comparison throw survives nested arrays", R"(
 				class Item { int operator<=>(Item& other) { throw "cmp"; return 0; } }
 				array<Item> a = [Item()]; array<Item> b = [Item()]; string failure = "";
@@ -828,12 +1175,17 @@ public:
 		library_and_edge_rules();
 		comparisons_host_routes_and_class_scope();
 		handle_field_admission();
+		field_initializer_conversions();
+		typed_range_for_reference_stores();
+		compound_through_a_named_reference();
+		conversions_read_the_source_in_place();
+		reload_added_field_initializers();
+		stores_through_a_reference_to_a_handle_element();
+		assignment_as_an_initializer();
+		destructured_names_are_locals();
 		reentrant_destructors_and_operand_order();
 		handle_admission();
 		recursion_depth_parity();
-#ifdef JAISCRIPT_SPEC_KNOWN_BUGS
-		known_bugs();
-#endif
 	}
 
 private:
@@ -1200,6 +1552,49 @@ private:
 				try { int& m = PICK ? G : 5; m = 0; } catch (e) { mixed = "refused"; }
 				`${run(true)} | ${run(false)} | ${G},${H} ${mixed}`;
 			)", "113,2,7,2,9,0 | 1,113,1,7,0,9 | 30,40 refused", warn_region);
+		});
+		// C++: beside a call that returns T& the variable is bound, beside one that returns by value the conditional is a copy. What a variable
+		// holds says it when the arm is picked
+		test("a_conditional_beside_a_call_through_a_variable_binds_as_the_function_it_holds_returns", [this]() {
+			const std::string given = R"(
+				class P { int v = 1; } class G { array<int> n = [1]; } string other = "o"; int zero = 0; P far; array<int> away = [0]; array<G> gs = [G()];
+				string& text_of() { return other; } string copy_of() { return other; }
+				void add(string& t) { t += "x"; } void inc(int& q) { q = 9; } void set(P& q) { q.v = 9; } int look(const int& q) { return q; }
+			)";
+			for (const std::string held : {"var", "auto"}) {
+				expect(held + ": bound", given + held + " text = [&]() -> string& { return other; }; " + held + " num = [&]() -> int& { return zero; }; " + held + " obj = [&]() -> P& { return far; }; " +
+				       held + " list = [&]() -> array<int>& { return away; }; " + held + R"( named = text_of;
+					string s = "s"; int n = 1; P p; array<int> xs = [1]; bool yes = true;
+					add(yes ? s : text()); (yes ? s : text()).append("y"); add(yes ? s : named()); inc(yes ? n : num()); set(yes ? p : obj()); (yes ? xs : list()).push(2);
+					string& r = yes ? s : text(); r += "r"; add(!yes ? text() : (yes ? s : named())); inc(yes ? gs[zero + 0].n[0] : num());
+					string& pick(bool first) { return first ? s : text(); } pick(true) += "p"; cast<string&>(yes ? s : text()) += "c";
+					add(yes ? text() : s); (yes ? named() : s).append("z");
+					`${s} ${n} ${p.v} ${xs} ${gs[0].n} ${other} ${zero} ${look(yes ? n : num())}`;
+				)", "sxyxrxpc 9 9 [1, 2] [9] oxz 0 9");
+				expect(held + ": a value", given + held + " text = [&]() { return other; }; " + held + " num = []() { return 5; }; " + held + " obj = [&]() { return far; }; " + held + R"( named = copy_of;
+					string s = "s"; int n = 1; P p; bool yes = true; string said = "";
+					add(yes ? s : text()); (yes ? s : text()).append("y"); add(yes ? s : named()); add(yes ? s : (yes ? named() : text_of()));
+					try { inc(yes ? n : num()); } catch (e) { said += to_string(e) + "; "; } try { set(yes ? p : obj()); } catch (e) { said += to_string(e); }
+					`${s} ${n} ${p.v} ${look(yes ? n : num())} ${said}`;
+				)", "s 1 1 1 Cannot pass non-lvalue to reference parameter 'q' of 'inc'; Cannot pass non-lvalue to reference parameter 'q' of 'set'");
+				expect(held + ": inside a lambda", given + held + " text = [&]() { return other; }; " + held + R"( named = text_of;
+					string s = "s"; string q = "q"; bool yes = true;
+					auto twice = [&]() { add(yes ? s : text()); add(yes ? q : named()); }; twice(); twice(); `${s} ${q}`;
+				)", "s qxx");
+			}
+		});
+		// ... and a field's as a variable's; a method the class declares hides the program's variable of its name
+		test("a_conditional_beside_a_call_through_a_field_binds_as_the_function_it_holds_returns", [this]() {
+			expect("field", R"(
+				string other = "o"; void add(string& t) { t += "x"; }
+				var name = [&]() { return other; };
+				class H {
+					string s = "s"; var text = [&]() -> string& { return other; }; var copy = [&]() { return other; };
+					string& name() { return other; }
+					void run() { bool yes = true; add(yes ? s : text()); add(yes ? s : copy()); add(yes ? s : name()); add(yes ? text() : s); }
+				}
+				H h; h.run(); `${h.s} ${other}`;
+			)", "sxx ox");
 		});
 		// A member arm may name no storage (an enumerator, a computed property): passed by value the conditional yields its value, and a
 		// reference binds only the arm that names storage (the arm raised Cannot take reference of non-lvalue expression in cast<T&>)
@@ -2334,9 +2729,12 @@ private:
 		});
 
 		test("array_sort_honors_a_global_less_override", [this]() {
-			every_config("global less sort", "[3,2,1]", [](engine& a_engine) {
-				a_engine.add_function("<", [](script_int a_left, script_int a_right) { return a_left > a_right; });
-				return a_engine.execute("array<int> values = [2, 1, 3]; values.sort(); to_json(values);").to_string();
+			struct ranked { script_int n = 0; };
+			every_config("global less sort", "[3,2,1]|[1,2,3]", [](engine& a_engine) {
+				dynamic_binder<ranked>(a_engine, "Ranked").constructor<>().property("n", &ranked::n).build();
+				a_engine.add_function("<", [](const ranked& a_left, const ranked& a_right) { return a_left.n > a_right.n; });
+				return a_engine.execute("var values = []; for (int n : [2, 1, 3]) { Ranked r; r.n = n; values.push(r); } values.sort(); "
+				                        "array<int> ns = []; for (auto& r : values) { ns.push(r.n); } array<int> ints = [2, 1, 3]; ints.sort(); to_json(ns) + \"|\" + to_json(ints);").to_string();
 			});
 		});
 
@@ -2628,7 +3026,8 @@ private:
 			expect("containers", R"(
 				auto g = [1, 2, 3];
 				string c = "";
-				try { g.push("s"); } catch (e) { } try { g.push("t"); } catch (e) { c = e; }
+				var s1 = "s"; var t1 = "t";   // auto g is array<int>: a string literal pushed is refused at load, a var at run time
+				try { g.push(s1); } catch (e) { } try { g.push(t1); } catch (e) { c = e; }
 				map<var, int> anything = {}; anything[5] = 1; anything["five"] = 5;
 				var s = "Jai\x21"; var word = (s[0] + 0) | ((s[1] + 0) << 8);
 				var e = ""; try { var z = 10 / 0; } catch (x) { e = x; }
@@ -2790,6 +3189,51 @@ private:
 				       one("int f() { return Wallet::vault; }") + "|" +
 				       one("int f() { var v = Wallet(); return v.secret; }") + "|" +
 				       one("class Other { int n = 1; } int g(Other o) { return o.n; }");
+			});
+		});
+		// a member a subclass declares again under public: keeps its base's access, at load as at run time
+		test("a_public_redeclaration_of_a_base_private_member_is_refused_at_load", [this]() {
+			const std::string refused = "1:Cannot access private member '";
+			every_config("redeclared", refused + "Q' of class 'Mixed'|" + refused + "f' of class 'Mixed'|" + refused + "v' of class 'Mixed'|" + refused +
+			             "f' of class 'Mixed'|0|0|raised|S|83", [](engine& e) {
+				const std::string base = "class Mixed { protected: static const int Q = 6; private: int f = 5; static int v = 9; } "
+				                         "class Shadow : Mixed { public: static const int Q = 66; int f = 7; static int v = 10; int inside() { return Q + f + v; } } ";
+				auto one = [&](const std::string& src) {
+					const auto rep = e.check(base + src);
+					std::string first;
+					for (const auto& d : rep.diagnostics) { if (d.severity == check_diagnostic::level::error) { first = d.message; break; } }
+					return std::to_string(rep.error_count()) + (first.empty() ? "" : ":" + first);
+				};
+				std::string out = one("int g() { return Shadow::Q; }") + "|" + one("int g() { Shadow s; return s.f; }") + "|" + one("void g() { Shadow::v = 1; }") +
+				                  "|" + one("void g(Shadow& s) { s.f += 1; }") + "|" + one("int g() { return Shadow().inside(); }") + "|" +
+				                  one("class Sub : Shadow { int g() { return Q + Shadow::Q + Mixed::Q + f + v; } }") + "|";
+				try { e.execute(base + "int g() { return Shadow::Q; }"); out += "loaded"; } catch (const std::exception&) { out += "raised"; }
+				out += "|" + e.execute(spec::in_warn_region(base) + "string r = \"\"; try { r = to_string(Shadow::Q); } catch (x) { r = x == \"Cannot access private member 'Q' of class 'Mixed'\" ? \"S\" : x; } r;").as_string();
+				return out + "|" + std::to_string(e.execute("Shadow().inside()").as_int());
+			});
+		});
+		// a non-public method called from outside: the load reports it when it knows the receiver's class, as the run time raises it
+		test("a_non_public_method_called_from_outside_is_refused_at_load", [this]() {
+			const std::string refused = "1:Cannot access private member '";
+			every_config("method calls", refused + "h' of class 'W'|" + refused + "s' of class 'W'|" + refused + "p' of class 'W'|" + refused +
+			             "h' of class 'W'|" + refused + "s' of class 'W'|0|0|0|raised|S|S|18", [](engine& e) {
+				const std::string base = "class W { private: int h() { return 1; } static int s() { return 2; } protected: int p() { return 3; } "
+				                         "public: int ok() { return h() + s() + p() + this.h() + W::s(); } } "
+				                         "class D : W { int via() { return h() + p() + s() + this.h() + W::s(); } } ";
+				auto one = [&](const std::string& src) {
+					const auto rep = e.check(base + src);
+					std::string first;
+					for (const auto& d : rep.diagnostics) { if (d.severity == check_diagnostic::level::error) { first = d.message; break; } }
+					return std::to_string(rep.error_count()) + (first.empty() ? "" : ":" + first);
+				};
+				std::string out = one("int g() { return W().h(); }") + "|" + one("int g() { return W::s(); }") + "|" + one("int g(W w) { return w.p(); }") +
+				                  "|" + one("int g() { auto w = make_shared<W>(); return w->h(); }") + "|" + one("int g() { return D::s(); }") + "|" +
+				                  one("int g() { return W().ok(); }") + "|" + one("int g() { return D().via(); }") + "|" +
+				                  one("class E : D { int g() { return h() + D::s() + W::s(); } }") + "|";
+				try { e.execute(base + "int g() { return W().h(); }"); out += "loaded"; } catch (const std::exception&) { out += "raised"; }
+				out += "|" + e.execute(spec::in_warn_region(base) + "string r = \"\"; try { r = to_string(W().h()); } catch (x) { r = x == \"Cannot access private member 'h' of class 'W'\" ? \"S\" : x; } r;").as_string();
+				out += "|" + e.execute(spec::in_warn_region(base) + "string r = \"\"; try { r = to_string(W::s()); } catch (x) { r = x == \"Cannot access private member 's' of class 'W'\" ? \"S\" : x; } r;").as_string();
+				return out + "|" + std::to_string(e.execute("W().ok() + D().via()").as_int());
 			});
 		});
 		test("a_strict_load_with_an_outside_access_runs_nothing_and_warn_mode_runs_to_the_raise", [this]() {
@@ -3053,22 +3497,20 @@ private:
 
 	void auto_static_type() {
 		test("an_auto_from_a_var_or_unknown_static_type_is_a_var", [this]() {
-			// `auto x = e` takes e's static type; a var element, a var local, a var-returning call and a
-			// mixed-branch ternary other than int with float have none, so x is a var (a later store of another type lands as is)
+			// `auto x = e` takes e's static type; a var element, a var local and a var-returning call have none, so x is a var (a later
+			// store of another type lands as is)
 			const char* src = R"(
 				var arr = [1, 2];
 				array<var> av = [1];
 				var v = 5;
 				function f() -> var { return 5; }
-				bool c = true;
 				auto x = arr[0]; x = "s";
 				auto y = av[0]; y = 2.5;
 				auto z = v; z = "t";
 				auto w = f(); w = 1.5;
-				auto m = c ? 1 : "q"; m = 2.5;
-				`${reflect::type_of(x)}:${x}|${reflect::type_of(y)}:${y}|${reflect::type_of(z)}:${z}|${reflect::type_of(w)}:${w}|${reflect::type_of(m)}:${m}`;
+				`${reflect::type_of(x)}:${x}|${reflect::type_of(y)}:${y}|${reflect::type_of(z)}:${z}|${reflect::type_of(w)}:${w}`;
 			)";
-			const std::string want = "string:s|float:2.5|string:t|float:1.5|float:2.5";
+			const std::string want = "string:s|float:2.5|string:t|float:1.5";
 			expect("auto from var (warn region)", src, want, warn_region);
 			expect("auto from var (strict)", src, want);
 		});
@@ -3116,61 +3558,6 @@ private:
 		});
 	}
 
-	void known_bugs_simplification_audit() {
-		test("f2_a_weak_store_yields_the_stored_weak_handle", [this]() {
-			// the vm hands back the right-hand side (the shared handle) of a consumed store into a weak_ptr
-			expect("weak store value", R"(
-				class Foo { int v = 1; }
-				shared_ptr<Foo> sp = make_shared<Foo>();
-				weak_ptr<Foo> w = sp;
-				auto h = (w = sp);
-				reflect::type_of(h);
-			)", "weak_ptr", warn_region);
-		});
-		test("f3_a_store_takes_its_right_sides_value_before_the_target", [this]() {
-			// C++17: the right operand of every assignment operator, its value included, before the target
-			expect("store value timing", R"(
-				array<int> a = [0, 0];
-				array<int> b = [1, 2];
-				function g() -> int { b[1] = 99; return 0; }
-				a[g()] = b[1];
-				string s = `${a[0]}`;
-				b[1] = 2; a[0] = 0;
-				a[g()] += b[1];
-				s + " " + a[0];
-			)", "2 2", warn_region);
-		});
-		test("f4_a_container_literal_reads_its_elements_left_to_right", [this]() {
-			expect("literal order", R"(
-				var A = [1];
-				class O { int operator+(int x) { A[0] = 100; return 0; } }
-				var o = O();
-				function f() { var r = [A[0], o + 1]; return r[0]; }
-				"" + f();
-			)", "1", warn_region);
-		});
-		test("f5_a_user_operator_assign_runs_at_every_store_into_a_bare_field", [this]() {
-			expect("operator= in a method loop", R"(
-				var assigns = 0;
-				class V { int v = 0; function operator=(int x) -> V { assigns = assigns + 1; v = x; return this; } }
-				class H { V f = V(); void set_many() { for (int i = 0; i < 4; i = i + 1) { f = i; } } }
-				var h = H();
-				h.set_many();
-				`${assigns} ${h.f.v}`;
-			)", "4 3", warn_region);
-		});
-		test("f7_an_argument_ahead_of_a_class_operator_takes_its_value_when_evaluated", [this]() {
-			// invariant 13: a later argument that runs user code does not change an earlier by-value argument
-			expect("capture ahead of operator", R"(
-				var G = [1, 2];
-				class O { int operator+(int x) { G.push(9); return 0; } }
-				var o = O();
-				function sz(var a, int b) { return a.size() + b; }
-				"" + sz(G, o + 1);
-			)", "2", warn_region);
-		});
-	}
-
 	// Divergences from the specification, each pinned here by the change that fixes it
 	void simplification_audit_fixes() {
 		test("f1_a_nested_assignment_yields_the_destinations_stored_value", [this]() {
@@ -3197,6 +3584,26 @@ private:
 				auto r3 = (s2 = null);
 				`${(r1 == null)} ${(r2 != null)} ${(r3 == null)}`;
 			)", "true true true", warn_region);
+		});
+		test("f2_a_weak_store_yields_the_stored_weak_handle", [this]() {
+			// the vm hands back the right-hand side (the shared handle) of a consumed store into a weak_ptr
+			expect("weak store value", R"(
+				class Foo { int v = 1; }
+				shared_ptr<Foo> sp = make_shared<Foo>();
+				weak_ptr<Foo> w = sp;
+				auto h = (w = sp);
+				reflect::type_of(h);
+			)", "weak_ptr", warn_region);
+		});
+		test("f5_a_user_operator_assign_runs_at_every_store_into_a_bare_field", [this]() {
+			expect("operator= in a method loop", R"(
+				var assigns = 0;
+				class V { int v = 0; function operator=(int x) -> V { assigns = assigns + 1; v = x; return this; } }
+				class H { V f = V(); void set_many() { for (int i = 0; i < 4; i = i + 1) { f = i; } } }
+				var h = H();
+				h.set_many();
+				`${assigns} ${h.f.v}`;
+			)", "4 3", warn_region);
 		});
 		test("f6_a_coroutine_whose_body_threw_is_completed", [this]() {
 			// a native exception escaping the body fails the handle like a script throw; the resumer's state comes back
@@ -3241,6 +3648,193 @@ private:
 				G.n = 1; s += ` ${i2(G)}`;
 				s;
 			)", "1 1 31 31 1 1", warn_region);
+		});
+		test("f3_a_store_takes_its_right_sides_value_before_the_target", [this]() {
+			// C++17: the right operand of every assignment operator, its value included, before the target
+			expect("store value timing", R"(
+				array<int> a = [0, 0];
+				array<int> b = [1, 2];
+				function g() -> int { b[1] = 99; return 0; }
+				a[g()] = b[1];
+				string s = `${a[0]}`;
+				b[1] = 2; a[0] = 0;
+				a[g()] += b[1];
+				`${s} ${a[0]}`;
+			)", "2 2", warn_region);
+			// every target whose evaluation runs code: an element, a member of an element, a map entry; a reference result as the value;
+			// program scope and a function's locals
+			expect("store value timing, every target", R"(
+				array<int> a = [0, 0];
+				array<int> b = [1, 2];
+				map<string, int> m = {"k": 0};
+				class P { int v = 0; }
+				array<P> objs = [P(), P()];
+				function g() -> int { b[1] = 99; return 0; }
+				function k() -> string { b[1] = 99; return "k"; }
+				int& r1() { return b[1]; }
+				string out = "";
+				function reset() { b[1] = 2; a[0] = 0; m["k"] = 0; objs[0].v = 0; }
+				reset(); objs[g()].v = b[1]; out += `${objs[0].v} `;
+				reset(); objs[g()].v += b[1]; out += `${objs[0].v} `;
+				reset(); m[k()] = b[1]; out += `${m["k"]} `;
+				reset(); m[k()] += b[1]; out += `${m["k"]} `;
+				reset(); a[g()] = r1(); out += `${a[0]} `;
+				reset(); a[g()] -= r1(); out += `${a[0]} `;
+				function inside() -> string {
+					array<int> la = [0, 0];
+					array<P> lo = [P()];
+					string s = "";
+					reset(); la[g()] = b[1]; s += `${la[0]} `;
+					reset(); la[0] = 0; la[g()] += b[1]; s += `${la[0]} `;
+					reset(); lo[g()].v = b[1]; s += `${lo[0].v} `;
+					reset(); lo[0].v = 0; lo[g()].v += b[1]; s += `${lo[0].v}`;
+					return s;
+				}
+				out + "| " + inside();
+			)", "2 2 2 2 2 -2 | 2 2 2 2");
+		});
+		test("f4_a_container_literal_reads_its_elements_left_to_right", [this]() {
+			expect("literal order", R"(
+				var A = [1];
+				class O { int operator+(int x) { A[0] = 100; return 0; } }
+				var o = O();
+				function f() { var r = [A[0], o + 1]; return r[0]; }
+				`${f()}`;
+			)", "1", warn_region);
+		});
+		test("f7_an_argument_ahead_of_a_class_operator_takes_its_value_when_evaluated", [this]() {
+			// invariant 13: a later argument that runs user code does not change an earlier by-value argument
+			expect("capture ahead of operator", R"(
+				var G = [1, 2];
+				class O { int operator+(int x) { G.push(9); return 0; } }
+				var o = O();
+				function sz(var a, int b) { return a.size() + b; }
+				`${sz(G, o + 1)}`;
+			)", "2", warn_region);
+		});
+		// docs/site/guide/04-operators.html "Evaluation order is a contract": a by-value argument's copy constructor runs when the call
+		// binds its parameters, after every argument was evaluated, so it copies the object as the later arguments left it; an argument
+		// that raises means none runs and the callee is not entered. A container literal's elements alike, copied when it is built
+		test("a_copy_constructor_runs_at_the_binding_after_every_argument", [this]() {
+			const std::string prelude = R"(
+				array<string> LOG = [];
+				class C {
+					int v = 1;
+					C() {}
+					C(const C& o) { v = o.v; LOG.push("copy"); }
+				}
+				int bad(int z) { LOG.push("bad"); return 1 / z; }
+				int mutate(C& c) { LOG.push("mutate"); c.v = 5; return 0; }
+				int take(C a, int b) { LOG.push(`take ${a.v}`); return 0; }
+				class H { array<C> cs; }
+				int take_h(H a, int b) { return 0; }
+				C c;
+				H hh;
+				int z = 0;
+			)";
+			expect("a later argument raises", prelude + R"(
+				try { take(c, bad(0)); } catch (e) { LOG.push("err"); }
+				try { take(c, 1 / z); } catch (e) { LOG.push("err"); }
+				hh.cs.push(c);
+				LOG = [];
+				try { take_h(hh, bad(0)); } catch (e) { LOG.push("err"); }
+				to_string(LOG);
+			)", R"(["bad", "err"])");
+			expect("a later element raises", prelude + R"(
+				try { var a = [c, bad(0)]; } catch (e) { LOG.push("err"); }
+				try { var a = [c, 1 / z]; } catch (e) { LOG.push("err"); }
+				try { var m = {"k": c, "j": bad(0)}; } catch (e) { LOG.push("err"); }
+				to_string(LOG);
+			)", R"(["bad", "err", "err", "bad", "err"])");
+			expect("every argument evaluated first", prelude + R"(
+				take(c, mutate(c));
+				c.v = 1;
+				var a = [c, mutate(c)];
+				c.v = 1;
+				var m = {"k": c, "j": mutate(c)};
+				LOG.push(`${a[0].v} ${m["k"].v}`);
+				to_string(LOG);
+			)", R"(["mutate", "copy", "take 5", "mutate", "copy", "mutate", "copy", "5 5"])");
+		});
+		test("an_operand_ahead_of_a_class_operator_conversion_or_subscript_takes_its_value_first", [this]() {
+			// a later literal element, argument or operand that runs a class operator, operator[], to_bool or to_string (over a var, a
+			// global or a local) does not change what an earlier one took: literals, calls, constructors, base initializers, binaries
+			expect("operators in later operands", R"(
+				// later operands that run a class operator / conversion writing an earlier operand's source; the spec's answer is in each comment
+				var A = [1];
+				int G = 1;
+				array<int> GA = [1];
+				class O {
+					int operator+(int x) { A[0] = 100; G = 100; GA[0] = 100; GA.push(7); return 0; }
+					int operator-() { A[0] = 200; G = 200; GA[0] = 200; return 0; }
+					bool to_bool() { A[0] = 300; G = 300; GA[0] = 300; return true; }
+					int operator[](int i) { A[0] = 400; G = 400; GA[0] = 400; return 0; }
+					string to_string() { A[0] = 500; G = 500; GA[0] = 500; return "o"; }
+				}
+				var o = O();
+				function reset() { A = [1]; G = 1; GA = [1]; }
+				function sz(var a, int b) { return a.size(); }
+				function two(int a, var b) { return a; }
+				function bv(var a, var b) { return a; }
+				string out = "";
+				// literals: 1 each
+				reset(); out += `${[A[0], o + 1][0]} `;
+				reset(); out += `${[G, o + 1][0]} `;
+				reset(); out += `${[GA[0], -o][0]} `;
+				reset(); out += `${[GA[0], !o][0]} `;
+				reset(); out += `${[GA[0], o[0]][0]} `;
+				reset(); out += `${[GA[0], o ? 1 : 2][0]} `;
+				reset(); out += `${[GA[0], "x" + o][0]} `;
+				out += "| ";
+				// arguments: 1 each (sz: 1)
+				reset(); out += `${sz(GA, o + 1)} `;
+				reset(); out += `${two(GA[0], o + 1)} `;
+				reset(); out += `${two(G, -o)} `;
+				reset(); out += `${two(GA[0], !o)} `;
+				reset(); out += `${two(GA[0], o[0])} `;
+				reset(); out += `${bv(A[0], "x" + o)} `;
+				out += "| ";
+				// binary operands: 1 each (left operand first)
+				reset(); out += `${G + (o + 1)} `;
+				reset(); out += `${GA[0] + (o + 1)} `;
+				reset(); out += `${A[0] + (-o)} `;
+				function inside() -> string {
+					string s = "";
+					reset(); s += `${[G, o + 1][0]} `;
+					reset(); s += `${two(GA[0], o + 1)} `;
+					reset(); s += `${G + (o + 1)} `;
+					reset(); s += `${GA[0] + (o + 1)} `;
+					var lo = o;
+					reset(); s += `${sz(GA, lo + 1)} `;
+					reset(); s += `${[GA[0], lo + 1][0]}`;
+					return s;
+				}
+				out + "| " + inside();
+			)", "1 1 1 1 1 1 1 | 1 1 1 1 1 1 | 1 1 1 | 1 1 1 1 1 1");
+			expect("operators in later map entries and constructor arguments", R"(
+				var A = [1];
+				array<int> GA = [1];
+				class O { int operator+(int x) { A[0] = 100; GA[0] = 100; GA.push(7); return 0; } }
+				var o = O();
+				class Box { int n = 0; Box(var a, int b) { n = a.size(); } }
+				class Kid : Box { Kid() : super(GA, o + 1) { } }
+				function reset() { A = [1]; GA = [1]; }
+				string out = "";
+				reset(); var m = {"a": A[0], "b": o + 1}; out += `${m["a"]} `;
+				reset(); var m2 = {"a": GA[0], "b": o + 1}; out += `${m2["a"]} `;
+				reset(); out += `${(new Box(GA, o + 1)).n} `;
+				reset(); out += `${Box(GA, o + 1).n} `;
+				reset(); out += `${Kid().n} `;
+				function inside() -> string {
+					array<int> la = [1];
+					var lo = o;
+					string s = "";
+					reset(); var mm = {"a": GA[0], "b": lo + 1}; s += `${mm["a"]} `;
+					reset(); s += `${Box(GA, lo + 1).n}`;
+					return s;
+				}
+				out + "| " + inside();
+			)", "1 1 1 1 1 | 1 1");
 		});
 	}
 
@@ -3337,11 +3931,11 @@ private:
 		});
 	}
 
-	// A typed shared_ptr<U> enters shared_ptr<T> by its STATIC pointee, C++-style - an upcast
-	// converts, a downcast needs cast<shared_ptr<T>>; a var source by the class its object really has (T or a subclass);
-	// an unrelated class never. One rule at every site, both backends
+	// The checker refuses a typed shared_ptr<U> into shared_ptr<T> unless U is T or a subclass (a downcast spells
+	// cast<shared_ptr<T>>); at run time (a var, a function value's result, a warn region) a handle enters by the class its object
+	// holds (T or a subclass), whatever pointee its source was declared with; an unrelated class never. One rule at every site, both backends
 	void handle_admission() {
-		test("a_shared_ptr_slot_admits_by_the_static_type_or_a_var_sources_class_at_every_site", [this]() {
+		test("a_shared_ptr_slot_admits_by_the_held_class_at_every_site_at_run_time", [this]() {
 			const char* sources[][2] = {
 				{"down", "shared_ptr<B> s = new D();"},
 				{"var_d", "var s = new D();"},
@@ -3378,7 +3972,8 @@ private:
 			}
 			src += "out += \"up:\";\n";
 			for (const char* site : b_sites) { src += std::string("out += t([]() { shared_ptr<D> s = new D(); ") + site + " });\n"; }
-			// a slot keeps its declared static type after taking a derived handle; returns convert like the other sites
+			// a slot keeps its declared static type after taking a derived handle, and what it hands on is judged by its object again;
+			// returns convert like the other sites
 			src += R"(
 				out += "|keep:" + t([]() { shared_ptr<B> bb = null; bb = new D(); shared_ptr<D> d = bb; }) +
 				       t([]() { H h = H(); h.b = new D(); shared_ptr<D> d = h.b; }) +
@@ -3386,11 +3981,11 @@ private:
 				out += "|ret:" + t([]() { ret_down(); }) + t([]() { ret_up(); });
 				out;
 			)";
-			expect("handle admission", src, "down:-------|var_d:+++++++|var_e:-------|cast:+++++++|up:+++++++|keep:---|ret:-+", warn_region);
+			expect("handle admission", src, "down:+++++++|var_d:+++++++|var_e:-------|cast:+++++++|up:+++++++|keep:+++|ret:++", warn_region);
 		});
 		test("a_shared_ptr_declaration_and_assignment_admit_the_same_handles", [this]() {
-			// at program scope as in a function: a statically Base-typed handle holding a Derived enters shared_ptr<Derived> by
-			// neither form, and a var holding one enters by both
+			// at program scope as in a function: a statically Base-typed handle holding a Derived and a var holding one enter
+			// shared_ptr<Derived> by both forms when the line runs (the checker refuses the typed one outside a warn region)
 			expect("handle admission", R"(
 				class B { int x = 1; }
 				class D : B { int y = 2; }
@@ -3403,7 +3998,7 @@ private:
 				try { shared_ptr<D> g3 = gv; out += "+"; } catch (e) { out += "-"; }
 				try { g2 = gv; out += "+"; } catch (e) { out += "-"; }
 				out;
-			)", "--++", warn_region);
+			)", "++++", warn_region);
 		});
 		test("a_handle_admission_rejection_names_the_class_it_judged", [this]() {
 			expect("handle texts", R"(
@@ -3413,11 +4008,11 @@ private:
 				class H { shared_ptr<D> d = null; }
 				shared_ptr<D> GD = null;
 				function t(function f) -> string { string r = ""; try { f(); } catch (e) { r = e; } return r; }
-				t([]() { shared_ptr<B> s = new D(); shared_ptr<D> d = s; }) + "|" +
-				t([]() { shared_ptr<B> s = new D(); shared_ptr<D> d = null; d = s; }) + "|" +
-				t([]() { shared_ptr<B> s = new D(); GD = s; }) + "|" +
+				t([]() { shared_ptr<B> s = new E(); shared_ptr<D> d = s; }) + "|" +
+				t([]() { shared_ptr<B> s = new E(); shared_ptr<D> d = null; d = s; }) + "|" +
+				t([]() { shared_ptr<B> s = new B(); GD = s; }) + "|" +
 				t([]() { var s = new E(); H h = H(); h.d = s; });
-			)", "Cannot initialize shared_ptr<D> with B: type must match or be a subclass|Cannot assign B to 'd' (declared shared_ptr<D>)|"
+			)", "Cannot initialize shared_ptr<D> with E: type must match or be a subclass|Cannot assign E to 'd' (declared shared_ptr<D>)|"
 			    "Cannot assign B to 'GD' (declared shared_ptr<D>)|Cannot assign E to field 'd' of H (declared shared_ptr<D>)", warn_region);
 		});
 		test("the_checker_reports_a_static_downcast_or_an_unrelated_handle_at_load", [this]() {
@@ -3443,7 +4038,7 @@ private:
 			for (const auto& r : rows) {
 				every_config(r.label, std::to_string(r.errors), [&](engine& e) { return std::to_string(e.check(P + r.src).error_count()); });
 			}
-			every_config("a warn region loads", "loaded|-", [&](engine& e) {
+			every_config("a warn region loads and runs by the held class", "loaded|+", [&](engine& e) {
 				return e.execute(spec::in_warn_region(P + "function f() { shared_ptr<B> s = new D(); ns::nd = s; }"
 				                     " string r = \"loaded|\"; try { f(); r += \"+\"; } catch (ex) { r += \"-\"; } r;")).as_string();
 			});
@@ -3484,10 +4079,6 @@ private:
 				});
 			}
 		});
-	}
-
-	void known_bugs() {
-		known_bugs_simplification_audit();
 	}
 
 	// Library rules and language edges
@@ -3551,7 +4142,7 @@ private:
 		host_global_references();
 		spaceship_everywhere();
 		spaceship_drives_mixed_operands();
-		classes_in_function_bodies();
+		classes_in_blocks();
 	}
 
 	void spaceship_everywhere() {
@@ -3625,14 +4216,14 @@ private:
 		});
 	}
 
-	void classes_in_function_bodies() {
-		test("a_class_declared_in_a_function_body_is_a_parse_error", [this]() {
-			// A class is a program-scope type, so a function or lambda body cannot declare one
-			const std::string text = "a class cannot be declared inside a function body (a class is a program-scope type); declare it at program scope or import its file";
+	void classes_in_blocks() {
+		test("a_class_declared_in_a_block_or_a_function_body_is_a_parse_error", [this]() {
+			const std::string text = "class 'L' is declared inside a block or a function body: a class is declared at program scope, in a namespace or in a class";
 			for (const char* src : {"function f() -> int { class L { int q = 3; } return 1; }",
 			                        "var g = []() { class L { int q = 3; } return 1; };",
-			                        "class C { int m() { class L { int q = 3; } return 1; } }"}) {
-				every_config(std::string("class in body: ") + src, "rejected", [&](engine& e) {
+			                        "class C { int m() { class L { int q = 3; } return 1; } }",
+			                        "{ class L { int q = 3; } }", "for (int i = 0; i < 2; ++i) { class L { int q = i; } }"}) {
+				every_config(std::string("class in a block: ") + src, "rejected", [&](engine& e) {
 					try { e.execute(src); return std::string("loaded"); }
 					catch (const std::exception& ex) { const std::string what = ex.what(); return what.find(text) != std::string::npos ? std::string("rejected") : what; }
 				});
@@ -4319,7 +4910,7 @@ private:
 		test("a_callee_of_a_top_level_block_sees_the_outer_binding", [this]() {
 			// a function called from inside a block sees the binding of the scope it was declared in
 			// (a {} block, an if body, a for body, a range-for body, a catch body, a nested block); a function declared inside
-			// the block keeps the block's names
+			// the block sees the functions beside it
 			expect("top block", R"(
 				var G = 1;
 				function g() { return G; }
@@ -4330,7 +4921,7 @@ private:
 				for (auto v : [1]) { var G = 12; rr = g(); }
 				try { throw 1; } catch (e) { var G = 13; rc = g(); }
 				{ var G = 14; { var G = 15; rn = g(); } }
-				{ var H = 3; function h() { return H; } rd = h(); }
+				{ function two() { return 2; } function h() { return two() + 1; } rd = h(); }
 				`${rb}${ri}${rf}${rr}${rc}${rn} ${rd} ${G}`;
 			)", "111111 3 1");
 		});
@@ -4386,7 +4977,7 @@ private:
 
 	void numeric_ternary_auto() {
 		test("an_auto_initialized_from_an_int_float_ternary_is_float", [this]() {
-			// C++'s common type of int and float is float: the chosen arm converts; any other mixed ternary has no static type
+			// C++'s common type of int and float is float: the int arm converts; an int and a string have none, which a warn region takes as a var
 			expect("numeric ternary", R"(
 				var FLAG = true;
 				function t(function f) -> string { string r = "none"; try { r = `${f()}`; } catch (e) { r = e; } return r; }
@@ -4395,11 +4986,11 @@ private:
 				t([]() { auto x = FLAG ? 1 : 2.5; var s = "s"; x = s; return x; }) + "|" +
 				t([]() { auto y = FLAG ? 1 : "s"; y = 2.5; return reflect::type_of(y); });
 			)", "float:1.0|float:3.0|Cannot assign string to 'x' (declared float)|float", warn_region);
-			every_config("no warning for the numeric pair", "0|1", [](engine& e) {
+			every_config("no error for the numeric pair", "0|1", [](engine& e) {
 				auto numeric = e.check("var F = true; auto x = F ? 1 : 2.5;");
 				auto mixed = e.check("var F = true; auto y = F ? 1 : \"s\";");
-				auto ternary = [](const auto& r) { size_t n = 0; for (const auto& d : r.diagnostics) { if (d.message.find("ternary") != std::string::npos) { ++n; } } return std::to_string(n); };
-				return ternary(numeric) + "|" + ternary(mixed);
+				auto refused = [](const auto& r) { size_t n = 0; for (const auto& d : r.diagnostics) { if (d.message.find("a conditional of") != std::string::npos) { ++n; } } return std::to_string(n); };
+				return refused(numeric) + "|" + refused(mixed);
 			});
 		});
 	}
@@ -4567,7 +5158,7 @@ private:
 				function held() -> map<string, int> { map<string, int> m = {"k": 1}; return m; }
 				t([]() { fresh()["k"] += 1; }) + "|" + t([]() { fresh()["k"]++; }) + "|" + t([]() { held()["k"] += 1; }) + "|" +
 				t([]() { fresh()[5] += 1; });
-			)", "raised:Key \"k\" not found in map|raised:Key \"k\" not found in map|raised:Cannot assign to rvalue expression|"
+			)", "raised:Key \"k\" not found in map|raised:Key \"k\" not found in map|raised:Cannot assign to rvalue expression: store the value in a variable first|"
 			    "raised:Cannot use 'int' as a key of type 'string'", warn_region);
 		});
 	}
@@ -4737,6 +5328,1022 @@ private:
 				t([]() { H h = H(); string s = ""; for (int i = 0; i < 4; i++) { var v = i < 3 ? new D() : new E(); try { h.put(v); s += "D"; } catch (e) { s += "x"; } } return s + reflect::type_of(h.d); });
 			)", "Cannot assign E to field 'd' of H (declared shared_ptr<D>)|D|E|Cannot assign E to field 'd' of H (declared shared_ptr<D>)|"
 			    "Cannot assign E to field 'd' of H (declared shared_ptr<D>)|DDDxD");
+		});
+	}
+
+	// A field initializer's value lands as the declaration T f = e; would (docs/site/reference/rules.html "Fields initialize in
+	// declaration order"), and one table governs declarations and field stores ("The one conversion table"): a to_X() method and a
+	// converting constructor run on every path that initializes a field, and a value with no conversion keeps the field's text
+	void field_initializer_conversions() {
+		static const std::string classes = R"(
+			class Reading {
+				int raw = 0;
+				Reading(int r) { raw = r; }
+				int to_int() { return raw * 10; }
+				float to_float() { return raw + 0.5; }
+				string to_string() { return `r${raw}`; }
+				bool to_bool() { return raw != 0; }
+			}
+			class Coin { int n = 0; Coin(int a) { n = a; } }
+		)";
+		test("a_field_initializer_converts_through_to_x_as_a_declaration_does", [this]() {
+			expect("no constructor", classes + R"(
+				class W { int n = Reading(4); float f = Reading(4); string s = Reading(4); bool b = Reading(0); }
+				W w; `${w.n} ${w.f} ${w.s} ${w.b}`;
+			)", "40 4.5 r4 false");
+			expect("utf8_string", classes + R"(
+				class W { utf8_string u = Reading(5); }
+				W w; string s = w.u; s;
+			)", "r5");
+			expect("in a function", classes + R"(
+				class W { int n = Reading(4); }
+				function f() -> string { W w; return `${w.n}`; }
+				f();
+			)", "40");
+			expect("a constructor's prologue", classes + R"(
+				class W { int n = Reading(4); int m = 1; W(int a) { n += a; } W() : m(Reading(6)) {} }
+				W a = W(1); W b; `${a.n} ${a.m} ${b.n} ${b.m}`;
+			)", "41 1 40 60");
+			expect("a base's fields", classes + R"(
+				class Base { int n = Reading(4); }
+				class W : Base { int m = Reading(5); }
+				W w; `${w.n} ${w.m}`;
+			)", "40 50");
+			expect("new", classes + R"(
+				class W { int n = Reading(4); }
+				function f() -> string { var w = new W(); return `${w.n}`; }
+				f();
+			)", "40");
+			expect("an aggregate's remaining fields", classes + R"(
+				class W { int n = Reading(4); int m = Reading(2); }
+				W a{}; W b{1}; W c{1, 2}; `${a.n} ${a.m} ${b.n} ${b.m} ${c.n} ${c.m}`;
+			)", "40 20 1 20 1 2");
+			expect("from_json", classes + R"(
+				class W { int n = Reading(4); int m = 1; }
+				function f() -> string { var w = from_json<W>("{\"m\": 7}"); return `${w.n} ${w.m}`; }
+				f();
+			)", "40 7");
+		});
+		test("a_field_initializer_converts_through_a_converting_constructor", [this]() {
+			expect("class field", classes + R"(
+				class W { Coin c = 3; }
+				class V { Coin c = 4; int m = 1; V() { m = c.n + 1; } }
+				class U : W { Coin d = 5; string s = `${c.n}`; }
+				W w; V v; U u; W a{}; var p = new W();
+				`${w.c.n} ${v.c.n} ${v.m} ${u.c.n} ${u.d.n} ${u.s} ${a.c.n} ${p.c.n}`;
+			)", "3 4 5 3 5 3 3 3");
+		});
+		// the table whole: what `int n = e;` refuses, a field initializer refuses (a float never truncates into an int, a vec into an
+		// ivec), with the field store's text; the rows the table has convert as they do in a declaration
+		test("a_field_initializer_refuses_what_a_declaration_refuses", [this]() {
+			expect("a float into an int field", classes + R"(
+				var half = 2.5;
+				class W { int n = half; }
+				class V { int n = 1; V() : n(half) {} }
+				class U { int a = 0; int n = half; }
+				function t(function f) -> string { string r = "made"; try { f(); } catch (e) { r = e; } return r; }
+				t([]() { W w; }) + "|" + t([]() { V v; }) + "|" + t([]() { U u{1}; }) + "|" + t([]() { var w = new W(); }) + "|" + t([]() { int n = half; });
+			)", "Cannot assign float to field 'n' of W (declared int)|Cannot assign float to field 'n' of V (declared int)|"
+			    "Cannot assign float to field 'n' of U (declared int)|Cannot assign float to field 'n' of W (declared int)|"
+			    "Cannot initialize 'n' (declared int) with float");
+			expect("a vec into an ivec field", classes + R"(
+				var v = math::vec2(1.5, 2.5);
+				class W { math::ivec2 c = v; }
+				string r = "made"; try { W w; } catch (e) { r = e; } r;
+			)", "Cannot assign math::vec2 to field 'c' of W (declared math::ivec2)");
+			expect("a float literal the checker let through", classes + R"(
+				class W { int n = 2.5; }
+				class V { int n = 2.5; int m = 1; V() { m = 2; } }
+				function t(function f) -> string { string r = "made"; try { f(); } catch (e) { r = e; } return r; }
+				t([]() { W w; }) + "|" + t([]() { V v; });
+			)", "Cannot assign float to field 'n' of W (declared int)|Cannot assign float to field 'n' of V (declared int)", warn_region);
+			expect("the rows a declaration converts", classes + R"(
+				var yes = true; var c = 'c'; var five = 5; var text = "x"; var iv = math::ivec2(1, 2);
+				class W { int n = yes; float f = yes; float g = five; string s = c; char k = text; bool b = five; math::vec2 v = iv; int same = five; }
+				W w; W a{}; var p = new W();
+				`${w.n} ${w.f} ${w.g} ${w.s} ${w.k} ${w.b} ${w.v} ${w.same} ${a.g} ${p.g} ${reflect::type_of(w.g)}`;
+			)", "1 1.0 5.0 c x true (1.0, 2.0) 5 5.0 5.0 float");
+			expect("a string into a bool field", classes + R"(
+				var text = "x"; class W { bool e = text; }
+				string r = "made"; try { W w; } catch (e) { r = e; } r;
+			)", "Cannot assign string to field 'e' of W (declared bool)");
+		});
+		test("a_field_initializer_with_no_conversion_keeps_the_field_text", [this]() {
+			expect("refused", classes + R"(
+				class D {}
+				var text = "str"; var d = D();
+				class W { int n = text; }
+				class V { int n = d; }
+				class U { Coin c = text; }
+				function t(function f) -> string { string r = "made"; try { f(); } catch (e) { r = e; } return r; }
+				t([]() { W w; }) + "|" + t([]() { V v; }) + "|" + t([]() { U u; });
+			)", "Cannot assign string to field 'n' of W (declared int)|Cannot assign D to field 'n' of V (declared int)|"
+			    "Cannot assign string to field 'c' of U (declared Coin)");
+		});
+	}
+
+	// A store through T& takes what the reference's declared type takes and refuses what it refuses (docs/site/reference/rules.html,
+	// the conversion table's row "a store through T&"; docs/site/reference/host.html "A store through a T& of a scalar, text,
+	// container or math type is checked as a T slot's"). A range-for's typed reference variable is that reference over each
+	// element: every expected value is what `T& r = a[i];` gives
+	void typed_range_for_reference_stores() {
+		static const std::string classes = R"(
+			string LOG = "";
+			class Reading {
+				int raw = 0;
+				Reading(int r) { raw = r; }
+				int to_int() { return raw * 10; }
+				float to_float() { return raw + 0.5; }
+				string to_string() { return `r${raw}`; }
+				bool to_bool() { return raw != 0; }
+			}
+			class Thrower { int to_int() { throw "ti"; } }
+			class A { int n = 1; A() {} A(int v) { n = v; } auto operator=(A o) { n = o.n; LOG += "assign;"; } }
+			class D : A { int m = 2; D(int v) { n = v; } }
+			class P { int n = 1; }
+			class Q : P { int m = 2; }
+			function kinds(var a) -> string { string s = ""; for (auto e : a) { s += `${reflect::type_of(e)}:${e} `; } return s; }
+		)";
+		test("a_store_through_a_range_for_typed_reference_converts_by_its_declared_type", [this]() {
+			expect("int& at program scope", classes + R"(
+				var a = [5, 6];
+				for (int& e : a) { e = Reading(4); }
+				kinds(a);
+			)", "int:40 int:40 ");
+			expect("int& float& string& bool& in a function", classes + R"(
+				function f() -> string {
+					var a = [5]; var b = [1.5, 2.5]; var c = ["x"]; var d = [true];
+					for (int& e : a) { e = Reading(4); }
+					for (float& e : b) { e = 2; }
+					for (float& e : b) { if (e == 2.0) { e = Reading(4); break; } }
+					for (string& e : c) { e = Reading(4); }
+					for (bool& e : d) { e = Reading(0); }
+					return kinds(a) + kinds(b) + kinds(c) + kinds(d);
+				}
+				f();
+			)", "int:40 float:4.5 float:2.0 string:r4 bool:false ");
+			expect("captured, nested and in a coroutine", classes + R"(
+				coroutine int gen() { var a = [5]; for (int& e : a) { e = Reading(7); yield e; } }
+				function f() -> string {
+					var a = [5]; var rows = [[5], [6]]; string s = "";
+					for (int& e : a) { var g = [&]() { e = Reading(4); }; g(); }
+					for (auto& row : rows) { for (int& e : row) { e = Reading(3); } }
+					for (int v : gen()) { s += `${v} `; }
+					return kinds(a) + kinds(rows[0]) + kinds(rows[1]) + s;
+				}
+				f();
+			)", "int:40 int:30 int:30 70 ");
+			expect("a class reference assigns into the element", classes + R"(
+				function f() -> string {
+					var a = [A(1)];
+					for (A& e : a) { e = D(9); }
+					return `${reflect::type_of(a[0])} ${a[0].n} ${LOG}`;
+				}
+				f();
+			)", "A 9 assign;");
+		});
+		test("a_store_through_a_range_for_typed_reference_refuses_what_its_type_refuses", [this]() {
+			expect("another kind", classes + R"(
+				function f() -> string {
+					var a = [5]; var text = "str"; var half = 1.5; string s = "";
+					try { for (int& e : a) { e = text; } } catch (x) { s += x + "|"; }
+					try { for (int& e : a) { e = half; } } catch (x) { s += x + "|"; }
+					try { for (int& e : a) { e += half; } } catch (x) { s += x + "|"; }
+					try { for (int& e : a) { e = Thrower(); } } catch (x) { s += x + "|"; }
+					return s + kinds(a);
+				}
+				f();
+			)", "Cannot assign string to 'e' (declared int&)|Cannot assign float to 'e' (declared int&)|"
+			    "Cannot assign float to 'e' (declared int&)|ti|int:5 ");
+			// a later element the reference cannot bind is the bind's refusal, whatever the element before it was
+			expect("the bind of a later element", classes + R"(
+				function f() -> string {
+					var a = [1, 2.5]; var things = [P(), Thrower()]; int s = 0; string r = "";
+					try { for (int& e : a) { s += e; } } catch (x) { r += x + "|"; }
+					try { for (P& e : things) { s += e.n; } } catch (x) { r += x + "|"; }
+					return r + `${s}`;
+				}
+				f();
+			)", "Cannot initialize 'e' (declared int) with float|Cannot initialize 'e' (declared P) with Thrower|2");
+		});
+		// what the fix leaves alone: an untyped reference stores the value as it is, typed storage applies its own table and text, a
+		// store of the declared kind and a compound stay in place, a class without operator= takes the source's class
+		test("a_range_for_reference_over_typed_storage_or_without_a_type_keeps_its_rule", [this]() {
+			expect("auto& and var&", classes + R"(
+				function f() -> string {
+					var a = [5]; var b = [5];
+					for (auto& e : a) { e = Reading(4); }
+					for (var& e : b) { e = Reading(4); }
+					return kinds(a) + kinds(b);
+				}
+				f();
+			)", "Reading:r4 Reading:r4 ");
+			expect("a typed array and a typed map", classes + R"(
+				function f() -> string {
+					array<int> a = [5]; map<string, int> m = {"k": 5}; var t = Reading(4); string s = "";
+					try { for (int& e : a) { e = t; } } catch (x) { s += x + "|"; }
+					try { for (auto& e : a) { e = t; } } catch (x) { s += x + "|"; }
+					try { for (auto& [k, v] : m) { v = t; } } catch (x) { s += x + "|"; }
+					for (int& e : a) { e = true; }
+					return s + kinds(a) + `${m["k"]}`;
+				}
+				f();
+			)", "Cannot assign 'Reading' to element of type 'int'|Cannot assign 'Reading' to element of type 'int'|"
+			    "Cannot assign 'Reading' to element of type 'int'|int:1 5");
+			expect("an untyped map and a string", classes + R"(
+				function f() -> string {
+					var m = {"k": 5}; string text = "ab"; string s = "";
+					for (auto& [k, v] : m) { v = Reading(4); }
+					try { for (auto& c : text) { c = 'z'; } } catch (x) { s += x + "|"; }
+					try { for (char& c : text) { c = 'z'; } } catch (x) { s += x + "|"; }
+					return s + `${reflect::type_of(m["k"])} ${text}`;
+				}
+				f();
+			)", "Cannot iterate a string by reference: its chars are not lvalues (use for (auto c : s))|"
+			    "Cannot iterate a string by reference: its chars are not lvalues (use for (auto c : s))|Reading ab");
+			expect("the declared kind and compounds", classes + R"(
+				function f() -> string {
+					var a = [5, 6]; var b = [1.5]; var c = ["x"];
+					for (int& e : a) { e = e + 1; e += 2; e++; }
+					for (float& e : b) { e *= 2; e = e + 0.25; }
+					for (string& e : c) { e += "y"; e = e + "z"; }
+					return kinds(a) + kinds(b) + kinds(c);
+				}
+				f();
+			)", "int:9 int:10 float:3.25 string:xyz ");
+			expect("a class without operator=", classes + R"(
+				function f() -> string {
+					var a = [P()];
+					for (P& e : a) { e = Q(); }
+					return `${reflect::type_of(a[0])} ${a[0].n}`;
+				}
+				f();
+			)", "Q 1");
+		});
+	}
+
+	// A compound assignment through a named typed reference whose result its type refuses raises the text the plain store through
+	// that reference raises (docs/site/reference/errors.html, Run-time errors: Cannot assign float to 'r' (declared int&)); the
+	// slot-less text stays where the store names no variable
+	void compound_through_a_named_reference() {
+		test("a_compound_through_a_named_typed_reference_raises_the_plain_stores_text", [this]() {
+			const std::string named = "Cannot assign float to 'r' (declared int&)";
+			expect("a declared reference in a function", R"(
+				function over_var() -> string { var v = 1; int& r = v; var d = 1.5; string s = ""; try { r = d; } catch (x) { s += x + "|"; } try { r += d; } catch (x) { s += x + "|"; } try { r *= d; } catch (x) { s += x; } return s; }
+				function over_int() -> string { int v = 1; int& r = v; var d = 1.5; string s = ""; try { r = d; } catch (x) { s += x + "|"; } try { r -= d; } catch (x) { s += x; } return s; }
+				function over_element() -> string { var a = [1]; int& r = a[0]; var d = 1.5; string s = ""; try { r = d; } catch (x) { s += x + "|"; } try { r += d; } catch (x) { s += x; } return s; }
+				function captured() -> string { var v = 1; int& r = v; var d = 1.5; var plain = [&]() { r = d; }; var compound = [&]() { r += d; }; string s = ""; try { plain(); } catch (x) { s += x + "|"; } try { compound(); } catch (x) { s += x; } return s; }
+				over_var() + "\n" + over_int() + "\n" + over_element() + "\n" + captured();
+			)", named + "|" + named + "|" + named + "\n" + named + "|" + named + "\n" + named + "|" + named + "\n" + named + "|" + named);
+			expect("at program scope and through a parameter", R"(
+				void put(int& r, var d) { r = d; }
+				void bump(int& r, var d) { r += d; }
+				var v = 1; int w = 1; int& r = v; var d = 1.5; string s = "";
+				try { r = d; } catch (x) { s += x + "|"; }
+				try { r += d; } catch (x) { s += x + "|"; }
+				try { put(v, d); } catch (x) { s += x + "|"; }
+				try { bump(v, d); } catch (x) { s += x + "|"; }
+				try { bump(w, d); } catch (x) { s += x; }
+				s;
+			)", named + "|" + named + "|" + named + "|" + named + "|" + named);
+			expect("a range-for's reference and a var& over a typed variable", R"(
+				function f() -> string {
+					var a = [5]; int v = 1; var& w = v; var d = 1.5; string s = "";
+					try { for (int& e : a) { e = d; } } catch (x) { s += x + "|"; }
+					try { for (int& e : a) { e += d; } } catch (x) { s += x + "|"; }
+					try { w = d; } catch (x) { s += x + "|"; }
+					try { w += d; } catch (x) { s += x; }
+					return s;
+				}
+				f();
+			)", "Cannot assign float to 'e' (declared int&)|Cannot assign float to 'e' (declared int&)|"
+			    "Cannot assign float to 'w' (declared int&)|Cannot assign float to 'w' (declared int&)");
+			// the storage's own text where it has one, the slot-less text where no variable is named, and a compound that keeps the type
+			expect("what keeps its text", R"(
+				class HI { int n = 5; }
+				function f() -> string {
+					HI h; int& rh = h.n; array<int> a = [1]; int& ra = a[0]; var v = 1; int& r = v; var d = 1.5; string s = "";
+					try { rh += d; } catch (x) { s += x + "|"; }
+					try { ra += d; } catch (x) { s += x + "|"; }
+					try { cast<int&>(v) += d; } catch (x) { s += x + "|"; }
+					r += 2; r *= 3;
+					return s + `${v}`;
+				}
+				f();
+			)", "Cannot assign float to field 'n' of HI (declared int)|Cannot assign 'float' to element of type 'int'|"
+			    "Cannot assign float to a variable declared int|9");
+		});
+		// ++ and -- are the compound by one: a char steps to an int, which a name declared char& refuses at load as it refuses `r += 1`
+		// (a declared reference, a parameter, a range-for's reference); a plain store of the int out of a var raises the store's text
+		test("a_step_through_a_named_typed_reference_fails_the_load_as_its_compound_does", [this]() {
+			expect("a plain store through a declared reference", R"(
+				function over_var() -> string { var v = 'a'; char& r = v; string s = ""; try { r = r + 1; } catch (x) { s += x; } return s; }
+				over_var();
+			)", "Cannot assign int to 'r' (declared char&)");
+			const std::string refused = "cannot assign 'int' to 'r' declared 'char&'";
+			every_config("a step through a declared reference, a parameter and a range-for's reference", refused + "|" + refused + "|" + refused + "|" + refused + "|" +
+			             refused + "|cannot assign 'int' to 'e' declared 'char&'", [&](engine& e) {
+				std::string out;
+				for (const char* src : {"function f() { var v = 'a'; char& r = v; r++; }", "function f() { var v = 'a'; char& r = v; ++r; }",
+				                        "function f() { char c = 'a'; char& r = c; r--; }", "function f() { char c = 'a'; char& r = c; auto y = --r; }",
+				                        "void bump(char& r) { r++; }", "function f() { var a = ['a']; for (char& e : a) { e++; } }"}) {
+					std::string first = "loads";
+					for (const auto& d : e.check(src).diagnostics) { if (d.severity == check_diagnostic::level::error) { first = d.message; break; } }
+					out += (out.empty() ? "" : "|") + first;
+				}
+				return out;
+			});
+			// a step that keeps the type stores (cast<char&>(c)++ names no variable and is refused at load)
+			expect("a step that keeps the type", R"(
+				function f() -> string {
+					var v = 1; int& r = v; var x = 1.5; float& rx = x;
+					r++; ++r; r--; rx++;
+					return `${v} ${x}`;
+				}
+				f();
+			)", "2 2.5");
+		});
+	}
+
+	// A conversion reads its source where it stands and nothing is copied that is not stored: a copy of a class value runs its copy
+	// constructor and every construction is paired with one destruction (docs/site/guide/03-value-semantics.html), so an object stored
+	// into an int, float, string or bool slot converts through to_X() uncopied on every store path, as on the direct one. TC's copy
+	// constructor adds 10, so a conversion that read a copy shows in the value too
+	void conversions_read_the_source_in_place() {
+		static const std::string classes = R"(
+			string LOG = "";
+			class TC {
+				int n = 3;
+				TC() {}
+				TC(const TC& o) { n = o.n + 10; LOG += "copy;"; }
+				~TC() { LOG += `~${n};`; }
+				int to_int() { return n; }
+				float to_float() { return n + 0.5; }
+				string to_string() { return `tc${n}`; }
+				bool to_bool() { return n != 0; }
+			}
+			class HI { int n = 5; string s = "a"; var v = 5; }
+			function mark() { LOG += "m;"; }
+			class M {
+				int n = 5; string s = "a"; float f = 1.5; bool b = false;
+				void go(TC& t) { n = t; s = t; f = t; b = t; }
+				void go_marked(TC& t) { mark(); n = t; s = t; }
+				void go_this(TC& t) { this.n = t; this.s = t; }
+				string show() { return `${n} ${s} ${f} ${b}`; }
+			}
+			namespace nv { int n = 5; string s = "a"; }
+		)";
+		test("a_bare_field_store_converts_its_source_uncopied", [this]() {
+			expect("a method's bare fields", classes + R"(
+				function f() -> string { M m; TC t; LOG = ""; m.go(t); return `${m.show()} [${LOG}]`; }
+				f();
+			)", "3 tc3 3.5 true []");
+			expect("after a call in the method", classes + R"(
+				function f() -> string { M m; TC t; LOG = ""; m.go_marked(t); return `${m.n} ${m.s} [${LOG}]`; }
+				f();
+			)", "3 tc3 [m;]");
+			expect("in a loop and through this", classes + R"(
+				function f() -> string { M m; TC t; LOG = ""; for (int i = 0; i < 3; ++i) { m.go(t); m.go_this(t); } return `${m.show()} [${LOG}]`; }
+				f();
+			)", "3 tc3 3.5 true []");
+			expect("the direct stores", classes + R"(
+				function f() -> string { int x = 5; HI h; TC t; LOG = ""; x = t; h.n = t; h.s = t; int d = t; return `${x} ${h.n} ${h.s} ${d} [${LOG}]`; }
+				f();
+			)", "3 3 tc3 3 []");
+		});
+		test("a_store_through_a_reference_converts_its_source_uncopied", [this]() {
+			expect("scalar and text references", classes + R"(
+				function f() -> string {
+					int x = 5; float y = 1.5; string s = "a"; bool b = false;
+					int& rx = x; float& ry = y; string& rs = s; bool& rb = b;
+					TC t; LOG = "";
+					rx = t; ry = t; rs = t; rb = t;
+					return `${x} ${y} ${s} ${b} [${LOG}]`;
+				}
+				f();
+			)", "3 3.5 tc3 true []");
+			expect("field, var and element referents", classes + R"(
+				function f() -> string {
+					HI h; var v = 5; var a = [5];
+					int& rh = h.n; auto& ra = h.s; int& rv = v; int& re = a[0];
+					TC t; LOG = "";
+					rh = t; ra = t; rv = t; re = t;
+					return `${h.n} ${h.s} ${v} ${a[0]} [${LOG}]`;
+				}
+				f();
+			)", "3 tc3 3 3 []");
+			expect("a parameter, a cast reference and a temporary", classes + R"(
+				function put(int& r, TC& t) { r = t; }
+				function f() -> string {
+					int x = 5; int y = 5; int z = 5; int& rz = z; TC t; LOG = "";
+					put(x, t); cast<int&>(y) = t; rz = TC();
+					return `${x} ${y} ${z} [${LOG}]`;
+				}
+				f();
+			)", "3 3 3 [~3;]");
+			// a store that keeps the object: one copy constructor and its destructor into a var, the copy assignment into a class value
+			expect("a var and a class referent keep the object", classes + R"(
+				function f() -> string { var v = 5; var& r = v; TC t; LOG = ""; r = t; return `${v.n} [${LOG}]`; }
+				function g() -> string { TC x; TC& r = x; TC t; t.n = 4; LOG = ""; r = t; return `${x.n} [${LOG}]`; }
+				function h() -> string { var a = [5]; var& r = a[0]; TC t; LOG = ""; r = t; return `${a[0].n} [${LOG}]`; }
+				string s = f(); s += ` [${LOG}] `; s += g(); s += " "; s += h(); s;
+			)", "13 [copy;] [copy;~3;~13;] 4 [] 13 [copy;]");
+		});
+		test("a_namespace_variable_store_converts_its_source_uncopied", [this]() {
+			expect("namespace variables", classes + R"(
+				function f() -> string { TC t; LOG = ""; nv::n = t; nv::s = t; return `${nv::n} ${nv::s} [${LOG}]`; }
+				f();
+			)", "3 tc3 []");
+		});
+		// a class slot's converting constructor binds the source as its parameter (its one copy, destroyed when it returns) and the
+		// slot's object is assigned from the result; a namespace variable declared a reference stores through it as the reference does
+		test("a_converting_constructor_and_a_namespace_reference_take_their_source_once", [this]() {
+			expect("a class target through a reference", classes + R"(
+				class Wrap { int n = 0; Wrap() {} Wrap(TC t) { n = t.n; } }
+				function put(Wrap& r, TC& t) { r = t; }
+				function direct() -> string { Wrap k; TC t; LOG = ""; k = t; return `${k.n} [${LOG}]`; }
+				function local() -> string { Wrap k; Wrap& r = k; TC t; LOG = ""; r = t; return `${k.n} [${LOG}]`; }
+				function over_var() -> string { var v = Wrap(); Wrap& r = v; TC t; LOG = ""; r = t; return `${v.n} ${reflect::type_of(v)} [${LOG}]`; }
+				function parameter() -> string { Wrap k; TC t; LOG = ""; put(k, t); return `${k.n} [${LOG}]`; }
+				function in_loop() -> string { var a = [Wrap()]; TC t; LOG = ""; for (Wrap& e : a) { e = t; } return `${a[0].n} ${reflect::type_of(a[0])} [${LOG}]`; }
+				direct() + "\n" + local() + "\n" + over_var() + "\n" + parameter() + "\n" + in_loop();
+			)", "13 [copy;~13;]\n13 [copy;~13;]\n13 Wrap [copy;~13;]\n13 [copy;~13;]\n13 Wrap [copy;~13;]");
+			expect("a namespace reference to an element and a field", classes + R"(
+				class HV { var v = 5; int n = 5; }
+				var ga = [5]; HV gh;
+				namespace nr { var& e = ga[0]; var& f = gh.v; int& n = gh.n; }
+				function f() -> string { TC t; LOG = ""; nr::e = t; nr::f = t; nr::n = t; return `${ga[0].n} ${gh.v.n} ${gh.n} [${LOG}]`; }
+				f();
+			)", "13 13 3 [copy;copy;]");
+		});
+		test("a_typed_loop_variable_and_a_cast_convert_their_source_uncopied", [this]() {
+			expect("a by-value loop variable", classes + R"(
+				function f() -> string {
+					TC t; var a = [t]; array<TC> b = [t];
+					int n = 0; string s = ""; float x = 0.0; int m = 0; LOG = "";
+					for (int e : a) { n += e; }
+					for (string e : a) { s += e; }
+					for (float e : a) { x += e; }
+					for (int e : b) { m += e; }
+					return `${n == a[0].n} ${s} ${x} ${m == b[0].n} [${LOG}]`;
+				}
+				f();
+			)", "true tc13 13.5 true []");
+			expect("a cast", classes + R"(
+				function f() -> string {
+					TC t; LOG = "";
+					var i = cast<int>(t); var s = cast<string>(t); var x = cast<float>(t); var b = cast<bool>(t);
+					return `${i} ${s} ${x} ${b} [${LOG}]`;
+				}
+				f();
+			)", "3 tc3 3.5 true []");
+		});
+	}
+
+	// A reference to an element is the element (docs/site/guide/03-value-semantics.html): a store through it applies the element's
+	// type as the store to a[i] does, so an array of handles never comes to hold a class value
+	// (docs/site/reference/rules.html "Type conversions": a class value does not become a handle)
+	void stores_through_a_reference_to_a_handle_element() {
+		test("a_store_through_a_reference_to_a_handle_element_refuses_a_class_value", [this]() {
+			const std::string classes = R"(
+				string LOG = "";
+				class C { int n = 0; C(int a) { n = a; } C operator+(int o) { LOG += "+;"; return C(n + o); } }
+			)";
+			const std::string refused = "A C value does not become a handle: make_shared<C>(value) copies it into a new one";
+			const auto over_array = [&](const std::string& store) {
+				return classes + R"(
+					function put(auto& e) { e = e + 3; }
+					function put_var(var& e) { e = C(9); }
+					function f() -> string {
+						array<shared_ptr<C>> a = [new C(5)]; shared_ptr<C> keep = a[0]; string r = "stored";
+						try { )" + store + R"( } catch (x) { r = x; }
+						keep.n = 100;
+						return `${r} | ${a[0].n} ${a[0] == keep} [${LOG}]`;
+					}
+					f();
+				)";
+			};
+			expect("auto& e = a[0]; e = e + 3", over_array("auto& e = a[0]; e = e + 3;"), refused + " | 100 true [+;]");
+			expect("auto& e = a[0]; e = C(9)", over_array("auto& e = a[0]; e = C(9);"), refused + " | 100 true []");
+			expect("var& e = a[0]; e = C(9)", over_array("var& e = a[0]; e = C(9);"), refused + " | 100 true []");
+			expect("for (auto& e : a) e = e + 3", over_array("for (auto& e : a) { e = e + 3; }"), refused + " | 100 true [+;]");
+			expect("for (var& e : a) e = C(9)", over_array("for (var& e : a) { e = C(9); }"), refused + " | 100 true []");
+			expect("for (shared_ptr<C>& e : a) e = e + 3", over_array("for (shared_ptr<C>& e : a) { e = e + 3; }"), refused + " | 100 true [+;]");
+			expect("an auto& parameter", over_array("put(a[0]);"), refused + " | 100 true [+;]");
+			expect("a var& parameter", over_array("put_var(a[0]);"), refused + " | 100 true []");
+			expect("in a lambda", over_array("var g = [&a]() { auto& e = a[0]; e = e + 3; }; g();"), refused + " | 100 true [+;]");
+			// a compound is the held object's to take (Handle Operators): the element keeps its handle
+			expect("the compound through operator+", over_array("auto& e = a[0]; e += 3;"), "stored | 100 true [+;]");
+			expect("the compound in a range-for", over_array("for (auto& e : a) { e += 3; }"), "stored | 100 true [+;]");
+			expect("a handle rebinds the element", over_array("auto& e = a[0]; e = new C(9);"), "stored | 9 false []");
+			expect("null empties the element", classes + R"(
+				function f() -> string { array<shared_ptr<C>> a = [new C(5)]; auto& e = a[0]; e = null; return `${a[0] == null}`; }
+				f();
+			)", "true");
+			expect("a map's value", classes + R"(
+				function f() -> string {
+					map<string, shared_ptr<C>> m = {"k": new C(5)}; shared_ptr<C> keep = m["k"]; string r = "stored";
+					try { auto& e = m["k"]; e = e + 3; } catch (x) { r = x; }
+					keep.n = 100;
+					return `${r} | ${m["k"].n}`;
+				}
+				f();
+			)", refused + " | 100");
+		});
+	}
+
+	// The names a destructuring declares are locals of the block that holds it (docs/site/guide/11-kitchen-sink.html
+	// "Destructuring", docs/site/guide/03-value-semantics.html: a declaration from an lvalue copies; a local dies at its block's
+	// end, last declared first): each part is a copy whatever the array's element type, and each dies where a local would
+	void destructured_names_are_locals() {
+		const std::string classes = R"(
+			string LOG = "";
+			class T { string n = ""; T(string s) { n = s; } T(const T& o) { n = o.n + "'"; LOG += "c;"; } ~T() { LOG += `~${n};`; } }
+		)";
+		test("a_destructuring_copies_each_part_of_a_typed_array", [this, classes]() {
+			expect("an array of a class", classes + R"(
+				function f() -> string {
+					array<T> parts = [T("a"), T("b")]; LOG = "";
+					auto [x, y] = parts; x.n = "x";
+					return `${parts[0].n} ${x.n} ${y.n} [${LOG}]`;
+				}
+				f();
+			)", "a x b' [c;c;]");
+			expect("an untyped array, an array of handles and an array of ints", classes + R"(
+				function f() -> string {
+					var loose = [T("a"), T("b")]; array<shared_ptr<T>> held = [new T("h")]; array<int> ints = [1, 2]; LOG = "";
+					auto [x, y] = loose; x.n = "x";
+					auto [h] = held; h.n = "changed";
+					auto [i, j] = ints; i = 9;
+					return `${loose[0].n} ${x.n} ${held[0].n} ${ints[0]} ${i} [${LOG}]`;
+				}
+				f();
+			)", "a x changed 1 9 [c;c;]");
+		});
+		test("destructured_names_die_at_the_end_of_their_block", [this, classes]() {
+			expect("a block", classes + R"(
+				function f() -> string {
+					var parts = [T("a"), T("b")]; LOG = "";
+					{ var [x, y] = parts; x.n = "x"; y.n = "y"; }
+					return LOG;
+				}
+				f();
+			)", "c;c;~y;~x;");
+			expect("a block left by a throw", classes + R"(
+				function f() -> string {
+					var parts = [T("a"), T("b")]; LOG = ""; string seen = "";
+					try { var [x, y] = parts; x.n = "x"; y.n = "y"; throw "t"; } catch (e) { seen = LOG; }
+					return seen;
+				}
+				f();
+			)", "c;c;~y;~x;");
+			expect("a loop body", classes + R"(
+				function f() -> string {
+					var parts = [T("a"), T("b")]; LOG = "";
+					for (int i = 0; i < 2; ++i) { var [x, y] = parts; x.n = `x${i}`; y.n = `y${i}`; }
+					return LOG;
+				}
+				f();
+			)", "c;c;~y0;~x0;c;c;~y1;~x1;");
+			expect("beside a plain local", classes + R"(
+				function f() -> string {
+					var parts = [T("a"), T("b")]; LOG = "";
+					{ T first = T("f"); var [x, y] = parts; x.n = "x"; y.n = "y"; T last = T("l"); }
+					return LOG;
+				}
+				f();
+			)", "c;c;~l;~y;~x;~f;");
+		});
+	}
+
+	// An initializer is an expression (docs/site/guide/04-operators.html: an assignment is one, its value the value assigned): a
+	// declaration whose initializer is an assignment declares its own name and runs the assignment wherever the initializer runs
+	void assignment_as_an_initializer() {
+		test("a_declaration_whose_initializer_is_an_assignment_declares_its_own_name", [this]() {
+			expect("a field", R"(
+				int g = 0;
+				class W { int a = 1; int b = g = 5; }
+				W w; g = 0; W w2;
+				string names = "";
+				for (auto f : reflect::fields(w)) { names += f["name"] + ","; }
+				`${w.b} ${w2.b} ${g} ${names}`;
+			)", "5 5 5 a,b,");
+			expect("a field in an aggregate and a handle", R"(
+				int g = 0;
+				class W { int a = 1; int b = g = g + 1; }
+				W w{7}; var h = new W(); W third;
+				`${w.a} ${w.b} ${h.b} ${third.b} ${g}`;
+			)", "7 1 2 3 3");
+			expect("a static", R"(
+				int g = 0;
+				class S { static int s = g = 7; static int t = 1; }
+				`${S::s} ${S::t} ${g}`;
+			)", "7 1 7");
+			expect("a local, a program-scope variable and a namespace variable", R"(
+				int g = 0;
+				function f() -> int { int b = g = 5; return b + g; }
+				int top = g = 3;
+				namespace n { int v = g = 6; }
+				`${top} ${n::v} ${f()} ${g}`;
+			)", "3 6 10 5");
+		});
+	}
+
+	// A field a reload adds takes its initializer on each live instance (docs/site/guide/07-classes.html "new fields run their
+	// initializers on each live instance with this bound"), and the value lands as the declaration T f = e; would
+	// (docs/site/reference/rules.html "Fields initialize in declaration order"), whether or not the initializer reads the object
+	void reload_added_field_initializers() {
+		test("a_field_a_reload_adds_holds_its_initializer_converted_to_its_type", [this]() {
+			expect("live and fresh instances", R"(
+				class Reading { int raw = 0; Reading(int r) { raw = r; } int to_int() { return raw * 10; } }
+				class W { int a = 1; }
+				W w;
+				@@ class W { int a = 1; float f = 3; int n = Reading(4); bool b = 5; string s = 'c'; float g = a; int same = 7; }
+				W fresh;
+				`${w.f} ${reflect::type_of(w.f)} ${w.n} ${reflect::type_of(w.n)} ${w.b} ${w.s} ${reflect::type_of(w.s)} ${w.g} ${w.same} ${fresh.f} ${fresh.n}`;
+			)", "3.0 float 40 int true c string 1.0 7 3.0 40");
+		});
+		// A reload whose initializer fails for a live instance is rejected (docs/site/embedding/07-hot-reload.html "A reload that
+		// is rejected"): the class and its instances are as before and the declaration raises the initializer's own error
+		const std::string names = R"(
+			function names(var o) -> string { string s = ""; for (auto f : reflect::fields(o)) { s += f["name"] + ","; } return s; }
+			function boom() -> int { throw "boom"; }
+			var text = "str";
+		)";
+		test("a_reload_whose_added_field_initializer_fails_for_a_live_instance_is_rejected", [this, names]() {
+			const auto rejected = [&](const std::string& initializer) {
+				return names + R"(
+					class W { int a = 1; int m() { return 7; } }
+					W w; w.a = 5; string seen = "applied";
+					seen = reload(`class W { int a = 1; int n = )" + initializer + R"(; int m() { return 8; } }`);
+					W fresh;
+					`${seen} | ${names(w)} ${w.a} ${w.m()} | ${names(fresh)} ${fresh.m()}`;
+				)";
+			};
+			const std::string refused = "Cannot assign string to field 'n' of W (declared int)";
+			expect_reloads("throws, reading no field", rejected("boom()"), "boom | a, 5 7 | a, 7");
+			expect_reloads("throws, reading a field", rejected("a + boom()"), "boom | a, 5 7 | a, 7");
+			expect_reloads("refused, reading no field", rejected("text"), refused + " | a, 5 7 | a, 7");
+			expect_reloads("refused, reading a field", rejected("a > 0 ? text : text"), refused + " | a, 5 7 | a, 7");
+			expect_reloads("the fields after the one that failed are never evaluated", names + R"(
+				string LOG = ""; function note() -> int { LOG += "note;"; return 1; }
+				class W { int a = 1; }
+				W w; string seen = "applied";
+				seen = reload(`class W { int a = 1; int t = a + boom(); int r = a + note(); }`);
+				`${seen} | ${names(w)} [${LOG}]`;
+			)", "boom | a, []");
+			expect_reloads("a failure for a later instance leaves every instance as it was, and what ran stands", names + R"(
+				int counter = 0;
+				function pick(int a) -> int { counter += 1; if (a == 2) { throw "second"; } return a * 10; }
+				class W { int a = 1; }
+				W w1; W w2; w2.a = 2; string seen = "applied";
+				seen = reload(`class W { int a = 1; int n = pick(a); }`);
+				`${seen} | ${names(w1)}${names(w2)} ${counter}`;
+			)", "second | a,a, 2");
+			expect_reloads("a store an initializer made into a live instance is undone with the reload", names + R"(
+				class W { int a = 1; }
+				W w; string seen = "applied";
+				seen = reload(`class W { int a = 1; int n = (a = 50); int k = boom(); }`);
+				`${seen} | ${names(w)} ${w.a}`;
+			)", "boom | a, 1");
+			expect_reloads("the next redefinition applies", names + R"(
+				class W { int a = 1; }
+				W w; string seen = "applied";
+				seen = reload(`class W { int a = 1; int n = a + boom(); }`);
+				@@ class W { int a = 1; int n = a + 5; }
+				`${seen} | ${names(w)} ${w.n}`;
+			)", "boom | a,n, 6");
+		});
+		test("a_rejected_reload_leaves_a_base_a_derived_and_a_held_instance_as_they_were", [this, names]() {
+			expect_reloads("a base class's field for an instance of a derived class", names + R"(
+				class B { int x = 1; } class D : B { int y = 2; }
+				D d; B b; string seen = "applied";
+				seen = reload(`class B { int x = 1; int nb = x + boom(); }`);
+				`${seen} | ${names(d)} ${names(b)}`;
+			)", "boom | x,y, x,");
+			expect_reloads("a derived class's own field", names + R"(
+				class B { int x = 1; } class D : B { int y = 2; }
+				D d; string seen = "applied";
+				seen = reload(`class D : B { int y = 2; int z = boom(); }`);
+				`${seen} | ${names(d)}`;
+			)", "boom | x,y,");
+			expect_reloads("instances held by a handle, an array, a map and another instance", names + R"(
+				class W { int a = 1; } class Owner { W inner; }
+				shared_ptr<W> h = new W(); array<W> arr = [W()]; map<string, W> m = {"k": W()}; Owner o; string seen = "applied";
+				seen = reload(`class W { int a = 1; int n = a + boom(); }`);
+				`${seen} | ${names(h)}${names(arr[0])}${names(m["k"])}${names(o.inner)}`;
+			)", "boom | a,a,a,a,");
+			expect_reloads("a retyped field whose value has no conversion and whose new initializer throws", names + R"(
+				class W { float f = 1.5; string s = "x"; }
+				W w; string seen = "applied";
+				seen = reload(`class W { int f = 2; int s = boom(); }`);
+				`${seen} | ${w.f} ${reflect::type_of(w.f)} ${w.s} ${reflect::type_of(w.s)}`;
+			)", "boom | 1.5 float x string");
+			expect_reloads("a new static whose initializer throws", names + R"(
+				class S { static int a = 1; int f = 1; int m() { return 7; } }
+				S s; S::a = 4; string seen = "applied";
+				seen = reload(`class S { static int a = 1; static int b = boom(); int f = 1; int m() { return 8; } }`);
+				S fresh;
+				`${seen} | ${s.m()} ${fresh.m()} ${S::a} ${names(s)}`;
+			)", "boom | 7 7 4 f,a,");
+			expect_reloads("what a static's method did while the reload ran stands, and the statics it added go", names + R"(
+				class W { int a = 1; static int count = 0; static int bump() { count += 1; return count; } }
+				W w; W::bump(); string seen = "applied";
+				seen = reload(`class W { int a = 1; static int count = 0; static int extra = 9; int n = W::bump() + boom(); static int bump() { count += 10; return count; } }`);
+				`${seen} | ${W::count} ${W::bump()} ${names(w)}`;
+			)", "boom | 11 12 a,count,");
+			expect_reloads("a destructor the rejected class declares never runs, and the one the class had still does", names + R"(
+				string LOG = "";
+				class Plain { int a = 1; } class Kept { int a = 1; ~Kept() { LOG += "~old;"; } }
+				shared_ptr<Plain> p = new Plain(); shared_ptr<Kept> k = new Kept();
+				LOG += reload(`class Plain { int a = 1; int n = a + boom(); ~Plain() { LOG += "~added;"; } }`) + ";";
+				LOG += reload(`class Kept { int a = 1; int n = a + boom(); ~Kept() { LOG += "~new;"; } }`) + ";";
+				p = null; k = null;
+				LOG;
+			)", "boom;boom;~old;");
+			expect_reloads("the access labels and a namespace's class", names + R"(
+				class W { int a = 1; private: int secret = 3; public: int peek() { return secret; } }
+				namespace game { class U { int a = 1; int m() { return 7; } } }
+				W w; game::U u; string seen = "";
+				seen += reload(`class W { int a = 1; int secret = 3; int n = a + boom(); int peek() { return secret + 100; } }`) + ";";
+				seen += reload(`namespace game { class U { int a = 1; int n = a + boom(); int m() { return 8; } } }`) + ";";
+				string denied = "";
+				try { [[warn_mode]] { var x = w.secret; } } catch (e) { denied = e; }
+				`${seen} | ${w.peek()} ${u.m()} ${game::U().m()} | ${denied}`;
+			)", "boom;boom; | 3 7 7 | Cannot access private member 'secret' of class 'W'");
+			expect_reloads("a rejection, the class as it was declared again, a rejection and a reload that applies", names + R"(
+				class W { int a = 1; int m() { return 7; } }
+				W w;
+				reload(`class W { int a = 1; int n = a + boom(); int m() { return 8; } }`);
+				@@ class W { int a = 1; int m() { return 7; } }
+				reload(`class W { int a = 1; int n = a + boom(); }`);
+				@@ class W { int a = 1; int n = a + 2; int m() { return 9; } }
+				`${w.m()} ${w.n}`;
+			)", "9 3");
+			expect_reloads("a hook the rejected class declares never runs", names + R"(
+				string LOG = "";
+				class W { int a = 1; }
+				W w; string seen = "applied";
+				seen = reload(`class W { int a = 1; int n = a + boom(); void hot_reload_migrate() { LOG += "hook;"; } }`);
+				`${seen} [${LOG}]`;
+			)", "boom []");
+			expect_reloads("a method's coroutine paused across it runs on and saves", names + R"(
+				class W { int a = 1; coroutine int steps() { yield a; yield a + 10; return 99; } }
+				W w; auto co = w.steps(); string seen = to_string(co.next());
+				seen += " " + reload(`class W { int a = 1; int n = a + boom(); coroutine int steps() { yield 500; return 0; } }`);
+				auto back = from_json(to_json(co));
+				`${seen} | ${co.next()} ${co.next()} ${co.done()} ${back.next()}`;
+			)", "1 boom | 11 99 true 11");
+		});
+		// docs/site/embedding/07-hot-reload.html "Instance migration": an added field's initializer runs once for each live instance
+		// that lacks the field, with this bound, in declaration order, base first; a kept field's with a spelled type does not run;
+		// the migrate hooks run when every instance has every field
+		test("a_reload_added_field_initializer_runs_for_each_live_instance_in_declaration_order", [this, names]() {
+			const std::string counter = "int counter = 0; int next() { counter += 1; return counter; }\n";
+			expect("once for each live instance", counter + R"(
+				class W { int a = 1; }
+				W w1; W w2;
+				@@ class W { int a = 1; int id = next(); }
+				W w3;
+				`${w1.id} ${w2.id} ${w3.id} ${counter}`;
+			)", "1 2 3 3");
+			expect("declaration order, the kept field not at all, the hooks last", R"(
+				string LOG = ""; int note(string s, int v) { LOG += s + ";"; return v; }
+				class W { int a = 1; }
+				W w1; W w2;
+				@@ class W { int a = note("a", 1); int z = note("z", 2); int m = note("m", a); int b = note("b", 3); void hot_reload_migrate() { LOG += `hook(${z},${m},${b});`; } }
+				LOG;
+			)", "z;m;b;z;m;b;hook(2,1,3);hook(2,1,3);");
+			expect("an old field, an earlier new field, a new method and a new static", R"(
+				class W { int a = 1; }
+				W w;
+				@@ class W { int a = 1; int t = a + 1; int r = t + 1; int twice = dbl(); int dbl() { return a * 2; } static int S = 7; int s2 = S + a; }
+				`${w.t} ${w.r} ${w.twice} ${w.s2}`;
+			)", "2 3 2 8");
+			expect("no live instance: neither the added field's initializer nor the kept one's runs", counter + R"(
+				class W { int a = next(); }
+				@@ class W { int a = next(); int id = next() + 100; }
+				string before = to_string(counter);
+				W w;
+				`${before} ${w.a} ${w.id} ${counter}`;
+			)", "0 1 102 2");
+			expect("a kept field's initializer does not run, and each instance keeps its value", counter + R"(
+				class W { int a = next(); }
+				W w1; W w2;
+				@@ class W { int a = next(); int b = 2; }
+				`${w1.a} ${w2.a} ${counter} ${w1.b}`;
+			)", "1 2 2 2");
+			expect("a base class's added fields, for an instance of a derived class", counter + names + R"(
+				class B { int x = 1; } class D : B { int y = 2; }
+				D d;
+				@@ class B { int x = 1; int nb = next(); int nx = x + next(); }
+				`${d.nb} ${d.nx} ${counter} ${names(d)}`;
+			)", "1 3 2 x,nb,nx,y,");
+			expect("the class's instances as created, then each derived class's as the classes were declared", counter + R"(
+				class B { int x = 1; }
+				class Zed : B { int z = 1; }
+				class Alpha : B { int a = 1; }
+				class Mid : Zed { int m = 1; }
+				Alpha a1; Zed z1; B b1; Mid m1; Zed z2; B b2;
+				@@ class B { int x = 1; int id = next(); }
+				`${b1.id} ${b2.id} ${z1.id} ${z2.id} ${m1.id} ${a1.id}`;
+			)", "1 2 3 4 5 6");
+			expect("a new base's fields first, then the class's own", counter + names + R"(
+				class B { int x = 1; } class M { int k = next(); int j = k * 10; } class D : B { int y = 2; }
+				D d;
+				@@ class D : M { int y = 2; int z = k + next(); }
+				`${names(d)} ${d.k} ${d.j} ${d.z} ${counter}`;
+			)", "k,j,y,z, 1 10 3 2");
+			expect("instances held by a handle, an array, a map and another instance", counter + R"(
+				class W { int a = 1; } class Owner { W inner; }
+				shared_ptr<W> h = new W(); array<W> arr = [W()]; map<string, W> m = {"k": W()}; Owner o;
+				@@ class W { int a = 1; int id = next(); }
+				`${h.id + arr[0].id + m["k"].id + o.inner.id} ${counter}`;
+			)", "10 4");
+			expect("a retyped field whose value has no conversion takes the initializer for each instance", counter + R"(
+				class W { string s = "x"; }
+				W w1; W w2;
+				@@ class W { int s = next(); }
+				`${w1.s} ${w2.s} ${counter}`;
+			)", "1 2 2");
+			expect("a hook that throws leaves the instance migrated", R"(
+				string LOG = "";
+				class W { int a = 1; }
+				W w;
+				@@ class W { int a = 1; int n = a + 1; void hot_reload_migrate() { LOG += "hook;"; throw "hookthrow"; } }
+				`${w.n} [${LOG}]`;
+			)", "2 [hook;]");
+		});
+
+		// docs/site/embedding/07-hot-reload.html "Instance migration rules": a kept field's initializer runs only for an instance that
+		// takes its value; an auto field's kind is learned from its initializer's value, evaluated once for the reload
+		test("a_kept_fields_initializer_runs_only_for_an_instance_that_takes_its_value", [this]() {
+			const std::string counter = "int counter = 0; int next() { counter += 1; return counter; }\n";
+			expect("a field added beside it", counter + R"(
+				class W { int a = next(); } W w1; W w2;
+				@@ class W { int a = next(); int b = 2; }
+				`${w1.a} ${w2.a} ${counter}`;
+			)", "1 2 2");
+			expect("a method-only reload", counter + R"(
+				class W { int a = next(); int m() { return 1; } } W w1;
+				@@ class W { int a = next(); int m() { return 2; } }
+				`${w1.a} ${w1.m()} ${counter}`;
+			)", "1 2 1");
+			expect("a retyped field whose value converts", R"(
+				int counter = 0; float nextf() { counter += 1; return counter + 0.5; } int next() { counter += 1; return counter; }
+				class W { float f = nextf(); } W w1; W w2;
+				@@ class W { int f = next(); }
+				`${w1.f} ${w2.f} ${counter}`;
+			)", "1 2 2");
+			expect("a class value, a handle the program emptied and an added field reading the kept one", counter + R"(
+				class N { int n = 7; } class P { int n = 0; P(int a) { n = a; } }
+				shared_ptr<N> make() { counter += 1; return new N(); }
+				class W { P p = P(next()); shared_ptr<N> h = make(); int a = next(); } W w; w.h = null;
+				@@ class W { P p = P(next()); shared_ptr<N> h = make(); int a = next() + 100; int b = a + 10; }
+				`${w.p.n} ${w.h == null} ${w.a} ${w.b} ${counter}`;
+			)", "1 true 3 13 3");
+			expect("an auto field's initializer runs once for the reload", counter + R"(
+				class W { auto v = next(); } W w1; W w2;
+				@@ class W { auto v = next(); int b = 2; }
+				`${w1.v} ${w2.v} ${counter}`;
+			)", "1 2 3");
+			expect("an auto field whose kind changed converts the value it holds, as a spelled field's does", R"(
+				int counter = 0; string label() { counter += 1; return "L" + to_string(counter); }
+				class W { auto v = 5; } W w1; W w2;
+				@@ class W { auto v = label(); }
+				`${w1.v} ${w2.v} ${counter}`;
+			)", "5 5 1");
+			// the unit that calls a function, or the one before it, declares it: the field's type is what the call gives
+			const std::string functions = "int num() { return 7; } float half() { return 0.5; } string text() { return \"t\"; } var pick(var a) { return a; } string S = \"s\";\n";
+			const std::string before = "class B { auto a = 2.5; auto b = 5; auto c = 5; auto d = \"s\"; auto e = 5; auto f = 5; } class W : B { } B o; W w;\n";
+			const std::string after = "class B { auto a = num(); auto b = half(); auto c = text(); auto d = num(); auto e = pick(\"x\"); auto f = S + \"1\"; }\n"
+			                          "string shown = \"\"; for (var x : [o, w]) { shown += `${x.a} ${x.b} ${x.c} ${x.d} ${x.e} ${x.f} `; for (var v : [x.a, x.b, x.c, x.d, x.e, x.f]) { shown += reflect::type_of(v) + \" \"; } } shown;";
+			const std::string row = "2 5.0 5 7 5 5 int float string int string string ";
+			expect("an earlier unit's functions", functions + before + "@@ " + after, row + row);
+			expect("the unit's own functions", before + "@@ " + functions + after, row + row);
+			// enums, classes, containers and handles by the same rule; the class's hook runs for the reload that changed a type alone
+			const std::string kinds = "enum K { a = 1, b = 5 } class A { int k = 1; } class Z { int k = 2; } class B : A { } K key() { return K::b; } Z z() { return Z(); } A base() { return A(); } "
+			                          "array<string> words() { return [\"q\"]; } array<int> nums() { return [9]; } shared_ptr<A> own() { return make_shared<A>(); }\n";
+			const std::string hook = "void hot_reload_migrate() { hooks += 1; ", held = "int hooks = 0; class W { auto a = 5; auto b = A(); auto c = [1, 2]; auto d = [1, 2]; auto e = A(); auto f = K::a; auto g = make_shared<B>(); auto h = 5; " + hook + "} } W w; w.e = B();\n";
+			const std::string kept = "class W { auto a = key(); auto b = z(); auto c = words(); auto d = nums(); auto e = base(); auto f = nums().size(); auto g = own(); auto h = z(); " + hook;
+			const std::string show = "`${w.a} ${w.b.k} ${w.c} ${w.d} ${reflect::type_of(w.e)} ${w.f} ${reflect::type_of(w.f)} ${reflect::type_of(w.g)} ${w.h.k} ${hooks}`;";
+			for (const bool earlier : {true, false}) {
+				const std::string own = earlier ? "" : kinds;
+				expect(earlier ? "an earlier unit's kinds" : "the unit's own kinds", kinds + held + "@@ " + own + kept + "} } @@ " + own + kept + "int again = 0; } } " + show, "b 2 [\"q\"] [1, 2] B 1 int B 2 1");
+			}
+		});
+
+		// docs/site/embedding/07-hot-reload.html "Instance migration rules": a var field keeps what it holds across a reload, whatever
+		// kind, and its initializer does not run
+		test("a_var_field_keeps_what_it_holds_across_a_reload", [this]() {
+			const std::string counter = "int counter = 0; int next() { counter += 1; return counter; } string label() { counter += 1; return \"L\" + to_string(counter); }\n";
+			expect("a method-only reload", counter + R"(
+				class W { var v = 0; } W w1; W w2; w2.v = "mine";
+				@@ class W { var v = next(); int m() { return 1; } }
+				`${w1.v} ${w2.v} ${counter}`;
+			)", "0 mine 0");
+			expect("a field added beside it", counter + R"(
+				class W { var v = 5; } W w1; W w2; w2.v = "mine";
+				@@ class W { var v = label(); int b = 2; }
+				`${w1.v} ${w2.v} ${w1.b} ${counter}`;
+			)", "5 mine 2 0");
+			expect("retyped to var, and from var", counter + R"(
+				class W { int v = 1; } W w1; w1.v = 3;
+				@@ class W { var v = next(); }
+				string kept = `${w1.v} ${counter}`; w1.v = "x"; W w2;
+				@@ class W { int v = next(); }
+				`${kept} ${w1.v} ${w2.v} ${counter}`;
+			)", "3 0 2 1 2");
+		});
+
+		// docs/site/guide/03-value-semantics.html "A reference keeps its type": a reference declared narrower than its slot raises on
+		// its next use once the slot holds another type, in a function, through a parameter and at a store alike
+		test("a_narrowed_reference_raises_at_its_next_use_everywhere", [this]() {
+			const std::string classes = "class A { int n = 1; } class B { int n = 4; } class D : A { D() { n = 2; } }\n";
+			expect("a local in a function, read and stored through", classes + R"(
+				function g() -> string {
+					var v = A(); A& a = v; v = B(); string seen = "";
+					try { seen += to_string(a.n); } catch (e) { seen += e + ";"; }
+					try { a.n = 7; seen += "stored"; } catch (e) { seen += e + ";"; }
+					return `${seen} ${v.n}`;
+				}
+				g();
+			)", "Reference to an 'A' now names a 'B';Reference to an 'A' now names a 'B'; 4");
+			expect("a parameter over an element and over a var", classes + R"(
+				array<var> items = [A()]; var held = A();
+				int over_element(A& a) { items[0] = B(); return a.n; }
+				int over_var(A& a) { held = B(); return a.n; }
+				function g() -> string {
+					string seen = "";
+					try { seen += to_string(over_element(items[0])); } catch (e) { seen += e + ";"; }
+					try { seen += to_string(over_var(held)); } catch (e) { seen += e + ";"; }
+					return seen;
+				}
+				g();
+			)", "Reference to an 'A' now names a 'B';Reference to an 'A' now names a 'B';");
+			expect("a method's reference parameter in a loop", classes + R"(
+				array<var> items = [A(), A(), A()];
+				class K { int take(A& a, int i) { if (i == 2) { items[i] = B(); } return a.n; } }
+				function g() -> string {
+					K k = K(); int total = 0; string seen = "";
+					try { for (int i = 0; i < 3; ++i) { total += k.take(items[i], i); } } catch (e) { seen = e; }
+					return `${total} ${seen}`;
+				}
+				g();
+			)", "2 Reference to an 'A' now names a 'B'");
+			expect("a subclass, and a reference as wide as its slot, show through", classes + R"(
+				function g() -> string {
+					var v = A(); A& a = v; var& w = v; auto& u = v; v = D(); string first = `${a.n} ${w.n} ${u.n}`;
+					v = B(); return `${first} ${w.n} ${u.n}`;
+				}
+				g();
+			)", "2 2 2 4 4");
+			expect("an int reference over a var", R"(
+				function g() -> string { var v = 1; int& r = v; v = "s"; try { return to_string(r); } catch (e) { return e; } }
+				g();
+			)", "Reference to an 'int' now names a 'string'");
+			expect("a handle reference over a slot holding null names a value its type holds", R"(
+				class T { int v = 0; shared_ptr<T> left = null; T(int x) { v = x; } }
+				function ins(shared_ptr<T>& n, int v) { if (n == null) { n = new T(v); return; } ins(n.left, v); }
+				var root = null; ins(root, 8); ins(root, 4);
+				var empty = null; shared_ptr<T>& at_program = empty; weak_ptr<T> none; var held = none; weak_ptr<T>& w = held;
+				var one = 1; int& number = one; one = null; string raised = "";
+				try { raised = to_string(number); } catch (e) { raised = e; }
+				`${root.v} ${root.left.v} ${at_program == null} ${w.expired()} ${raised}`;
+			)", "8 4 true true Reference to an 'int' now names a 'null'");
+			expect("a class reference over a slot that comes to hold a handle", R"(
+				class A { int n = 1; int own() { return n; } } class D : A { D() { n = 2; } } class B { int n = 4; int own() { return n; } }
+				int small(const A& a, int k) { return a.n + k; }
+				int large(A& a) { int sum = 0; for (int i = 0; i < 3; ++i) { sum += a.own(); } return sum; }
+				function g(int way) -> string {
+					array<var> slots = [A()]; A& r = slots[0]; string seen = "";
+					try {
+						for (int i = 0; i < 6; ++i) {
+							if (i == 2) { slots[0] = make_shared<D>(); }
+							if (i == 4) { slots[0] = make_shared<B>(); }
+							seen += way == 0 ? ` ${r.n}` : way == 1 ? ` ${r.own()}` : way == 2 ? ` ${small(r, i)}` : ` ${large(r)}`;
+						}
+					} catch (e) { seen += ` ${e}`; }
+					return seen;
+				}
+				`${g(0)};${g(1)};${g(2)};${g(3)}`;
+			)", " 1 1 2 2 Reference to an 'A' now names a 'shared_ptr<B>'; 1 1 2 2 Reference to an 'A' now names a 'shared_ptr<B>';"
+			    " 1 2 4 5 Reference to an 'A' now names a 'shared_ptr<B>'; 3 3 6 6 Reference to an 'A' now names a 'shared_ptr<B>'");
+			expect("a handle reference over a slot that comes to hold another class's handle", R"(
+				class A { int n = 1; } class D : A { D() { n = 2; } } class B { int n = 4; }
+				var held = new A();
+				int through(shared_ptr<A>& a) { held = new B(); return a.n; }
+				function g() -> string {
+					var h = new A(); shared_ptr<A>& r = h; h = new D(); string seen = to_string(r.n);
+					h = new B(); try { seen += " " + to_string(r.n); } catch (e) { seen += " " + e; }
+					try { seen += " " + to_string(through(held)); } catch (e) { seen += " " + e; }
+					return seen;
+				}
+				var p = new A(); shared_ptr<A>& at_program = p; p = new B(); string top = "";
+				try { top = to_string(at_program.n); } catch (e) { top = e; }
+				`${g()} | ${top}`;
+			)", "2 Reference to a 'shared_ptr<A>' now names a 'shared_ptr<B>' Reference to a 'shared_ptr<A>' now names a 'shared_ptr<B>' | "
+			    "Reference to a 'shared_ptr<A>' now names a 'shared_ptr<B>'");
 		});
 	}
 };

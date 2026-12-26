@@ -77,8 +77,8 @@ private:
 
 	bool lamp_near(int tx, int ty) {
 		auto& world = G.world;
-		for (int y = imax(0, ty - LAMP_SPACING + 1); y < imin(world.mh, ty + LAMP_SPACING); ++y) {
-			for (int x = imax(0, tx - LAMP_SPACING + 1); x < imin(world.mw, tx + LAMP_SPACING); ++x) {
+		for (int y = math::max(0, ty - LAMP_SPACING + 1); y < math::min(world.mh, ty + LAMP_SPACING); ++y) {
+			for (int x = math::max(0, tx - LAMP_SPACING + 1); x < math::min(world.mw, tx + LAMP_SPACING); ++x) {
 				if (lamps[y * world.mw + x]) { return true; }
 			}
 		}
@@ -134,12 +134,12 @@ private:
 					float f = power * (1.0 - d) * (1.0 - d * 0.5);
 					int level = math::itrunc(f * LIGHT_LEVELS + BAYER4[((ty * LIGHT_SUB + sv) & 3) * 4 + ((tx * LIGHT_SUB + su) & 3)]);
 					if (level <= 0) { continue; }
-					if (level > LIGHT_LEVELS) { level = LIGHT_LEVELS; }
+					level = math::min(level, LIGHT_LEVELS);
 					int i = row + su;
 					if (level >= light_level(into[i])) { into[i] = base + level - 1; }
 				}
 			}
-			if (iabs(tx - sx) + iabs(ty - sy) >= steps) { continue; }
+			if (math::abs(tx - sx) + math::abs(ty - sy) >= steps) { continue; }
 			for (auto& step : NEIGHBORS) {
 				int nx = tx + step.x;
 				int ny = ty + step.y;

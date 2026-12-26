@@ -1,0 +1,388 @@
+-- zoo: a one-dimensional predator/prey world. Plants, herbivores, grazers and
+-- carnivores are metatable classes overriding methods; entities are born and
+-- die every step.
+
+local WORLD <const> = 160
+local STEPS <const> = 1200
+local HASH_MOD <const> = 1000000007
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+  return setmetatable({ state = seed }, Rng)
+end
+
+function Rng:next()
+  self.state = (self.state * 1103515245 + 12345) % 2147483648
+  return self.state
+end
+
+function Rng:below(n)
+  return (self:next() // 65536) % n
+end
+
+local function class(base)
+  local cls = {}
+  cls.__index = cls
+  if base then
+    setmetatable(cls, { __index = base })
+  end
+  return cls
+end
+
+local function instance_of(obj, cls)
+  local mt = getmetatable(obj)
+  while mt do
+    if mt == cls then
+      return true
+    end
+    local parent = getmetatable(mt)
+    mt = parent and parent.__index
+  end
+  return false
+end
+
+------------------------------------------------------------------ entities
+
+local Entity = class()
+
+function Entity.init(self, id, x, energy)
+  self.id = id
+  self.x = x
+  self.energy = energy
+  self.age = 0
+  self.alive = true
+end
+
+function Entity:score()
+  return self.id * 7 + self.energy * 3 + self.age
+end
+
+local Plant = class(Entity)
+
+function Plant.new(id, x, energy)
+  local self = setmetatable({}, Plant)
+  Entity.init(self, id, x, energy)
+  return self
+end
+
+function Plant:kind() return "plant" end
+
+function Plant:step(w)
+  self.age = self.age + 1
+  self.energy = self.energy + 4
+  if self.energy > 40 then
+    self.energy = 40
+  end
+  if self.energy >= 30 then
+    local target = (self.x + w.rng:below(5) - 2 + WORLD) % WORLD
+    if w:plants_at(target) < 4 then
+      self.energy = self.energy - 15
+      w:spawn(Plant.new(w:new_id(), target, 5))
+    end
+  end
+  if self.age > 60 then
+    self.alive = false
+  end
+end
+
+local Animal = class(Entity)
+
+function Animal.init(self, id, x, energy, dir)
+  Entity.init(self, id, x, energy)
+  self.dir = dir
+end
+
+function Animal:speed() return 1 end
+function Animal:upkeep() return 1 end
+function Animal:max_age() return 100 end
+function Animal:breed_at() return 100 end
+
+function Animal:step(w)
+  self.age = self.age + 1
+  self.energy = self.energy - self:upkeep()
+  self.x = (self.x + self.dir * self:speed() + WORLD) % WORLD
+  if w.rng:below(8) == 0 then
+    self.dir = -self.dir
+  end
+  self:try_eat(w)
+  if self.energy >= self:breed_at() then
+    local half = self.energy // 2
+    self.energy = self.energy - half
+    w:spawn(self:offspring(w, half))
+  end
+  if self.energy <= 0 or self.age > self:max_age() then
+    self.alive = false
+  end
+end
+
+local Herbivore = class(Animal)
+
+function Herbivore.new(id, x, energy, dir)
+  local self = setmetatable({}, Herbivore)
+  Animal.init(self, id, x, energy, dir)
+  return self
+end
+
+function Herbivore:kind() return "herbivore" end
+function Herbivore:upkeep() return 2 end
+function Herbivore:max_age() return 80 end
+function Herbivore:breed_at() return 50 end
+function Herbivore:bite() return 12 end
+
+function Herbivore:offspring(w, e)
+  return Herbivore.new(w:new_id(), self.x, e, -self.dir)
+end
+
+function Herbivore:try_eat(w)
+  for _, other in ipairs(w.buckets[self.x + 1]) do
+    if other.alive and instance_of(other, Plant) then
+      local bite = self:bite()
+      local take = other.energy < bite and other.energy or bite
+      other.energy = other.energy - take
+      self.energy = self.energy + take
+      if other.energy <= 0 then
+        other.alive = false
+        w.eaten = w.eaten + 1
+      end
+      return true
+    end
+  end
+  return false
+end
+
+local Grazer = class(Herbivore)
+
+function Grazer.new(id, x, energy, dir)
+  local self = setmetatable({}, Grazer)
+  Animal.init(self, id, x, energy, dir)
+  return self
+end
+
+function Grazer:kind() return "grazer" end
+function Grazer:upkeep() return 2 end
+function Grazer:max_age() return 90 end
+function Grazer:bite() return 8 end
+
+function Grazer:offspring(w, e)
+  return Grazer.new(w:new_id(), self.x, e, self.dir)
+end
+
+function Grazer:try_eat(w)
+  if Herbivore.try_eat(self, w) then
+    return true
+  end
+  self.x = (self.x + self.dir + WORLD) % WORLD
+  return Herbivore.try_eat(self, w)
+end
+
+local Carnivore = class(Animal)
+
+function Carnivore.new(id, x, energy, dir)
+  local self = setmetatable({}, Carnivore)
+  Animal.init(self, id, x, energy, dir)
+  self.kills = 0
+  return self
+end
+
+function Carnivore:kind() return "carnivore" end
+function Carnivore:speed() return 2 end
+function Carnivore:upkeep() return 3 end
+function Carnivore:max_age() return 120 end
+function Carnivore:breed_at() return 130 end
+
+function Carnivore:offspring(w, e)
+  return Carnivore.new(w:new_id(), self.x, e, -self.dir)
+end
+
+function Carnivore:try_eat(w)
+  for _, other in ipairs(w.buckets[self.x + 1]) do
+    if other.alive and instance_of(other, Herbivore) then
+      self.energy = self.energy + other.energy // 2 + 6
+      other.alive = false
+      self.kills = self.kills + 1
+      w.eaten = w.eaten + 1
+      return true
+    end
+  end
+  return false
+end
+
+------------------------------------------------------------------ world
+
+local function truncate(list, count)
+  for i = #list, count + 1, -1 do
+    list[i] = nil
+  end
+end
+
+local World = class()
+
+function World.new()
+  local self = setmetatable({}, World)
+  self.entities = {}
+  self.births = {}
+  self.buckets = {}
+  for i = 1, WORLD do
+    self.buckets[i] = {}
+  end
+  self.rng = Rng.new(424242)
+  self.next_id = 0
+  self.born = 0
+  self.died = 0
+  self.eaten = 0
+  return self
+end
+
+function World:new_id()
+  self.next_id = self.next_id + 1
+  return self.next_id
+end
+
+function World:spawn(e)
+  self.births[#self.births + 1] = e
+  self.born = self.born + 1
+end
+
+function World:random_dir()
+  return self.rng:below(2) == 0 and 1 or -1
+end
+
+function World:add_plants(n)
+  for _ = 1, n do
+    self:spawn(Plant.new(self:new_id(), self.rng:below(WORLD), 10 + self.rng:below(20)))
+  end
+end
+
+function World:add_herbivores(n)
+  for _ = 1, n do
+    self:spawn(Herbivore.new(self:new_id(), self.rng:below(WORLD), 30, self:random_dir()))
+  end
+end
+
+function World:add_grazers(n)
+  for _ = 1, n do
+    self:spawn(Grazer.new(self:new_id(), self.rng:below(WORLD), 30, self:random_dir()))
+  end
+end
+
+function World:add_carnivores(n)
+  for _ = 1, n do
+    self:spawn(Carnivore.new(self:new_id(), self.rng:below(WORLD), 60, self:random_dir()))
+  end
+end
+
+function World:plants_at(cell)
+  local result = 0
+  for _, e in ipairs(self.buckets[cell + 1]) do
+    if e.alive and instance_of(e, Plant) then
+      result = result + 1
+    end
+  end
+  return result
+end
+
+function World:settle_births()
+  for _, b in ipairs(self.births) do
+    self.entities[#self.entities + 1] = b
+  end
+  truncate(self.births, 0)
+end
+
+function World:tick()
+  for i = 1, WORLD do
+    truncate(self.buckets[i], 0)
+  end
+  for _, e in ipairs(self.entities) do
+    local bucket = self.buckets[e.x + 1]
+    bucket[#bucket + 1] = e
+  end
+  for _, e in ipairs(self.entities) do
+    if e.alive then
+      e:step(self)
+    end
+  end
+  local entities = self.entities
+  local before, kept = #entities, 0
+  for _, e in ipairs(entities) do
+    if e.alive then
+      kept = kept + 1
+      entities[kept] = e
+    end
+  end
+  truncate(entities, kept)
+  self.died = self.died + before - kept
+  self:settle_births()
+end
+
+function World:census()
+  local result = {}
+  for _, e in ipairs(self.entities) do
+    local k = e:kind()
+    result[k] = (result[k] or 0) + 1
+  end
+  return result
+end
+
+function World:migrate()
+  local counts = self:census()
+  if (counts.plant or 0) < 20 then
+    self:add_plants(20)
+  end
+  if (counts.herbivore or 0) + (counts.grazer or 0) < 6 then
+    self:add_herbivores(4)
+    self:add_grazers(2)
+  end
+  if (counts.carnivore or 0) < 2 then
+    self:add_carnivores(2)
+  end
+  self:settle_births()
+end
+
+------------------------------------------------------------------ main
+
+local world = World.new()
+world:add_plants(300)
+world:add_herbivores(60)
+world:add_grazers(30)
+world:add_carnivores(10)
+world:settle_births()
+print(string.format("zoo: %d entities at start", #world.entities))
+
+print("begin")
+local checksum = 0
+local peak = 0
+for step = 0, STEPS - 1 do
+  world:tick()
+  if step % 25 == 24 then
+    world:migrate()
+  end
+  if #world.entities > peak then
+    peak = #world.entities
+  end
+  local step_sum = 0
+  for _, e in ipairs(world.entities) do
+    step_sum = (step_sum + e:score()) % HASH_MOD
+  end
+  checksum = (checksum * 17 + step_sum) % HASH_MOD
+  if step % 10 == 9 then
+    for k, v in pairs(world:census()) do
+      checksum = (checksum + v * #k) % HASH_MOD
+    end
+  end
+end
+print("end")
+
+local counts = world:census()
+local names = {}
+for k in pairs(counts) do
+  names[#names + 1] = k
+end
+table.sort(names)
+local parts = {}
+for _, k in ipairs(names) do
+  parts[#parts + 1] = k .. "=" .. counts[k]
+end
+print(string.format("population %s peak %d", table.concat(parts, " "), peak))
+print(string.format("checksum %d born %d died %d eaten %d", checksum, world.born, world.died, world.eaten))

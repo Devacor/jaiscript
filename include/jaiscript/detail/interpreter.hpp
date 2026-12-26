@@ -14,6 +14,7 @@
 #include "arity_diagnostic.hpp"
 #include "slot_site.hpp"
 #include "string_symbolizer.hpp"
+#include "alias_slot_marks.hpp"
 #include "environment.hpp"
 #include "member_scope.hpp"
 #include "builtin_methods.hpp"
@@ -45,7 +46,7 @@ namespace jai {
     class script_class_definition;
     class class_definition;
     class class_instance;
-    namespace detail { struct namespace_store_target; struct aggregate_plan; struct construction_scope; struct field_initialization; }
+    namespace detail { struct const_frame; struct namespace_store_target; struct aggregate_plan; struct construction_scope; struct field_initialization; enum class math_fn : uint8_t; }
     namespace debug { class controller; }
 
     // Forward declare interpreter for scoped_method_environment
@@ -116,11 +117,14 @@ namespace jai {
         // The body's function object outlives its first resume: the saved frames point at
         // it across every later resume (return-site conversion, debugger locals)
         std::optional<script_defined_function> function;
+        std::vector<const_note> const_notes;   // its body's frame's (interpreter::guard_frame)
+        std::vector<std::pair<const ast_node*, std::vector<script_value>>> kept_temporaries;   // what the suspended full expressions keep, the inner first
         engine* eng = nullptr;
 
         // A coroutine dropped while suspended: its frames die here, innermost first, then the cells they shared are checked for
         // cycles; a handler it suspended in holds its thrown value only through its catch variable (interpreter.cpp)
-        ~interpreter_coroutine_state() override;
+        ~interpreter_coroutine_state() override { while (release_next()) {} }
+        bool release_next() noexcept override;
 
         void push_continuation(ast_node* node, size_t index,
                                std::shared_ptr<environment> env = nullptr,
@@ -154,6 +158,13 @@ namespace jai {
 
     private:
         std::vector<continuation_point> continuations_;
+        enum class leaving : uint8_t { nothing, loops, slots, all };
+        leaving phase_ = leaving::nothing;
+        size_t loop_at_ = 0;             // the continuation whose loop dies next
+        size_t frame_at_ = 0;            // the saved frame whose slots die next, from the innermost
+        size_t slot_at_ = SIZE_MAX;      // the frame's slots from here on are dead (SIZE_MAX: none)
+        size_t operands_at_ = 0;         // the continuation whose operands die next
+        size_t listed_ = 0;
     };
 
     // The interpreter implements the visitor pattern to execute the AST
@@ -162,6 +173,7 @@ namespace jai {
 		checked_result<bool> language_less(const script_value& a_left, const script_value& a_right) override;
 		checked_result<script_value> array_transform(uint64_t a_member, script_value& a_self, const std::vector<script_value>& a_args) override;
 		checked_result<script_value> map_transform(uint64_t a_member, script_value& a_self, const std::vector<script_value>& a_args) override;
+		checked_result<script_value> untyped_transform(bool a_map, uint64_t a_member, const type_info& a_declared, script_value& a_self, const std::vector<script_value>& a_args) override;
 		bool native_less_available() const override {
 			return !operator_table_ || !operator_table_->entry(detail::op_slot::less);
 		}
@@ -195,7 +207,10 @@ namespace jai {
         std::chrono::steady_clock::time_point execution_deadline() const override { return budget_active_ ? execution_deadline_ : std::chrono::steady_clock::time_point{}; }
         // An armed debug session suspends the wall-clock deadline (a paused script must not be killed by the act of
         // debugging); sync_debug_hook re-arms a fresh deadline when the session ends.
-        bool budget_spent_now() override { return detail::budget_clock_spent(*limits_, budget_active_ && (!debug_hook_ || !debug_evaluations_.empty()), execution_deadline_); }
+        bool budget_spent_now() override {
+            detail::credit_open_host_call(*this, *limits_);
+            return detail::budget_clock_spent(*limits_, budget_active_ && (!debug_hook_ || !debug_evaluations_.empty()), execution_deadline_);
+        }
         bool budget_overrun_at_return() override { return detail::budget_overrun_at_return(*limits_, budget_active_ && (!debug_hook_ || !debug_evaluations_.empty()), execution_deadline_); }
 
         void arm_execution_deadline() {
@@ -267,6 +282,9 @@ namespace jai {
         using execution_backend::execute;
         script_value execute_textual(const std::vector<declaration_ptr>& declarations, std::shared_ptr<void>&) override { return execute(declarations, true); }
         std::string get_backend_name() const override { return "interpreter"; }
+        // the profiler: no samples here; the state holds what the script's markers count
+        void profile_attach(std::shared_ptr<detail::profile_state> a_state) override { profile_marks_ = std::move(a_state); }
+        std::shared_ptr<detail::profile_state> profile_marks() const override { return profile_marks_; }
         // the unit of the running code, derived from the executing call frame, and the
         // re-alignment of the symbolizer's ambient with it (a store only while a name has versions)
         void sync_unit() noexcept override { if (!parallel_worker_ && string_symbolizer_->shadow_count() != 0) { string_symbolizer_->set_current_unit(current_unit()); } }
@@ -281,7 +299,14 @@ namespace jai {
         
         // Exception handling methods
         bool is_unwinding() const override { return is_unwinding_; }
+        const script_value* unwinding_value() const noexcept override { return is_unwinding_ && active_exception_value_ ? &*active_exception_value_ : nullptr; }
+        void drop_unwind() noexcept override { is_unwinding_ = trace_captured_ = false; current_exception_.reset(); active_exception_value_.reset(); }
+        void request_explicit_conversion() noexcept override { explicit_conversion_requested_ = true; }
+        bool take_explicit_conversion_request() noexcept override { const bool asked = explicit_conversion_requested_; explicit_conversion_requested_ = false; return asked; }
         const script_exception& get_current_exception() const override { return current_exception_.value(); }
+        [[noreturn]] void throw_unwind_to_host() override;
+        bool resume_throw_from_host(const std::exception& e) override;
+        void run_isolated_hook(void (*fn)(void*), void* ctx, std::string& inner_error) override;
 
         // Host-boundary discriminator (same rule as resume_coroutine's host-level
         // detection): false only when no execute is in flight (counted - nested
@@ -309,6 +334,7 @@ namespace jai {
 
         // Execute a script-defined callable payload (reached via execution_backend::execute_callable)
         checked_result<script_value> execute_callable(const script_callable& payload, const std::vector<script_value>& args) override;
+        checked_result<script_value> execute_callable_from(const script_callable& payload, const std::vector<script_value>& args, size_t first) override;
 
         // expression visitors
         checked_result<void> visit_literal_expr(literal_expr* expr);
@@ -343,11 +369,10 @@ namespace jai {
             rp_container,      // range-for: the container expression
             rp_body_done,      // if / while / for / range-for: a brace-less body completed at the yield
             rp_case_value,     // switch: case[index]'s value (partial[0] = the switch value)
-            rp_case_body,      // switch: case[index]'s body (saved_env = its scope)
-            rp_default_body,   // switch: the default body (saved_env = its scope)
+            rp_case_body,      // switch: the body at index in the order written, default's among them (saved_env = its scope)
             rp_catch,          // try: inside the catch block (saved_container = the caught value)
             rp_operand,        // ordinal-only expression nodes
-            rp_call_math, rp_call_string, rp_call_direct, rp_call_generic,
+            rp_call_math, rp_call_direct, rp_call_generic,
             rp_new_weak, rp_new_shared, rp_new_class,
             rp_asg_rhs, rp_asg_member_compound, rp_asg_sub_fast, rp_asg_general, rp_asg_regular,
         };
@@ -355,10 +380,12 @@ namespace jai {
         template<bool Replaying> checked_result<void> visit_unary_expr_t(unary_expr* expr, const replay_point* rs);
         template<bool Replaying> checked_result<void> visit_assignment_expr_t(assignment_expr* expr, const replay_point* rs);
         template<bool Replaying> checked_result<void> visit_call_expr_t(call_expr* expr, const replay_point* rs);
+        template<bool Replaying> JAI_NOINLINE checked_result<void> visit_math_call(call_expr* expr, detail::math_fn fn, const replay_point* rs);
         template<bool Replaying> checked_result<void> visit_member_expr_t(member_expr* expr, const replay_point* rs);
         template<bool Replaying> checked_result<void> visit_new_expr_t(new_expr* expr, const replay_point* rs);
         template<bool Replaying> checked_result<void> visit_ternary_expr_t(ternary_expr* expr, const replay_point* rs);
         template<bool Replaying> checked_result<void> visit_array_literal_expr_t(array_literal_expr* expr, const replay_point* rs);
+        template<bool Replaying> checked_result<void> visit_lambda_expr_t(lambda_expr* expr, const replay_point* rs);
         template<bool Replaying> checked_result<void> visit_map_literal_expr_t(map_literal_expr* expr, const replay_point* rs);
         template<bool Replaying> checked_result<void> visit_cast_expr_t(cast_expr* expr, const replay_point* rs);
         template<bool Replaying> checked_result<void> visit_throw_expr_t(throw_expr* expr, const replay_point* rs);
@@ -366,17 +393,44 @@ namespace jai {
         template<bool Replaying> checked_result<void> visit_expression_stmt_t(expression_stmt* stmt);
         template<bool Replaying> checked_result<void> visit_return_stmt_t(return_stmt* stmt);
         template<bool Replaying> checked_result<void> visit_variable_decl_t(variable_decl* decl);
+        template<bool Replaying> checked_result<void> visit_static_local(variable_decl* decl);
         template<bool Replaying> checked_result<void> visit_destructuring_decl_t(destructuring_decl* decl);
         template<bool Replaying> checked_result<void> visit_expression_decl_t(expression_decl* decl);
+        // C++ [class.temporary]: a temporary a part is read from lives to the end of its full expression (KEEP BYTE-PARALLEL with
+        // vm_compiler::keep_result)
+        struct full_expression {
+            interpreter& self;
+            const ast_node* node;
+            full_expression* outer;
+            std::vector<script_value> kept;
+            full_expression(interpreter& a_self, const ast_node* a_node);
+            ~full_expression();
+            void release();
+        };
+        full_expression* full_expression_ = nullptr;
+        checked_result<void> keep_result(const expression* expr, checked_result<void> done);   // ast_node::result_kept, part_taken
         // Resume side: run the suspended child of a parked node (a child with no frame is the
         // consumed yield leaf: null, its operand never re-evaluated)
-        checked_result<void> replay_expression(expression* expr);
+        checked_result<void> replay_expression(expression* expr) { return keep_result(expr, dispatch_judged_expr(expr, /*resumed=*/true)); }
+        checked_result<void> replay_expression_unguarded(expression* expr);
         checked_result<void> dispatch_stmt_resuming(statement* stmt);
         checked_result<void> dispatch_decl_resuming(declaration* decl);
         checked_result<void> run_case_body(ast_node* self, const std::vector<statement_ptr>& body);
         checked_result<void> store_through_subscript_reference(script_value& target_ref, script_value value);
         checked_result<void> non_lvalue_target(const expression* target);
-        checked_result<void> const_guard_at(const ast_node* node, const const_site& site);
+        checked_result<void> const_guard_at(const ast_node* node, const const_site& site, bool resumed);
+        checked_result<void> const_arguments_at(const call_expr* call, const std::vector<script_value>& arguments, const script_value* callee = nullptr);
+        detail::const_frame guard_frame(size_t depth);   // the frame's at depth - 1: call_stack_.size(), the running one
+        // the computed keys of the paths a const guard waits for (detail::const_site_keys)
+        struct awaited_key { const ast_node* node = nullptr; bool last = false; };
+        std::unordered_map<const expression*, std::vector<awaited_key>> awaited_keys_;   // of each key the calls that wait for it, the outermost first
+        // The right operands a class's operator may bind by its T&, each kept beside the read of the place it names (detail::operand_place)
+        std::unordered_map<const expression*, std::pair<expression_ptr, expression_ptr>> operand_places_;
+        expression* read_operand(const expression& operation, const expression_ptr& operand);
+        checked_result<void> bind_operand(const script_value& self, uint64_t id, script_value& operand);
+        checked_result<script_value> table_operator_call(const script_value& taker, std::string_view name, const script_value& left, const script_value& operand);
+        std::vector<const_note> const_notes_;   // detail::const_frame, by call_stack_.size()
+        const_call_memo const_calls_;
         script_value string_element_pin(script_value& base_raw, const expression* base_expr);
         // Unwind side (cold): park a node's produced operands / mark a statement's root
         void park_operands(ast_node* node, uint32_t phase, size_t index, std::vector<script_value> partial);
@@ -416,6 +470,7 @@ namespace jai {
         void note_running_statement(const ast_node* stmt);
         std::vector<std::pair<size_t, const for_stmt*>> updating_loops_;   // (call depth, loop) whose update is running, for the debugger's locals
         // Scope exits destroy the frame-slot locals that may own an instance, last declared first (the vm's op_kill_slot)
+        void kill_local_slot(size_t slot_index);
         void kill_scope_slot(const statement* decl);
         template <class Decls> void kill_scope_slots(const Decls& decls) {
             if (call_stack_.empty()) { return; }
@@ -439,6 +494,7 @@ namespace jai {
         // declaration visitors
         checked_result<void> visit_variable_decl(variable_decl* decl);
         checked_result<void> visit_function_decl(function_decl* decl);
+        detail::class_code declaring_class_code() const;
         checked_result<void> visit_class_decl(class_decl* decl);
         checked_result<void> visit_namespace_decl(namespace_decl* decl);
         checked_result<void> visit_expression_decl(expression_decl* decl);
@@ -447,15 +503,13 @@ namespace jai {
         checked_result<void> visit_import_expr(import_expr* expr);
         checked_result<void> import_step(import_site& site, const std::vector<std::string>* literal, const std::string* single,
                                          const std::vector<expression_ptr>& computed, bool force, bool yields);
-        checked_result<void> include_into_value_stack(expression* path_expr_node, const std::string& literal_path);
+        checked_result<void> include_into_value_stack(expression* path_expr_node, const std::string& literal_path, const include_names& around);
         checked_result<void> visit_import_decl(import_decl* decl);
         checked_result<void> visit_enum_decl(enum_decl* decl);
         checked_result<void> visit_destructuring_decl(destructuring_decl* decl);
         checked_result<void> visit_extern_decl(extern_decl* decl);
         
         // Performance optimization flags
-        void set_has_custom_numeric_ops(bool value) override { has_custom_numeric_ops_ = value; }
-        bool has_custom_numeric_ops() const { return has_custom_numeric_ops_; }
         void set_has_custom_binary_ops(bool value) override { has_custom_binary_ops_ = value; }
         void set_operator_table(const detail::engine_operator_table* table) override { operator_table_ = table; }
         
@@ -473,8 +527,14 @@ namespace jai {
         // from the frame's function AST. Empty at global scope / for foreign frames.
         std::vector<std::pair<std::string, script_value>> get_frame_locals(size_t frame) const override;
         script_value* debug_local_storage(const std::string& name, size_t frame) override;
+        class_definition* debug_frame_statics(size_t frame) override;
         void begin_debug_evaluation(std::chrono::nanoseconds budget) override;
         void end_debug_evaluation() override;
+        void debug_own_aliases() override;
+        void collect_value_locals(const class_definition* a_class, std::vector<script_value>& a_out) override;
+        std::string frame_where(const std::function<bool(const block_stmt*, const frame_parameters*)>& a_picks) override;
+        // the call stacks a nested execute set aside (reentry_isolation), outermost first: reflect::instances lists their frames' locals too
+        std::vector<const std::vector<call_frame>*> reentry_stacks_;
         std::vector<std::pair<size_t, std::string_view>> frame_scope_slots(size_t frame_index) const;
         int debug_depth() const override { return static_cast<int>(call_stack_.size()); }
         // Debug sync point (out of line: needs the controller type). Refreshes
@@ -501,15 +561,18 @@ namespace jai {
         void push_external_call_scope() override {
             // A host-level callback (no script in flight) is its own budgeted entry
             if (execute_depth_ == 0 && call_stack_.empty()) { arm_execution_deadline(); }
-            external_ctx_stack_.push_back(pending_call_ctx_);
+            external_ctx_stack_.emplace_back(pending_call_ctx_, current_call_depth_);
             pending_call_ctx_ = nullptr;
         }
         checked_result<script_value> host_reference_argument(const std::vector<script_value>& args, size_t index, size_t offset,
-                                                             host_slot& slot) override;
+                                                             host_slot& slot, bool written) override;
+        checked_result<script_value> host_argument_place(const std::vector<script_value>& args, size_t index, size_t offset, host_slot& slot);
+        checked_result<void> host_write_guard(const std::vector<script_value>& args, size_t index, const script_value* bound) override;
         checked_result<void> host_slot_store(const host_slot& slot, script_value& value) override;
+        checked_result<void> bind_table_operand(const script_value& taker, std::string_view name, script_value& operand) override;
         void pop_external_call_scope() override {
             if (!external_ctx_stack_.empty()) {
-                pending_call_ctx_ = external_ctx_stack_.back();
+                pending_call_ctx_ = external_ctx_stack_.back().first;
                 external_ctx_stack_.pop_back();
             }
         }
@@ -548,9 +611,9 @@ namespace jai {
 
         void initialize();
         checked_result<void> increment_variable(unary_expr* expr);
-        template<bool Replaying> checked_result<void> assign_compound_identifier(assignment_expr* expr, const replay_point* rs);
-        template<bool Replaying> checked_result<void> assign_compound_member(assignment_expr* expr, const replay_point* rs);
-        template<bool Replaying> checked_result<void> assign_compound_element(assignment_expr* expr, const replay_point* rs);
+        template<bool Replaying> checked_result<void> assign_compound_identifier(assignment_expr* expr, const replay_point* rs, script_value& rightValue);
+        template<bool Replaying> checked_result<void> assign_compound_member(assignment_expr* expr, const replay_point* rs, script_value& rightValue);
+        template<bool Replaying> checked_result<void> assign_compound_element(assignment_expr* expr, const replay_point* rs, script_value& rightValue);
         checked_result<void> assign_identifier(assignment_expr* expr, script_value value);
         checked_result<script_value> compound_value(token_type a_op, const script_value& a_current, const script_value& a_right, bool a_incdec = false,
                                                     bool a_text_slot = false);
@@ -558,7 +621,8 @@ namespace jai {
         // Optimized binary operation handlers - return checked_result for error propagation
         struct binary_host;   // this backend's hooks for detail/binary_handlers.hpp
         // a op b on evaluated operands, by the shared kernels (detail/binary_handlers.hpp)
-        checked_result<script_value> binary_operator(token_type op, const script_value& left, const script_value& right);
+        // given: the right operand's own storage where the operation may take it (detail::operator_call_with)
+        checked_result<script_value> binary_operator(token_type op, const script_value& left, const script_value& right, script_value* given = nullptr);
         checked_result<script_value> join_text(const script_value& left, const script_value& right);
         checked_result<bool> language_equal(const script_value& left, const script_value& right) override;
         checked_result<script_value> invoke_method(const script_value& self, uint64_t name_id) override;
@@ -575,8 +639,6 @@ namespace jai {
                 [](void* self) { return static_cast<interpreter*>(self)->is_unwinding_; }, this};
         }
         
-        // Performance optimization: Skip custom operator checks for numeric types
-        bool has_custom_numeric_ops_ = false;
         // ANY binary-operator / "[]" override: transient subscript reads keep minting
         bool has_custom_binary_ops_ = false;
         const detail::engine_operator_table* operator_table_ = nullptr;   // engine-owned flat dispatch
@@ -609,10 +671,24 @@ namespace jai {
         // the next call_function entered): ref params bind against the caller's
         // variables through it. Save/restored as a single pointer by nested calls.
         const detail::call_site_context* pending_call_ctx_ = nullptr;
-        std::vector<const detail::call_site_context*> external_ctx_stack_;
+        type_info* handle_construction_ = nullptr;   // the handle type a new / make_shared construction about to start yields
+        std::vector<std::pair<const detail::call_site_context*, size_t>> external_ctx_stack_;   // and the call depth the host calls from
         // An argument list a construction built (an initializer list's arguments, a T&-taking constructor's captured list): its
         // prvalues bind as a call site's do (KEEP BYTE-PARALLEL with vm_backend::owned_args_)
         const std::vector<script_value>* owned_args_ = nullptr;
+        // a constructor's argument list, the expressions its construction or its initializer wrote for it, and an initializer's scope
+        struct written_construction { const std::vector<script_value>* first = nullptr; const std::vector<expression_ptr>* second = nullptr; environment* listed = nullptr; };
+        written_construction construction_arguments_;
+        bool auto_parameter_is_var(const parameter& param, size_t i, size_t argc, const std::vector<expression_ptr>* written) const;
+        bool auto_argument_is_var(const std::vector<script_value>& args, size_t i) const override;
+        bool host_calls_from(size_t depth) const { return !external_ctx_stack_.empty() && external_ctx_stack_.back().second == depth; }
+        // The list a call owns while the scope lives (KEEP BYTE-PARALLEL with vm_backend::owned_args_scope)
+        struct owned_args_scope {
+            interpreter& self;
+            const std::vector<script_value>* saved;
+            owned_args_scope(interpreter& a_self, const std::vector<script_value>* a_args) : self(a_self), saved(std::exchange(a_self.owned_args_, a_args)) {}
+            ~owned_args_scope() { self.owned_args_ = saved; }
+        };
         
         // Optimized stack for expression evaluation results
         class script_valueStack {
@@ -687,6 +763,7 @@ namespace jai {
                 std::vector<script_value> released(std::make_move_iterator(values_.begin() + static_cast<std::ptrdiff_t>(mark)),
                                                    std::make_move_iterator(values_.begin() + static_cast<std::ptrdiff_t>(top_)));
                 top_ = mark;
+                detail::release_first_to_last(released);
             }
 
             void clear() {
@@ -711,6 +788,15 @@ namespace jai {
         // Control flow flags (for break/continue without exception overhead)
         bool hasBreakRequest_ = false;
         bool hasContinueRequest_ = false;
+        // A destructor on the way out of a loop runs loops of its own: the request that leaves the outer one waits for them
+        struct loop_requests_aside {
+            explicit loop_requests_aside(interpreter* a_in) : in(a_in), leaves(std::exchange(a_in->hasBreakRequest_, false)), continues(std::exchange(a_in->hasContinueRequest_, false)) {}
+            ~loop_requests_aside() { in->hasBreakRequest_ = leaves; in->hasContinueRequest_ = continues; }
+            loop_requests_aside(const loop_requests_aside&) = delete;
+            loop_requests_aside& operator=(const loop_requests_aside&) = delete;
+            interpreter* in;
+            bool leaves, continues;
+        };
 
         // Execute-nesting depth (a COUNTER, not a flag: a nested C++
         // execute() on the same engine must not clear the outer run's in-flight
@@ -735,6 +821,7 @@ namespace jai {
 
         std::vector<stack_trace_entry> captured_trace_;
         bool trace_captured_ = false;
+        bool explicit_conversion_requested_ = false;
         const ast_node* top_level_node_ = nullptr;
         void capture_stack_trace();
         static stack_frame call_frame_trace(const call_frame& frame);
@@ -815,6 +902,8 @@ namespace jai {
             bool unwinding = false;
             bool trace_captured = false;
             bool terminal = false;
+            bool cleanup_armed = false;   // an overrun's cleanup state, the evaluation's own
+            bool cleanup_spent = false;
             bool budget_active = false;
             std::chrono::nanoseconds budget{};
             std::chrono::steady_clock::time_point deadline{};
@@ -839,6 +928,7 @@ namespace jai {
 
         /// Call stack for function execution
         std::vector<call_frame> call_stack_;
+        detail::alias_slot_marks alias_marks_;   // the frames (by depth) whose slots hold their caller's object read-only (parallel_design.md 15)
 
         // Function call optimization pools
 
@@ -867,7 +957,14 @@ namespace jai {
         detail::arity_count_symbols arity_count_ids_;   // arity text count spellings, interned at construction
         bool identifier_callee_lookup_ = false;   // visit_call_expr -> visit_identifier: the bare name is being called
         bool member_callee_lookup_ = false;   // visit_call_expr -> visit_member_expr: the member is being called (null-receiver text)
-        script_value* chain_root_hold_ = nullptr;   // a read chain's outer link -> its inner links: where the innermost leaves the chain's root (held until the outer read completes)
+        bool null_receiver_ = false;   // member_read_on -> callable_or_null: the null callee is what a null in front of `?.` gives, no null a member holds
+        const assignment_expr* running_store_ = nullptr;
+        checked_result<void> guard_stored_root(const expression* operand, const script_value& value);
+        // visit_call_expr -> visit_member_expr: the call takes its callee's receiver (member_expr::receiver_taken), which the member
+        // read leaves in taken_receiver_ for the call to pick up (a member, not a local of the call: its frame is paid at every
+        // level of a script recursion, and a local whose address is handed down keeps every other local's stack apart)
+        bool takes_receiver_ = false;
+        script_value taken_receiver_;
 
         detail::operator_ids ops_;
         uint64_t subscript_op_id_;  // "[]"
@@ -894,6 +991,7 @@ namespace jai {
         // expression statement, whose value is discarded
         bool expression_result_needed_ = true;
         const expression* unconsumed_root_ = nullptr;
+        const expression* returned_root_ = nullptr;   // the program's last expression: its value is the run's, not dropped
 
         // Engine pointer for script_value creation (raw pointer - no atomic ops on copy)
         // Interpreter lifetime is managed by engine, so engine will always outlive interpreter
@@ -923,6 +1021,8 @@ namespace jai {
         // Evaluate an expression using switch-based dispatch
         // Returns checked_result<void>, result is pushed to valueStack_
         [[nodiscard]] checked_result<void> dispatch_expr(expression* expr);
+        [[nodiscard]] checked_result<void> dispatch_judged_expr(expression* expr, bool resumed);
+        [[nodiscard]] checked_result<void> dispatch_expr_unguarded(expression* expr);
 
         // Execute a statement using switch-based dispatch
         [[nodiscard]] checked_result<void> dispatch_stmt(statement* stmt);
@@ -932,6 +1032,8 @@ namespace jai {
 
         // Helper to get the last evaluated value (inlined for performance)
         script_value share_boxed_slot(script_value& storage);
+        // a bare name's storage by reference: a field of the frame's receiver binds what `this.name` binds, other storage boxes
+        script_value bare_name_reference(uint64_t symbol_id, script_value& storage);
 
         inline script_value pop_value() {
             return valueStack_.pop();
@@ -954,10 +1056,7 @@ namespace jai {
         // ::name's scope: the program's; a parallel worker's is the root of its own chain, which holds its copies of the program's
         // names (KEEP BYTE-PARALLEL with vm_backend::program_scope)
         environment* program_scope() const noexcept {
-            if (!parallel_worker_) { return get_global_environment().get(); }
-            environment* result = environment_.get();
-            while (result->parent_raw()) { result = result->parent_raw(); }
-            return result;
+            return parallel_worker_ ? detail::chain_root(environment_.get()) : get_global_environment().get();
         }
         [[nodiscard]] JAI_FORCEINLINE script_value* resolve_local_or_env(size_t slot_index, uint64_t symbol_id, bool global_only = false) noexcept {
             if (global_only) [[unlikely]] {
@@ -978,8 +1077,8 @@ namespace jai {
         // The cell a compound store or ++/-- on a name writes in place; null for a field of this, whose store converts through the
         // field's declared type (the value it holds carries no var marker)
         [[nodiscard]] script_value* variable_cell(const identifier_expr* identifier) noexcept {
-            script_value* cell = resolve_local_or_env(identifier->slot_index, identifier->symbol_id, identifier->global_qualified);
-            if (cell && !identifier->global_qualified && member_scope_.state == detail::member_scope_state::instance) {
+            script_value* cell = resolve_local_or_env(identifier->binding.slot_index, identifier->symbol_id, identifier->binding.global_qualified);
+            if (cell && !identifier->binding.global_qualified && member_scope_.state == detail::member_scope_state::instance) {
                 auto hit = detail::probe_member_scope(member_scope_.state, member_scope_.this_storage, member_scope_.statics, identifier->symbol_id, false);
                 if (hit.what == detail::member_probe_hit::kind::field && hit.value_ptr == cell) { return nullptr; }
             }
@@ -1006,7 +1105,7 @@ namespace jai {
                 return own;
             }
             auto hit = detail::probe_member_scope(member_scope_.state, member_scope_.this_storage,
-                                                  member_scope_.statics, symbol_id, /*want_methods*/ false);
+                                                  member_scope_.statics, symbol_id, /*want_methods*/ false, parallel_method_pins_);
             if (hit) {
                 if (hit.class_def && hit.class_def->chain_has_nonpublic() &&
                     !detail::bare_member_access(hit, symbol_id, environment_->find_access_context())) [[unlikely]] {
@@ -1022,11 +1121,11 @@ namespace jai {
                                        : environment_->get_value_ptr(symbol_id);
         }
 
-        // The cell an identifier RECEIVER of a string builtin mutates: visit_identifier_expr's
+        // The cell an identifier RECEIVER of a builtin names, which a string's mutates: visit_identifier_expr's
         // ladder as a pointer (:: door, slot, member scope, env). KEEP BYTE-PARALLEL
         // with vm_backend::string_receiver_cell.
         [[nodiscard]] script_value* string_receiver_cell(const identifier_expr* ident) noexcept {
-            return resolve_local_or_env(ident->slot_index, ident->symbol_id, ident->global_qualified);
+            return resolve_local_or_env(ident->binding.slot_index, ident->symbol_id, ident->binding.global_qualified);
         }
 
         // The bare-name ref-bind rung after resolve_local_or_env misses: a hybrid's C++
@@ -1050,9 +1149,8 @@ namespace jai {
             return detail::budget_clock_spent(*limits_, budget_active_ && (!debug_hook_ || !debug_evaluations_.empty()), execution_deadline_);
         }
 
-        // Combined limit check at loop back-edges / call entry: the budget tick plus a
-        // one-compare memory high-water test (deferred raise point for charge sites
-        // that cannot deny in place). KEEP BYTE-PARALLEL with the vm twin.
+        // Combined limit check at loop back-edges / call entry: the budget tick plus the
+        // memory cap's comparison of the live count. KEEP BYTE-PARALLEL with the vm twin.
         [[nodiscard]] JAI_FORCEINLINE bool execution_limit_exhausted() noexcept {
             return execution_budget_exhausted() || limits_->memory_tripped();
         }
@@ -1067,7 +1165,7 @@ namespace jai {
         }
 
         // Binary operation helpers
-        [[nodiscard]] checked_result<script_value> evaluate_arithmetic(const script_value& left, token_type op, const script_value& right, int compound = -1);
+        [[nodiscard]] checked_result<script_value> evaluate_arithmetic(const script_value& left, token_type op, const script_value& right, int compound = -1, script_value* given = nullptr);
 
         // Strong types: Type enforcement for assignment
         // Returns error if value cannot be assigned to a variable with target_type
@@ -1075,13 +1173,14 @@ namespace jai {
         // - any_type target = dynamic (var x), allows anything
         // - locked target = enforce compatibility or convert
         // ns::x = v / op= / ++ on a namespace variable's cell (detail/namespace_scope.hpp resolves the target)
-        checked_result<script_value> store_namespace_cell(const detail::namespace_store_target& target, const member_expr* member, script_value incoming);
+        checked_result<script_value> store_namespace_cell(const detail::namespace_store_target& target, const member_expr* member, const script_value& value, script_value* consumable);
         checked_result<script_value> converted_for_variable(const type_info_ptr& tag, script_value value, std::string_view name);
         checked_result<script_value> enforce_type_compatibility(
             script_value value,
             type_info_ptr target_type,
             std::string_view var_name = "",
-            detail::slot_kind kind = detail::slot_kind::assignment
+            detail::slot_kind kind = detail::slot_kind::assignment,
+            bool by_reference = false
         );
 
         // Compound-assignment store-back (x op= rhs ≡ x = T(x op rhs)): a locked target
@@ -1090,7 +1189,9 @@ namespace jai {
         checked_result<void> compound_typed_store_back(
             script_value& target,
             script_value promoted,
-            std::string_view var_name
+            std::string_view var_name,
+            bool by_reference,
+            bool var_storage
         );
 
         // Type conversion helpers (inlined for performance)
@@ -1103,10 +1204,10 @@ namespace jai {
         // User operator methods (==, <, <=, >, >=, + - * / %): nullopt when the operand defines none (or the method's result
         // does not answer the question), else the method's result or the runtime error it raised
         bool object_defines_custom_equality(const script_value& v) const;
-        std::optional<checked_result<script_value>> object_compound_through_binary(const script_value& target, const script_value& right, uint64_t op_symbol_id);
+        // the class's binary operator alone: a compound hands its result to the slot it reads again
+        std::optional<checked_result<script_value>> object_compound_operator_result(const script_value& target, const script_value& right, token_type op);
         std::optional<checked_result<script_value>> object_operator_in_place(const script_value& target, uint64_t base_id, const script_value& right, detail::incdec_form form);
         std::optional<checked_result<script_value>> compound_in_place(const script_value& target, const assignment_expr* expr, const script_value& right);
-        std::optional<checked_result<script_value>> object_compound_operand(const script_value& left, token_type op, const script_value& right);
         std::optional<checked_result<script_value>> object_unary_via_method(const script_value& operand, token_type op);   // a class's unary - + ~
         script_value call_operator_of(const script_value& callee);   // the instance's operator() bound to it, else null
         checked_result<void> method_value_error(const member_expr* expr, const script_value& object, bool bindable);   // obj.method without a call
@@ -1129,17 +1230,26 @@ namespace jai {
 
             explicit operator bool() const { return instance != nullptr || class_def != nullptr; }
             script_value method(uint64_t id) const;        // invalid value when absent
-            script_value user_accessor(uint64_t id) const; // nearest user _get_/_set_ (synthesized skipped); invalid when absent
+            script_value user_accessor(uint64_t id) const; // nearest user _get_/_set_; invalid when absent
+            // a plain field's slot for a store (no user accessor of the name) and its value for a read (no user getter)
+            uint32_t plain_field_slot(uint64_t id, uint8_t a_accessors = class_definition::k_user_getter | class_definition::k_user_setter) const {
+                return instance && instance->get_class_definition() == class_def ? instance->plain_field_slot(id, a_accessors) : class_definition::k_no_field_slot;
+            }
+            const script_value* plain_field(uint64_t id) const {
+                const uint32_t slot = plain_field_slot(id, class_definition::k_user_getter);
+                return slot != class_definition::k_no_field_slot ? instance->field_slot_value(slot) : nullptr;
+            }
             bool has_field(uint64_t id) const;
             const script_value& get_field(uint64_t id) const;
             std::string_view class_name() const;           // empty when unknown
         };
         member_target resolve_member_target(const script_value& objectValue) const;
         const detail::parallel_method_pin* worker_operator_pin(const script_value& v, uint64_t id) const;
+        const detail::parallel_method_pin* called_pin(const class_definition* cd, uint64_t id) const;
         bool worker_operators_pinned(const script_value& v, std::initializer_list<uint64_t> ids) const;
         std::string_view worker_operator_refusal(const script_value& v, std::initializer_list<uint64_t> ids) const;
         script_value operator_value(const member_target& target, uint64_t id) const;
-        checked_result<script_value> operator_call(const script_value& self, const script_value& method_val, uint64_t id, std::vector<script_value> args);
+        checked_result<script_value> operator_call(const script_value& self, const script_value& method_val, uint64_t id, std::vector<script_value>&& args);
     public:
         std::optional<checked_result<script_value>> parallel_operator_call(const script_value& self, uint64_t id, std::vector<script_value> args) override;
     private:
@@ -1161,8 +1271,10 @@ namespace jai {
         bool is_lvalue_expression(expression* e) const;
 
         inline bool is_truthy(const script_value& value) {
-            return detail::truthy_of(value, [this](const script_value& v) {return object_to_bool_via_method(v);});
+            return detail::truthy_of(value, [this](const script_value& v) {return object_to_bool_via_method(v);},
+                                     [this](const script_value& v) {return refuse_truthiness(v);});
         }
+        bool refuse_truthiness(const script_value& value);   // a value with no bool conversion: raises, answers false
         
         
         // Coroutine helper - creates a script_value wrapping a coroutine_handle.
@@ -1188,6 +1300,8 @@ namespace jai {
             const script_value* this_obj;
             class_definition* access_ctx;
         };
+        checked_result<void> judge_reflected_call(const detail::call_site_context& ctx, const script_defined_function& fn,
+                                                  const std::vector<script_value>& args, const method_call_override* method);
         checked_result<script_value> call_function(const script_defined_function& function, const std::vector<script_value>& args,
                                                    const method_call_override* method_ctx = nullptr);
         // Stateless reference-parameter binding from the call-site arg expression,
@@ -1200,8 +1314,12 @@ namespace jai {
                                                       const script_value* evaluated_arg,
                                                       unit_stamp caller_unit,
                                                       const script_defined_function* callee = nullptr, size_t param_index = 0);
+        // A T& bound over an argument that starts from a const (ast_node::const_argument): the callee's writes through it are refused
+        checked_result<void> judge_const_argument(const script_defined_function& function, const std::vector<expression_ptr>* written, environment* caller_env, size_t i,
+                                                  const script_value& bound, size_t frame_index, unit_stamp caller_unit);
         // Share-or-box against the caller's variable storage (cell model)
         checked_result<bool> reference_to_storage(script_value& storage, script_value& out);
+        checked_result<bool> function_reference_refusal(uint64_t symbol_id);   // a reference argument naming a function's cell
         // `v.x` where a reference binds: a COMPONENT reference (detail/math_component_store.hpp), else a non-reference
         checked_result<script_value> component_reference(const expression* e, call_frame* caller_locals, const std::shared_ptr<environment>& caller_env);
         // A reference declaration's math-component initializer as a COMPONENT reference, else the declaration's non-lvalue error
@@ -1213,6 +1331,25 @@ namespace jai {
                                                  const std::shared_ptr<environment>& caller_env, script_value& out,
                                                  host_slot* slot_out = nullptr, size_t caller_index = 0);
         checked_result<bool> mint_argument_place(const expression* argExpr, script_value& out);
+        // The references a call's parameters take, read once its arguments have run and before its callee is entered: null while
+        // each names storage, else the text the call raises. How the callee binds a position is asked only of a name whose
+        // variable is a reference: the resolved overload's parameters, else the script method's class and name, else the callable
+        const char* taken_argument_gone(const std::vector<expression_ptr>& written, const std::vector<uint8_t>& captures, const std::vector<script_value>& args,
+                                        const script_value* callee, const class_definition* method_class = nullptr, uint64_t member_id = 0,
+                                        const std::vector<parameter>* parameters = nullptr);
+        checked_result<void> gone_reference_error(const char* text);
+        checked_result<script_value> callable_or_null(call_expr* expr, const script_value& callee);
+        template<bool Replaying> checked_result<void> visit_taken_receiver_call(call_expr* expr, member_expr* member, const replay_point* rs);
+        checked_result<void> call_member_now(call_expr* expr, member_expr* member, const script_value& receiver, std::vector<script_value>& arguments);
+        checked_result<void> callee_at_call(call_expr* expr, script_value& callee);
+        bool read_path_member(const member_expr& link, const script_value& owner, script_value& out, checked_result<void>& outcome);
+        template<bool Replaying> checked_result<void> take_left_operand(binary_expr* expr, const replay_point* rs, script_value& left);
+        checked_result<script_value> place_of_member(member_expr* expr, const script_value& object);
+        checked_result<void> read_receiver_again(expression* object, script_value& receiver);
+        const builtin_method* string_cell_method(const member_expr* member, const script_value& cell) const;
+        checked_result<void> call_string_variable(member_expr* member, const builtin_method& method, script_value& cell, std::vector<script_value>& arguments);
+        checked_result<void> call_with_arguments(call_expr* expr, const script_value& callee, std::vector<script_value>& arguments);
+        bool taken_member_waits(member_expr* expr, const script_value& receiver);
         bool later_place_argument(const script_defined_function& function, const detail::call_site_context* call_ctx, size_t from,
                                   const std::vector<script_value>& args) const;
         checked_result<void> bind_later_places(const script_defined_function& function, const detail::call_site_context* call_ctx,
@@ -1231,6 +1368,8 @@ namespace jai {
         // Built-in method registries (using interned IDs for O(1) lookup)
         std::unordered_map<uint64_t, builtin_method> array_methods_;
         std::unordered_map<uint64_t, builtin_method> map_methods_;
+        std::unordered_map<uint64_t, builtin_method_fn> untyped_array_callbacks_;   // the callback methods' untyped instantiations
+        std::unordered_map<uint64_t, builtin_method_fn> untyped_map_callbacks_;
         std::unordered_map<uint64_t, builtin_method> string_methods_;
         std::unordered_map<uint64_t, builtin_method> utf8_methods_;
         std::unordered_set<uint64_t> string_mutator_ids_;   // k_string_mutator_method_names (receiver lvalue binding)
@@ -1263,6 +1402,7 @@ namespace jai {
                                        detail::execution_limits* worker_limits,
                                        std::chrono::nanoseconds budget) override {
             environment_ = std::move(root_env);
+            environment_->bind_engine(engine_);
             env_symbolizer_ = env_epoch_sink;
             limits_ = worker_limits;
             // Slot REUSE reset (worker contexts persist across regions): a prior call
@@ -1292,6 +1432,8 @@ namespace jai {
         // wall (methods aren't provisioned per worker - their shared body caches and
         // arbitrary env reach are unsafe off-thread) checks this. Never set on the engine's own backend.
         bool parallel_worker_ = false;
+        bool namespace_top_level_ = false;   // a namespace's variable declaration runs: the closures it makes close over the unit's view
+        std::shared_ptr<detail::profile_state> profile_marks_;
         // Shadowing unit of the running code (string_symbolizer::current_unit): set around a call from the
         // callee's function or class, restored after; a worker interpreter never writes it (the symbolizer
         // is shared, and a worker's environments consult their private sink, never the versions)
@@ -1322,13 +1464,12 @@ namespace jai {
         void set_parallel_method_pins(const detail::parallel_method_pin_table* pins) override {
             parallel_method_pins_ = pins;
         }
-        // A worker's copy of a class static its region captured, else null
-        const script_value* parallel_static_copy(class_definition* a_owner, uint64_t a_sym) const;
 
         // Environment pooling functions (public: scoped_method_environment uses them)
         std::shared_ptr<environment> block_environment(std::shared_ptr<environment> parent);   // a { } / loop / case scope
         std::shared_ptr<environment> method_environment(std::shared_ptr<environment> parent, script_value this_obj, class_definition* access_ctx = nullptr);
         void end_scope(const std::shared_ptr<environment>& env);
+        void push_env_read(const script_value& v);
     };
     
 } // namespace jai

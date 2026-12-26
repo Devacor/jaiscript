@@ -22,16 +22,17 @@ class engine;
  * This wrapper provides script access to native C++ vectors without eagerly copying all elements.
  * Elements are converted to script_value on-demand during access.
  *
- * Lifetime assumption: The wrapped vector must remain valid during the wrapper's use.
- * The interpreter keeps parent objects on the stack during expression evaluation, ensuring this.
+ * Lifetime: the wrapper keeps the object the vector is a member of. A host that owns that object elsewhere (a reference
+ * bound by address) keeps it valid itself.
  *
  * @tparam T The element type of the C++ vector (e.g., Cat, Mouse)
  */
 template<typename T>
 class bound_cpp_vector {
 private:
-    std::vector<T>* vec_;  // Raw pointer to C++ vector (assumes owner stays alive)
+    std::vector<T>* vec_;
     engine* engine_ref_;
+    detail::object_ref holder_;
 
 public:
     // Type aliases for STL compatibility
@@ -45,46 +46,10 @@ public:
      * @brief Construct from C++ vector reference
      * @param vec Reference to existing C++ std::vector<T>
      * @param eng Engine pointer for creating script_values
+     * @param holder The object the vector is a member of, kept alive with the wrapper
      */
-    explicit bound_cpp_vector(std::vector<T>& vec, engine* eng)
-        : vec_(&vec), engine_ref_(eng) {}
-
-    /**
-     * @brief Copy constructor (creates another wrapper to the same vector)
-     */
-    bound_cpp_vector(const bound_cpp_vector& other)
-        : vec_(other.vec_), engine_ref_(other.engine_ref_) {}
-
-    /**
-     * @brief Move constructor
-     */
-    bound_cpp_vector(bound_cpp_vector&& other) noexcept
-        : vec_(other.vec_), engine_ref_(std::move(other.engine_ref_)) {
-        other.vec_ = nullptr;
-    }
-
-    /**
-     * @brief Copy assignment
-     */
-    bound_cpp_vector& operator=(const bound_cpp_vector& other) {
-        if (this != &other) {
-            vec_ = other.vec_;
-            engine_ref_ = other.engine_ref_;
-        }
-        return *this;
-    }
-
-    /**
-     * @brief Move assignment
-     */
-    bound_cpp_vector& operator=(bound_cpp_vector&& other) noexcept {
-        if (this != &other) {
-            vec_ = other.vec_;
-            engine_ref_ = std::move(other.engine_ref_);
-            other.vec_ = nullptr;
-        }
-        return *this;
-    }
+    explicit bound_cpp_vector(std::vector<T>& vec, engine* eng, detail::object_ref holder = {})
+        : vec_(&vec), engine_ref_(eng), holder_(std::move(holder)) {}
 
     // ===== Capacity =====
 

@@ -21,7 +21,7 @@ class Entity {
 	array<Effect> effects;
 
 	function has_effect(string kind) -> bool {
-		for (auto fx : effects) {
+		for (const auto& fx : effects) {
 			if (fx.kind == kind) { return true; }
 		}
 		return false;

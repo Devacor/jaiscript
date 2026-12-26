@@ -13,8 +13,10 @@ namespace jai::detail {
 	// The execution budget inside the engine's own builtins. A backend samples the clock at loop back-edges and call entries;
 	// one builtin call is neither, so a builtin whose cost grows with its input counts its work here, in units of about one
 	// element visited or k_work_unit_bytes bytes moved, and every k_work_chunk units are one budget check: a clock read against
-	// the running entry's deadline and one step of the step budget. A builtin that finds the budget spent stops and reports the
-	// terminal budget error, so an overrun inside one is bounded by a chunk of its work. Work below k_work_grain in one builtin
+	// the running entry's deadline and one step of the step budget; each hand-over (k_work_grain units and up) looks at
+	// engine::memory_cap's count. A builtin that finds the budget spent stops and reports the terminal budget error (the cap's error
+	// when the count is past the cap), so an overrun inside one is bounded by a chunk of its work, a memory overrun by a grain of
+	// it. Work below k_work_grain in one builtin
 	// call is left to the backend's samples (the call sits in a loop or it is short), so a small call adds and compares.
 	inline constexpr size_t k_work_grain = 1024;
 	inline constexpr uint64_t k_work_chunk = uint64_t(1) << 16;

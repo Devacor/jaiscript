@@ -1,0 +1,2063 @@
+var build() {
+	return {
+	"units": {
+		"unit_0": {"name": "Unit 0", "hp": 545, "armor": 29, "speed": 4.0, "cost": {"gold": 51, "wood": 66}, "tags": ["magic", "boss"], "weapon": "weapon_69", "upgrades": [42, 25, 7]},
+		"unit_1": {"name": "Unit 1", "hp": 718, "armor": 5, "speed": 6.25, "cost": {"gold": 88, "wood": 84}, "tags": ["ranged", "swarm", "ground", "armored"], "weapon": "weapon_54", "upgrades": [15, 40]},
+		"unit_2": {"name": "Unit 2", "hp": 219, "armor": 29, "speed": 2.75, "cost": {"gold": 85, "wood": 83}, "tags": ["swarm", "armored", "melee", "ground"], "weapon": "weapon_9", "upgrades": [37, 50]},
+		"unit_3": {"name": "Unit 3", "hp": 44, "armor": 1, "speed": 1.0, "cost": {"gold": 262, "wood": 14}, "tags": ["air"], "weapon": "weapon_71", "upgrades": [31, 28, 45, 15, 25, 13]},
+		"unit_4": {"name": "Unit 4", "hp": 732, "armor": 13, "speed": 10.0, "cost": {"gold": 287, "wood": 5}, "tags": ["ground"], "weapon": "weapon_21", "upgrades": [4, 45]},
+		"unit_5": {"name": "Unit 5", "hp": 565, "armor": 16, "speed": 5.75, "cost": {"gold": 100, "wood": 66}, "tags": ["magic", "ground", "swarm", "armored"], "weapon": "weapon_5", "upgrades": [47, 47, 2, 32, 1, 29]},
+		"unit_6": {"name": "Unit 6", "hp": 512, "armor": 12, "speed": 3.25, "cost": {"gold": 38, "wood": 48}, "tags": ["armored", "ground", "air", "magic"], "weapon": "weapon_54", "upgrades": [43, 12]},
+		"unit_7": {"name": "Unit 7", "hp": 427, "armor": 24, "speed": 4.25, "cost": {"gold": 9, "wood": 40}, "tags": ["boss", "swarm"], "weapon": "weapon_26", "upgrades": [12, 9, 15, 14, 26, 22]},
+		"unit_8": {"name": "Unit 8", "hp": 131, "armor": 7, "speed": 6.25, "cost": {"gold": 145, "wood": 60}, "tags": ["swarm", "air", "melee", "boss"], "weapon": "weapon_79", "upgrades": [45, 5, 28, 29]},
+		"unit_9": {"name": "Unit 9", "hp": 875, "armor": 10, "speed": 7.5, "cost": {"gold": 129, "wood": 45}, "tags": ["boss", "armored"], "weapon": "weapon_9", "upgrades": [46, 21]},
+		"unit_10": {"name": "Unit 10", "hp": 112, "armor": 13, "speed": 1.75, "cost": {"gold": 41, "wood": 85}, "tags": ["ranged", "boss"], "weapon": "weapon_57", "upgrades": [12, 13, 22]},
+		"unit_11": {"name": "Unit 11", "hp": 552, "armor": 6, "speed": 9.5, "cost": {"gold": 299, "wood": 17}, "tags": ["magic", "boss", "swarm"], "weapon": "weapon_18", "upgrades": [50, 42, 18, 6]},
+		"unit_12": {"name": "Unit 12", "hp": 247, "armor": 13, "speed": 3.5, "cost": {"gold": 38, "wood": 41}, "tags": ["melee", "ground", "armored"], "weapon": "weapon_23", "upgrades": [32, 13, 1, 13]},
+		"unit_13": {"name": "Unit 13", "hp": 645, "armor": 20, "speed": 2.0, "cost": {"gold": 286, "wood": 0}, "tags": ["magic", "boss", "melee", "ground"], "weapon": "weapon_115", "upgrades": [11, 17, 27]},
+		"unit_14": {"name": "Unit 14", "hp": 509, "armor": 24, "speed": 7.25, "cost": {"gold": 235, "wood": 1}, "tags": ["boss", "magic", "ground", "swarm"], "weapon": "weapon_36", "upgrades": [17, 32, 49, 23]},
+		"unit_15": {"name": "Unit 15", "hp": 790, "armor": 30, "speed": 8.75, "cost": {"gold": 71, "wood": 67}, "tags": ["armored", "ranged", "magic", "melee"], "weapon": "weapon_73", "upgrades": [18, 21]},
+		"unit_16": {"name": "Unit 16", "hp": 804, "armor": 9, "speed": 3.0, "cost": {"gold": 152, "wood": 58}, "tags": ["armored", "melee", "swarm", "air"], "weapon": "weapon_10", "upgrades": [27, 31, 47, 31, 17]},
+		"unit_17": {"name": "Unit 17", "hp": 454, "armor": 13, "speed": 5.75, "cost": {"gold": 272, "wood": 64}, "tags": ["ranged", "magic", "boss"], "weapon": "weapon_110", "upgrades": [38, 19]},
+		"unit_18": {"name": "Unit 18", "hp": 620, "armor": 26, "speed": 5.25, "cost": {"gold": 179, "wood": 39}, "tags": ["armored", "ground", "magic", "melee"], "weapon": "weapon_57", "upgrades": [1, 40, 3, 16]},
+		"unit_19": {"name": "Unit 19", "hp": 812, "armor": 17, "speed": 7.5, "cost": {"gold": 173, "wood": 3}, "tags": ["ranged", "air", "armored"], "weapon": "weapon_68", "upgrades": [24, 38, 19, 34, 16, 31]},
+		"unit_20": {"name": "Unit 20", "hp": 104, "armor": 24, "speed": 5.5, "cost": {"gold": 120, "wood": 11}, "tags": ["melee", "boss", "magic"], "weapon": "weapon_54", "upgrades": [49, 8, 35, 24, 15, 50]},
+		"unit_21": {"name": "Unit 21", "hp": 639, "armor": 18, "speed": 9.75, "cost": {"gold": 166, "wood": 10}, "tags": ["magic", "boss", "air"], "weapon": "weapon_108", "upgrades": [39, 30, 4, 46]},
+		"unit_22": {"name": "Unit 22", "hp": 152, "armor": 15, "speed": 3.75, "cost": {"gold": 57, "wood": 43}, "tags": ["air", "melee", "magic"], "weapon": "weapon_34", "upgrades": [33, 3, 8]},
+		"unit_23": {"name": "Unit 23", "hp": 447, "armor": 21, "speed": 5.25, "cost": {"gold": 9, "wood": 32}, "tags": ["melee"], "weapon": "weapon_70", "upgrades": [25, 19, 36]},
+		"unit_24": {"name": "Unit 24", "hp": 124, "armor": 22, "speed": 4.75, "cost": {"gold": 129, "wood": 81}, "tags": ["armored", "melee", "air", "swarm"], "weapon": "weapon_76", "upgrades": [4, 18, 14]},
+		"unit_25": {"name": "Unit 25", "hp": 360, "armor": 13, "speed": 8.25, "cost": {"gold": 238, "wood": 55}, "tags": ["magic", "air", "boss"], "weapon": "weapon_110", "upgrades": [13, 10, 35]},
+		"unit_26": {"name": "Unit 26", "hp": 337, "armor": 15, "speed": 4.75, "cost": {"gold": 85, "wood": 84}, "tags": ["ranged"], "weapon": "weapon_89", "upgrades": [36, 40]},
+		"unit_27": {"name": "Unit 27", "hp": 525, "armor": 29, "speed": 8.75, "cost": {"gold": 135, "wood": 82}, "tags": ["boss", "swarm", "air", "melee"], "weapon": "weapon_18", "upgrades": [14, 38, 41, 31, 10]},
+		"unit_28": {"name": "Unit 28", "hp": 323, "armor": 15, "speed": 5.25, "cost": {"gold": 151, "wood": 38}, "tags": ["ranged", "boss", "air"], "weapon": "weapon_97", "upgrades": [44, 50, 15, 26, 3, 4]},
+		"unit_29": {"name": "Unit 29", "hp": 351, "armor": 21, "speed": 9.0, "cost": {"gold": 23, "wood": 12}, "tags": ["melee", "boss", "ground"], "weapon": "weapon_104", "upgrades": [28, 24, 20]},
+		"unit_30": {"name": "Unit 30", "hp": 250, "armor": 0, "speed": 5.5, "cost": {"gold": 235, "wood": 19}, "tags": ["ground", "ranged", "armored"], "weapon": "weapon_97", "upgrades": [25, 24]},
+		"unit_31": {"name": "Unit 31", "hp": 565, "armor": 1, "speed": 5.25, "cost": {"gold": 45, "wood": 3}, "tags": ["air", "boss", "magic", "melee"], "weapon": "weapon_107", "upgrades": [43, 44, 24, 47, 21, 44]},
+		"unit_32": {"name": "Unit 32", "hp": 622, "armor": 25, "speed": 1.0, "cost": {"gold": 225, "wood": 58}, "tags": ["ground", "magic"], "weapon": "weapon_17", "upgrades": [39, 6]},
+		"unit_33": {"name": "Unit 33", "hp": 756, "armor": 18, "speed": 1.0, "cost": {"gold": 104, "wood": 46}, "tags": ["boss", "armored", "magic", "air"], "weapon": "weapon_11", "upgrades": [14, 42, 19]},
+		"unit_34": {"name": "Unit 34", "hp": 319, "armor": 23, "speed": 7.75, "cost": {"gold": 74, "wood": 10}, "tags": ["boss", "swarm", "magic", "melee"], "weapon": "weapon_57", "upgrades": [20, 25, 8, 21, 4]},
+		"unit_35": {"name": "Unit 35", "hp": 520, "armor": 10, "speed": 1.75, "cost": {"gold": 78, "wood": 62}, "tags": ["ground"], "weapon": "weapon_38", "upgrades": [5, 46, 10, 46, 8, 41]},
+		"unit_36": {"name": "Unit 36", "hp": 600, "armor": 17, "speed": 8.75, "cost": {"gold": 159, "wood": 0}, "tags": ["melee", "swarm"], "weapon": "weapon_117", "upgrades": [22, 3]},
+		"unit_37": {"name": "Unit 37", "hp": 494, "armor": 4, "speed": 4.75, "cost": {"gold": 290, "wood": 38}, "tags": ["armored"], "weapon": "weapon_56", "upgrades": [28, 21, 41, 9, 37]},
+		"unit_38": {"name": "Unit 38", "hp": 52, "armor": 12, "speed": 1.0, "cost": {"gold": 206, "wood": 83}, "tags": ["magic", "ground"], "weapon": "weapon_93", "upgrades": [33, 22]},
+		"unit_39": {"name": "Unit 39", "hp": 244, "armor": 12, "speed": 10.0, "cost": {"gold": 87, "wood": 1}, "tags": ["ground"], "weapon": "weapon_28", "upgrades": [11, 7, 24, 26, 27, 47]},
+		"unit_40": {"name": "Unit 40", "hp": 55, "armor": 13, "speed": 3.25, "cost": {"gold": 192, "wood": 43}, "tags": ["ranged", "boss", "magic"], "weapon": "weapon_30", "upgrades": [42, 39, 25]},
+		"unit_41": {"name": "Unit 41", "hp": 683, "armor": 2, "speed": 7.0, "cost": {"gold": 284, "wood": 65}, "tags": ["ranged", "magic", "melee", "boss"], "weapon": "weapon_28", "upgrades": [34, 22, 9, 46]},
+		"unit_42": {"name": "Unit 42", "hp": 545, "armor": 10, "speed": 9.25, "cost": {"gold": 260, "wood": 70}, "tags": ["melee"], "weapon": "weapon_84", "upgrades": [13, 13, 35, 43]},
+		"unit_43": {"name": "Unit 43", "hp": 628, "armor": 12, "speed": 8.75, "cost": {"gold": 95, "wood": 81}, "tags": ["ranged", "boss", "swarm", "armored"], "weapon": "weapon_20", "upgrades": [20, 17, 1]},
+		"unit_44": {"name": "Unit 44", "hp": 628, "armor": 28, "speed": 6.75, "cost": {"gold": 281, "wood": 15}, "tags": ["swarm", "boss", "air", "magic"], "weapon": "weapon_19", "upgrades": [7, 33, 18, 45, 18]},
+		"unit_45": {"name": "Unit 45", "hp": 231, "armor": 11, "speed": 6.25, "cost": {"gold": 55, "wood": 1}, "tags": ["boss", "swarm", "ground"], "weapon": "weapon_13", "upgrades": [6, 33, 39, 4]},
+		"unit_46": {"name": "Unit 46", "hp": 346, "armor": 0, "speed": 5.5, "cost": {"gold": 88, "wood": 6}, "tags": ["ranged", "air"], "weapon": "weapon_69", "upgrades": [42, 23, 36]},
+		"unit_47": {"name": "Unit 47", "hp": 470, "armor": 11, "speed": 7.75, "cost": {"gold": 66, "wood": 30}, "tags": ["boss", "air", "magic", "swarm"], "weapon": "weapon_31", "upgrades": [41, 42, 23, 1, 4, 22]},
+		"unit_48": {"name": "Unit 48", "hp": 517, "armor": 8, "speed": 7.0, "cost": {"gold": 190, "wood": 63}, "tags": ["melee", "ground"], "weapon": "weapon_91", "upgrades": [43, 32, 8]},
+		"unit_49": {"name": "Unit 49", "hp": 329, "armor": 9, "speed": 3.25, "cost": {"gold": 210, "wood": 77}, "tags": ["melee", "armored", "boss", "ground"], "weapon": "weapon_42", "upgrades": [14, 3, 8]},
+		"unit_50": {"name": "Unit 50", "hp": 134, "armor": 20, "speed": 1.0, "cost": {"gold": 157, "wood": 2}, "tags": ["ranged", "swarm", "melee"], "weapon": "weapon_80", "upgrades": [21, 26, 1, 20, 5]},
+		"unit_51": {"name": "Unit 51", "hp": 549, "armor": 16, "speed": 6.25, "cost": {"gold": 296, "wood": 68}, "tags": ["boss"], "weapon": "weapon_41", "upgrades": [35, 35, 50, 17]},
+		"unit_52": {"name": "Unit 52", "hp": 256, "armor": 15, "speed": 5.75, "cost": {"gold": 138, "wood": 74}, "tags": ["armored", "boss", "air"], "weapon": "weapon_43", "upgrades": [48, 46, 36, 19, 10]},
+		"unit_53": {"name": "Unit 53", "hp": 327, "armor": 10, "speed": 3.25, "cost": {"gold": 7, "wood": 75}, "tags": ["air", "boss", "ranged", "ground"], "weapon": "weapon_104", "upgrades": [13, 40, 20, 11, 9]},
+		"unit_54": {"name": "Unit 54", "hp": 629, "armor": 15, "speed": 8.0, "cost": {"gold": 111, "wood": 1}, "tags": ["magic", "air"], "weapon": "weapon_109", "upgrades": [27, 4, 5, 27, 28]},
+		"unit_55": {"name": "Unit 55", "hp": 184, "armor": 15, "speed": 5.5, "cost": {"gold": 60, "wood": 11}, "tags": ["swarm"], "weapon": "weapon_108", "upgrades": [50, 4, 10, 21]},
+		"unit_56": {"name": "Unit 56", "hp": 255, "armor": 9, "speed": 7.25, "cost": {"gold": 199, "wood": 54}, "tags": ["ranged"], "weapon": "weapon_26", "upgrades": [4, 48]},
+		"unit_57": {"name": "Unit 57", "hp": 380, "armor": 6, "speed": 8.5, "cost": {"gold": 259, "wood": 49}, "tags": ["air", "magic"], "weapon": "weapon_21", "upgrades": [17, 14, 28]},
+		"unit_58": {"name": "Unit 58", "hp": 46, "armor": 13, "speed": 9.75, "cost": {"gold": 87, "wood": 38}, "tags": ["melee"], "weapon": "weapon_89", "upgrades": [30, 47, 9, 38]},
+		"unit_59": {"name": "Unit 59", "hp": 767, "armor": 3, "speed": 5.75, "cost": {"gold": 123, "wood": 45}, "tags": ["magic", "armored", "melee", "boss"], "weapon": "weapon_30", "upgrades": [33, 3, 36, 24, 29, 31]},
+		"unit_60": {"name": "Unit 60", "hp": 696, "armor": 29, "speed": 10.0, "cost": {"gold": 210, "wood": 15}, "tags": ["magic", "ground", "armored", "ranged"], "weapon": "weapon_110", "upgrades": [25, 2, 50, 20, 20, 10]},
+		"unit_61": {"name": "Unit 61", "hp": 167, "armor": 9, "speed": 2.5, "cost": {"gold": 252, "wood": 24}, "tags": ["melee"], "weapon": "weapon_108", "upgrades": [2, 49, 44, 8]},
+		"unit_62": {"name": "Unit 62", "hp": 72, "armor": 23, "speed": 5.0, "cost": {"gold": 260, "wood": 8}, "tags": ["swarm", "armored"], "weapon": "weapon_46", "upgrades": [5, 40, 1, 20, 18]},
+		"unit_63": {"name": "Unit 63", "hp": 527, "armor": 24, "speed": 4.75, "cost": {"gold": 88, "wood": 7}, "tags": ["ranged"], "weapon": "weapon_101", "upgrades": [34, 40, 15, 4, 11, 26]},
+		"unit_64": {"name": "Unit 64", "hp": 845, "armor": 29, "speed": 8.25, "cost": {"gold": 62, "wood": 21}, "tags": ["boss", "air", "ground", "magic"], "weapon": "weapon_22", "upgrades": [22, 23, 7]},
+		"unit_65": {"name": "Unit 65", "hp": 665, "armor": 15, "speed": 2.75, "cost": {"gold": 272, "wood": 4}, "tags": ["boss", "swarm", "air"], "weapon": "weapon_60", "upgrades": [23, 43, 19, 30]},
+		"unit_66": {"name": "Unit 66", "hp": 269, "armor": 2, "speed": 7.0, "cost": {"gold": 20, "wood": 34}, "tags": ["armored"], "weapon": "weapon_63", "upgrades": [12, 11, 10, 38, 45]},
+		"unit_67": {"name": "Unit 67", "hp": 613, "armor": 13, "speed": 7.25, "cost": {"gold": 229, "wood": 63}, "tags": ["melee", "armored", "swarm", "ranged"], "weapon": "weapon_44", "upgrades": [14, 23, 25, 12]},
+		"unit_68": {"name": "Unit 68", "hp": 581, "armor": 4, "speed": 9.0, "cost": {"gold": 13, "wood": 37}, "tags": ["air"], "weapon": "weapon_14", "upgrades": [17, 10, 8]},
+		"unit_69": {"name": "Unit 69", "hp": 835, "armor": 22, "speed": 7.75, "cost": {"gold": 149, "wood": 70}, "tags": ["ranged", "magic", "ground"], "weapon": "weapon_102", "upgrades": [41, 35, 36, 33, 35]},
+		"unit_70": {"name": "Unit 70", "hp": 498, "armor": 10, "speed": 6.75, "cost": {"gold": 206, "wood": 28}, "tags": ["swarm", "armored", "ground", "air"], "weapon": "weapon_58", "upgrades": [32, 10, 43, 42, 34]},
+		"unit_71": {"name": "Unit 71", "hp": 160, "armor": 8, "speed": 7.5, "cost": {"gold": 123, "wood": 52}, "tags": ["melee", "magic", "ground"], "weapon": "weapon_19", "upgrades": [3, 46, 37]},
+		"unit_72": {"name": "Unit 72", "hp": 467, "armor": 0, "speed": 2.75, "cost": {"gold": 168, "wood": 38}, "tags": ["air", "ranged", "swarm", "melee"], "weapon": "weapon_45", "upgrades": [24, 40, 49]},
+		"unit_73": {"name": "Unit 73", "hp": 616, "armor": 12, "speed": 6.0, "cost": {"gold": 129, "wood": 30}, "tags": ["ranged", "air"], "weapon": "weapon_98", "upgrades": [9, 16, 14, 12, 25, 21]},
+		"unit_74": {"name": "Unit 74", "hp": 128, "armor": 22, "speed": 9.5, "cost": {"gold": 30, "wood": 20}, "tags": ["melee", "magic"], "weapon": "weapon_29", "upgrades": [30, 28]},
+		"unit_75": {"name": "Unit 75", "hp": 138, "armor": 28, "speed": 7.5, "cost": {"gold": 60, "wood": 30}, "tags": ["magic", "air"], "weapon": "weapon_92", "upgrades": [1, 50, 33, 38, 34]},
+		"unit_76": {"name": "Unit 76", "hp": 521, "armor": 6, "speed": 1.0, "cost": {"gold": 279, "wood": 52}, "tags": ["melee"], "weapon": "weapon_50", "upgrades": [47, 19, 42, 42, 30, 49]},
+		"unit_77": {"name": "Unit 77", "hp": 125, "armor": 13, "speed": 9.75, "cost": {"gold": 268, "wood": 50}, "tags": ["ranged", "melee", "boss"], "weapon": "weapon_107", "upgrades": [45, 36, 41, 49, 21, 20]},
+		"unit_78": {"name": "Unit 78", "hp": 250, "armor": 21, "speed": 7.5, "cost": {"gold": 129, "wood": 32}, "tags": ["ground", "air"], "weapon": "weapon_87", "upgrades": [3, 18, 23, 21]},
+		"unit_79": {"name": "Unit 79", "hp": 490, "armor": 10, "speed": 9.0, "cost": {"gold": 56, "wood": 19}, "tags": ["ranged", "ground"], "weapon": "weapon_5", "upgrades": [33, 49]},
+		"unit_80": {"name": "Unit 80", "hp": 614, "armor": 15, "speed": 1.0, "cost": {"gold": 79, "wood": 29}, "tags": ["ground", "swarm"], "weapon": "weapon_47", "upgrades": [34, 38, 1, 28, 39]},
+		"unit_81": {"name": "Unit 81", "hp": 573, "armor": 0, "speed": 3.25, "cost": {"gold": 175, "wood": 30}, "tags": ["melee"], "weapon": "weapon_9", "upgrades": [11, 29, 50, 32, 44]},
+		"unit_82": {"name": "Unit 82", "hp": 80, "armor": 9, "speed": 2.75, "cost": {"gold": 69, "wood": 15}, "tags": ["ranged"], "weapon": "weapon_27", "upgrades": [23, 1, 7, 3]},
+		"unit_83": {"name": "Unit 83", "hp": 319, "armor": 26, "speed": 3.0, "cost": {"gold": 234, "wood": 28}, "tags": ["boss", "swarm", "ground", "magic"], "weapon": "weapon_106", "upgrades": [4, 33, 23, 15, 18]},
+		"unit_84": {"name": "Unit 84", "hp": 740, "armor": 2, "speed": 9.0, "cost": {"gold": 24, "wood": 2}, "tags": ["air"], "weapon": "weapon_9", "upgrades": [21, 27, 13]},
+		"unit_85": {"name": "Unit 85", "hp": 62, "armor": 2, "speed": 2.25, "cost": {"gold": 194, "wood": 43}, "tags": ["ground"], "weapon": "weapon_72", "upgrades": [36, 24]},
+		"unit_86": {"name": "Unit 86", "hp": 204, "armor": 8, "speed": 2.0, "cost": {"gold": 108, "wood": 2}, "tags": ["ranged", "ground", "swarm"], "weapon": "weapon_61", "upgrades": [14, 27, 22, 37, 16]},
+		"unit_87": {"name": "Unit 87", "hp": 617, "armor": 11, "speed": 4.75, "cost": {"gold": 278, "wood": 70}, "tags": ["magic", "armored", "ranged", "swarm"], "weapon": "weapon_6", "upgrades": [21, 31]},
+		"unit_88": {"name": "Unit 88", "hp": 579, "armor": 19, "speed": 6.0, "cost": {"gold": 12, "wood": 9}, "tags": ["melee", "armored", "ground", "magic"], "weapon": "weapon_47", "upgrades": [23, 3]},
+		"unit_89": {"name": "Unit 89", "hp": 887, "armor": 17, "speed": 4.0, "cost": {"gold": 9, "wood": 20}, "tags": ["armored", "magic", "melee", "boss"], "weapon": "weapon_98", "upgrades": [28, 48, 44, 37, 12]},
+		"unit_90": {"name": "Unit 90", "hp": 259, "armor": 24, "speed": 2.75, "cost": {"gold": 84, "wood": 12}, "tags": ["air", "armored", "melee", "magic"], "weapon": "weapon_37", "upgrades": [12, 35]},
+		"unit_91": {"name": "Unit 91", "hp": 236, "armor": 3, "speed": 3.0, "cost": {"gold": 186, "wood": 81}, "tags": ["melee"], "weapon": "weapon_6", "upgrades": [49, 25, 24, 3, 28, 17]},
+		"unit_92": {"name": "Unit 92", "hp": 616, "armor": 7, "speed": 7.25, "cost": {"gold": 284, "wood": 53}, "tags": ["ranged", "magic", "armored"], "weapon": "weapon_33", "upgrades": [47, 13, 48, 41, 27]},
+		"unit_93": {"name": "Unit 93", "hp": 847, "armor": 15, "speed": 4.25, "cost": {"gold": 17, "wood": 69}, "tags": ["melee"], "weapon": "weapon_8", "upgrades": [36, 36, 1, 22, 40]},
+		"unit_94": {"name": "Unit 94", "hp": 245, "armor": 10, "speed": 4.0, "cost": {"gold": 36, "wood": 9}, "tags": ["air", "ground"], "weapon": "weapon_37", "upgrades": [38, 25, 5, 24]},
+		"unit_95": {"name": "Unit 95", "hp": 701, "armor": 20, "speed": 7.25, "cost": {"gold": 34, "wood": 73}, "tags": ["swarm"], "weapon": "weapon_93", "upgrades": [8, 39, 26, 49, 6, 14]},
+		"unit_96": {"name": "Unit 96", "hp": 145, "armor": 23, "speed": 2.25, "cost": {"gold": 38, "wood": 51}, "tags": ["melee", "ground"], "weapon": "weapon_32", "upgrades": [8, 38]},
+		"unit_97": {"name": "Unit 97", "hp": 244, "armor": 19, "speed": 7.0, "cost": {"gold": 100, "wood": 67}, "tags": ["armored", "melee"], "weapon": "weapon_56", "upgrades": [14, 30, 19, 1, 7]},
+		"unit_98": {"name": "Unit 98", "hp": 283, "armor": 21, "speed": 5.5, "cost": {"gold": 133, "wood": 13}, "tags": ["boss", "melee", "ground"], "weapon": "weapon_46", "upgrades": [4, 34, 27]},
+		"unit_99": {"name": "Unit 99", "hp": 208, "armor": 15, "speed": 1.5, "cost": {"gold": 30, "wood": 69}, "tags": ["ground", "boss", "air"], "weapon": "weapon_31", "upgrades": [46, 26]},
+		"unit_100": {"name": "Unit 100", "hp": 491, "armor": 30, "speed": 3.0, "cost": {"gold": 294, "wood": 47}, "tags": ["magic", "melee", "boss", "ground"], "weapon": "weapon_28", "upgrades": [6, 6, 2, 6, 41]},
+		"unit_101": {"name": "Unit 101", "hp": 451, "armor": 14, "speed": 8.0, "cost": {"gold": 66, "wood": 11}, "tags": ["ranged", "air", "ground"], "weapon": "weapon_32", "upgrades": [23, 50, 34, 42, 8, 35]},
+		"unit_102": {"name": "Unit 102", "hp": 117, "armor": 9, "speed": 7.25, "cost": {"gold": 300, "wood": 9}, "tags": ["armored", "boss", "magic", "ranged"], "weapon": "weapon_58", "upgrades": [19, 21, 28, 34, 36, 16]},
+		"unit_103": {"name": "Unit 103", "hp": 734, "armor": 26, "speed": 7.5, "cost": {"gold": 125, "wood": 69}, "tags": ["ranged", "boss", "swarm", "melee"], "weapon": "weapon_35", "upgrades": [36, 12]},
+		"unit_104": {"name": "Unit 104", "hp": 292, "armor": 26, "speed": 7.25, "cost": {"gold": 147, "wood": 5}, "tags": ["ground"], "weapon": "weapon_99", "upgrades": [14, 8, 28, 10, 27, 50]},
+		"unit_105": {"name": "Unit 105", "hp": 459, "armor": 24, "speed": 2.25, "cost": {"gold": 145, "wood": 68}, "tags": ["magic", "armored", "melee", "boss"], "weapon": "weapon_9", "upgrades": [28, 41, 18]},
+		"unit_106": {"name": "Unit 106", "hp": 367, "armor": 27, "speed": 8.0, "cost": {"gold": 171, "wood": 88}, "tags": ["magic", "melee", "armored"], "weapon": "weapon_42", "upgrades": [5, 2, 28, 46]},
+		"unit_107": {"name": "Unit 107", "hp": 502, "armor": 1, "speed": 9.25, "cost": {"gold": 144, "wood": 19}, "tags": ["magic", "armored", "swarm"], "weapon": "weapon_111", "upgrades": [2, 23, 38, 34]},
+		"unit_108": {"name": "Unit 108", "hp": 621, "armor": 24, "speed": 3.75, "cost": {"gold": 237, "wood": 28}, "tags": ["air"], "weapon": "weapon_87", "upgrades": [30, 28, 50, 33, 29]},
+		"unit_109": {"name": "Unit 109", "hp": 844, "armor": 14, "speed": 1.75, "cost": {"gold": 11, "wood": 51}, "tags": ["swarm"], "weapon": "weapon_84", "upgrades": [15, 12, 25, 31, 48, 48]},
+		"unit_110": {"name": "Unit 110", "hp": 607, "armor": 23, "speed": 8.25, "cost": {"gold": 204, "wood": 10}, "tags": ["swarm", "magic"], "weapon": "weapon_66", "upgrades": [8, 21]},
+		"unit_111": {"name": "Unit 111", "hp": 503, "armor": 20, "speed": 7.5, "cost": {"gold": 9, "wood": 0}, "tags": ["armored"], "weapon": "weapon_4", "upgrades": [47, 50]},
+		"unit_112": {"name": "Unit 112", "hp": 829, "armor": 23, "speed": 1.5, "cost": {"gold": 196, "wood": 17}, "tags": ["boss"], "weapon": "weapon_94", "upgrades": [2, 23]},
+		"unit_113": {"name": "Unit 113", "hp": 271, "armor": 11, "speed": 6.25, "cost": {"gold": 206, "wood": 76}, "tags": ["melee", "swarm", "armored", "ranged"], "weapon": "weapon_7", "upgrades": [50, 26]},
+		"unit_114": {"name": "Unit 114", "hp": 338, "armor": 20, "speed": 6.0, "cost": {"gold": 80, "wood": 62}, "tags": ["magic"], "weapon": "weapon_84", "upgrades": [31, 43]},
+		"unit_115": {"name": "Unit 115", "hp": 587, "armor": 2, "speed": 3.0, "cost": {"gold": 296, "wood": 24}, "tags": ["air", "ground", "boss", "armored"], "weapon": "weapon_110", "upgrades": [26, 39]},
+		"unit_116": {"name": "Unit 116", "hp": 422, "armor": 23, "speed": 9.5, "cost": {"gold": 222, "wood": 8}, "tags": ["air", "magic", "ranged"], "weapon": "weapon_70", "upgrades": [2, 37]},
+		"unit_117": {"name": "Unit 117", "hp": 43, "armor": 5, "speed": 6.5, "cost": {"gold": 117, "wood": 22}, "tags": ["boss"], "weapon": "weapon_117", "upgrades": [33, 45, 32, 37]},
+		"unit_118": {"name": "Unit 118", "hp": 790, "armor": 16, "speed": 7.5, "cost": {"gold": 146, "wood": 28}, "tags": ["melee", "armored", "magic", "boss"], "weapon": "weapon_53", "upgrades": [27, 35, 8]},
+		"unit_119": {"name": "Unit 119", "hp": 370, "armor": 7, "speed": 7.5, "cost": {"gold": 261, "wood": 83}, "tags": ["magic", "air", "melee"], "weapon": "weapon_11", "upgrades": [46, 12, 23, 25]},
+		"unit_120": {"name": "Unit 120", "hp": 237, "armor": 1, "speed": 6.75, "cost": {"gold": 24, "wood": 83}, "tags": ["swarm", "armored", "ground"], "weapon": "weapon_19", "upgrades": [7, 22, 47, 46]},
+		"unit_121": {"name": "Unit 121", "hp": 295, "armor": 30, "speed": 7.0, "cost": {"gold": 34, "wood": 49}, "tags": ["ground", "ranged", "magic"], "weapon": "weapon_51", "upgrades": [9, 18]},
+		"unit_122": {"name": "Unit 122", "hp": 268, "armor": 14, "speed": 9.5, "cost": {"gold": 61, "wood": 88}, "tags": ["armored", "boss"], "weapon": "weapon_82", "upgrades": [46, 4, 42, 20, 35]},
+		"unit_123": {"name": "Unit 123", "hp": 789, "armor": 26, "speed": 1.0, "cost": {"gold": 154, "wood": 9}, "tags": ["ground", "melee"], "weapon": "weapon_29", "upgrades": [25, 37, 31, 27, 2]},
+		"unit_124": {"name": "Unit 124", "hp": 358, "armor": 20, "speed": 6.5, "cost": {"gold": 159, "wood": 3}, "tags": ["melee", "boss"], "weapon": "weapon_116", "upgrades": [36, 8, 43, 35, 33, 23]},
+		"unit_125": {"name": "Unit 125", "hp": 326, "armor": 12, "speed": 2.25, "cost": {"gold": 289, "wood": 9}, "tags": ["magic", "air", "ranged", "ground"], "weapon": "weapon_26", "upgrades": [25, 44, 37]},
+		"unit_126": {"name": "Unit 126", "hp": 463, "armor": 10, "speed": 8.5, "cost": {"gold": 87, "wood": 10}, "tags": ["boss", "magic"], "weapon": "weapon_30", "upgrades": [42, 47, 31, 26]},
+		"unit_127": {"name": "Unit 127", "hp": 372, "armor": 6, "speed": 8.0, "cost": {"gold": 252, "wood": 3}, "tags": ["melee", "swarm", "air", "armored"], "weapon": "weapon_82", "upgrades": [28, 16]},
+		"unit_128": {"name": "Unit 128", "hp": 422, "armor": 12, "speed": 1.0, "cost": {"gold": 20, "wood": 74}, "tags": ["ground", "melee", "magic", "boss"], "weapon": "weapon_87", "upgrades": [46, 21, 11, 2]},
+		"unit_129": {"name": "Unit 129", "hp": 297, "armor": 15, "speed": 6.25, "cost": {"gold": 52, "wood": 81}, "tags": ["boss", "melee", "magic"], "weapon": "weapon_9", "upgrades": [35, 9, 10]},
+		"unit_130": {"name": "Unit 130", "hp": 121, "armor": 29, "speed": 7.0, "cost": {"gold": 177, "wood": 71}, "tags": ["air", "ranged"], "weapon": "weapon_36", "upgrades": [40, 50, 45, 24, 36]},
+		"unit_131": {"name": "Unit 131", "hp": 334, "armor": 30, "speed": 3.25, "cost": {"gold": 15, "wood": 52}, "tags": ["ranged", "swarm", "air"], "weapon": "weapon_69", "upgrades": [29, 34]},
+		"unit_132": {"name": "Unit 132", "hp": 50, "armor": 21, "speed": 2.25, "cost": {"gold": 163, "wood": 22}, "tags": ["swarm", "ranged", "boss"], "weapon": "weapon_7", "upgrades": [39, 37]},
+		"unit_133": {"name": "Unit 133", "hp": 618, "armor": 23, "speed": 7.25, "cost": {"gold": 93, "wood": 0}, "tags": ["melee", "armored", "boss"], "weapon": "weapon_92", "upgrades": [26, 49, 42, 39, 22, 44]},
+		"unit_134": {"name": "Unit 134", "hp": 99, "armor": 3, "speed": 2.0, "cost": {"gold": 220, "wood": 47}, "tags": ["magic", "ground", "swarm", "armored"], "weapon": "weapon_81", "upgrades": [30, 6, 22, 23]},
+		"unit_135": {"name": "Unit 135", "hp": 382, "armor": 9, "speed": 8.0, "cost": {"gold": 64, "wood": 78}, "tags": ["ranged"], "weapon": "weapon_52", "upgrades": [19, 47, 2, 29, 20]},
+		"unit_136": {"name": "Unit 136", "hp": 603, "armor": 0, "speed": 4.5, "cost": {"gold": 218, "wood": 30}, "tags": ["ground"], "weapon": "weapon_87", "upgrades": [23, 30]},
+		"unit_137": {"name": "Unit 137", "hp": 518, "armor": 5, "speed": 6.0, "cost": {"gold": 298, "wood": 23}, "tags": ["melee", "magic", "armored", "ground"], "weapon": "weapon_75", "upgrades": [37, 1, 27]},
+		"unit_138": {"name": "Unit 138", "hp": 209, "armor": 17, "speed": 4.0, "cost": {"gold": 31, "wood": 27}, "tags": ["melee", "swarm", "armored"], "weapon": "weapon_67", "upgrades": [14, 33, 29, 7, 24, 45]},
+		"unit_139": {"name": "Unit 139", "hp": 883, "armor": 19, "speed": 6.5, "cost": {"gold": 276, "wood": 7}, "tags": ["armored", "magic"], "weapon": "weapon_102", "upgrades": [34, 10, 4, 11, 4, 23]},
+		"unit_140": {"name": "Unit 140", "hp": 512, "armor": 28, "speed": 3.75, "cost": {"gold": 296, "wood": 51}, "tags": ["swarm", "ranged"], "weapon": "weapon_22", "upgrades": [34, 7, 35]},
+		"unit_141": {"name": "Unit 141", "hp": 351, "armor": 2, "speed": 5.0, "cost": {"gold": 277, "wood": 79}, "tags": ["swarm"], "weapon": "weapon_52", "upgrades": [7, 43, 48]},
+		"unit_142": {"name": "Unit 142", "hp": 163, "armor": 22, "speed": 4.5, "cost": {"gold": 96, "wood": 62}, "tags": ["ground"], "weapon": "weapon_14", "upgrades": [50, 41, 33, 14]},
+		"unit_143": {"name": "Unit 143", "hp": 354, "armor": 8, "speed": 1.75, "cost": {"gold": 245, "wood": 9}, "tags": ["melee", "boss"], "weapon": "weapon_70", "upgrades": [27, 2]},
+		"unit_144": {"name": "Unit 144", "hp": 782, "armor": 8, "speed": 2.75, "cost": {"gold": 43, "wood": 54}, "tags": ["ranged"], "weapon": "weapon_92", "upgrades": [10, 4, 6, 36, 50]},
+		"unit_145": {"name": "Unit 145", "hp": 339, "armor": 9, "speed": 4.5, "cost": {"gold": 34, "wood": 26}, "tags": ["air", "melee", "ground", "magic"], "weapon": "weapon_23", "upgrades": [26, 24]},
+		"unit_146": {"name": "Unit 146", "hp": 699, "armor": 1, "speed": 3.0, "cost": {"gold": 276, "wood": 59}, "tags": ["ground", "ranged", "air", "boss"], "weapon": "weapon_34", "upgrades": [40, 28, 28, 3, 39, 30]},
+		"unit_147": {"name": "Unit 147", "hp": 890, "armor": 16, "speed": 2.0, "cost": {"gold": 122, "wood": 40}, "tags": ["ground"], "weapon": "weapon_3", "upgrades": [2, 30, 16]},
+		"unit_148": {"name": "Unit 148", "hp": 800, "armor": 26, "speed": 7.0, "cost": {"gold": 197, "wood": 30}, "tags": ["swarm", "ground", "boss", "ranged"], "weapon": "weapon_3", "upgrades": [23, 47, 37, 33, 34]},
+		"unit_149": {"name": "Unit 149", "hp": 245, "armor": 5, "speed": 4.25, "cost": {"gold": 162, "wood": 82}, "tags": ["ranged", "armored"], "weapon": "weapon_18", "upgrades": [39, 47, 12]},
+		"unit_150": {"name": "Unit 150", "hp": 507, "armor": 14, "speed": 2.5, "cost": {"gold": 268, "wood": 73}, "tags": ["magic", "armored"], "weapon": "weapon_81", "upgrades": [8, 18, 19, 29]},
+		"unit_151": {"name": "Unit 151", "hp": 49, "armor": 27, "speed": 7.25, "cost": {"gold": 80, "wood": 72}, "tags": ["magic", "boss"], "weapon": "weapon_96", "upgrades": [3, 47, 7, 28]},
+		"unit_152": {"name": "Unit 152", "hp": 576, "armor": 5, "speed": 2.75, "cost": {"gold": 297, "wood": 81}, "tags": ["armored"], "weapon": "weapon_67", "upgrades": [9, 29]},
+		"unit_153": {"name": "Unit 153", "hp": 277, "armor": 12, "speed": 8.0, "cost": {"gold": 138, "wood": 77}, "tags": ["swarm"], "weapon": "weapon_34", "upgrades": [28, 7]},
+		"unit_154": {"name": "Unit 154", "hp": 483, "armor": 23, "speed": 1.75, "cost": {"gold": 84, "wood": 9}, "tags": ["air", "boss"], "weapon": "weapon_11", "upgrades": [16, 35, 48, 10, 46]},
+		"unit_155": {"name": "Unit 155", "hp": 169, "armor": 0, "speed": 5.25, "cost": {"gold": 43, "wood": 5}, "tags": ["ground", "ranged", "melee"], "weapon": "weapon_71", "upgrades": [24, 19, 20, 46, 28]},
+		"unit_156": {"name": "Unit 156", "hp": 835, "armor": 17, "speed": 5.75, "cost": {"gold": 74, "wood": 74}, "tags": ["ground", "air", "boss"], "weapon": "weapon_89", "upgrades": [29, 21, 12]},
+		"unit_157": {"name": "Unit 157", "hp": 178, "armor": 20, "speed": 6.5, "cost": {"gold": 29, "wood": 29}, "tags": ["air", "armored", "ground"], "weapon": "weapon_46", "upgrades": [16, 11, 24, 45, 3]},
+		"unit_158": {"name": "Unit 158", "hp": 471, "armor": 8, "speed": 9.0, "cost": {"gold": 30, "wood": 42}, "tags": ["melee", "ground"], "weapon": "weapon_29", "upgrades": [31, 30]},
+		"unit_159": {"name": "Unit 159", "hp": 844, "armor": 7, "speed": 8.0, "cost": {"gold": 158, "wood": 22}, "tags": ["melee", "armored"], "weapon": "weapon_7", "upgrades": [4, 44, 50, 26, 48, 48]},
+		"unit_160": {"name": "Unit 160", "hp": 309, "armor": 24, "speed": 2.75, "cost": {"gold": 154, "wood": 45}, "tags": ["boss", "magic", "armored", "melee"], "weapon": "weapon_17", "upgrades": [36, 29, 23, 38]},
+		"unit_161": {"name": "Unit 161", "hp": 763, "armor": 7, "speed": 3.75, "cost": {"gold": 250, "wood": 70}, "tags": ["swarm", "ground", "air"], "weapon": "weapon_56", "upgrades": [48, 25, 50]},
+		"unit_162": {"name": "Unit 162", "hp": 656, "armor": 21, "speed": 2.0, "cost": {"gold": 274, "wood": 11}, "tags": ["ranged", "air"], "weapon": "weapon_60", "upgrades": [34, 44, 46, 22]},
+		"unit_163": {"name": "Unit 163", "hp": 616, "armor": 28, "speed": 8.75, "cost": {"gold": 244, "wood": 20}, "tags": ["magic", "ground", "armored"], "weapon": "weapon_48", "upgrades": [27, 24, 5, 18, 45]},
+		"unit_164": {"name": "Unit 164", "hp": 293, "armor": 11, "speed": 4.75, "cost": {"gold": 41, "wood": 57}, "tags": ["armored"], "weapon": "weapon_81", "upgrades": [9, 46, 21, 30]},
+		"unit_165": {"name": "Unit 165", "hp": 585, "armor": 15, "speed": 4.5, "cost": {"gold": 211, "wood": 31}, "tags": ["swarm", "boss", "ground", "air"], "weapon": "weapon_55", "upgrades": [30, 13, 26, 18]},
+		"unit_166": {"name": "Unit 166", "hp": 348, "armor": 18, "speed": 7.5, "cost": {"gold": 40, "wood": 40}, "tags": ["armored", "magic", "boss"], "weapon": "weapon_61", "upgrades": [16, 35, 16, 50]},
+		"unit_167": {"name": "Unit 167", "hp": 374, "armor": 30, "speed": 7.75, "cost": {"gold": 287, "wood": 13}, "tags": ["armored", "magic", "ground"], "weapon": "weapon_47", "upgrades": [47, 10, 11, 10]},
+		"unit_168": {"name": "Unit 168", "hp": 180, "armor": 7, "speed": 6.25, "cost": {"gold": 270, "wood": 55}, "tags": ["melee"], "weapon": "weapon_38", "upgrades": [5, 42]},
+		"unit_169": {"name": "Unit 169", "hp": 492, "armor": 24, "speed": 6.25, "cost": {"gold": 164, "wood": 23}, "tags": ["armored"], "weapon": "weapon_65", "upgrades": [25, 50]},
+		"unit_170": {"name": "Unit 170", "hp": 69, "armor": 3, "speed": 7.75, "cost": {"gold": 166, "wood": 20}, "tags": ["air", "swarm", "boss", "melee"], "weapon": "weapon_51", "upgrades": [28, 39, 4, 40, 16]},
+		"unit_171": {"name": "Unit 171", "hp": 51, "armor": 15, "speed": 7.75, "cost": {"gold": 14, "wood": 34}, "tags": ["air", "magic", "boss", "melee"], "weapon": "weapon_105", "upgrades": [41, 37, 24, 6, 21, 31]},
+		"unit_172": {"name": "Unit 172", "hp": 183, "armor": 23, "speed": 8.75, "cost": {"gold": 192, "wood": 78}, "tags": ["armored", "ground", "swarm"], "weapon": "weapon_4", "upgrades": [43, 38, 34]},
+		"unit_173": {"name": "Unit 173", "hp": 639, "armor": 21, "speed": 7.25, "cost": {"gold": 297, "wood": 34}, "tags": ["armored", "swarm"], "weapon": "weapon_79", "upgrades": [38, 13, 6]},
+		"unit_174": {"name": "Unit 174", "hp": 742, "armor": 28, "speed": 3.0, "cost": {"gold": 67, "wood": 60}, "tags": ["armored"], "weapon": "weapon_66", "upgrades": [36, 1, 45, 1, 9, 7]},
+		"unit_175": {"name": "Unit 175", "hp": 669, "armor": 14, "speed": 3.5, "cost": {"gold": 178, "wood": 4}, "tags": ["armored", "ranged", "magic", "swarm"], "weapon": "weapon_66", "upgrades": [19, 22]},
+		"unit_176": {"name": "Unit 176", "hp": 533, "armor": 19, "speed": 1.75, "cost": {"gold": 206, "wood": 89}, "tags": ["air"], "weapon": "weapon_9", "upgrades": [37, 45, 45, 4, 19]},
+		"unit_177": {"name": "Unit 177", "hp": 579, "armor": 10, "speed": 2.75, "cost": {"gold": 173, "wood": 89}, "tags": ["melee"], "weapon": "weapon_105", "upgrades": [38, 48, 28]},
+		"unit_178": {"name": "Unit 178", "hp": 328, "armor": 4, "speed": 6.5, "cost": {"gold": 247, "wood": 77}, "tags": ["boss", "ranged", "swarm", "magic"], "weapon": "weapon_7", "upgrades": [43, 44, 28, 35]},
+		"unit_179": {"name": "Unit 179", "hp": 622, "armor": 19, "speed": 7.25, "cost": {"gold": 95, "wood": 28}, "tags": ["ranged", "ground"], "weapon": "weapon_106", "upgrades": [39, 6, 26, 19, 23]},
+		"unit_180": {"name": "Unit 180", "hp": 492, "armor": 9, "speed": 2.0, "cost": {"gold": 47, "wood": 8}, "tags": ["armored"], "weapon": "weapon_76", "upgrades": [36, 4, 3, 44, 41, 13]},
+		"unit_181": {"name": "Unit 181", "hp": 877, "armor": 21, "speed": 1.75, "cost": {"gold": 124, "wood": 42}, "tags": ["ground", "air", "melee"], "weapon": "weapon_86", "upgrades": [18, 22, 36, 6, 41, 43]},
+		"unit_182": {"name": "Unit 182", "hp": 396, "armor": 20, "speed": 2.25, "cost": {"gold": 215, "wood": 69}, "tags": ["swarm", "ranged", "melee", "air"], "weapon": "weapon_8", "upgrades": [15, 38, 13, 32]},
+		"unit_183": {"name": "Unit 183", "hp": 545, "armor": 12, "speed": 4.25, "cost": {"gold": 34, "wood": 87}, "tags": ["melee"], "weapon": "weapon_107", "upgrades": [4, 33, 3]},
+		"unit_184": {"name": "Unit 184", "hp": 451, "armor": 20, "speed": 4.5, "cost": {"gold": 198, "wood": 65}, "tags": ["melee", "boss"], "weapon": "weapon_34", "upgrades": [34, 32, 14]},
+		"unit_185": {"name": "Unit 185", "hp": 331, "armor": 2, "speed": 7.75, "cost": {"gold": 22, "wood": 34}, "tags": ["ranged", "ground"], "weapon": "weapon_23", "upgrades": [27, 1, 13, 12]},
+		"unit_186": {"name": "Unit 186", "hp": 744, "armor": 17, "speed": 7.0, "cost": {"gold": 199, "wood": 87}, "tags": ["swarm"], "weapon": "weapon_115", "upgrades": [24, 41, 12, 50, 6, 10]},
+		"unit_187": {"name": "Unit 187", "hp": 763, "armor": 9, "speed": 6.0, "cost": {"gold": 103, "wood": 79}, "tags": ["ground"], "weapon": "weapon_13", "upgrades": [8, 15, 39]},
+		"unit_188": {"name": "Unit 188", "hp": 216, "armor": 4, "speed": 7.5, "cost": {"gold": 200, "wood": 10}, "tags": ["melee", "ranged", "armored", "swarm"], "weapon": "weapon_66", "upgrades": [46, 3, 18, 8, 31]},
+		"unit_189": {"name": "Unit 189", "hp": 356, "armor": 12, "speed": 4.75, "cost": {"gold": 27, "wood": 88}, "tags": ["magic", "swarm"], "weapon": "weapon_38", "upgrades": [15, 10]},
+		"unit_190": {"name": "Unit 190", "hp": 815, "armor": 30, "speed": 4.5, "cost": {"gold": 89, "wood": 29}, "tags": ["ranged", "magic"], "weapon": "weapon_51", "upgrades": [25, 41, 8]},
+		"unit_191": {"name": "Unit 191", "hp": 479, "armor": 26, "speed": 10.0, "cost": {"gold": 68, "wood": 41}, "tags": ["ranged", "swarm", "air"], "weapon": "weapon_66", "upgrades": [21, 14, 1, 37, 35]},
+		"unit_192": {"name": "Unit 192", "hp": 667, "armor": 9, "speed": 6.5, "cost": {"gold": 177, "wood": 16}, "tags": ["magic"], "weapon": "weapon_97", "upgrades": [5, 15, 44, 32]},
+		"unit_193": {"name": "Unit 193", "hp": 675, "armor": 1, "speed": 3.25, "cost": {"gold": 27, "wood": 88}, "tags": ["ground"], "weapon": "weapon_62", "upgrades": [12, 38, 26]},
+		"unit_194": {"name": "Unit 194", "hp": 94, "armor": 28, "speed": 5.5, "cost": {"gold": 213, "wood": 5}, "tags": ["swarm", "armored", "boss"], "weapon": "weapon_2", "upgrades": [16, 16, 28, 2, 39]},
+		"unit_195": {"name": "Unit 195", "hp": 874, "armor": 11, "speed": 4.25, "cost": {"gold": 41, "wood": 29}, "tags": ["boss", "melee", "ground", "swarm"], "weapon": "weapon_105", "upgrades": [40, 9, 3, 9]},
+		"unit_196": {"name": "Unit 196", "hp": 153, "armor": 23, "speed": 6.5, "cost": {"gold": 86, "wood": 73}, "tags": ["air", "ranged"], "weapon": "weapon_118", "upgrades": [38, 43, 20, 9, 31, 38]},
+		"unit_197": {"name": "Unit 197", "hp": 195, "armor": 10, "speed": 6.25, "cost": {"gold": 10, "wood": 14}, "tags": ["air", "ranged", "boss"], "weapon": "weapon_79", "upgrades": [1, 39, 49, 33, 24]},
+		"unit_198": {"name": "Unit 198", "hp": 299, "armor": 18, "speed": 8.75, "cost": {"gold": 39, "wood": 69}, "tags": ["air", "armored"], "weapon": "weapon_71", "upgrades": [7, 18, 12, 13, 30, 31]},
+		"unit_199": {"name": "Unit 199", "hp": 260, "armor": 12, "speed": 8.0, "cost": {"gold": 121, "wood": 9}, "tags": ["ranged", "boss", "armored"], "weapon": "weapon_59", "upgrades": [45, 11, 23, 15, 44]},
+		"unit_200": {"name": "Unit 200", "hp": 182, "armor": 28, "speed": 5.0, "cost": {"gold": 225, "wood": 25}, "tags": ["boss"], "weapon": "weapon_80", "upgrades": [4, 22, 26, 45, 8]},
+		"unit_201": {"name": "Unit 201", "hp": 182, "armor": 24, "speed": 8.25, "cost": {"gold": 40, "wood": 88}, "tags": ["air", "swarm", "boss", "ground"], "weapon": "weapon_21", "upgrades": [10, 35, 44]},
+		"unit_202": {"name": "Unit 202", "hp": 231, "armor": 13, "speed": 6.75, "cost": {"gold": 27, "wood": 48}, "tags": ["ranged"], "weapon": "weapon_67", "upgrades": [39, 19, 28, 24, 31]},
+		"unit_203": {"name": "Unit 203", "hp": 557, "armor": 6, "speed": 1.0, "cost": {"gold": 76, "wood": 45}, "tags": ["magic", "melee"], "weapon": "weapon_71", "upgrades": [35, 33]},
+		"unit_204": {"name": "Unit 204", "hp": 262, "armor": 24, "speed": 2.25, "cost": {"gold": 195, "wood": 38}, "tags": ["swarm", "air", "melee"], "weapon": "weapon_102", "upgrades": [47, 8, 14]},
+		"unit_205": {"name": "Unit 205", "hp": 356, "armor": 23, "speed": 8.25, "cost": {"gold": 203, "wood": 75}, "tags": ["armored"], "weapon": "weapon_20", "upgrades": [22, 46, 47]},
+		"unit_206": {"name": "Unit 206", "hp": 78, "armor": 14, "speed": 1.75, "cost": {"gold": 218, "wood": 32}, "tags": ["boss", "armored", "swarm", "melee"], "weapon": "weapon_11", "upgrades": [4, 48, 15, 38, 12]},
+		"unit_207": {"name": "Unit 207", "hp": 141, "armor": 0, "speed": 5.5, "cost": {"gold": 151, "wood": 41}, "tags": ["armored", "magic", "ranged"], "weapon": "weapon_52", "upgrades": [18, 40, 41, 45, 6]},
+		"unit_208": {"name": "Unit 208", "hp": 519, "armor": 5, "speed": 5.5, "cost": {"gold": 18, "wood": 4}, "tags": ["ranged"], "weapon": "weapon_23", "upgrades": [50, 24, 7]},
+		"unit_209": {"name": "Unit 209", "hp": 509, "armor": 22, "speed": 9.75, "cost": {"gold": 272, "wood": 74}, "tags": ["ranged", "melee", "armored", "magic"], "weapon": "weapon_65", "upgrades": [28, 12, 31, 48, 27]},
+		"unit_210": {"name": "Unit 210", "hp": 493, "armor": 6, "speed": 6.75, "cost": {"gold": 273, "wood": 50}, "tags": ["melee", "boss"], "weapon": "weapon_80", "upgrades": [30, 9, 8, 26, 41, 42]},
+		"unit_211": {"name": "Unit 211", "hp": 166, "armor": 18, "speed": 9.5, "cost": {"gold": 82, "wood": 42}, "tags": ["boss", "swarm", "ground"], "weapon": "weapon_77", "upgrades": [15, 50, 29, 42]},
+		"unit_212": {"name": "Unit 212", "hp": 882, "armor": 15, "speed": 6.0, "cost": {"gold": 238, "wood": 42}, "tags": ["swarm", "ranged"], "weapon": "weapon_101", "upgrades": [19, 47, 38, 47, 25]},
+		"unit_213": {"name": "Unit 213", "hp": 783, "armor": 2, "speed": 7.5, "cost": {"gold": 164, "wood": 5}, "tags": ["ground", "ranged", "boss", "air"], "weapon": "weapon_32", "upgrades": [50, 45, 44, 11, 10]},
+		"unit_214": {"name": "Unit 214", "hp": 572, "armor": 2, "speed": 4.25, "cost": {"gold": 288, "wood": 86}, "tags": ["air", "armored", "swarm", "ground"], "weapon": "weapon_37", "upgrades": [9, 42, 2, 29, 42]},
+		"unit_215": {"name": "Unit 215", "hp": 378, "armor": 28, "speed": 4.0, "cost": {"gold": 294, "wood": 68}, "tags": ["armored", "ground", "boss", "magic"], "weapon": "weapon_46", "upgrades": [8, 32]},
+		"unit_216": {"name": "Unit 216", "hp": 710, "armor": 16, "speed": 3.0, "cost": {"gold": 159, "wood": 40}, "tags": ["boss", "ground"], "weapon": "weapon_72", "upgrades": [15, 30, 29, 4]},
+		"unit_217": {"name": "Unit 217", "hp": 811, "armor": 22, "speed": 10.0, "cost": {"gold": 96, "wood": 13}, "tags": ["magic", "swarm", "melee", "ranged"], "weapon": "weapon_83", "upgrades": [9, 26, 27, 31]},
+		"unit_218": {"name": "Unit 218", "hp": 765, "armor": 1, "speed": 1.75, "cost": {"gold": 134, "wood": 21}, "tags": ["ground", "melee", "magic"], "weapon": "weapon_11", "upgrades": [33, 16, 12]},
+		"unit_219": {"name": "Unit 219", "hp": 781, "armor": 5, "speed": 7.5, "cost": {"gold": 172, "wood": 55}, "tags": ["swarm", "air"], "weapon": "weapon_50", "upgrades": [32, 16, 19, 29]},
+		"unit_220": {"name": "Unit 220", "hp": 648, "armor": 30, "speed": 8.0, "cost": {"gold": 296, "wood": 3}, "tags": ["ground", "swarm", "air"], "weapon": "weapon_0", "upgrades": [19, 36, 34]},
+		"unit_221": {"name": "Unit 221", "hp": 155, "armor": 23, "speed": 6.5, "cost": {"gold": 263, "wood": 0}, "tags": ["ground", "air", "swarm"], "weapon": "weapon_5", "upgrades": [47, 43]},
+		"unit_222": {"name": "Unit 222", "hp": 665, "armor": 21, "speed": 8.75, "cost": {"gold": 191, "wood": 25}, "tags": ["magic", "ranged", "ground"], "weapon": "weapon_87", "upgrades": [8, 50, 32, 22, 36]},
+		"unit_223": {"name": "Unit 223", "hp": 496, "armor": 2, "speed": 10.0, "cost": {"gold": 256, "wood": 60}, "tags": ["melee", "armored", "swarm", "ranged"], "weapon": "weapon_56", "upgrades": [21, 26, 40, 7, 20]},
+		"unit_224": {"name": "Unit 224", "hp": 263, "armor": 18, "speed": 3.25, "cost": {"gold": 150, "wood": 79}, "tags": ["swarm"], "weapon": "weapon_87", "upgrades": [9, 8]},
+		"unit_225": {"name": "Unit 225", "hp": 778, "armor": 11, "speed": 6.5, "cost": {"gold": 6, "wood": 4}, "tags": ["armored", "magic", "boss", "ground"], "weapon": "weapon_14", "upgrades": [22, 36, 31]},
+		"unit_226": {"name": "Unit 226", "hp": 666, "armor": 13, "speed": 1.0, "cost": {"gold": 283, "wood": 34}, "tags": ["ground", "magic", "armored"], "weapon": "weapon_17", "upgrades": [27, 28]},
+		"unit_227": {"name": "Unit 227", "hp": 470, "armor": 1, "speed": 1.75, "cost": {"gold": 269, "wood": 6}, "tags": ["ranged", "armored", "boss"], "weapon": "weapon_63", "upgrades": [22, 29, 1, 42]},
+		"unit_228": {"name": "Unit 228", "hp": 633, "armor": 30, "speed": 9.25, "cost": {"gold": 234, "wood": 22}, "tags": ["melee", "magic", "ground", "swarm"], "weapon": "weapon_94", "upgrades": [24, 26, 5, 9, 21]},
+		"unit_229": {"name": "Unit 229", "hp": 829, "armor": 0, "speed": 3.25, "cost": {"gold": 200, "wood": 12}, "tags": ["boss", "swarm", "air"], "weapon": "weapon_51", "upgrades": [12, 5]},
+		"unit_230": {"name": "Unit 230", "hp": 855, "armor": 17, "speed": 9.5, "cost": {"gold": 229, "wood": 36}, "tags": ["melee", "ground", "armored", "swarm"], "weapon": "weapon_97", "upgrades": [40, 37, 38]},
+		"unit_231": {"name": "Unit 231", "hp": 770, "armor": 27, "speed": 9.25, "cost": {"gold": 30, "wood": 35}, "tags": ["air"], "weapon": "weapon_20", "upgrades": [27, 33, 6, 44, 21]},
+		"unit_232": {"name": "Unit 232", "hp": 479, "armor": 20, "speed": 5.75, "cost": {"gold": 145, "wood": 76}, "tags": ["melee", "swarm", "magic", "armored"], "weapon": "weapon_45", "upgrades": [8, 46, 14]},
+		"unit_233": {"name": "Unit 233", "hp": 190, "armor": 24, "speed": 8.25, "cost": {"gold": 95, "wood": 45}, "tags": ["ranged", "melee", "armored", "air"], "weapon": "weapon_67", "upgrades": [27, 45, 26, 26]},
+		"unit_234": {"name": "Unit 234", "hp": 713, "armor": 2, "speed": 5.0, "cost": {"gold": 278, "wood": 62}, "tags": ["swarm"], "weapon": "weapon_90", "upgrades": [46, 41, 45]},
+		"unit_235": {"name": "Unit 235", "hp": 547, "armor": 25, "speed": 6.75, "cost": {"gold": 19, "wood": 38}, "tags": ["ground", "melee", "armored", "magic"], "weapon": "weapon_91", "upgrades": [14, 36, 19, 50, 26]},
+		"unit_236": {"name": "Unit 236", "hp": 749, "armor": 12, "speed": 4.75, "cost": {"gold": 10, "wood": 2}, "tags": ["ranged", "air", "swarm", "melee"], "weapon": "weapon_119", "upgrades": [26, 15, 11]},
+		"unit_237": {"name": "Unit 237", "hp": 356, "armor": 19, "speed": 8.75, "cost": {"gold": 45, "wood": 69}, "tags": ["swarm"], "weapon": "weapon_102", "upgrades": [50, 23, 35]},
+		"unit_238": {"name": "Unit 238", "hp": 338, "armor": 23, "speed": 5.0, "cost": {"gold": 256, "wood": 5}, "tags": ["ground", "boss"], "weapon": "weapon_33", "upgrades": [25, 12, 9, 46]},
+		"unit_239": {"name": "Unit 239", "hp": 777, "armor": 28, "speed": 2.0, "cost": {"gold": 152, "wood": 61}, "tags": ["melee", "air", "armored", "boss"], "weapon": "weapon_27", "upgrades": [46, 15, 11, 30, 21]},
+		"unit_240": {"name": "Unit 240", "hp": 247, "armor": 18, "speed": 9.75, "cost": {"gold": 249, "wood": 8}, "tags": ["magic"], "weapon": "weapon_98", "upgrades": [18, 1, 40, 48, 6, 29]},
+		"unit_241": {"name": "Unit 241", "hp": 749, "armor": 0, "speed": 9.5, "cost": {"gold": 136, "wood": 90}, "tags": ["magic", "air", "melee"], "weapon": "weapon_28", "upgrades": [8, 8, 13, 43, 15, 1]},
+		"unit_242": {"name": "Unit 242", "hp": 888, "armor": 7, "speed": 7.75, "cost": {"gold": 20, "wood": 52}, "tags": ["swarm"], "weapon": "weapon_11", "upgrades": [33, 17, 21, 36]},
+		"unit_243": {"name": "Unit 243", "hp": 496, "armor": 11, "speed": 4.5, "cost": {"gold": 41, "wood": 72}, "tags": ["ranged"], "weapon": "weapon_16", "upgrades": [42, 13]},
+		"unit_244": {"name": "Unit 244", "hp": 857, "armor": 9, "speed": 9.75, "cost": {"gold": 128, "wood": 25}, "tags": ["melee", "air", "swarm"], "weapon": "weapon_2", "upgrades": [33, 38]},
+		"unit_245": {"name": "Unit 245", "hp": 206, "armor": 0, "speed": 9.75, "cost": {"gold": 234, "wood": 52}, "tags": ["melee", "armored", "ranged"], "weapon": "weapon_35", "upgrades": [23, 12, 13, 7]},
+		"unit_246": {"name": "Unit 246", "hp": 699, "armor": 30, "speed": 6.5, "cost": {"gold": 8, "wood": 31}, "tags": ["melee", "armored"], "weapon": "weapon_7", "upgrades": [38, 24, 2, 31]},
+		"unit_247": {"name": "Unit 247", "hp": 839, "armor": 10, "speed": 4.25, "cost": {"gold": 103, "wood": 13}, "tags": ["swarm", "ranged", "air"], "weapon": "weapon_58", "upgrades": [12, 7]},
+		"unit_248": {"name": "Unit 248", "hp": 542, "armor": 24, "speed": 2.0, "cost": {"gold": 38, "wood": 20}, "tags": ["armored", "ground", "magic"], "weapon": "weapon_3", "upgrades": [33, 42, 41, 39]},
+		"unit_249": {"name": "Unit 249", "hp": 555, "armor": 4, "speed": 1.25, "cost": {"gold": 233, "wood": 13}, "tags": ["air", "ground", "boss"], "weapon": "weapon_87", "upgrades": [27, 45, 21]},
+		"unit_250": {"name": "Unit 250", "hp": 781, "armor": 6, "speed": 10.0, "cost": {"gold": 285, "wood": 71}, "tags": ["magic", "air", "ground", "melee"], "weapon": "weapon_110", "upgrades": [27, 23, 49, 48]},
+		"unit_251": {"name": "Unit 251", "hp": 565, "armor": 17, "speed": 1.0, "cost": {"gold": 81, "wood": 39}, "tags": ["boss", "swarm"], "weapon": "weapon_86", "upgrades": [5, 18]},
+		"unit_252": {"name": "Unit 252", "hp": 287, "armor": 30, "speed": 9.0, "cost": {"gold": 215, "wood": 65}, "tags": ["armored", "magic"], "weapon": "weapon_56", "upgrades": [15, 15, 26, 41]},
+		"unit_253": {"name": "Unit 253", "hp": 891, "armor": 16, "speed": 9.75, "cost": {"gold": 84, "wood": 48}, "tags": ["melee", "ranged"], "weapon": "weapon_1", "upgrades": [36, 38]},
+		"unit_254": {"name": "Unit 254", "hp": 203, "armor": 0, "speed": 8.5, "cost": {"gold": 109, "wood": 87}, "tags": ["armored"], "weapon": "weapon_13", "upgrades": [41, 34, 48, 2, 9]},
+		"unit_255": {"name": "Unit 255", "hp": 665, "armor": 9, "speed": 6.75, "cost": {"gold": 142, "wood": 86}, "tags": ["armored", "boss"], "weapon": "weapon_115", "upgrades": [42, 23, 47, 13, 41, 1]},
+		"unit_256": {"name": "Unit 256", "hp": 380, "armor": 7, "speed": 2.75, "cost": {"gold": 101, "wood": 62}, "tags": ["swarm", "melee", "ground", "boss"], "weapon": "weapon_91", "upgrades": [45, 45, 14, 26]},
+		"unit_257": {"name": "Unit 257", "hp": 765, "armor": 16, "speed": 5.75, "cost": {"gold": 60, "wood": 61}, "tags": ["boss", "magic", "air", "ranged"], "weapon": "weapon_90", "upgrades": [49, 13, 12, 31, 34]},
+		"unit_258": {"name": "Unit 258", "hp": 689, "armor": 8, "speed": 3.0, "cost": {"gold": 285, "wood": 41}, "tags": ["boss", "ranged"], "weapon": "weapon_56", "upgrades": [37, 5, 4, 49, 17, 25]},
+		"unit_259": {"name": "Unit 259", "hp": 559, "armor": 13, "speed": 10.0, "cost": {"gold": 26, "wood": 40}, "tags": ["boss"], "weapon": "weapon_4", "upgrades": [7, 35, 29]},
+		"unit_260": {"name": "Unit 260", "hp": 813, "armor": 1, "speed": 6.5, "cost": {"gold": 139, "wood": 59}, "tags": ["magic"], "weapon": "weapon_99", "upgrades": [33, 50, 47, 42]},
+		"unit_261": {"name": "Unit 261", "hp": 516, "armor": 16, "speed": 7.75, "cost": {"gold": 216, "wood": 19}, "tags": ["ranged", "boss"], "weapon": "weapon_62", "upgrades": [8, 30, 30, 35, 48, 31]},
+		"unit_262": {"name": "Unit 262", "hp": 567, "armor": 13, "speed": 4.5, "cost": {"gold": 189, "wood": 54}, "tags": ["armored", "ranged", "ground"], "weapon": "weapon_74", "upgrades": [21, 2, 33, 42]},
+		"unit_263": {"name": "Unit 263", "hp": 402, "armor": 6, "speed": 1.75, "cost": {"gold": 245, "wood": 8}, "tags": ["magic", "melee", "ranged"], "weapon": "weapon_110", "upgrades": [11, 41]},
+		"unit_264": {"name": "Unit 264", "hp": 823, "armor": 25, "speed": 5.75, "cost": {"gold": 242, "wood": 16}, "tags": ["melee"], "weapon": "weapon_29", "upgrades": [22, 40, 4]},
+		"unit_265": {"name": "Unit 265", "hp": 615, "armor": 24, "speed": 1.75, "cost": {"gold": 95, "wood": 20}, "tags": ["air"], "weapon": "weapon_87", "upgrades": [49, 50, 16]},
+		"unit_266": {"name": "Unit 266", "hp": 314, "armor": 8, "speed": 4.75, "cost": {"gold": 245, "wood": 23}, "tags": ["ranged"], "weapon": "weapon_104", "upgrades": [9, 12, 31]},
+		"unit_267": {"name": "Unit 267", "hp": 899, "armor": 11, "speed": 3.25, "cost": {"gold": 34, "wood": 20}, "tags": ["boss", "melee"], "weapon": "weapon_71", "upgrades": [31, 8]},
+		"unit_268": {"name": "Unit 268", "hp": 272, "armor": 27, "speed": 2.5, "cost": {"gold": 48, "wood": 36}, "tags": ["armored", "magic", "ground"], "weapon": "weapon_19", "upgrades": [13, 48]},
+		"unit_269": {"name": "Unit 269", "hp": 895, "armor": 27, "speed": 6.25, "cost": {"gold": 81, "wood": 36}, "tags": ["armored", "magic", "ground"], "weapon": "weapon_92", "upgrades": [48, 48, 42, 11, 9]},
+		"unit_270": {"name": "Unit 270", "hp": 183, "armor": 20, "speed": 6.0, "cost": {"gold": 215, "wood": 64}, "tags": ["air", "melee", "swarm", "ranged"], "weapon": "weapon_28", "upgrades": [30, 21, 9, 10]},
+		"unit_271": {"name": "Unit 271", "hp": 267, "armor": 27, "speed": 1.75, "cost": {"gold": 145, "wood": 24}, "tags": ["boss", "swarm", "ground"], "weapon": "weapon_106", "upgrades": [11, 36, 49]},
+		"unit_272": {"name": "Unit 272", "hp": 869, "armor": 24, "speed": 7.25, "cost": {"gold": 140, "wood": 18}, "tags": ["armored", "ground"], "weapon": "weapon_115", "upgrades": [38, 1, 5, 33, 26]},
+		"unit_273": {"name": "Unit 273", "hp": 230, "armor": 9, "speed": 2.75, "cost": {"gold": 108, "wood": 10}, "tags": ["melee", "ground", "swarm"], "weapon": "weapon_87", "upgrades": [22, 25, 14]},
+		"unit_274": {"name": "Unit 274", "hp": 895, "armor": 30, "speed": 9.0, "cost": {"gold": 122, "wood": 50}, "tags": ["boss", "melee", "swarm", "air"], "weapon": "weapon_104", "upgrades": [36, 8, 26, 21, 44]},
+		"unit_275": {"name": "Unit 275", "hp": 356, "armor": 15, "speed": 1.25, "cost": {"gold": 229, "wood": 81}, "tags": ["swarm"], "weapon": "weapon_82", "upgrades": [23, 17]},
+		"unit_276": {"name": "Unit 276", "hp": 512, "armor": 30, "speed": 1.0, "cost": {"gold": 253, "wood": 64}, "tags": ["swarm", "melee"], "weapon": "weapon_69", "upgrades": [24, 36, 45, 23, 20]},
+		"unit_277": {"name": "Unit 277", "hp": 290, "armor": 20, "speed": 4.25, "cost": {"gold": 288, "wood": 18}, "tags": ["melee"], "weapon": "weapon_2", "upgrades": [50, 1, 36]},
+		"unit_278": {"name": "Unit 278", "hp": 773, "armor": 29, "speed": 6.75, "cost": {"gold": 85, "wood": 26}, "tags": ["ground"], "weapon": "weapon_113", "upgrades": [49, 28, 10]},
+		"unit_279": {"name": "Unit 279", "hp": 255, "armor": 30, "speed": 1.75, "cost": {"gold": 206, "wood": 26}, "tags": ["boss", "armored", "ground", "ranged"], "weapon": "weapon_71", "upgrades": [37, 27]},
+		"unit_280": {"name": "Unit 280", "hp": 156, "armor": 30, "speed": 6.75, "cost": {"gold": 14, "wood": 11}, "tags": ["magic"], "weapon": "weapon_100", "upgrades": [50, 31, 44]},
+		"unit_281": {"name": "Unit 281", "hp": 635, "armor": 15, "speed": 3.5, "cost": {"gold": 213, "wood": 0}, "tags": ["air"], "weapon": "weapon_23", "upgrades": [30, 50, 38]},
+		"unit_282": {"name": "Unit 282", "hp": 531, "armor": 0, "speed": 7.75, "cost": {"gold": 198, "wood": 6}, "tags": ["boss", "ranged"], "weapon": "weapon_74", "upgrades": [20, 43]},
+		"unit_283": {"name": "Unit 283", "hp": 753, "armor": 10, "speed": 1.75, "cost": {"gold": 293, "wood": 14}, "tags": ["swarm", "air"], "weapon": "weapon_34", "upgrades": [37, 45, 24]},
+		"unit_284": {"name": "Unit 284", "hp": 263, "armor": 8, "speed": 1.0, "cost": {"gold": 15, "wood": 25}, "tags": ["boss"], "weapon": "weapon_92", "upgrades": [42, 3, 41]},
+		"unit_285": {"name": "Unit 285", "hp": 716, "armor": 19, "speed": 10.0, "cost": {"gold": 34, "wood": 80}, "tags": ["melee"], "weapon": "weapon_16", "upgrades": [35, 15, 10]},
+		"unit_286": {"name": "Unit 286", "hp": 196, "armor": 25, "speed": 9.75, "cost": {"gold": 95, "wood": 50}, "tags": ["ranged"], "weapon": "weapon_33", "upgrades": [38, 44, 2]},
+		"unit_287": {"name": "Unit 287", "hp": 797, "armor": 3, "speed": 10.0, "cost": {"gold": 251, "wood": 71}, "tags": ["magic", "air", "ranged", "swarm"], "weapon": "weapon_19", "upgrades": [17, 49, 28, 22, 17, 11]},
+		"unit_288": {"name": "Unit 288", "hp": 43, "armor": 5, "speed": 6.5, "cost": {"gold": 21, "wood": 51}, "tags": ["armored", "melee", "boss"], "weapon": "weapon_89", "upgrades": [6, 18, 43, 5, 30]},
+		"unit_289": {"name": "Unit 289", "hp": 647, "armor": 0, "speed": 2.25, "cost": {"gold": 295, "wood": 31}, "tags": ["ground", "magic", "boss"], "weapon": "weapon_100", "upgrades": [40, 48, 22, 9, 23]},
+		"unit_290": {"name": "Unit 290", "hp": 570, "armor": 28, "speed": 1.25, "cost": {"gold": 167, "wood": 0}, "tags": ["swarm", "boss", "melee", "armored"], "weapon": "weapon_112", "upgrades": [7, 23, 26, 12]},
+		"unit_291": {"name": "Unit 291", "hp": 575, "armor": 13, "speed": 1.0, "cost": {"gold": 273, "wood": 11}, "tags": ["ground", "melee", "swarm", "magic"], "weapon": "weapon_61", "upgrades": [34, 17, 1, 46, 4]},
+		"unit_292": {"name": "Unit 292", "hp": 303, "armor": 16, "speed": 1.25, "cost": {"gold": 79, "wood": 23}, "tags": ["armored", "air", "boss"], "weapon": "weapon_102", "upgrades": [34, 29, 48, 19, 35]},
+		"unit_293": {"name": "Unit 293", "hp": 370, "armor": 4, "speed": 9.0, "cost": {"gold": 200, "wood": 82}, "tags": ["magic", "ground"], "weapon": "weapon_6", "upgrades": [46, 23, 9, 37]},
+		"unit_294": {"name": "Unit 294", "hp": 684, "armor": 28, "speed": 8.5, "cost": {"gold": 209, "wood": 64}, "tags": ["boss"], "weapon": "weapon_88", "upgrades": [36, 28, 13]},
+		"unit_295": {"name": "Unit 295", "hp": 368, "armor": 15, "speed": 8.25, "cost": {"gold": 194, "wood": 22}, "tags": ["ranged", "magic", "melee", "swarm"], "weapon": "weapon_37", "upgrades": [2, 40, 35, 25, 29]},
+		"unit_296": {"name": "Unit 296", "hp": 224, "armor": 26, "speed": 6.75, "cost": {"gold": 109, "wood": 11}, "tags": ["ranged", "ground", "armored"], "weapon": "weapon_96", "upgrades": [24, 43, 17, 33, 17, 15]},
+		"unit_297": {"name": "Unit 297", "hp": 782, "armor": 7, "speed": 1.25, "cost": {"gold": 160, "wood": 84}, "tags": ["air", "ranged"], "weapon": "weapon_88", "upgrades": [15, 42, 23]},
+		"unit_298": {"name": "Unit 298", "hp": 476, "armor": 21, "speed": 5.75, "cost": {"gold": 102, "wood": 35}, "tags": ["swarm", "air", "melee", "ground"], "weapon": "weapon_52", "upgrades": [45, 49, 5, 42, 22, 3]},
+		"unit_299": {"name": "Unit 299", "hp": 848, "armor": 29, "speed": 3.75, "cost": {"gold": 146, "wood": 45}, "tags": ["ranged"], "weapon": "weapon_99", "upgrades": [38, 18, 12, 8, 31, 40]},
+		"unit_300": {"name": "Unit 300", "hp": 402, "armor": 9, "speed": 4.25, "cost": {"gold": 31, "wood": 50}, "tags": ["air", "ranged"], "weapon": "weapon_110", "upgrades": [45, 32]},
+		"unit_301": {"name": "Unit 301", "hp": 114, "armor": 2, "speed": 8.75, "cost": {"gold": 61, "wood": 15}, "tags": ["ground"], "weapon": "weapon_106", "upgrades": [32, 4, 25, 44]},
+		"unit_302": {"name": "Unit 302", "hp": 288, "armor": 28, "speed": 5.25, "cost": {"gold": 33, "wood": 12}, "tags": ["boss", "armored", "swarm", "magic"], "weapon": "weapon_21", "upgrades": [14, 30, 39, 19, 46]},
+		"unit_303": {"name": "Unit 303", "hp": 459, "armor": 6, "speed": 2.0, "cost": {"gold": 200, "wood": 28}, "tags": ["air", "melee", "armored"], "weapon": "weapon_114", "upgrades": [24, 20, 48, 2]},
+		"unit_304": {"name": "Unit 304", "hp": 877, "armor": 25, "speed": 2.75, "cost": {"gold": 87, "wood": 64}, "tags": ["air"], "weapon": "weapon_81", "upgrades": [14, 30]},
+		"unit_305": {"name": "Unit 305", "hp": 234, "armor": 7, "speed": 6.25, "cost": {"gold": 178, "wood": 56}, "tags": ["armored", "air"], "weapon": "weapon_101", "upgrades": [47, 17, 3, 20, 48, 16]},
+		"unit_306": {"name": "Unit 306", "hp": 168, "armor": 7, "speed": 1.25, "cost": {"gold": 221, "wood": 23}, "tags": ["magic", "ranged"], "weapon": "weapon_45", "upgrades": [8, 48, 30, 38, 10]},
+		"unit_307": {"name": "Unit 307", "hp": 660, "armor": 0, "speed": 9.0, "cost": {"gold": 235, "wood": 74}, "tags": ["boss"], "weapon": "weapon_77", "upgrades": [22, 6, 33]},
+		"unit_308": {"name": "Unit 308", "hp": 98, "armor": 4, "speed": 5.5, "cost": {"gold": 55, "wood": 44}, "tags": ["swarm"], "weapon": "weapon_23", "upgrades": [27, 36]},
+		"unit_309": {"name": "Unit 309", "hp": 798, "armor": 1, "speed": 2.75, "cost": {"gold": 115, "wood": 50}, "tags": ["magic", "ranged", "melee", "armored"], "weapon": "weapon_16", "upgrades": [41, 28, 2, 40]},
+		"unit_310": {"name": "Unit 310", "hp": 312, "armor": 26, "speed": 7.0, "cost": {"gold": 250, "wood": 0}, "tags": ["boss", "air", "ranged"], "weapon": "weapon_28", "upgrades": [36, 4, 10, 26, 46]},
+		"unit_311": {"name": "Unit 311", "hp": 483, "armor": 2, "speed": 2.75, "cost": {"gold": 247, "wood": 77}, "tags": ["magic", "armored", "ground", "boss"], "weapon": "weapon_92", "upgrades": [34, 26, 4, 23, 22, 23]},
+		"unit_312": {"name": "Unit 312", "hp": 731, "armor": 11, "speed": 6.75, "cost": {"gold": 175, "wood": 1}, "tags": ["armored", "boss", "melee", "ranged"], "weapon": "weapon_24", "upgrades": [20, 49, 40, 49, 15]},
+		"unit_313": {"name": "Unit 313", "hp": 422, "armor": 21, "speed": 2.75, "cost": {"gold": 94, "wood": 68}, "tags": ["magic", "swarm"], "weapon": "weapon_71", "upgrades": [29, 9, 28, 6, 19]},
+		"unit_314": {"name": "Unit 314", "hp": 562, "armor": 27, "speed": 7.0, "cost": {"gold": 239, "wood": 30}, "tags": ["air"], "weapon": "weapon_105", "upgrades": [16, 24, 28, 10, 33, 18]},
+		"unit_315": {"name": "Unit 315", "hp": 878, "armor": 5, "speed": 2.75, "cost": {"gold": 30, "wood": 31}, "tags": ["swarm"], "weapon": "weapon_11", "upgrades": [50, 40]},
+		"unit_316": {"name": "Unit 316", "hp": 166, "armor": 4, "speed": 5.0, "cost": {"gold": 36, "wood": 74}, "tags": ["swarm", "armored"], "weapon": "weapon_90", "upgrades": [41, 1]},
+		"unit_317": {"name": "Unit 317", "hp": 620, "armor": 5, "speed": 8.25, "cost": {"gold": 271, "wood": 19}, "tags": ["air", "ranged"], "weapon": "weapon_1", "upgrades": [34, 38, 17]},
+		"unit_318": {"name": "Unit 318", "hp": 376, "armor": 11, "speed": 6.75, "cost": {"gold": 268, "wood": 82}, "tags": ["boss", "ground"], "weapon": "weapon_0", "upgrades": [12, 8]},
+		"unit_319": {"name": "Unit 319", "hp": 319, "armor": 12, "speed": 7.5, "cost": {"gold": 300, "wood": 20}, "tags": ["armored", "boss", "ground"], "weapon": "weapon_16", "upgrades": [38, 14]},
+		"unit_320": {"name": "Unit 320", "hp": 637, "armor": 9, "speed": 9.0, "cost": {"gold": 196, "wood": 81}, "tags": ["swarm", "ground"], "weapon": "weapon_29", "upgrades": [5, 48, 11, 36]},
+		"unit_321": {"name": "Unit 321", "hp": 637, "armor": 18, "speed": 5.0, "cost": {"gold": 25, "wood": 29}, "tags": ["armored", "swarm", "ranged"], "weapon": "weapon_39", "upgrades": [32, 5, 45, 9, 3]},
+		"unit_322": {"name": "Unit 322", "hp": 140, "armor": 5, "speed": 3.75, "cost": {"gold": 209, "wood": 21}, "tags": ["air", "boss", "ranged"], "weapon": "weapon_72", "upgrades": [18, 35, 44]},
+		"unit_323": {"name": "Unit 323", "hp": 873, "armor": 23, "speed": 7.0, "cost": {"gold": 88, "wood": 50}, "tags": ["armored", "ranged", "magic"], "weapon": "weapon_76", "upgrades": [42, 2, 16, 29, 45, 41]},
+		"unit_324": {"name": "Unit 324", "hp": 85, "armor": 1, "speed": 8.0, "cost": {"gold": 205, "wood": 89}, "tags": ["swarm", "ranged", "magic", "melee"], "weapon": "weapon_86", "upgrades": [21, 4, 25]},
+		"unit_325": {"name": "Unit 325", "hp": 855, "armor": 14, "speed": 9.25, "cost": {"gold": 39, "wood": 5}, "tags": ["melee", "boss", "ground"], "weapon": "weapon_117", "upgrades": [31, 17, 29, 49, 12]},
+		"unit_326": {"name": "Unit 326", "hp": 857, "armor": 26, "speed": 5.25, "cost": {"gold": 118, "wood": 75}, "tags": ["swarm"], "weapon": "weapon_88", "upgrades": [22, 33, 43, 13, 31, 6]},
+		"unit_327": {"name": "Unit 327", "hp": 291, "armor": 11, "speed": 2.5, "cost": {"gold": 183, "wood": 61}, "tags": ["armored"], "weapon": "weapon_40", "upgrades": [1, 4, 6, 27]},
+		"unit_328": {"name": "Unit 328", "hp": 670, "armor": 6, "speed": 9.75, "cost": {"gold": 51, "wood": 46}, "tags": ["ground", "swarm", "armored", "magic"], "weapon": "weapon_77", "upgrades": [15, 36, 14, 26, 20, 41]},
+		"unit_329": {"name": "Unit 329", "hp": 495, "armor": 11, "speed": 3.25, "cost": {"gold": 30, "wood": 60}, "tags": ["armored"], "weapon": "weapon_80", "upgrades": [32, 10, 2, 8]},
+		"unit_330": {"name": "Unit 330", "hp": 400, "armor": 26, "speed": 2.0, "cost": {"gold": 190, "wood": 51}, "tags": ["ground"], "weapon": "weapon_84", "upgrades": [35, 50, 15]},
+		"unit_331": {"name": "Unit 331", "hp": 528, "armor": 19, "speed": 6.0, "cost": {"gold": 77, "wood": 77}, "tags": ["armored"], "weapon": "weapon_38", "upgrades": [27, 3, 50, 5, 1, 30]},
+		"unit_332": {"name": "Unit 332", "hp": 444, "armor": 30, "speed": 5.75, "cost": {"gold": 20, "wood": 82}, "tags": ["boss"], "weapon": "weapon_14", "upgrades": [45, 27, 34]},
+		"unit_333": {"name": "Unit 333", "hp": 217, "armor": 3, "speed": 9.5, "cost": {"gold": 216, "wood": 90}, "tags": ["boss", "ground", "air"], "weapon": "weapon_73", "upgrades": [24, 9, 28, 44]},
+		"unit_334": {"name": "Unit 334", "hp": 594, "armor": 12, "speed": 8.0, "cost": {"gold": 135, "wood": 90}, "tags": ["swarm"], "weapon": "weapon_113", "upgrades": [24, 33]},
+		"unit_335": {"name": "Unit 335", "hp": 842, "armor": 20, "speed": 4.75, "cost": {"gold": 206, "wood": 34}, "tags": ["melee", "ground"], "weapon": "weapon_10", "upgrades": [50, 8, 18, 25, 27]},
+		"unit_336": {"name": "Unit 336", "hp": 520, "armor": 25, "speed": 7.75, "cost": {"gold": 119, "wood": 71}, "tags": ["armored"], "weapon": "weapon_44", "upgrades": [3, 16]},
+		"unit_337": {"name": "Unit 337", "hp": 797, "armor": 26, "speed": 6.25, "cost": {"gold": 79, "wood": 8}, "tags": ["ground", "armored", "melee"], "weapon": "weapon_26", "upgrades": [41, 7, 2, 36, 12, 48]},
+		"unit_338": {"name": "Unit 338", "hp": 240, "armor": 8, "speed": 6.5, "cost": {"gold": 273, "wood": 67}, "tags": ["ranged", "boss", "swarm", "armored"], "weapon": "weapon_34", "upgrades": [6, 8]},
+		"unit_339": {"name": "Unit 339", "hp": 471, "armor": 1, "speed": 7.0, "cost": {"gold": 251, "wood": 28}, "tags": ["air"], "weapon": "weapon_35", "upgrades": [8, 37, 45]},
+		"unit_340": {"name": "Unit 340", "hp": 254, "armor": 20, "speed": 8.75, "cost": {"gold": 85, "wood": 2}, "tags": ["air", "melee", "ground"], "weapon": "weapon_32", "upgrades": [23, 30, 2, 44]},
+		"unit_341": {"name": "Unit 341", "hp": 111, "armor": 27, "speed": 3.0, "cost": {"gold": 61, "wood": 29}, "tags": ["armored", "magic"], "weapon": "weapon_27", "upgrades": [36, 17, 39, 35, 10, 12]},
+		"unit_342": {"name": "Unit 342", "hp": 87, "armor": 29, "speed": 4.75, "cost": {"gold": 215, "wood": 23}, "tags": ["melee", "swarm", "boss"], "weapon": "weapon_95", "upgrades": [46, 24]},
+		"unit_343": {"name": "Unit 343", "hp": 226, "armor": 6, "speed": 9.75, "cost": {"gold": 57, "wood": 74}, "tags": ["ranged", "swarm"], "weapon": "weapon_7", "upgrades": [17, 30, 32, 20, 15, 39]},
+		"unit_344": {"name": "Unit 344", "hp": 606, "armor": 2, "speed": 5.5, "cost": {"gold": 177, "wood": 61}, "tags": ["swarm", "boss"], "weapon": "weapon_11", "upgrades": [14, 45, 34, 31, 6, 7]},
+		"unit_345": {"name": "Unit 345", "hp": 114, "armor": 13, "speed": 9.75, "cost": {"gold": 133, "wood": 59}, "tags": ["boss"], "weapon": "weapon_16", "upgrades": [36, 37, 10, 39]},
+		"unit_346": {"name": "Unit 346", "hp": 162, "armor": 14, "speed": 7.75, "cost": {"gold": 110, "wood": 63}, "tags": ["air", "armored", "ground", "boss"], "weapon": "weapon_12", "upgrades": [1, 26, 32]},
+		"unit_347": {"name": "Unit 347", "hp": 658, "armor": 7, "speed": 4.75, "cost": {"gold": 61, "wood": 79}, "tags": ["ground", "boss", "swarm"], "weapon": "weapon_71", "upgrades": [37, 33]},
+		"unit_348": {"name": "Unit 348", "hp": 890, "armor": 12, "speed": 7.5, "cost": {"gold": 154, "wood": 24}, "tags": ["ground"], "weapon": "weapon_48", "upgrades": [49, 30, 36]},
+		"unit_349": {"name": "Unit 349", "hp": 786, "armor": 24, "speed": 6.25, "cost": {"gold": 59, "wood": 51}, "tags": ["swarm", "ground", "boss", "magic"], "weapon": "weapon_117", "upgrades": [26, 32, 13, 33]},
+		"unit_350": {"name": "Unit 350", "hp": 513, "armor": 0, "speed": 3.75, "cost": {"gold": 59, "wood": 15}, "tags": ["melee"], "weapon": "weapon_49", "upgrades": [9, 31, 2, 14]},
+		"unit_351": {"name": "Unit 351", "hp": 305, "armor": 29, "speed": 1.5, "cost": {"gold": 238, "wood": 90}, "tags": ["magic", "air", "boss"], "weapon": "weapon_44", "upgrades": [42, 25, 22]},
+		"unit_352": {"name": "Unit 352", "hp": 140, "armor": 3, "speed": 5.75, "cost": {"gold": 181, "wood": 17}, "tags": ["magic"], "weapon": "weapon_59", "upgrades": [34, 26, 38, 27]},
+		"unit_353": {"name": "Unit 353", "hp": 197, "armor": 23, "speed": 1.0, "cost": {"gold": 207, "wood": 45}, "tags": ["armored", "ground"], "weapon": "weapon_32", "upgrades": [24, 5, 49, 10, 31, 3]},
+		"unit_354": {"name": "Unit 354", "hp": 451, "armor": 22, "speed": 8.5, "cost": {"gold": 127, "wood": 17}, "tags": ["melee", "magic", "swarm", "ranged"], "weapon": "weapon_83", "upgrades": [46, 33]},
+		"unit_355": {"name": "Unit 355", "hp": 71, "armor": 25, "speed": 2.0, "cost": {"gold": 205, "wood": 54}, "tags": ["air", "ground"], "weapon": "weapon_34", "upgrades": [23, 7]},
+		"unit_356": {"name": "Unit 356", "hp": 692, "armor": 18, "speed": 2.5, "cost": {"gold": 217, "wood": 41}, "tags": ["magic", "ground"], "weapon": "weapon_111", "upgrades": [41, 21, 45, 48, 3, 26]},
+		"unit_357": {"name": "Unit 357", "hp": 560, "armor": 13, "speed": 8.5, "cost": {"gold": 106, "wood": 21}, "tags": ["air", "ranged", "magic"], "weapon": "weapon_30", "upgrades": [27, 22, 50, 16, 27]},
+		"unit_358": {"name": "Unit 358", "hp": 270, "armor": 20, "speed": 5.0, "cost": {"gold": 166, "wood": 23}, "tags": ["ranged", "melee"], "weapon": "weapon_17", "upgrades": [10, 36]},
+		"unit_359": {"name": "Unit 359", "hp": 260, "armor": 27, "speed": 4.0, "cost": {"gold": 124, "wood": 14}, "tags": ["ranged"], "weapon": "weapon_46", "upgrades": [2, 8, 25, 48, 32]},
+		"unit_360": {"name": "Unit 360", "hp": 711, "armor": 0, "speed": 9.5, "cost": {"gold": 250, "wood": 43}, "tags": ["ground", "ranged", "magic", "melee"], "weapon": "weapon_92", "upgrades": [23, 39, 35, 32]},
+		"unit_361": {"name": "Unit 361", "hp": 60, "armor": 9, "speed": 8.5, "cost": {"gold": 228, "wood": 2}, "tags": ["ranged", "air", "melee"], "weapon": "weapon_51", "upgrades": [5, 11, 12, 35, 13]},
+		"unit_362": {"name": "Unit 362", "hp": 866, "armor": 2, "speed": 3.0, "cost": {"gold": 31, "wood": 86}, "tags": ["melee", "magic", "ground"], "weapon": "weapon_81", "upgrades": [12, 30, 5]},
+		"unit_363": {"name": "Unit 363", "hp": 110, "armor": 29, "speed": 6.0, "cost": {"gold": 255, "wood": 79}, "tags": ["ground", "armored", "ranged", "swarm"], "weapon": "weapon_43", "upgrades": [18, 45, 31, 18]},
+		"unit_364": {"name": "Unit 364", "hp": 225, "armor": 10, "speed": 2.0, "cost": {"gold": 19, "wood": 23}, "tags": ["boss", "magic", "ground", "air"], "weapon": "weapon_107", "upgrades": [33, 10, 10]},
+		"unit_365": {"name": "Unit 365", "hp": 735, "armor": 23, "speed": 7.5, "cost": {"gold": 82, "wood": 18}, "tags": ["ground"], "weapon": "weapon_84", "upgrades": [41, 41, 41, 23, 35, 49]},
+		"unit_366": {"name": "Unit 366", "hp": 517, "armor": 15, "speed": 9.0, "cost": {"gold": 170, "wood": 13}, "tags": ["boss"], "weapon": "weapon_33", "upgrades": [48, 29, 5, 15]},
+		"unit_367": {"name": "Unit 367", "hp": 510, "armor": 8, "speed": 1.0, "cost": {"gold": 244, "wood": 30}, "tags": ["air", "boss", "melee"], "weapon": "weapon_9", "upgrades": [46, 6, 25, 18, 15, 35]},
+		"unit_368": {"name": "Unit 368", "hp": 78, "armor": 5, "speed": 4.75, "cost": {"gold": 177, "wood": 84}, "tags": ["magic", "air", "swarm"], "weapon": "weapon_68", "upgrades": [45, 44, 28, 10, 21]},
+		"unit_369": {"name": "Unit 369", "hp": 744, "armor": 24, "speed": 9.5, "cost": {"gold": 283, "wood": 57}, "tags": ["ground", "armored", "swarm"], "weapon": "weapon_103", "upgrades": [17, 31, 6, 27, 31]},
+		"unit_370": {"name": "Unit 370", "hp": 134, "armor": 1, "speed": 9.75, "cost": {"gold": 116, "wood": 54}, "tags": ["air"], "weapon": "weapon_101", "upgrades": [50, 39, 43, 6]},
+		"unit_371": {"name": "Unit 371", "hp": 815, "armor": 17, "speed": 5.5, "cost": {"gold": 51, "wood": 29}, "tags": ["swarm", "melee"], "weapon": "weapon_96", "upgrades": [9, 47]},
+		"unit_372": {"name": "Unit 372", "hp": 342, "armor": 26, "speed": 6.0, "cost": {"gold": 77, "wood": 43}, "tags": ["armored", "air", "magic"], "weapon": "weapon_91", "upgrades": [38, 32, 21, 38, 43, 50]},
+		"unit_373": {"name": "Unit 373", "hp": 75, "armor": 7, "speed": 3.0, "cost": {"gold": 120, "wood": 70}, "tags": ["ranged"], "weapon": "weapon_30", "upgrades": [9, 34, 40, 43]},
+		"unit_374": {"name": "Unit 374", "hp": 848, "armor": 20, "speed": 10.0, "cost": {"gold": 109, "wood": 86}, "tags": ["air", "boss", "ranged"], "weapon": "weapon_116", "upgrades": [40, 39, 20, 20]},
+		"unit_375": {"name": "Unit 375", "hp": 396, "armor": 7, "speed": 1.0, "cost": {"gold": 14, "wood": 42}, "tags": ["ranged", "boss"], "weapon": "weapon_87", "upgrades": [25, 38, 5, 19, 17, 37]},
+		"unit_376": {"name": "Unit 376", "hp": 862, "armor": 8, "speed": 9.5, "cost": {"gold": 164, "wood": 62}, "tags": ["boss", "air", "magic"], "weapon": "weapon_109", "upgrades": [14, 8]},
+		"unit_377": {"name": "Unit 377", "hp": 719, "armor": 2, "speed": 6.75, "cost": {"gold": 29, "wood": 61}, "tags": ["boss"], "weapon": "weapon_39", "upgrades": [41, 49, 43, 25, 36, 7]},
+		"unit_378": {"name": "Unit 378", "hp": 129, "armor": 19, "speed": 1.0, "cost": {"gold": 41, "wood": 87}, "tags": ["magic", "ground", "melee", "ranged"], "weapon": "weapon_103", "upgrades": [45, 5, 44]},
+		"unit_379": {"name": "Unit 379", "hp": 648, "armor": 29, "speed": 5.5, "cost": {"gold": 84, "wood": 68}, "tags": ["armored"], "weapon": "weapon_74", "upgrades": [40, 35, 25, 17]},
+		"unit_380": {"name": "Unit 380", "hp": 409, "armor": 30, "speed": 9.0, "cost": {"gold": 128, "wood": 42}, "tags": ["magic", "armored"], "weapon": "weapon_102", "upgrades": [40, 39]},
+		"unit_381": {"name": "Unit 381", "hp": 657, "armor": 15, "speed": 1.25, "cost": {"gold": 230, "wood": 36}, "tags": ["ground", "magic", "melee"], "weapon": "weapon_90", "upgrades": [2, 18]},
+		"unit_382": {"name": "Unit 382", "hp": 120, "armor": 25, "speed": 6.25, "cost": {"gold": 125, "wood": 89}, "tags": ["magic"], "weapon": "weapon_43", "upgrades": [3, 36, 19]},
+		"unit_383": {"name": "Unit 383", "hp": 547, "armor": 8, "speed": 5.75, "cost": {"gold": 63, "wood": 87}, "tags": ["magic"], "weapon": "weapon_72", "upgrades": [40, 1, 33, 12, 3, 10]},
+		"unit_384": {"name": "Unit 384", "hp": 780, "armor": 5, "speed": 5.5, "cost": {"gold": 71, "wood": 83}, "tags": ["magic", "melee", "boss", "ground"], "weapon": "weapon_63", "upgrades": [23, 3, 35, 7, 43, 9]},
+		"unit_385": {"name": "Unit 385", "hp": 400, "armor": 3, "speed": 8.5, "cost": {"gold": 298, "wood": 20}, "tags": ["magic", "armored", "air", "swarm"], "weapon": "weapon_60", "upgrades": [18, 24, 47, 14]},
+		"unit_386": {"name": "Unit 386", "hp": 450, "armor": 18, "speed": 8.5, "cost": {"gold": 296, "wood": 34}, "tags": ["ranged", "armored"], "weapon": "weapon_92", "upgrades": [30, 8, 10, 17, 5, 8]},
+		"unit_387": {"name": "Unit 387", "hp": 585, "armor": 5, "speed": 2.0, "cost": {"gold": 88, "wood": 37}, "tags": ["ranged", "swarm", "armored", "boss"], "weapon": "weapon_119", "upgrades": [38, 5]},
+		"unit_388": {"name": "Unit 388", "hp": 531, "armor": 1, "speed": 5.0, "cost": {"gold": 48, "wood": 56}, "tags": ["swarm"], "weapon": "weapon_85", "upgrades": [38, 35, 15, 49]},
+		"unit_389": {"name": "Unit 389", "hp": 779, "armor": 21, "speed": 6.75, "cost": {"gold": 106, "wood": 86}, "tags": ["boss", "air", "ranged", "melee"], "weapon": "weapon_53", "upgrades": [49, 20, 37, 32]},
+		"unit_390": {"name": "Unit 390", "hp": 510, "armor": 23, "speed": 5.75, "cost": {"gold": 161, "wood": 18}, "tags": ["armored", "ranged", "air"], "weapon": "weapon_66", "upgrades": [48, 6, 6, 31]},
+		"unit_391": {"name": "Unit 391", "hp": 174, "armor": 7, "speed": 7.75, "cost": {"gold": 184, "wood": 65}, "tags": ["melee"], "weapon": "weapon_72", "upgrades": [17, 1, 31, 46, 15]},
+		"unit_392": {"name": "Unit 392", "hp": 545, "armor": 0, "speed": 8.75, "cost": {"gold": 56, "wood": 28}, "tags": ["boss", "melee"], "weapon": "weapon_85", "upgrades": [25, 24, 1, 22]},
+		"unit_393": {"name": "Unit 393", "hp": 650, "armor": 19, "speed": 5.25, "cost": {"gold": 297, "wood": 73}, "tags": ["air"], "weapon": "weapon_19", "upgrades": [28, 48]},
+		"unit_394": {"name": "Unit 394", "hp": 565, "armor": 23, "speed": 4.25, "cost": {"gold": 5, "wood": 74}, "tags": ["swarm", "armored", "magic", "air"], "weapon": "weapon_3", "upgrades": [28, 43, 19, 49]},
+		"unit_395": {"name": "Unit 395", "hp": 318, "armor": 1, "speed": 9.5, "cost": {"gold": 149, "wood": 23}, "tags": ["magic", "armored"], "weapon": "weapon_55", "upgrades": [36, 16]},
+		"unit_396": {"name": "Unit 396", "hp": 422, "armor": 20, "speed": 1.0, "cost": {"gold": 48, "wood": 15}, "tags": ["melee", "magic", "ranged", "swarm"], "weapon": "weapon_13", "upgrades": [15, 36, 18, 27, 41]},
+		"unit_397": {"name": "Unit 397", "hp": 555, "armor": 18, "speed": 8.25, "cost": {"gold": 21, "wood": 32}, "tags": ["armored", "boss", "magic", "swarm"], "weapon": "weapon_18", "upgrades": [43, 6, 26, 12, 22]},
+		"unit_398": {"name": "Unit 398", "hp": 874, "armor": 5, "speed": 8.5, "cost": {"gold": 69, "wood": 5}, "tags": ["ground", "boss", "melee", "magic"], "weapon": "weapon_22", "upgrades": [49, 14]},
+		"unit_399": {"name": "Unit 399", "hp": 774, "armor": 16, "speed": 9.25, "cost": {"gold": 71, "wood": 85}, "tags": ["boss", "magic"], "weapon": "weapon_74", "upgrades": [1, 4]}
+	},
+	"weapons": {
+		"weapon_0": {"name": "Weapon 0", "damage": 30, "rate": 2.75, "range": 1},
+		"weapon_1": {"name": "Weapon 1", "damage": 22, "rate": 3.75, "range": 11},
+		"weapon_2": {"name": "Weapon 2", "damage": 48, "rate": 3.25, "range": 12},
+		"weapon_3": {"name": "Weapon 3", "damage": 19, "rate": 2.0, "range": 1},
+		"weapon_4": {"name": "Weapon 4", "damage": 73, "rate": 2.75, "range": 4},
+		"weapon_5": {"name": "Weapon 5", "damage": 61, "rate": 4.0, "range": 9},
+		"weapon_6": {"name": "Weapon 6", "damage": 54, "rate": 3.0, "range": 7},
+		"weapon_7": {"name": "Weapon 7", "damage": 47, "rate": 3.25, "range": 2},
+		"weapon_8": {"name": "Weapon 8", "damage": 70, "rate": 3.5, "range": 5},
+		"weapon_9": {"name": "Weapon 9", "damage": 27, "rate": 3.75, "range": 1},
+		"weapon_10": {"name": "Weapon 10", "damage": 70, "rate": 1.75, "range": 1},
+		"weapon_11": {"name": "Weapon 11", "damage": 65, "rate": 3.75, "range": 5},
+		"weapon_12": {"name": "Weapon 12", "damage": 8, "rate": 1.75, "range": 12},
+		"weapon_13": {"name": "Weapon 13", "damage": 30, "rate": 2.25, "range": 7},
+		"weapon_14": {"name": "Weapon 14", "damage": 25, "rate": 1.75, "range": 9},
+		"weapon_15": {"name": "Weapon 15", "damage": 12, "rate": 2.0, "range": 9},
+		"weapon_16": {"name": "Weapon 16", "damage": 25, "rate": 1.0, "range": 9},
+		"weapon_17": {"name": "Weapon 17", "damage": 48, "rate": 3.75, "range": 10},
+		"weapon_18": {"name": "Weapon 18", "damage": 65, "rate": 4.0, "range": 8},
+		"weapon_19": {"name": "Weapon 19", "damage": 46, "rate": 3.5, "range": 6},
+		"weapon_20": {"name": "Weapon 20", "damage": 9, "rate": 1.75, "range": 7},
+		"weapon_21": {"name": "Weapon 21", "damage": 59, "rate": 3.25, "range": 10},
+		"weapon_22": {"name": "Weapon 22", "damage": 71, "rate": 3.5, "range": 4},
+		"weapon_23": {"name": "Weapon 23", "damage": 65, "rate": 3.75, "range": 8},
+		"weapon_24": {"name": "Weapon 24", "damage": 20, "rate": 0.5, "range": 1},
+		"weapon_25": {"name": "Weapon 25", "damage": 14, "rate": 0.75, "range": 5},
+		"weapon_26": {"name": "Weapon 26", "damage": 51, "rate": 3.5, "range": 7},
+		"weapon_27": {"name": "Weapon 27", "damage": 23, "rate": 4.0, "range": 5},
+		"weapon_28": {"name": "Weapon 28", "damage": 19, "rate": 4.0, "range": 6},
+		"weapon_29": {"name": "Weapon 29", "damage": 73, "rate": 3.25, "range": 9},
+		"weapon_30": {"name": "Weapon 30", "damage": 57, "rate": 2.5, "range": 8},
+		"weapon_31": {"name": "Weapon 31", "damage": 71, "rate": 1.5, "range": 10},
+		"weapon_32": {"name": "Weapon 32", "damage": 12, "rate": 1.0, "range": 8},
+		"weapon_33": {"name": "Weapon 33", "damage": 51, "rate": 4.0, "range": 4},
+		"weapon_34": {"name": "Weapon 34", "damage": 42, "rate": 2.5, "range": 2},
+		"weapon_35": {"name": "Weapon 35", "damage": 41, "rate": 2.75, "range": 5},
+		"weapon_36": {"name": "Weapon 36", "damage": 79, "rate": 4.0, "range": 3},
+		"weapon_37": {"name": "Weapon 37", "damage": 37, "rate": 1.75, "range": 6},
+		"weapon_38": {"name": "Weapon 38", "damage": 45, "rate": 3.0, "range": 8},
+		"weapon_39": {"name": "Weapon 39", "damage": 26, "rate": 1.0, "range": 5},
+		"weapon_40": {"name": "Weapon 40", "damage": 9, "rate": 4.0, "range": 8},
+		"weapon_41": {"name": "Weapon 41", "damage": 62, "rate": 2.25, "range": 9},
+		"weapon_42": {"name": "Weapon 42", "damage": 71, "rate": 2.5, "range": 12},
+		"weapon_43": {"name": "Weapon 43", "damage": 49, "rate": 2.75, "range": 11},
+		"weapon_44": {"name": "Weapon 44", "damage": 68, "rate": 3.25, "range": 1},
+		"weapon_45": {"name": "Weapon 45", "damage": 23, "rate": 0.75, "range": 5},
+		"weapon_46": {"name": "Weapon 46", "damage": 6, "rate": 0.5, "range": 11},
+		"weapon_47": {"name": "Weapon 47", "damage": 27, "rate": 0.75, "range": 11},
+		"weapon_48": {"name": "Weapon 48", "damage": 38, "rate": 2.25, "range": 10},
+		"weapon_49": {"name": "Weapon 49", "damage": 72, "rate": 2.75, "range": 3},
+		"weapon_50": {"name": "Weapon 50", "damage": 17, "rate": 1.0, "range": 6},
+		"weapon_51": {"name": "Weapon 51", "damage": 6, "rate": 0.5, "range": 5},
+		"weapon_52": {"name": "Weapon 52", "damage": 13, "rate": 1.25, "range": 4},
+		"weapon_53": {"name": "Weapon 53", "damage": 24, "rate": 2.5, "range": 7},
+		"weapon_54": {"name": "Weapon 54", "damage": 6, "rate": 1.25, "range": 10},
+		"weapon_55": {"name": "Weapon 55", "damage": 27, "rate": 2.5, "range": 10},
+		"weapon_56": {"name": "Weapon 56", "damage": 8, "rate": 2.5, "range": 5},
+		"weapon_57": {"name": "Weapon 57", "damage": 24, "rate": 3.0, "range": 7},
+		"weapon_58": {"name": "Weapon 58", "damage": 50, "rate": 2.75, "range": 1},
+		"weapon_59": {"name": "Weapon 59", "damage": 7, "rate": 1.0, "range": 11},
+		"weapon_60": {"name": "Weapon 60", "damage": 13, "rate": 3.5, "range": 6},
+		"weapon_61": {"name": "Weapon 61", "damage": 53, "rate": 1.25, "range": 11},
+		"weapon_62": {"name": "Weapon 62", "damage": 45, "rate": 1.75, "range": 10},
+		"weapon_63": {"name": "Weapon 63", "damage": 61, "rate": 1.75, "range": 7},
+		"weapon_64": {"name": "Weapon 64", "damage": 63, "rate": 1.5, "range": 8},
+		"weapon_65": {"name": "Weapon 65", "damage": 53, "rate": 3.0, "range": 10},
+		"weapon_66": {"name": "Weapon 66", "damage": 39, "rate": 1.0, "range": 2},
+		"weapon_67": {"name": "Weapon 67", "damage": 79, "rate": 3.5, "range": 6},
+		"weapon_68": {"name": "Weapon 68", "damage": 16, "rate": 1.25, "range": 6},
+		"weapon_69": {"name": "Weapon 69", "damage": 77, "rate": 4.0, "range": 12},
+		"weapon_70": {"name": "Weapon 70", "damage": 43, "rate": 3.75, "range": 9},
+		"weapon_71": {"name": "Weapon 71", "damage": 32, "rate": 1.25, "range": 6},
+		"weapon_72": {"name": "Weapon 72", "damage": 37, "rate": 3.25, "range": 1},
+		"weapon_73": {"name": "Weapon 73", "damage": 79, "rate": 2.5, "range": 1},
+		"weapon_74": {"name": "Weapon 74", "damage": 9, "rate": 2.5, "range": 9},
+		"weapon_75": {"name": "Weapon 75", "damage": 37, "rate": 4.0, "range": 1},
+		"weapon_76": {"name": "Weapon 76", "damage": 23, "rate": 2.0, "range": 6},
+		"weapon_77": {"name": "Weapon 77", "damage": 26, "rate": 3.0, "range": 4},
+		"weapon_78": {"name": "Weapon 78", "damage": 57, "rate": 3.0, "range": 8},
+		"weapon_79": {"name": "Weapon 79", "damage": 36, "rate": 1.75, "range": 7},
+		"weapon_80": {"name": "Weapon 80", "damage": 19, "rate": 2.25, "range": 10},
+		"weapon_81": {"name": "Weapon 81", "damage": 5, "rate": 1.0, "range": 3},
+		"weapon_82": {"name": "Weapon 82", "damage": 64, "rate": 2.0, "range": 10},
+		"weapon_83": {"name": "Weapon 83", "damage": 15, "rate": 2.75, "range": 2},
+		"weapon_84": {"name": "Weapon 84", "damage": 27, "rate": 3.75, "range": 8},
+		"weapon_85": {"name": "Weapon 85", "damage": 5, "rate": 3.5, "range": 12},
+		"weapon_86": {"name": "Weapon 86", "damage": 68, "rate": 2.5, "range": 8},
+		"weapon_87": {"name": "Weapon 87", "damage": 79, "rate": 2.0, "range": 11},
+		"weapon_88": {"name": "Weapon 88", "damage": 66, "rate": 3.0, "range": 11},
+		"weapon_89": {"name": "Weapon 89", "damage": 12, "rate": 1.25, "range": 10},
+		"weapon_90": {"name": "Weapon 90", "damage": 68, "rate": 0.5, "range": 3},
+		"weapon_91": {"name": "Weapon 91", "damage": 40, "rate": 0.75, "range": 10},
+		"weapon_92": {"name": "Weapon 92", "damage": 78, "rate": 3.25, "range": 9},
+		"weapon_93": {"name": "Weapon 93", "damage": 10, "rate": 1.0, "range": 8},
+		"weapon_94": {"name": "Weapon 94", "damage": 77, "rate": 2.25, "range": 4},
+		"weapon_95": {"name": "Weapon 95", "damage": 10, "rate": 3.75, "range": 7},
+		"weapon_96": {"name": "Weapon 96", "damage": 80, "rate": 2.0, "range": 5},
+		"weapon_97": {"name": "Weapon 97", "damage": 16, "rate": 1.5, "range": 11},
+		"weapon_98": {"name": "Weapon 98", "damage": 51, "rate": 4.0, "range": 8},
+		"weapon_99": {"name": "Weapon 99", "damage": 45, "rate": 1.75, "range": 10},
+		"weapon_100": {"name": "Weapon 100", "damage": 70, "rate": 4.0, "range": 7},
+		"weapon_101": {"name": "Weapon 101", "damage": 43, "rate": 3.25, "range": 4},
+		"weapon_102": {"name": "Weapon 102", "damage": 55, "rate": 3.25, "range": 5},
+		"weapon_103": {"name": "Weapon 103", "damage": 42, "rate": 2.5, "range": 4},
+		"weapon_104": {"name": "Weapon 104", "damage": 19, "rate": 3.75, "range": 2},
+		"weapon_105": {"name": "Weapon 105", "damage": 72, "rate": 1.25, "range": 6},
+		"weapon_106": {"name": "Weapon 106", "damage": 23, "rate": 1.0, "range": 5},
+		"weapon_107": {"name": "Weapon 107", "damage": 63, "rate": 4.0, "range": 9},
+		"weapon_108": {"name": "Weapon 108", "damage": 28, "rate": 3.0, "range": 10},
+		"weapon_109": {"name": "Weapon 109", "damage": 65, "rate": 0.5, "range": 9},
+		"weapon_110": {"name": "Weapon 110", "damage": 7, "rate": 0.75, "range": 3},
+		"weapon_111": {"name": "Weapon 111", "damage": 11, "rate": 1.75, "range": 3},
+		"weapon_112": {"name": "Weapon 112", "damage": 11, "rate": 1.5, "range": 6},
+		"weapon_113": {"name": "Weapon 113", "damage": 25, "rate": 3.0, "range": 2},
+		"weapon_114": {"name": "Weapon 114", "damage": 43, "rate": 3.75, "range": 8},
+		"weapon_115": {"name": "Weapon 115", "damage": 63, "rate": 1.75, "range": 9},
+		"weapon_116": {"name": "Weapon 116", "damage": 41, "rate": 0.75, "range": 6},
+		"weapon_117": {"name": "Weapon 117", "damage": 9, "rate": 2.0, "range": 2},
+		"weapon_118": {"name": "Weapon 118", "damage": 21, "rate": 2.25, "range": 10},
+		"weapon_119": {"name": "Weapon 119", "damage": 65, "rate": 3.75, "range": 4}
+	},
+	"levels": [
+		{"title": "Level 0", "gold": 454, "waves": [{"unit": "unit_63", "count": 12, "delay": 2}, {"unit": "unit_320", "count": 9, "delay": 3}, {"unit": "unit_263", "count": 18, "delay": 9}, {"unit": "unit_186", "count": 3, "delay": 0}, {"unit": "unit_25", "count": 17, "delay": 1}, {"unit": "unit_114", "count": 8, "delay": 2}, {"unit": "unit_108", "count": 3, "delay": 0}]},
+		{"title": "Level 1", "gold": 512, "waves": [{"unit": "unit_110", "count": 9, "delay": 1}, {"unit": "unit_172", "count": 14, "delay": 5}, {"unit": "unit_66", "count": 15, "delay": 7}, {"unit": "unit_89", "count": 10, "delay": 5}]},
+		{"title": "Level 2", "gold": 874, "waves": [{"unit": "unit_201", "count": 18, "delay": 9}, {"unit": "unit_207", "count": 8, "delay": 4}, {"unit": "unit_319", "count": 6, "delay": 1}, {"unit": "unit_285", "count": 15, "delay": 2}, {"unit": "unit_171", "count": 2, "delay": 3}, {"unit": "unit_59", "count": 20, "delay": 4}, {"unit": "unit_40", "count": 4, "delay": 0}]},
+		{"title": "Level 3", "gold": 345, "waves": [{"unit": "unit_269", "count": 2, "delay": 3}, {"unit": "unit_187", "count": 13, "delay": 2}, {"unit": "unit_89", "count": 17, "delay": 2}, {"unit": "unit_111", "count": 12, "delay": 0}, {"unit": "unit_307", "count": 7, "delay": 7}, {"unit": "unit_362", "count": 19, "delay": 0}]},
+		{"title": "Level 4", "gold": 465, "waves": [{"unit": "unit_222", "count": 6, "delay": 3}, {"unit": "unit_299", "count": 2, "delay": 7}, {"unit": "unit_257", "count": 5, "delay": 6}, {"unit": "unit_218", "count": 6, "delay": 1}]},
+		{"title": "Level 5", "gold": 466, "waves": [{"unit": "unit_365", "count": 7, "delay": 4}, {"unit": "unit_74", "count": 10, "delay": 0}, {"unit": "unit_104", "count": 3, "delay": 6}, {"unit": "unit_172", "count": 18, "delay": 7}, {"unit": "unit_93", "count": 9, "delay": 3}, {"unit": "unit_287", "count": 4, "delay": 9}, {"unit": "unit_255", "count": 18, "delay": 3}, {"unit": "unit_209", "count": 14, "delay": 5}]},
+		{"title": "Level 6", "gold": 316, "waves": [{"unit": "unit_231", "count": 18, "delay": 1}, {"unit": "unit_212", "count": 6, "delay": 7}, {"unit": "unit_329", "count": 5, "delay": 5}, {"unit": "unit_95", "count": 17, "delay": 4}, {"unit": "unit_202", "count": 7, "delay": 0}, {"unit": "unit_32", "count": 2, "delay": 8}, {"unit": "unit_200", "count": 18, "delay": 0}, {"unit": "unit_345", "count": 17, "delay": 1}]},
+		{"title": "Level 7", "gold": 661, "waves": [{"unit": "unit_377", "count": 16, "delay": 4}, {"unit": "unit_231", "count": 10, "delay": 5}, {"unit": "unit_104", "count": 10, "delay": 0}]},
+		{"title": "Level 8", "gold": 636, "waves": [{"unit": "unit_33", "count": 3, "delay": 2}, {"unit": "unit_222", "count": 17, "delay": 2}, {"unit": "unit_308", "count": 10, "delay": 5}, {"unit": "unit_322", "count": 16, "delay": 9}, {"unit": "unit_226", "count": 10, "delay": 7}, {"unit": "unit_332", "count": 10, "delay": 9}, {"unit": "unit_291", "count": 2, "delay": 2}]},
+		{"title": "Level 9", "gold": 742, "waves": [{"unit": "unit_279", "count": 13, "delay": 9}, {"unit": "unit_65", "count": 2, "delay": 5}, {"unit": "unit_283", "count": 13, "delay": 2}, {"unit": "unit_216", "count": 8, "delay": 8}]},
+		{"title": "Level 10", "gold": 722, "waves": [{"unit": "unit_267", "count": 8, "delay": 9}, {"unit": "unit_220", "count": 1, "delay": 8}, {"unit": "unit_343", "count": 9, "delay": 2}, {"unit": "unit_388", "count": 15, "delay": 9}, {"unit": "unit_26", "count": 13, "delay": 6}, {"unit": "unit_156", "count": 18, "delay": 1}]},
+		{"title": "Level 11", "gold": 265, "waves": [{"unit": "unit_255", "count": 6, "delay": 0}, {"unit": "unit_257", "count": 14, "delay": 4}, {"unit": "unit_61", "count": 1, "delay": 8}, {"unit": "unit_292", "count": 1, "delay": 5}, {"unit": "unit_385", "count": 9, "delay": 5}]},
+		{"title": "Level 12", "gold": 166, "waves": [{"unit": "unit_22", "count": 16, "delay": 8}, {"unit": "unit_221", "count": 2, "delay": 4}, {"unit": "unit_305", "count": 16, "delay": 8}]},
+		{"title": "Level 13", "gold": 119, "waves": [{"unit": "unit_350", "count": 7, "delay": 2}, {"unit": "unit_71", "count": 14, "delay": 8}, {"unit": "unit_312", "count": 17, "delay": 2}]},
+		{"title": "Level 14", "gold": 758, "waves": [{"unit": "unit_271", "count": 10, "delay": 6}, {"unit": "unit_249", "count": 7, "delay": 1}, {"unit": "unit_48", "count": 20, "delay": 1}, {"unit": "unit_96", "count": 7, "delay": 0}, {"unit": "unit_259", "count": 13, "delay": 5}, {"unit": "unit_189", "count": 7, "delay": 9}]},
+		{"title": "Level 15", "gold": 425, "waves": [{"unit": "unit_32", "count": 19, "delay": 5}, {"unit": "unit_169", "count": 19, "delay": 5}, {"unit": "unit_118", "count": 15, "delay": 1}, {"unit": "unit_351", "count": 7, "delay": 5}, {"unit": "unit_342", "count": 16, "delay": 5}, {"unit": "unit_186", "count": 13, "delay": 5}, {"unit": "unit_109", "count": 9, "delay": 9}]},
+		{"title": "Level 16", "gold": 265, "waves": [{"unit": "unit_366", "count": 4, "delay": 1}, {"unit": "unit_217", "count": 7, "delay": 5}, {"unit": "unit_317", "count": 13, "delay": 4}, {"unit": "unit_33", "count": 1, "delay": 3}]},
+		{"title": "Level 17", "gold": 727, "waves": [{"unit": "unit_2", "count": 17, "delay": 7}, {"unit": "unit_108", "count": 15, "delay": 7}, {"unit": "unit_157", "count": 3, "delay": 4}, {"unit": "unit_322", "count": 1, "delay": 8}, {"unit": "unit_268", "count": 19, "delay": 5}]},
+		{"title": "Level 18", "gold": 602, "waves": [{"unit": "unit_97", "count": 12, "delay": 7}, {"unit": "unit_189", "count": 20, "delay": 6}, {"unit": "unit_134", "count": 14, "delay": 3}, {"unit": "unit_176", "count": 2, "delay": 7}, {"unit": "unit_97", "count": 12, "delay": 6}, {"unit": "unit_179", "count": 1, "delay": 6}]},
+		{"title": "Level 19", "gold": 701, "waves": [{"unit": "unit_56", "count": 12, "delay": 4}, {"unit": "unit_396", "count": 6, "delay": 9}, {"unit": "unit_335", "count": 6, "delay": 3}, {"unit": "unit_395", "count": 6, "delay": 6}, {"unit": "unit_47", "count": 9, "delay": 6}]},
+		{"title": "Level 20", "gold": 665, "waves": [{"unit": "unit_64", "count": 5, "delay": 5}, {"unit": "unit_160", "count": 13, "delay": 0}, {"unit": "unit_186", "count": 13, "delay": 3}, {"unit": "unit_123", "count": 19, "delay": 5}]},
+		{"title": "Level 21", "gold": 422, "waves": [{"unit": "unit_313", "count": 6, "delay": 0}, {"unit": "unit_81", "count": 20, "delay": 6}, {"unit": "unit_180", "count": 8, "delay": 6}]},
+		{"title": "Level 22", "gold": 738, "waves": [{"unit": "unit_198", "count": 4, "delay": 1}, {"unit": "unit_331", "count": 18, "delay": 5}, {"unit": "unit_371", "count": 1, "delay": 4}, {"unit": "unit_143", "count": 13, "delay": 7}, {"unit": "unit_378", "count": 5, "delay": 2}, {"unit": "unit_48", "count": 8, "delay": 2}]},
+		{"title": "Level 23", "gold": 890, "waves": [{"unit": "unit_238", "count": 12, "delay": 3}, {"unit": "unit_108", "count": 17, "delay": 3}, {"unit": "unit_172", "count": 15, "delay": 4}, {"unit": "unit_230", "count": 17, "delay": 3}, {"unit": "unit_15", "count": 13, "delay": 0}]},
+		{"title": "Level 24", "gold": 594, "waves": [{"unit": "unit_239", "count": 5, "delay": 4}, {"unit": "unit_209", "count": 7, "delay": 6}, {"unit": "unit_358", "count": 20, "delay": 4}, {"unit": "unit_395", "count": 1, "delay": 8}]},
+		{"title": "Level 25", "gold": 138, "waves": [{"unit": "unit_232", "count": 6, "delay": 6}, {"unit": "unit_96", "count": 18, "delay": 4}, {"unit": "unit_305", "count": 8, "delay": 4}]},
+		{"title": "Level 26", "gold": 852, "waves": [{"unit": "unit_381", "count": 13, "delay": 6}, {"unit": "unit_385", "count": 10, "delay": 8}, {"unit": "unit_292", "count": 17, "delay": 4}, {"unit": "unit_78", "count": 13, "delay": 0}, {"unit": "unit_15", "count": 6, "delay": 8}, {"unit": "unit_114", "count": 14, "delay": 0}, {"unit": "unit_173", "count": 7, "delay": 2}]},
+		{"title": "Level 27", "gold": 390, "waves": [{"unit": "unit_223", "count": 1, "delay": 7}, {"unit": "unit_285", "count": 11, "delay": 7}, {"unit": "unit_296", "count": 5, "delay": 6}, {"unit": "unit_162", "count": 4, "delay": 3}, {"unit": "unit_309", "count": 12, "delay": 5}, {"unit": "unit_192", "count": 2, "delay": 4}, {"unit": "unit_303", "count": 7, "delay": 0}]},
+		{"title": "Level 28", "gold": 490, "waves": [{"unit": "unit_150", "count": 10, "delay": 6}, {"unit": "unit_317", "count": 5, "delay": 0}, {"unit": "unit_94", "count": 17, "delay": 7}]},
+		{"title": "Level 29", "gold": 734, "waves": [{"unit": "unit_57", "count": 3, "delay": 0}, {"unit": "unit_248", "count": 13, "delay": 6}, {"unit": "unit_254", "count": 10, "delay": 2}, {"unit": "unit_228", "count": 17, "delay": 5}, {"unit": "unit_193", "count": 9, "delay": 4}]},
+		{"title": "Level 30", "gold": 614, "waves": [{"unit": "unit_33", "count": 1, "delay": 9}, {"unit": "unit_361", "count": 7, "delay": 1}, {"unit": "unit_214", "count": 2, "delay": 4}, {"unit": "unit_128", "count": 15, "delay": 4}]},
+		{"title": "Level 31", "gold": 175, "waves": [{"unit": "unit_273", "count": 11, "delay": 7}, {"unit": "unit_221", "count": 3, "delay": 9}, {"unit": "unit_178", "count": 3, "delay": 2}]},
+		{"title": "Level 32", "gold": 207, "waves": [{"unit": "unit_336", "count": 3, "delay": 2}, {"unit": "unit_47", "count": 7, "delay": 6}, {"unit": "unit_310", "count": 18, "delay": 5}, {"unit": "unit_317", "count": 7, "delay": 8}, {"unit": "unit_280", "count": 10, "delay": 1}, {"unit": "unit_261", "count": 11, "delay": 5}, {"unit": "unit_24", "count": 5, "delay": 2}]},
+		{"title": "Level 33", "gold": 632, "waves": [{"unit": "unit_342", "count": 5, "delay": 4}, {"unit": "unit_305", "count": 6, "delay": 1}, {"unit": "unit_101", "count": 9, "delay": 2}, {"unit": "unit_309", "count": 8, "delay": 1}, {"unit": "unit_157", "count": 19, "delay": 0}, {"unit": "unit_132", "count": 6, "delay": 8}]},
+		{"title": "Level 34", "gold": 666, "waves": [{"unit": "unit_382", "count": 13, "delay": 9}, {"unit": "unit_161", "count": 10, "delay": 9}, {"unit": "unit_207", "count": 14, "delay": 0}, {"unit": "unit_129", "count": 15, "delay": 3}, {"unit": "unit_109", "count": 4, "delay": 5}]},
+		{"title": "Level 35", "gold": 263, "waves": [{"unit": "unit_387", "count": 4, "delay": 2}, {"unit": "unit_385", "count": 10, "delay": 8}, {"unit": "unit_37", "count": 17, "delay": 7}, {"unit": "unit_238", "count": 1, "delay": 5}, {"unit": "unit_189", "count": 3, "delay": 8}, {"unit": "unit_227", "count": 14, "delay": 4}, {"unit": "unit_24", "count": 13, "delay": 2}]},
+		{"title": "Level 36", "gold": 812, "waves": [{"unit": "unit_32", "count": 16, "delay": 0}, {"unit": "unit_346", "count": 7, "delay": 8}, {"unit": "unit_60", "count": 11, "delay": 3}, {"unit": "unit_143", "count": 13, "delay": 1}, {"unit": "unit_84", "count": 20, "delay": 0}, {"unit": "unit_142", "count": 20, "delay": 6}, {"unit": "unit_268", "count": 10, "delay": 7}, {"unit": "unit_249", "count": 15, "delay": 0}]},
+		{"title": "Level 37", "gold": 283, "waves": [{"unit": "unit_316", "count": 2, "delay": 1}, {"unit": "unit_156", "count": 15, "delay": 1}, {"unit": "unit_337", "count": 4, "delay": 1}, {"unit": "unit_181", "count": 10, "delay": 1}, {"unit": "unit_239", "count": 17, "delay": 0}, {"unit": "unit_29", "count": 7, "delay": 7}, {"unit": "unit_163", "count": 3, "delay": 0}]},
+		{"title": "Level 38", "gold": 301, "waves": [{"unit": "unit_280", "count": 20, "delay": 0}, {"unit": "unit_389", "count": 8, "delay": 5}, {"unit": "unit_297", "count": 18, "delay": 0}, {"unit": "unit_78", "count": 4, "delay": 2}]},
+		{"title": "Level 39", "gold": 601, "waves": [{"unit": "unit_59", "count": 5, "delay": 7}, {"unit": "unit_232", "count": 16, "delay": 7}, {"unit": "unit_227", "count": 17, "delay": 2}, {"unit": "unit_143", "count": 8, "delay": 6}, {"unit": "unit_247", "count": 7, "delay": 7}]},
+		{"title": "Level 40", "gold": 747, "waves": [{"unit": "unit_82", "count": 18, "delay": 0}, {"unit": "unit_110", "count": 6, "delay": 1}, {"unit": "unit_70", "count": 11, "delay": 7}, {"unit": "unit_105", "count": 17, "delay": 5}, {"unit": "unit_80", "count": 18, "delay": 1}, {"unit": "unit_268", "count": 9, "delay": 1}, {"unit": "unit_200", "count": 9, "delay": 0}, {"unit": "unit_248", "count": 8, "delay": 0}]},
+		{"title": "Level 41", "gold": 674, "waves": [{"unit": "unit_175", "count": 8, "delay": 2}, {"unit": "unit_235", "count": 15, "delay": 4}, {"unit": "unit_176", "count": 2, "delay": 1}]},
+		{"title": "Level 42", "gold": 249, "waves": [{"unit": "unit_95", "count": 2, "delay": 7}, {"unit": "unit_145", "count": 18, "delay": 7}, {"unit": "unit_103", "count": 12, "delay": 8}]},
+		{"title": "Level 43", "gold": 129, "waves": [{"unit": "unit_53", "count": 1, "delay": 1}, {"unit": "unit_11", "count": 4, "delay": 6}, {"unit": "unit_89", "count": 18, "delay": 4}, {"unit": "unit_103", "count": 10, "delay": 0}, {"unit": "unit_7", "count": 3, "delay": 5}]},
+		{"title": "Level 44", "gold": 769, "waves": [{"unit": "unit_256", "count": 9, "delay": 3}, {"unit": "unit_181", "count": 20, "delay": 9}, {"unit": "unit_197", "count": 1, "delay": 0}, {"unit": "unit_117", "count": 19, "delay": 6}, {"unit": "unit_233", "count": 2, "delay": 6}, {"unit": "unit_124", "count": 16, "delay": 6}, {"unit": "unit_115", "count": 16, "delay": 0}]},
+		{"title": "Level 45", "gold": 729, "waves": [{"unit": "unit_260", "count": 13, "delay": 7}, {"unit": "unit_299", "count": 2, "delay": 9}, {"unit": "unit_346", "count": 2, "delay": 0}, {"unit": "unit_79", "count": 1, "delay": 9}, {"unit": "unit_70", "count": 1, "delay": 2}, {"unit": "unit_151", "count": 4, "delay": 4}, {"unit": "unit_264", "count": 8, "delay": 7}, {"unit": "unit_334", "count": 15, "delay": 2}]},
+		{"title": "Level 46", "gold": 893, "waves": [{"unit": "unit_215", "count": 19, "delay": 9}, {"unit": "unit_281", "count": 5, "delay": 9}, {"unit": "unit_338", "count": 14, "delay": 0}, {"unit": "unit_71", "count": 19, "delay": 7}, {"unit": "unit_145", "count": 10, "delay": 2}, {"unit": "unit_23", "count": 9, "delay": 9}, {"unit": "unit_135", "count": 4, "delay": 3}, {"unit": "unit_279", "count": 8, "delay": 1}]},
+		{"title": "Level 47", "gold": 321, "waves": [{"unit": "unit_15", "count": 11, "delay": 4}, {"unit": "unit_279", "count": 17, "delay": 3}, {"unit": "unit_271", "count": 18, "delay": 1}]},
+		{"title": "Level 48", "gold": 566, "waves": [{"unit": "unit_134", "count": 10, "delay": 0}, {"unit": "unit_362", "count": 4, "delay": 0}, {"unit": "unit_353", "count": 13, "delay": 0}, {"unit": "unit_377", "count": 13, "delay": 4}, {"unit": "unit_381", "count": 2, "delay": 7}, {"unit": "unit_169", "count": 16, "delay": 7}]},
+		{"title": "Level 49", "gold": 782, "waves": [{"unit": "unit_202", "count": 11, "delay": 7}, {"unit": "unit_116", "count": 8, "delay": 2}, {"unit": "unit_44", "count": 20, "delay": 3}, {"unit": "unit_232", "count": 11, "delay": 8}, {"unit": "unit_83", "count": 5, "delay": 0}]},
+		{"title": "Level 50", "gold": 880, "waves": [{"unit": "unit_80", "count": 8, "delay": 6}, {"unit": "unit_325", "count": 2, "delay": 7}, {"unit": "unit_340", "count": 7, "delay": 9}, {"unit": "unit_360", "count": 15, "delay": 5}]},
+		{"title": "Level 51", "gold": 416, "waves": [{"unit": "unit_156", "count": 3, "delay": 8}, {"unit": "unit_319", "count": 17, "delay": 4}, {"unit": "unit_209", "count": 18, "delay": 0}, {"unit": "unit_258", "count": 17, "delay": 5}]},
+		{"title": "Level 52", "gold": 406, "waves": [{"unit": "unit_366", "count": 4, "delay": 8}, {"unit": "unit_320", "count": 19, "delay": 8}, {"unit": "unit_321", "count": 9, "delay": 0}]},
+		{"title": "Level 53", "gold": 427, "waves": [{"unit": "unit_107", "count": 3, "delay": 8}, {"unit": "unit_236", "count": 15, "delay": 4}, {"unit": "unit_177", "count": 6, "delay": 1}, {"unit": "unit_137", "count": 1, "delay": 7}]},
+		{"title": "Level 54", "gold": 553, "waves": [{"unit": "unit_250", "count": 13, "delay": 7}, {"unit": "unit_87", "count": 13, "delay": 0}, {"unit": "unit_203", "count": 3, "delay": 8}, {"unit": "unit_237", "count": 4, "delay": 3}, {"unit": "unit_389", "count": 8, "delay": 4}]},
+		{"title": "Level 55", "gold": 872, "waves": [{"unit": "unit_243", "count": 19, "delay": 3}, {"unit": "unit_306", "count": 14, "delay": 0}, {"unit": "unit_250", "count": 12, "delay": 5}, {"unit": "unit_225", "count": 12, "delay": 3}]},
+		{"title": "Level 56", "gold": 196, "waves": [{"unit": "unit_198", "count": 7, "delay": 3}, {"unit": "unit_172", "count": 3, "delay": 9}, {"unit": "unit_278", "count": 12, "delay": 8}, {"unit": "unit_337", "count": 4, "delay": 3}, {"unit": "unit_135", "count": 10, "delay": 0}, {"unit": "unit_330", "count": 1, "delay": 5}, {"unit": "unit_121", "count": 1, "delay": 9}]},
+		{"title": "Level 57", "gold": 835, "waves": [{"unit": "unit_224", "count": 19, "delay": 9}, {"unit": "unit_4", "count": 3, "delay": 3}, {"unit": "unit_314", "count": 16, "delay": 3}, {"unit": "unit_231", "count": 12, "delay": 1}, {"unit": "unit_186", "count": 14, "delay": 5}, {"unit": "unit_13", "count": 13, "delay": 8}]},
+		{"title": "Level 58", "gold": 308, "waves": [{"unit": "unit_71", "count": 15, "delay": 2}, {"unit": "unit_351", "count": 13, "delay": 3}, {"unit": "unit_115", "count": 12, "delay": 3}, {"unit": "unit_369", "count": 2, "delay": 3}, {"unit": "unit_340", "count": 17, "delay": 6}]},
+		{"title": "Level 59", "gold": 504, "waves": [{"unit": "unit_129", "count": 3, "delay": 8}, {"unit": "unit_317", "count": 12, "delay": 6}, {"unit": "unit_56", "count": 18, "delay": 1}, {"unit": "unit_308", "count": 14, "delay": 6}, {"unit": "unit_312", "count": 2, "delay": 8}, {"unit": "unit_206", "count": 8, "delay": 1}, {"unit": "unit_65", "count": 2, "delay": 0}, {"unit": "unit_383", "count": 13, "delay": 8}]},
+		{"title": "Level 60", "gold": 338, "waves": [{"unit": "unit_144", "count": 10, "delay": 6}, {"unit": "unit_260", "count": 11, "delay": 9}, {"unit": "unit_379", "count": 3, "delay": 9}, {"unit": "unit_156", "count": 1, "delay": 5}]},
+		{"title": "Level 61", "gold": 469, "waves": [{"unit": "unit_395", "count": 16, "delay": 5}, {"unit": "unit_40", "count": 19, "delay": 9}, {"unit": "unit_199", "count": 12, "delay": 9}, {"unit": "unit_205", "count": 12, "delay": 4}, {"unit": "unit_306", "count": 9, "delay": 9}, {"unit": "unit_96", "count": 3, "delay": 9}, {"unit": "unit_108", "count": 19, "delay": 2}, {"unit": "unit_281", "count": 4, "delay": 8}]},
+		{"title": "Level 62", "gold": 215, "waves": [{"unit": "unit_108", "count": 1, "delay": 2}, {"unit": "unit_64", "count": 3, "delay": 9}, {"unit": "unit_32", "count": 7, "delay": 1}, {"unit": "unit_158", "count": 17, "delay": 8}, {"unit": "unit_153", "count": 10, "delay": 3}, {"unit": "unit_98", "count": 4, "delay": 7}]},
+		{"title": "Level 63", "gold": 574, "waves": [{"unit": "unit_108", "count": 15, "delay": 4}, {"unit": "unit_125", "count": 5, "delay": 2}, {"unit": "unit_174", "count": 9, "delay": 2}, {"unit": "unit_174", "count": 4, "delay": 7}, {"unit": "unit_311", "count": 2, "delay": 1}, {"unit": "unit_290", "count": 5, "delay": 1}, {"unit": "unit_6", "count": 3, "delay": 2}, {"unit": "unit_358", "count": 5, "delay": 3}]},
+		{"title": "Level 64", "gold": 852, "waves": [{"unit": "unit_111", "count": 3, "delay": 4}, {"unit": "unit_197", "count": 5, "delay": 0}, {"unit": "unit_158", "count": 6, "delay": 9}]},
+		{"title": "Level 65", "gold": 831, "waves": [{"unit": "unit_78", "count": 1, "delay": 7}, {"unit": "unit_359", "count": 11, "delay": 4}, {"unit": "unit_87", "count": 20, "delay": 0}, {"unit": "unit_272", "count": 18, "delay": 9}, {"unit": "unit_161", "count": 7, "delay": 2}, {"unit": "unit_255", "count": 20, "delay": 7}]},
+		{"title": "Level 66", "gold": 551, "waves": [{"unit": "unit_82", "count": 17, "delay": 0}, {"unit": "unit_374", "count": 14, "delay": 0}, {"unit": "unit_275", "count": 18, "delay": 5}, {"unit": "unit_288", "count": 13, "delay": 3}, {"unit": "unit_42", "count": 10, "delay": 5}, {"unit": "unit_24", "count": 2, "delay": 9}]},
+		{"title": "Level 67", "gold": 808, "waves": [{"unit": "unit_30", "count": 15, "delay": 5}, {"unit": "unit_363", "count": 14, "delay": 2}, {"unit": "unit_112", "count": 16, "delay": 1}, {"unit": "unit_43", "count": 14, "delay": 6}, {"unit": "unit_354", "count": 11, "delay": 0}, {"unit": "unit_285", "count": 6, "delay": 4}, {"unit": "unit_16", "count": 17, "delay": 4}, {"unit": "unit_384", "count": 15, "delay": 2}]},
+		{"title": "Level 68", "gold": 125, "waves": [{"unit": "unit_3", "count": 17, "delay": 2}, {"unit": "unit_128", "count": 4, "delay": 4}, {"unit": "unit_56", "count": 12, "delay": 3}]},
+		{"title": "Level 69", "gold": 310, "waves": [{"unit": "unit_85", "count": 7, "delay": 6}, {"unit": "unit_176", "count": 10, "delay": 2}, {"unit": "unit_248", "count": 20, "delay": 4}, {"unit": "unit_87", "count": 5, "delay": 2}, {"unit": "unit_187", "count": 19, "delay": 8}, {"unit": "unit_336", "count": 18, "delay": 3}]},
+		{"title": "Level 70", "gold": 190, "waves": [{"unit": "unit_326", "count": 7, "delay": 8}, {"unit": "unit_1", "count": 9, "delay": 1}, {"unit": "unit_78", "count": 11, "delay": 6}, {"unit": "unit_362", "count": 1, "delay": 3}]},
+		{"title": "Level 71", "gold": 299, "waves": [{"unit": "unit_246", "count": 5, "delay": 6}, {"unit": "unit_260", "count": 17, "delay": 2}, {"unit": "unit_377", "count": 16, "delay": 2}, {"unit": "unit_328", "count": 7, "delay": 9}, {"unit": "unit_102", "count": 17, "delay": 2}, {"unit": "unit_323", "count": 11, "delay": 2}, {"unit": "unit_70", "count": 4, "delay": 1}]},
+		{"title": "Level 72", "gold": 704, "waves": [{"unit": "unit_358", "count": 7, "delay": 8}, {"unit": "unit_104", "count": 18, "delay": 3}, {"unit": "unit_260", "count": 14, "delay": 3}]},
+		{"title": "Level 73", "gold": 680, "waves": [{"unit": "unit_30", "count": 19, "delay": 5}, {"unit": "unit_142", "count": 18, "delay": 2}, {"unit": "unit_226", "count": 8, "delay": 1}, {"unit": "unit_9", "count": 6, "delay": 3}, {"unit": "unit_238", "count": 4, "delay": 3}, {"unit": "unit_70", "count": 2, "delay": 3}]},
+		{"title": "Level 74", "gold": 687, "waves": [{"unit": "unit_303", "count": 5, "delay": 2}, {"unit": "unit_252", "count": 20, "delay": 0}, {"unit": "unit_167", "count": 1, "delay": 7}, {"unit": "unit_222", "count": 9, "delay": 8}, {"unit": "unit_176", "count": 7, "delay": 5}]},
+		{"title": "Level 75", "gold": 516, "waves": [{"unit": "unit_143", "count": 17, "delay": 4}, {"unit": "unit_267", "count": 19, "delay": 1}, {"unit": "unit_31", "count": 15, "delay": 3}, {"unit": "unit_112", "count": 17, "delay": 3}, {"unit": "unit_81", "count": 16, "delay": 4}, {"unit": "unit_346", "count": 5, "delay": 7}, {"unit": "unit_193", "count": 1, "delay": 6}, {"unit": "unit_96", "count": 12, "delay": 5}]},
+		{"title": "Level 76", "gold": 626, "waves": [{"unit": "unit_68", "count": 3, "delay": 5}, {"unit": "unit_216", "count": 15, "delay": 3}, {"unit": "unit_179", "count": 2, "delay": 6}, {"unit": "unit_363", "count": 12, "delay": 2}]},
+		{"title": "Level 77", "gold": 834, "waves": [{"unit": "unit_333", "count": 19, "delay": 6}, {"unit": "unit_396", "count": 9, "delay": 3}, {"unit": "unit_247", "count": 13, "delay": 3}, {"unit": "unit_211", "count": 17, "delay": 6}, {"unit": "unit_345", "count": 12, "delay": 6}, {"unit": "unit_218", "count": 19, "delay": 9}]},
+		{"title": "Level 78", "gold": 204, "waves": [{"unit": "unit_156", "count": 6, "delay": 9}, {"unit": "unit_341", "count": 11, "delay": 5}, {"unit": "unit_61", "count": 4, "delay": 6}, {"unit": "unit_9", "count": 8, "delay": 0}, {"unit": "unit_217", "count": 6, "delay": 4}, {"unit": "unit_292", "count": 18, "delay": 5}, {"unit": "unit_127", "count": 16, "delay": 5}]},
+		{"title": "Level 79", "gold": 537, "waves": [{"unit": "unit_194", "count": 20, "delay": 6}, {"unit": "unit_287", "count": 16, "delay": 4}, {"unit": "unit_365", "count": 20, "delay": 9}, {"unit": "unit_9", "count": 4, "delay": 0}]}
+	],
+	"texts": {
+		"text_0": "below a a below falls old the falls",
+		"text_1": "old below gate old dawn at the falls",
+		"text_2": "at below dawn waits the",
+		"text_3": "at falls below below",
+		"text_4": "waits falls below below falls",
+		"text_5": "at gate at dawn at dawn falls falls",
+		"text_6": "old a falls gate waits below",
+		"text_7": "the gate old waits dawn dawn waits",
+		"text_8": "below dawn below old a",
+		"text_9": "waits dawn falls the at king king gate",
+		"text_10": "old dawn below",
+		"text_11": "gate waits below a",
+		"text_12": "king the falls",
+		"text_13": "below falls at falls dawn the",
+		"text_14": "gate falls dawn dawn falls dawn king",
+		"text_15": "old king the a falls waits",
+		"text_16": "falls gate a at the waits a",
+		"text_17": "waits below at waits a king",
+		"text_18": "old at waits",
+		"text_19": "a falls king",
+		"text_20": "at falls waits at below below",
+		"text_21": "the below the waits the",
+		"text_22": "the the below a",
+		"text_23": "a at old at waits a",
+		"text_24": "below king at",
+		"text_25": "dawn old old the a",
+		"text_26": "dawn old the waits a falls",
+		"text_27": "dawn dawn falls a gate falls falls dawn",
+		"text_28": "below waits dawn",
+		"text_29": "the waits falls dawn old king old the",
+		"text_30": "at below a waits king",
+		"text_31": "below waits falls falls waits",
+		"text_32": "at old falls old below falls",
+		"text_33": "waits falls at dawn falls king",
+		"text_34": "the dawn the at dawn at",
+		"text_35": "gate at a dawn the dawn the king",
+		"text_36": "below old falls gate at a old the",
+		"text_37": "falls gate waits",
+		"text_38": "dawn king waits",
+		"text_39": "waits falls falls at old falls old falls",
+		"text_40": "at a gate gate dawn below old",
+		"text_41": "the at at waits",
+		"text_42": "below dawn dawn falls gate falls king",
+		"text_43": "old waits the gate",
+		"text_44": "waits a king king old dawn below",
+		"text_45": "a a old the at falls king",
+		"text_46": "a at old old below a",
+		"text_47": "at king falls below dawn",
+		"text_48": "at dawn king waits below king below king",
+		"text_49": "a below waits gate",
+		"text_50": "the below king a waits waits a falls",
+		"text_51": "falls falls waits falls the",
+		"text_52": "falls waits waits",
+		"text_53": "king gate old the",
+		"text_54": "waits a waits at old below",
+		"text_55": "old king old old waits at a",
+		"text_56": "falls at waits",
+		"text_57": "below falls below gate king",
+		"text_58": "gate gate falls below",
+		"text_59": "at at falls king a the gate below",
+		"text_60": "a falls below gate king waits",
+		"text_61": "dawn falls at old below a gate king",
+		"text_62": "at old dawn the",
+		"text_63": "a at falls old old the dawn",
+		"text_64": "old waits gate falls king",
+		"text_65": "gate falls the below old",
+		"text_66": "falls at falls dawn",
+		"text_67": "below at below waits waits",
+		"text_68": "below falls old at below king king below",
+		"text_69": "dawn old dawn dawn",
+		"text_70": "gate gate falls below a below",
+		"text_71": "below a king at below king king",
+		"text_72": "dawn waits below waits below below at",
+		"text_73": "dawn falls dawn old below waits at falls",
+		"text_74": "old gate old below king below falls",
+		"text_75": "falls king below dawn old gate",
+		"text_76": "the falls dawn waits",
+		"text_77": "at at below a king",
+		"text_78": "waits falls the dawn",
+		"text_79": "dawn falls dawn below below",
+		"text_80": "a below falls at waits",
+		"text_81": "dawn falls at dawn falls at below below",
+		"text_82": "waits king a king",
+		"text_83": "king at king falls",
+		"text_84": "gate at dawn falls old old",
+		"text_85": "waits the a waits the below old",
+		"text_86": "old dawn old below dawn at waits",
+		"text_87": "below king the gate the a king",
+		"text_88": "gate dawn dawn waits dawn",
+		"text_89": "waits at dawn king the",
+		"text_90": "at at dawn below the king",
+		"text_91": "falls a dawn a",
+		"text_92": "dawn falls dawn a gate old falls",
+		"text_93": "at dawn dawn below waits",
+		"text_94": "a gate old a old falls",
+		"text_95": "gate waits gate falls old the",
+		"text_96": "waits dawn below the old the the",
+		"text_97": "falls below a",
+		"text_98": "below dawn falls at gate a",
+		"text_99": "below below gate waits a dawn gate falls",
+		"text_100": "the at dawn king king gate",
+		"text_101": "below at gate waits king waits gate",
+		"text_102": "falls below the old below at waits old",
+		"text_103": "old below old old",
+		"text_104": "old falls below old at",
+		"text_105": "a at gate old",
+		"text_106": "old dawn gate waits gate",
+		"text_107": "king falls below king gate a old",
+		"text_108": "at below dawn waits dawn",
+		"text_109": "a at gate at falls king",
+		"text_110": "king old below",
+		"text_111": "a falls below old king dawn a",
+		"text_112": "a king a a at below",
+		"text_113": "the the falls waits",
+		"text_114": "old below falls at below below the",
+		"text_115": "falls gate falls waits old at below at",
+		"text_116": "king below old gate",
+		"text_117": "a a waits dawn falls",
+		"text_118": "old king old",
+		"text_119": "falls falls old below",
+		"text_120": "old below dawn king gate old",
+		"text_121": "the old at falls a king falls",
+		"text_122": "the at waits waits falls king",
+		"text_123": "the below a below a dawn",
+		"text_124": "at king king king at gate old",
+		"text_125": "at old king at",
+		"text_126": "dawn waits gate",
+		"text_127": "waits a the waits",
+		"text_128": "at king a waits gate falls at the",
+		"text_129": "below waits waits the at old below",
+		"text_130": "the old below",
+		"text_131": "falls waits below dawn falls the the gate",
+		"text_132": "king gate a dawn waits gate at at",
+		"text_133": "below the old old falls",
+		"text_134": "king a dawn at below",
+		"text_135": "below king king king below the",
+		"text_136": "gate at king falls king",
+		"text_137": "old at the",
+		"text_138": "waits a gate at a dawn falls",
+		"text_139": "old below falls old",
+		"text_140": "dawn waits falls waits king",
+		"text_141": "falls gate waits old the",
+		"text_142": "falls below king below old waits",
+		"text_143": "king old waits dawn king below",
+		"text_144": "waits dawn gate dawn gate dawn below at",
+		"text_145": "a king waits waits",
+		"text_146": "a gate old old",
+		"text_147": "at king dawn below below",
+		"text_148": "falls at dawn king falls a",
+		"text_149": "king below waits king old",
+		"text_150": "a falls below gate below a",
+		"text_151": "the waits old the king",
+		"text_152": "below king waits a king",
+		"text_153": "king waits below king the king gate gate",
+		"text_154": "dawn below falls at a a dawn old",
+		"text_155": "old below king",
+		"text_156": "old falls below falls falls",
+		"text_157": "falls falls dawn king gate the",
+		"text_158": "a dawn falls waits",
+		"text_159": "old falls dawn waits below",
+		"text_160": "the below gate below the",
+		"text_161": "the waits dawn below dawn gate a",
+		"text_162": "a falls below",
+		"text_163": "below old a falls",
+		"text_164": "falls falls a dawn waits a gate old",
+		"text_165": "the falls below a",
+		"text_166": "the old at",
+		"text_167": "gate old a old below a king old",
+		"text_168": "falls gate old the at old a",
+		"text_169": "gate below at the king a waits",
+		"text_170": "below the old",
+		"text_171": "old king below",
+		"text_172": "falls a falls waits at dawn",
+		"text_173": "falls at waits gate at",
+		"text_174": "below a a dawn below waits",
+		"text_175": "old waits below king old at below",
+		"text_176": "at waits king a",
+		"text_177": "old gate waits below dawn",
+		"text_178": "old king the dawn king king gate",
+		"text_179": "falls at the",
+		"text_180": "king at king waits gate falls old",
+		"text_181": "king old king king below king gate dawn",
+		"text_182": "a dawn gate the old dawn gate",
+		"text_183": "the the dawn at falls",
+		"text_184": "waits below waits",
+		"text_185": "old falls at at at the below at",
+		"text_186": "old old at falls below",
+		"text_187": "falls old waits below below gate the",
+		"text_188": "at old below gate old king falls",
+		"text_189": "king at gate",
+		"text_190": "below dawn below at falls gate waits",
+		"text_191": "king waits waits",
+		"text_192": "king king waits the falls",
+		"text_193": "a the the falls",
+		"text_194": "at king the king falls",
+		"text_195": "a gate the the a a",
+		"text_196": "the falls at king dawn the waits the",
+		"text_197": "dawn a a below old",
+		"text_198": "dawn the old falls",
+		"text_199": "the at dawn falls old a",
+		"text_200": "waits gate a below below dawn",
+		"text_201": "gate at a gate falls old",
+		"text_202": "waits a falls",
+		"text_203": "falls falls gate",
+		"text_204": "the dawn waits",
+		"text_205": "a below gate",
+		"text_206": "king dawn dawn",
+		"text_207": "at falls waits the",
+		"text_208": "a king king dawn",
+		"text_209": "gate the king at below king old",
+		"text_210": "a below a at below old below at",
+		"text_211": "king falls a dawn",
+		"text_212": "a old below gate",
+		"text_213": "a dawn at gate dawn falls king",
+		"text_214": "king at dawn",
+		"text_215": "a falls at below falls king the",
+		"text_216": "old waits king falls waits",
+		"text_217": "king gate waits at old king old",
+		"text_218": "falls below waits below gate falls below",
+		"text_219": "at the falls",
+		"text_220": "the below falls dawn waits gate falls a",
+		"text_221": "old falls gate gate old king dawn",
+		"text_222": "the below falls at old falls at",
+		"text_223": "a a falls the the waits king the",
+		"text_224": "below falls falls the king a gate king",
+		"text_225": "king waits the waits dawn below dawn",
+		"text_226": "dawn the falls below waits",
+		"text_227": "old falls king gate",
+		"text_228": "at at gate a dawn",
+		"text_229": "falls falls waits king gate below",
+		"text_230": "gate the the dawn old dawn",
+		"text_231": "old gate at",
+		"text_232": "a old dawn waits at the a",
+		"text_233": "a dawn dawn old dawn",
+		"text_234": "the below a a gate at",
+		"text_235": "at gate the",
+		"text_236": "gate king at falls",
+		"text_237": "the falls falls",
+		"text_238": "at waits at below the gate",
+		"text_239": "gate waits old waits a dawn",
+		"text_240": "gate the a a a the",
+		"text_241": "a waits a",
+		"text_242": "falls gate gate",
+		"text_243": "at old gate gate below a a the",
+		"text_244": "a gate king a below old the",
+		"text_245": "dawn gate waits below falls",
+		"text_246": "dawn at falls below",
+		"text_247": "gate king at waits king falls waits",
+		"text_248": "a a the",
+		"text_249": "at dawn below waits",
+		"text_250": "falls dawn dawn at gate the",
+		"text_251": "dawn old below at below",
+		"text_252": "dawn dawn king below at at king",
+		"text_253": "falls old king",
+		"text_254": "old a at",
+		"text_255": "dawn a a dawn king the the old",
+		"text_256": "gate falls the gate at king a",
+		"text_257": "old old gate a dawn",
+		"text_258": "old old waits",
+		"text_259": "king old the the",
+		"text_260": "old falls below king the gate",
+		"text_261": "falls dawn falls dawn waits dawn a",
+		"text_262": "old below below falls waits old",
+		"text_263": "at gate the the a dawn",
+		"text_264": "a dawn king the dawn waits a",
+		"text_265": "a at below falls the falls",
+		"text_266": "gate dawn gate king at",
+		"text_267": "waits waits dawn below at the waits",
+		"text_268": "the below falls below dawn the dawn old",
+		"text_269": "falls below at dawn at",
+		"text_270": "falls dawn gate old a the dawn",
+		"text_271": "a old dawn",
+		"text_272": "below king below king dawn",
+		"text_273": "waits below waits falls gate waits",
+		"text_274": "dawn at gate",
+		"text_275": "at old gate old at at at waits",
+		"text_276": "gate old dawn the old at gate the",
+		"text_277": "gate gate gate the below at a",
+		"text_278": "gate at falls below",
+		"text_279": "old dawn at falls at",
+		"text_280": "the old below king king",
+		"text_281": "old old at",
+		"text_282": "a king waits at old dawn the",
+		"text_283": "a dawn dawn the gate gate at",
+		"text_284": "below the falls",
+		"text_285": "old old gate the at a gate",
+		"text_286": "at the old a waits waits a",
+		"text_287": "old dawn dawn the",
+		"text_288": "dawn dawn falls gate at waits",
+		"text_289": "gate the waits falls the at dawn gate",
+		"text_290": "gate a dawn waits king below old",
+		"text_291": "dawn falls the below",
+		"text_292": "falls old below the the",
+		"text_293": "below gate gate at gate gate",
+		"text_294": "waits king at dawn old",
+		"text_295": "at gate dawn",
+		"text_296": "gate old the a king waits king king",
+		"text_297": "falls below king below at waits gate",
+		"text_298": "king the below waits falls the king king",
+		"text_299": "king a gate at old",
+		"text_300": "below a gate falls below",
+		"text_301": "king dawn waits waits",
+		"text_302": "the below at old gate at",
+		"text_303": "a falls king",
+		"text_304": "the king at at dawn below falls a",
+		"text_305": "below waits gate below",
+		"text_306": "dawn the old falls gate falls",
+		"text_307": "the old king at king",
+		"text_308": "old gate old at",
+		"text_309": "king dawn waits gate",
+		"text_310": "dawn king old the",
+		"text_311": "falls below below at",
+		"text_312": "dawn at the waits dawn waits old",
+		"text_313": "king waits waits a old",
+		"text_314": "gate gate dawn",
+		"text_315": "a a below king the dawn falls",
+		"text_316": "a below the gate a the below old",
+		"text_317": "king at old",
+		"text_318": "the dawn dawn",
+		"text_319": "gate at king dawn waits falls gate",
+		"text_320": "gate the old gate dawn below",
+		"text_321": "waits dawn king at gate a",
+		"text_322": "below at falls king at falls below dawn",
+		"text_323": "the gate the falls",
+		"text_324": "king dawn below waits",
+		"text_325": "gate a old old waits old",
+		"text_326": "falls at waits",
+		"text_327": "below below waits the old waits",
+		"text_328": "at the old waits dawn waits",
+		"text_329": "gate dawn king below at waits gate",
+		"text_330": "below king below at waits at below waits",
+		"text_331": "below old a old king below the a",
+		"text_332": "at below king",
+		"text_333": "waits waits at old",
+		"text_334": "old gate old",
+		"text_335": "king old dawn below the the at",
+		"text_336": "at waits gate a",
+		"text_337": "at king gate dawn at dawn at waits",
+		"text_338": "gate waits old falls",
+		"text_339": "dawn a king falls below",
+		"text_340": "a dawn falls old",
+		"text_341": "at old a gate king",
+		"text_342": "old king below waits king",
+		"text_343": "old a the falls king dawn",
+		"text_344": "king dawn gate old at below the",
+		"text_345": "below king a below",
+		"text_346": "below at at waits at gate the",
+		"text_347": "a gate king dawn",
+		"text_348": "dawn at waits dawn gate gate",
+		"text_349": "gate dawn gate",
+		"text_350": "at gate below a a king",
+		"text_351": "old a below",
+		"text_352": "waits old old",
+		"text_353": "below a waits below falls at",
+		"text_354": "waits the old falls king old old",
+		"text_355": "a gate the below",
+		"text_356": "gate king at",
+		"text_357": "falls below king gate gate waits the",
+		"text_358": "gate dawn falls below the",
+		"text_359": "below falls dawn falls below falls falls",
+		"text_360": "waits a waits a below falls dawn old",
+		"text_361": "falls old dawn old below the gate",
+		"text_362": "gate at gate a old below king",
+		"text_363": "waits waits at falls falls falls dawn waits",
+		"text_364": "falls gate the old",
+		"text_365": "dawn gate at king",
+		"text_366": "at falls below dawn gate",
+		"text_367": "at old old old below king falls at",
+		"text_368": "at a waits gate",
+		"text_369": "below dawn gate king gate at",
+		"text_370": "falls waits dawn the a dawn the below",
+		"text_371": "the the falls falls waits",
+		"text_372": "dawn falls gate falls gate the",
+		"text_373": "gate old dawn",
+		"text_374": "old below dawn dawn",
+		"text_375": "dawn a old dawn a waits",
+		"text_376": "old below the",
+		"text_377": "king falls king old at a",
+		"text_378": "dawn waits dawn the at gate",
+		"text_379": "the at at king the the",
+		"text_380": "dawn falls waits a at",
+		"text_381": "dawn dawn king at gate the at",
+		"text_382": "waits falls old gate",
+		"text_383": "old gate a dawn falls old falls at",
+		"text_384": "dawn falls old a a dawn dawn",
+		"text_385": "waits old the falls",
+		"text_386": "waits gate the gate gate old",
+		"text_387": "falls gate a the old a dawn below",
+		"text_388": "old waits a waits the",
+		"text_389": "dawn the at old dawn below at king",
+		"text_390": "at dawn below gate dawn",
+		"text_391": "below dawn the old falls below",
+		"text_392": "falls below the dawn below",
+		"text_393": "dawn falls king a dawn at king",
+		"text_394": "king below a at dawn",
+		"text_395": "a the at a waits at old",
+		"text_396": "falls waits dawn falls falls gate waits dawn",
+		"text_397": "at below dawn the a old",
+		"text_398": "falls king gate a",
+		"text_399": "below at king old gate waits falls"
+	},
+	"curve": [502, 673, 620, 865, 115, 722, 519, 781, 31, 697, 116, 871, 855, 257, 56, 756, 817, 569, 813, 754, 931, 719, 677, 786, 650, 242, 260, 251, 119, 111, 574, 38, 566, 38, 651, 575, 224, 334, 106, 41, 550, 887, 720, 72, 223, 296, 35, 567, 853, 100, 276, 169, 652, 550, 992, 407, 256, 924, 151, 527, 495, 613, 582, 571, 326, 388, 49, 165, 66, 952, 334, 279, 695, 185, 934, 893, 134, 293, 25, 103, 880, 617, 110, 892, 806, 953, 843, 771, 698, 443, 873, 402, 70, 60, 386, 358, 515, 256, 75, 988, 761, 74, 511, 383, 665, 524, 507, 830, 589, 29, 729, 478, 673, 283, 565, 311, 105, 768, 931, 96, 628, 102, 201, 945, 988, 281, 689, 833, 621, 840, 232, 629, 54, 159, 480, 385, 471, 832, 988, 97, 965, 199, 737, 337, 608, 660, 289, 494, 151, 570, 840, 841, 480, 131, 844, 82, 253, 580, 568, 912, 96, 123, 336, 374, 267, 913, 295, 686, 799, 895, 175, 418, 991, 884, 791, 606, 483, 186, 678, 37, 984, 867, 933, 118, 829, 609, 178, 493, 243, 227, 164, 656, 360, 536, 255, 318, 803, 642, 899, 324, 936, 386, 537, 673, 604, 338, 386, 519, 43, 200, 603, 505, 61, 329, 343, 704, 24, 159, 265, 473, 577, 52, 921, 177, 511, 291, 390, 147, 439, 971, 564, 233, 750, 132, 823, 69, 875, 26, 441, 560, 325, 3, 632, 901, 378, 880, 95, 292, 63, 590, 536, 393, 213, 259, 472, 535, 316, 690, 720, 487, 771, 234, 996, 317, 635, 262, 940, 819, 650, 902, 55, 18, 648, 951, 441, 815, 615, 542, 9, 589, 947, 303, 885, 353, 12, 202, 395, 444, 726, 324, 892, 674, 645, 639, 591, 158, 118, 455, 792, 743, 931, 726, 175, 451, 797, 503, 285, 700, 492, 220, 142, 483, 698, 186, 294, 11, 48, 890, 145, 589, 365, 872, 529, 124, 741, 358, 682, 532, 673, 407, 995, 936, 422, 371, 626, 356, 259, 684, 73, 459, 903, 311, 849, 796, 302, 12, 374, 352, 157, 493, 837, 480, 452, 98, 56, 359, 300, 724, 602, 675, 157, 364, 575, 487, 632, 503, 938, 860, 552, 114, 804, 955, 305, 253, 760, 636, 795, 373, 257, 169, 684, 502, 301, 829, 174, 959, 295, 390, 852, 395, 271, 929, 77, 580, 451, 77, 290, 288, 39, 330, 460, 498, 236, 424, 712, 839, 831, 37, 104, 608, 429, 833, 932, 796, 853, 618, 782, 399, 488, 35, 476, 20, 845, 816, 987, 574, 163, 679, 468, 21, 338, 234, 763, 852, 168, 59, 237, 837, 942, 239, 922, 486, 593, 222, 487, 481, 306, 287, 320, 749, 485, 629, 963, 729, 795, 294, 859, 579, 927, 902, 474, 157, 811, 915, 268, 230, 957, 731, 156, 396, 82, 754, 289, 270, 989, 418, 558, 937, 737, 960, 397, 500, 268, 136, 362, 386, 614, 169, 513, 199, 408, 27, 355, 935, 138, 804, 854, 754, 405, 5, 90, 779, 340, 303, 126, 500, 179, 910, 667, 17, 244, 47, 889, 779, 789, 538, 671, 638, 184, 244, 872, 142, 356, 547, 484, 327, 680, 53, 54, 288, 787, 340, 496, 226, 400, 218, 848, 208, 114, 398, 273, 359, 977, 914, 350, 445, 220, 802, 44, 697, 844, 234, 209, 67, 217, 935, 850, 213, 863, 137, 189, 679, 469, 910, 822, 618, 109, 992, 678, 800, 423, 928, 739, 795, 169, 705, 730, 735, 999, 836, 356, 18, 543, 32, 953, 448, 561, 383, 958, 342, 323, 158, 90, 741, 112, 451, 6, 865, 356, 642, 447, 482, 795, 567, 8, 823, 713, 112, 258, 563, 471, 312, 292, 942, 365, 114, 31, 754, 604, 523, 210, 680, 376, 262, 164, 216, 792, 872, 814, 801, 170, 462, 591, 695, 74, 683, 433, 760, 482, 820, 130, 133, 344, 233, 966, 292, 533, 546, 95, 621, 104, 823, 586, 329, 865, 491, 22, 330, 84, 829, 556, 447, 783, 492, 798, 628, 408, 287, 189, 138, 841, 614, 683, 106, 394, 210, 312, 443, 160, 530, 899, 683, 45, 473, 628, 413, 995, 161, 783, 648, 899, 494, 16, 297, 237, 599, 525, 560, 543, 617, 914, 830, 470, 648, 263, 160, 463, 301, 628, 543, 683, 289, 672, 887, 21, 81, 137, 722, 333, 702, 498, 523, 903, 542, 902, 646, 244, 177, 621, 512, 222, 323, 573, 572, 679, 264, 157, 979, 334, 756, 31, 129, 777, 734, 974, 993, 38, 715, 895, 687, 886, 151, 167, 733, 948, 395, 481, 253, 671, 297, 32, 16, 849, 476, 534, 788, 400, 879, 577, 535, 198, 938, 8, 90, 903, 575, 565, 477, 374, 173, 190, 476, 132, 759, 607, 620, 203, 87, 8, 971, 782, 373, 997, 638, 73, 626, 539, 115, 102, 400],
+	"settings": {
+		"setting_0": 88,
+		"setting_1": 73,
+		"setting_2": 48,
+		"setting_3": 15,
+		"setting_4": 86,
+		"setting_5": 46,
+		"setting_6": 51,
+		"setting_7": 89,
+		"setting_8": 11,
+		"setting_9": 67,
+		"setting_10": 13,
+		"setting_11": 36,
+		"setting_12": 6,
+		"setting_13": 97,
+		"setting_14": 85,
+		"setting_15": 2,
+		"setting_16": 5,
+		"setting_17": 63,
+		"setting_18": 39,
+		"setting_19": 93,
+		"setting_20": 53,
+		"setting_21": 30,
+		"setting_22": 6,
+		"setting_23": 80,
+		"setting_24": 9,
+		"setting_25": 40,
+		"setting_26": 30,
+		"setting_27": 62,
+		"setting_28": 43,
+		"setting_29": 26,
+		"setting_30": 80,
+		"setting_31": 86,
+		"setting_32": 4,
+		"setting_33": 12,
+		"setting_34": 7,
+		"setting_35": 74,
+		"setting_36": 47,
+		"setting_37": 96,
+		"setting_38": 83,
+		"setting_39": 7,
+		"setting_40": 30,
+		"setting_41": 0,
+		"setting_42": 74,
+		"setting_43": 76,
+		"setting_44": 41,
+		"setting_45": 46,
+		"setting_46": 13,
+		"setting_47": 37,
+		"setting_48": 43,
+		"setting_49": 74,
+		"setting_50": 18,
+		"setting_51": 94,
+		"setting_52": 9,
+		"setting_53": 82,
+		"setting_54": 87,
+		"setting_55": 50,
+		"setting_56": 3,
+		"setting_57": 81,
+		"setting_58": 72,
+		"setting_59": 6
+	}
+};
+}
+
+int fights(var& cfg, const array<string>& keys, int rounds) {
+	var& units = cfg["units"]; var& weapons = cfg["weapons"];
+	float total = 0;
+	for (int i = 1; i <= rounds; ++i) {
+		var& a = units[keys[i % keys.size()]];
+		var& b = units[keys[i * 7 % keys.size()]];
+		var& w = weapons[a["weapon"]];
+		int hit = w["damage"] - b["armor"];
+		if (hit < 1) { hit = 1; }
+		float left = b["hp"] - hit * w["rate"];
+		if (left > 0 && w["range"] > 3) { total += left; }
+		total = (total + a["cost"]["gold"] * 2 + a["upgrades"][0]) % 1000003;
+	}
+	return int(total);
+}
+
+string walk(var& cfg, int rounds) {
+	int gold = 0; int tags = 0; int waves = 0; int letters = 0;
+	for (int r = 1; r <= rounds; ++r) {
+		for (auto& [key, u] : cfg["units"]) {
+			gold += u["cost"]["gold"] + u["cost"]["wood"];
+			for (var& tag : u["tags"]) { if (tag == "boss") { tags += 1; } }
+			for (int x : u["upgrades"]) { gold += x; }
+		}
+		for (var& level : cfg["levels"]) {
+			for (var& wave : level["waves"]) { waves += wave["count"] * cfg["units"][wave["unit"]]["hp"]; }
+		}
+		for (auto& [key, text] : cfg["texts"]) { letters += text.size(); }
+		for (int x : cfg["curve"]) { gold += x; }
+	}
+	return `${gold} ${tags} ${waves} ${letters}`;
+}
+
+int change(var& cfg, const array<string>& keys, int rounds) {
+	map<string, int> stats = {};
+	for (int i = 1; i <= rounds; ++i) {
+		var& u = cfg["units"][keys[i % keys.size()]];
+		u["hp"] += 3;
+		u["cost"]["gold"] += 1;
+		u["upgrades"][0] += 1;
+		cfg["settings"][`setting_${i % 60}`] = i;
+		stats[u["weapon"]] = stats.get(u["weapon"], 0) + 1;
+	}
+	int sum = 0;
+	for (auto& [key, u] : cfg["units"]) { sum += u["hp"] + u["cost"]["gold"] + u["upgrades"][0]; }
+	for (auto& [key, x] : cfg["settings"]) { sum += x; }
+	for (auto& [key, x] : stats) { sum += x * x; }
+	return sum;
+}
+
+int many_180(var& units, int rounds) {
+	int a0 = units["unit_0"]["hp"];
+	int a1 = units["unit_1"]["hp"];
+	int a2 = units["unit_2"]["hp"];
+	int a3 = units["unit_3"]["hp"];
+	int a4 = units["unit_4"]["hp"];
+	int a5 = units["unit_5"]["hp"];
+	int a6 = units["unit_6"]["hp"];
+	int a7 = units["unit_7"]["hp"];
+	int a8 = units["unit_8"]["hp"];
+	int a9 = units["unit_9"]["hp"];
+	int a10 = units["unit_10"]["hp"];
+	int a11 = units["unit_11"]["hp"];
+	int a12 = units["unit_12"]["hp"];
+	int a13 = units["unit_13"]["hp"];
+	int a14 = units["unit_14"]["hp"];
+	int a15 = units["unit_15"]["hp"];
+	int a16 = units["unit_16"]["hp"];
+	int a17 = units["unit_17"]["hp"];
+	int a18 = units["unit_18"]["hp"];
+	int a19 = units["unit_19"]["hp"];
+	int a20 = units["unit_20"]["hp"];
+	int a21 = units["unit_21"]["hp"];
+	int a22 = units["unit_22"]["hp"];
+	int a23 = units["unit_23"]["hp"];
+	int a24 = units["unit_24"]["hp"];
+	int a25 = units["unit_25"]["hp"];
+	int a26 = units["unit_26"]["hp"];
+	int a27 = units["unit_27"]["hp"];
+	int a28 = units["unit_28"]["hp"];
+	int a29 = units["unit_29"]["hp"];
+	int a30 = units["unit_30"]["hp"];
+	int a31 = units["unit_31"]["hp"];
+	int a32 = units["unit_32"]["hp"];
+	int a33 = units["unit_33"]["hp"];
+	int a34 = units["unit_34"]["hp"];
+	int a35 = units["unit_35"]["hp"];
+	int a36 = units["unit_36"]["hp"];
+	int a37 = units["unit_37"]["hp"];
+	int a38 = units["unit_38"]["hp"];
+	int a39 = units["unit_39"]["hp"];
+	int a40 = units["unit_40"]["hp"];
+	int a41 = units["unit_41"]["hp"];
+	int a42 = units["unit_42"]["hp"];
+	int a43 = units["unit_43"]["hp"];
+	int a44 = units["unit_44"]["hp"];
+	int a45 = units["unit_45"]["hp"];
+	int a46 = units["unit_46"]["hp"];
+	int a47 = units["unit_47"]["hp"];
+	int a48 = units["unit_48"]["hp"];
+	int a49 = units["unit_49"]["hp"];
+	int a50 = units["unit_50"]["hp"];
+	int a51 = units["unit_51"]["hp"];
+	int a52 = units["unit_52"]["hp"];
+	int a53 = units["unit_53"]["hp"];
+	int a54 = units["unit_54"]["hp"];
+	int a55 = units["unit_55"]["hp"];
+	int a56 = units["unit_56"]["hp"];
+	int a57 = units["unit_57"]["hp"];
+	int a58 = units["unit_58"]["hp"];
+	int a59 = units["unit_59"]["hp"];
+	int a60 = units["unit_60"]["hp"];
+	int a61 = units["unit_61"]["hp"];
+	int a62 = units["unit_62"]["hp"];
+	int a63 = units["unit_63"]["hp"];
+	int a64 = units["unit_64"]["hp"];
+	int a65 = units["unit_65"]["hp"];
+	int a66 = units["unit_66"]["hp"];
+	int a67 = units["unit_67"]["hp"];
+	int a68 = units["unit_68"]["hp"];
+	int a69 = units["unit_69"]["hp"];
+	int a70 = units["unit_70"]["hp"];
+	int a71 = units["unit_71"]["hp"];
+	int a72 = units["unit_72"]["hp"];
+	int a73 = units["unit_73"]["hp"];
+	int a74 = units["unit_74"]["hp"];
+	int a75 = units["unit_75"]["hp"];
+	int a76 = units["unit_76"]["hp"];
+	int a77 = units["unit_77"]["hp"];
+	int a78 = units["unit_78"]["hp"];
+	int a79 = units["unit_79"]["hp"];
+	int a80 = units["unit_80"]["hp"];
+	int a81 = units["unit_81"]["hp"];
+	int a82 = units["unit_82"]["hp"];
+	int a83 = units["unit_83"]["hp"];
+	int a84 = units["unit_84"]["hp"];
+	int a85 = units["unit_85"]["hp"];
+	int a86 = units["unit_86"]["hp"];
+	int a87 = units["unit_87"]["hp"];
+	int a88 = units["unit_88"]["hp"];
+	int a89 = units["unit_89"]["hp"];
+	int a90 = units["unit_90"]["hp"];
+	int a91 = units["unit_91"]["hp"];
+	int a92 = units["unit_92"]["hp"];
+	int a93 = units["unit_93"]["hp"];
+	int a94 = units["unit_94"]["hp"];
+	int a95 = units["unit_95"]["hp"];
+	int a96 = units["unit_96"]["hp"];
+	int a97 = units["unit_97"]["hp"];
+	int a98 = units["unit_98"]["hp"];
+	int a99 = units["unit_99"]["hp"];
+	int a100 = units["unit_100"]["hp"];
+	int a101 = units["unit_101"]["hp"];
+	int a102 = units["unit_102"]["hp"];
+	int a103 = units["unit_103"]["hp"];
+	int a104 = units["unit_104"]["hp"];
+	int a105 = units["unit_105"]["hp"];
+	int a106 = units["unit_106"]["hp"];
+	int a107 = units["unit_107"]["hp"];
+	int a108 = units["unit_108"]["hp"];
+	int a109 = units["unit_109"]["hp"];
+	int a110 = units["unit_110"]["hp"];
+	int a111 = units["unit_111"]["hp"];
+	int a112 = units["unit_112"]["hp"];
+	int a113 = units["unit_113"]["hp"];
+	int a114 = units["unit_114"]["hp"];
+	int a115 = units["unit_115"]["hp"];
+	int a116 = units["unit_116"]["hp"];
+	int a117 = units["unit_117"]["hp"];
+	int a118 = units["unit_118"]["hp"];
+	int a119 = units["unit_119"]["hp"];
+	int a120 = units["unit_120"]["hp"];
+	int a121 = units["unit_121"]["hp"];
+	int a122 = units["unit_122"]["hp"];
+	int a123 = units["unit_123"]["hp"];
+	int a124 = units["unit_124"]["hp"];
+	int a125 = units["unit_125"]["hp"];
+	int a126 = units["unit_126"]["hp"];
+	int a127 = units["unit_127"]["hp"];
+	int a128 = units["unit_128"]["hp"];
+	int a129 = units["unit_129"]["hp"];
+	int a130 = units["unit_130"]["hp"];
+	int a131 = units["unit_131"]["hp"];
+	int a132 = units["unit_132"]["hp"];
+	int a133 = units["unit_133"]["hp"];
+	int a134 = units["unit_134"]["hp"];
+	int a135 = units["unit_135"]["hp"];
+	int a136 = units["unit_136"]["hp"];
+	int a137 = units["unit_137"]["hp"];
+	int a138 = units["unit_138"]["hp"];
+	int a139 = units["unit_139"]["hp"];
+	int a140 = units["unit_140"]["hp"];
+	int a141 = units["unit_141"]["hp"];
+	int a142 = units["unit_142"]["hp"];
+	int a143 = units["unit_143"]["hp"];
+	int a144 = units["unit_144"]["hp"];
+	int a145 = units["unit_145"]["hp"];
+	int a146 = units["unit_146"]["hp"];
+	int a147 = units["unit_147"]["hp"];
+	int a148 = units["unit_148"]["hp"];
+	int a149 = units["unit_149"]["hp"];
+	int a150 = units["unit_150"]["hp"];
+	int a151 = units["unit_151"]["hp"];
+	int a152 = units["unit_152"]["hp"];
+	int a153 = units["unit_153"]["hp"];
+	int a154 = units["unit_154"]["hp"];
+	int a155 = units["unit_155"]["hp"];
+	int a156 = units["unit_156"]["hp"];
+	int a157 = units["unit_157"]["hp"];
+	int a158 = units["unit_158"]["hp"];
+	int a159 = units["unit_159"]["hp"];
+	int a160 = units["unit_160"]["hp"];
+	int a161 = units["unit_161"]["hp"];
+	int a162 = units["unit_162"]["hp"];
+	int a163 = units["unit_163"]["hp"];
+	int a164 = units["unit_164"]["hp"];
+	int a165 = units["unit_165"]["hp"];
+	int a166 = units["unit_166"]["hp"];
+	int a167 = units["unit_167"]["hp"];
+	int a168 = units["unit_168"]["hp"];
+	int a169 = units["unit_169"]["hp"];
+	int a170 = units["unit_170"]["hp"];
+	int a171 = units["unit_171"]["hp"];
+	int a172 = units["unit_172"]["hp"];
+	int a173 = units["unit_173"]["hp"];
+	int a174 = units["unit_174"]["hp"];
+	int a175 = units["unit_175"]["hp"];
+	int a176 = units["unit_176"]["hp"];
+	int a177 = units["unit_177"]["hp"];
+	int a178 = units["unit_178"]["hp"];
+	int a179 = units["unit_179"]["hp"];
+	int sum = 0;
+	for (int i = 1; i <= rounds; ++i) {
+		a0 = (a0 + a5 + i) % 10007;
+		a9 = (a9 + a14 + i) % 10007;
+		a18 = (a18 + a23 + i) % 10007;
+		a27 = (a27 + a32 + i) % 10007;
+		a36 = (a36 + a41 + i) % 10007;
+		a45 = (a45 + a50 + i) % 10007;
+		a54 = (a54 + a59 + i) % 10007;
+		a63 = (a63 + a68 + i) % 10007;
+		a72 = (a72 + a77 + i) % 10007;
+		a81 = (a81 + a86 + i) % 10007;
+		a90 = (a90 + a95 + i) % 10007;
+		a99 = (a99 + a104 + i) % 10007;
+		a108 = (a108 + a113 + i) % 10007;
+		a117 = (a117 + a122 + i) % 10007;
+		a126 = (a126 + a131 + i) % 10007;
+		a135 = (a135 + a140 + i) % 10007;
+		a144 = (a144 + a149 + i) % 10007;
+		a153 = (a153 + a158 + i) % 10007;
+		a162 = (a162 + a167 + i) % 10007;
+		a171 = (a171 + a176 + i) % 10007;
+		sum = (sum + a0 + a0) % 1000003;
+	}
+	sum = sum + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19;
+	sum = sum + a20 + a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29 + a30 + a31 + a32 + a33 + a34 + a35 + a36 + a37 + a38 + a39;
+	sum = sum + a40 + a41 + a42 + a43 + a44 + a45 + a46 + a47 + a48 + a49 + a50 + a51 + a52 + a53 + a54 + a55 + a56 + a57 + a58 + a59;
+	sum = sum + a60 + a61 + a62 + a63 + a64 + a65 + a66 + a67 + a68 + a69 + a70 + a71 + a72 + a73 + a74 + a75 + a76 + a77 + a78 + a79;
+	sum = sum + a80 + a81 + a82 + a83 + a84 + a85 + a86 + a87 + a88 + a89 + a90 + a91 + a92 + a93 + a94 + a95 + a96 + a97 + a98 + a99;
+	sum = sum + a100 + a101 + a102 + a103 + a104 + a105 + a106 + a107 + a108 + a109 + a110 + a111 + a112 + a113 + a114 + a115 + a116 + a117 + a118 + a119;
+	sum = sum + a120 + a121 + a122 + a123 + a124 + a125 + a126 + a127 + a128 + a129 + a130 + a131 + a132 + a133 + a134 + a135 + a136 + a137 + a138 + a139;
+	sum = sum + a140 + a141 + a142 + a143 + a144 + a145 + a146 + a147 + a148 + a149 + a150 + a151 + a152 + a153 + a154 + a155 + a156 + a157 + a158 + a159;
+	sum = sum + a160 + a161 + a162 + a163 + a164 + a165 + a166 + a167 + a168 + a169 + a170 + a171 + a172 + a173 + a174 + a175 + a176 + a177 + a178 + a179;
+	return sum;
+}
+
+int many_600(var& units, int rounds) {
+	int a0 = units["unit_0"]["hp"];
+	int a1 = units["unit_1"]["hp"];
+	int a2 = units["unit_2"]["hp"];
+	int a3 = units["unit_3"]["hp"];
+	int a4 = units["unit_4"]["hp"];
+	int a5 = units["unit_5"]["hp"];
+	int a6 = units["unit_6"]["hp"];
+	int a7 = units["unit_7"]["hp"];
+	int a8 = units["unit_8"]["hp"];
+	int a9 = units["unit_9"]["hp"];
+	int a10 = units["unit_10"]["hp"];
+	int a11 = units["unit_11"]["hp"];
+	int a12 = units["unit_12"]["hp"];
+	int a13 = units["unit_13"]["hp"];
+	int a14 = units["unit_14"]["hp"];
+	int a15 = units["unit_15"]["hp"];
+	int a16 = units["unit_16"]["hp"];
+	int a17 = units["unit_17"]["hp"];
+	int a18 = units["unit_18"]["hp"];
+	int a19 = units["unit_19"]["hp"];
+	int a20 = units["unit_20"]["hp"];
+	int a21 = units["unit_21"]["hp"];
+	int a22 = units["unit_22"]["hp"];
+	int a23 = units["unit_23"]["hp"];
+	int a24 = units["unit_24"]["hp"];
+	int a25 = units["unit_25"]["hp"];
+	int a26 = units["unit_26"]["hp"];
+	int a27 = units["unit_27"]["hp"];
+	int a28 = units["unit_28"]["hp"];
+	int a29 = units["unit_29"]["hp"];
+	int a30 = units["unit_30"]["hp"];
+	int a31 = units["unit_31"]["hp"];
+	int a32 = units["unit_32"]["hp"];
+	int a33 = units["unit_33"]["hp"];
+	int a34 = units["unit_34"]["hp"];
+	int a35 = units["unit_35"]["hp"];
+	int a36 = units["unit_36"]["hp"];
+	int a37 = units["unit_37"]["hp"];
+	int a38 = units["unit_38"]["hp"];
+	int a39 = units["unit_39"]["hp"];
+	int a40 = units["unit_40"]["hp"];
+	int a41 = units["unit_41"]["hp"];
+	int a42 = units["unit_42"]["hp"];
+	int a43 = units["unit_43"]["hp"];
+	int a44 = units["unit_44"]["hp"];
+	int a45 = units["unit_45"]["hp"];
+	int a46 = units["unit_46"]["hp"];
+	int a47 = units["unit_47"]["hp"];
+	int a48 = units["unit_48"]["hp"];
+	int a49 = units["unit_49"]["hp"];
+	int a50 = units["unit_50"]["hp"];
+	int a51 = units["unit_51"]["hp"];
+	int a52 = units["unit_52"]["hp"];
+	int a53 = units["unit_53"]["hp"];
+	int a54 = units["unit_54"]["hp"];
+	int a55 = units["unit_55"]["hp"];
+	int a56 = units["unit_56"]["hp"];
+	int a57 = units["unit_57"]["hp"];
+	int a58 = units["unit_58"]["hp"];
+	int a59 = units["unit_59"]["hp"];
+	int a60 = units["unit_60"]["hp"];
+	int a61 = units["unit_61"]["hp"];
+	int a62 = units["unit_62"]["hp"];
+	int a63 = units["unit_63"]["hp"];
+	int a64 = units["unit_64"]["hp"];
+	int a65 = units["unit_65"]["hp"];
+	int a66 = units["unit_66"]["hp"];
+	int a67 = units["unit_67"]["hp"];
+	int a68 = units["unit_68"]["hp"];
+	int a69 = units["unit_69"]["hp"];
+	int a70 = units["unit_70"]["hp"];
+	int a71 = units["unit_71"]["hp"];
+	int a72 = units["unit_72"]["hp"];
+	int a73 = units["unit_73"]["hp"];
+	int a74 = units["unit_74"]["hp"];
+	int a75 = units["unit_75"]["hp"];
+	int a76 = units["unit_76"]["hp"];
+	int a77 = units["unit_77"]["hp"];
+	int a78 = units["unit_78"]["hp"];
+	int a79 = units["unit_79"]["hp"];
+	int a80 = units["unit_80"]["hp"];
+	int a81 = units["unit_81"]["hp"];
+	int a82 = units["unit_82"]["hp"];
+	int a83 = units["unit_83"]["hp"];
+	int a84 = units["unit_84"]["hp"];
+	int a85 = units["unit_85"]["hp"];
+	int a86 = units["unit_86"]["hp"];
+	int a87 = units["unit_87"]["hp"];
+	int a88 = units["unit_88"]["hp"];
+	int a89 = units["unit_89"]["hp"];
+	int a90 = units["unit_90"]["hp"];
+	int a91 = units["unit_91"]["hp"];
+	int a92 = units["unit_92"]["hp"];
+	int a93 = units["unit_93"]["hp"];
+	int a94 = units["unit_94"]["hp"];
+	int a95 = units["unit_95"]["hp"];
+	int a96 = units["unit_96"]["hp"];
+	int a97 = units["unit_97"]["hp"];
+	int a98 = units["unit_98"]["hp"];
+	int a99 = units["unit_99"]["hp"];
+	int a100 = units["unit_100"]["hp"];
+	int a101 = units["unit_101"]["hp"];
+	int a102 = units["unit_102"]["hp"];
+	int a103 = units["unit_103"]["hp"];
+	int a104 = units["unit_104"]["hp"];
+	int a105 = units["unit_105"]["hp"];
+	int a106 = units["unit_106"]["hp"];
+	int a107 = units["unit_107"]["hp"];
+	int a108 = units["unit_108"]["hp"];
+	int a109 = units["unit_109"]["hp"];
+	int a110 = units["unit_110"]["hp"];
+	int a111 = units["unit_111"]["hp"];
+	int a112 = units["unit_112"]["hp"];
+	int a113 = units["unit_113"]["hp"];
+	int a114 = units["unit_114"]["hp"];
+	int a115 = units["unit_115"]["hp"];
+	int a116 = units["unit_116"]["hp"];
+	int a117 = units["unit_117"]["hp"];
+	int a118 = units["unit_118"]["hp"];
+	int a119 = units["unit_119"]["hp"];
+	int a120 = units["unit_120"]["hp"];
+	int a121 = units["unit_121"]["hp"];
+	int a122 = units["unit_122"]["hp"];
+	int a123 = units["unit_123"]["hp"];
+	int a124 = units["unit_124"]["hp"];
+	int a125 = units["unit_125"]["hp"];
+	int a126 = units["unit_126"]["hp"];
+	int a127 = units["unit_127"]["hp"];
+	int a128 = units["unit_128"]["hp"];
+	int a129 = units["unit_129"]["hp"];
+	int a130 = units["unit_130"]["hp"];
+	int a131 = units["unit_131"]["hp"];
+	int a132 = units["unit_132"]["hp"];
+	int a133 = units["unit_133"]["hp"];
+	int a134 = units["unit_134"]["hp"];
+	int a135 = units["unit_135"]["hp"];
+	int a136 = units["unit_136"]["hp"];
+	int a137 = units["unit_137"]["hp"];
+	int a138 = units["unit_138"]["hp"];
+	int a139 = units["unit_139"]["hp"];
+	int a140 = units["unit_140"]["hp"];
+	int a141 = units["unit_141"]["hp"];
+	int a142 = units["unit_142"]["hp"];
+	int a143 = units["unit_143"]["hp"];
+	int a144 = units["unit_144"]["hp"];
+	int a145 = units["unit_145"]["hp"];
+	int a146 = units["unit_146"]["hp"];
+	int a147 = units["unit_147"]["hp"];
+	int a148 = units["unit_148"]["hp"];
+	int a149 = units["unit_149"]["hp"];
+	int a150 = units["unit_150"]["hp"];
+	int a151 = units["unit_151"]["hp"];
+	int a152 = units["unit_152"]["hp"];
+	int a153 = units["unit_153"]["hp"];
+	int a154 = units["unit_154"]["hp"];
+	int a155 = units["unit_155"]["hp"];
+	int a156 = units["unit_156"]["hp"];
+	int a157 = units["unit_157"]["hp"];
+	int a158 = units["unit_158"]["hp"];
+	int a159 = units["unit_159"]["hp"];
+	int a160 = units["unit_160"]["hp"];
+	int a161 = units["unit_161"]["hp"];
+	int a162 = units["unit_162"]["hp"];
+	int a163 = units["unit_163"]["hp"];
+	int a164 = units["unit_164"]["hp"];
+	int a165 = units["unit_165"]["hp"];
+	int a166 = units["unit_166"]["hp"];
+	int a167 = units["unit_167"]["hp"];
+	int a168 = units["unit_168"]["hp"];
+	int a169 = units["unit_169"]["hp"];
+	int a170 = units["unit_170"]["hp"];
+	int a171 = units["unit_171"]["hp"];
+	int a172 = units["unit_172"]["hp"];
+	int a173 = units["unit_173"]["hp"];
+	int a174 = units["unit_174"]["hp"];
+	int a175 = units["unit_175"]["hp"];
+	int a176 = units["unit_176"]["hp"];
+	int a177 = units["unit_177"]["hp"];
+	int a178 = units["unit_178"]["hp"];
+	int a179 = units["unit_179"]["hp"];
+	int a180 = units["unit_180"]["hp"];
+	int a181 = units["unit_181"]["hp"];
+	int a182 = units["unit_182"]["hp"];
+	int a183 = units["unit_183"]["hp"];
+	int a184 = units["unit_184"]["hp"];
+	int a185 = units["unit_185"]["hp"];
+	int a186 = units["unit_186"]["hp"];
+	int a187 = units["unit_187"]["hp"];
+	int a188 = units["unit_188"]["hp"];
+	int a189 = units["unit_189"]["hp"];
+	int a190 = units["unit_190"]["hp"];
+	int a191 = units["unit_191"]["hp"];
+	int a192 = units["unit_192"]["hp"];
+	int a193 = units["unit_193"]["hp"];
+	int a194 = units["unit_194"]["hp"];
+	int a195 = units["unit_195"]["hp"];
+	int a196 = units["unit_196"]["hp"];
+	int a197 = units["unit_197"]["hp"];
+	int a198 = units["unit_198"]["hp"];
+	int a199 = units["unit_199"]["hp"];
+	int a200 = units["unit_200"]["hp"];
+	int a201 = units["unit_201"]["hp"];
+	int a202 = units["unit_202"]["hp"];
+	int a203 = units["unit_203"]["hp"];
+	int a204 = units["unit_204"]["hp"];
+	int a205 = units["unit_205"]["hp"];
+	int a206 = units["unit_206"]["hp"];
+	int a207 = units["unit_207"]["hp"];
+	int a208 = units["unit_208"]["hp"];
+	int a209 = units["unit_209"]["hp"];
+	int a210 = units["unit_210"]["hp"];
+	int a211 = units["unit_211"]["hp"];
+	int a212 = units["unit_212"]["hp"];
+	int a213 = units["unit_213"]["hp"];
+	int a214 = units["unit_214"]["hp"];
+	int a215 = units["unit_215"]["hp"];
+	int a216 = units["unit_216"]["hp"];
+	int a217 = units["unit_217"]["hp"];
+	int a218 = units["unit_218"]["hp"];
+	int a219 = units["unit_219"]["hp"];
+	int a220 = units["unit_220"]["hp"];
+	int a221 = units["unit_221"]["hp"];
+	int a222 = units["unit_222"]["hp"];
+	int a223 = units["unit_223"]["hp"];
+	int a224 = units["unit_224"]["hp"];
+	int a225 = units["unit_225"]["hp"];
+	int a226 = units["unit_226"]["hp"];
+	int a227 = units["unit_227"]["hp"];
+	int a228 = units["unit_228"]["hp"];
+	int a229 = units["unit_229"]["hp"];
+	int a230 = units["unit_230"]["hp"];
+	int a231 = units["unit_231"]["hp"];
+	int a232 = units["unit_232"]["hp"];
+	int a233 = units["unit_233"]["hp"];
+	int a234 = units["unit_234"]["hp"];
+	int a235 = units["unit_235"]["hp"];
+	int a236 = units["unit_236"]["hp"];
+	int a237 = units["unit_237"]["hp"];
+	int a238 = units["unit_238"]["hp"];
+	int a239 = units["unit_239"]["hp"];
+	int a240 = units["unit_240"]["hp"];
+	int a241 = units["unit_241"]["hp"];
+	int a242 = units["unit_242"]["hp"];
+	int a243 = units["unit_243"]["hp"];
+	int a244 = units["unit_244"]["hp"];
+	int a245 = units["unit_245"]["hp"];
+	int a246 = units["unit_246"]["hp"];
+	int a247 = units["unit_247"]["hp"];
+	int a248 = units["unit_248"]["hp"];
+	int a249 = units["unit_249"]["hp"];
+	int a250 = units["unit_250"]["hp"];
+	int a251 = units["unit_251"]["hp"];
+	int a252 = units["unit_252"]["hp"];
+	int a253 = units["unit_253"]["hp"];
+	int a254 = units["unit_254"]["hp"];
+	int a255 = units["unit_255"]["hp"];
+	int a256 = units["unit_256"]["hp"];
+	int a257 = units["unit_257"]["hp"];
+	int a258 = units["unit_258"]["hp"];
+	int a259 = units["unit_259"]["hp"];
+	int a260 = units["unit_260"]["hp"];
+	int a261 = units["unit_261"]["hp"];
+	int a262 = units["unit_262"]["hp"];
+	int a263 = units["unit_263"]["hp"];
+	int a264 = units["unit_264"]["hp"];
+	int a265 = units["unit_265"]["hp"];
+	int a266 = units["unit_266"]["hp"];
+	int a267 = units["unit_267"]["hp"];
+	int a268 = units["unit_268"]["hp"];
+	int a269 = units["unit_269"]["hp"];
+	int a270 = units["unit_270"]["hp"];
+	int a271 = units["unit_271"]["hp"];
+	int a272 = units["unit_272"]["hp"];
+	int a273 = units["unit_273"]["hp"];
+	int a274 = units["unit_274"]["hp"];
+	int a275 = units["unit_275"]["hp"];
+	int a276 = units["unit_276"]["hp"];
+	int a277 = units["unit_277"]["hp"];
+	int a278 = units["unit_278"]["hp"];
+	int a279 = units["unit_279"]["hp"];
+	int a280 = units["unit_280"]["hp"];
+	int a281 = units["unit_281"]["hp"];
+	int a282 = units["unit_282"]["hp"];
+	int a283 = units["unit_283"]["hp"];
+	int a284 = units["unit_284"]["hp"];
+	int a285 = units["unit_285"]["hp"];
+	int a286 = units["unit_286"]["hp"];
+	int a287 = units["unit_287"]["hp"];
+	int a288 = units["unit_288"]["hp"];
+	int a289 = units["unit_289"]["hp"];
+	int a290 = units["unit_290"]["hp"];
+	int a291 = units["unit_291"]["hp"];
+	int a292 = units["unit_292"]["hp"];
+	int a293 = units["unit_293"]["hp"];
+	int a294 = units["unit_294"]["hp"];
+	int a295 = units["unit_295"]["hp"];
+	int a296 = units["unit_296"]["hp"];
+	int a297 = units["unit_297"]["hp"];
+	int a298 = units["unit_298"]["hp"];
+	int a299 = units["unit_299"]["hp"];
+	int a300 = units["unit_300"]["hp"];
+	int a301 = units["unit_301"]["hp"];
+	int a302 = units["unit_302"]["hp"];
+	int a303 = units["unit_303"]["hp"];
+	int a304 = units["unit_304"]["hp"];
+	int a305 = units["unit_305"]["hp"];
+	int a306 = units["unit_306"]["hp"];
+	int a307 = units["unit_307"]["hp"];
+	int a308 = units["unit_308"]["hp"];
+	int a309 = units["unit_309"]["hp"];
+	int a310 = units["unit_310"]["hp"];
+	int a311 = units["unit_311"]["hp"];
+	int a312 = units["unit_312"]["hp"];
+	int a313 = units["unit_313"]["hp"];
+	int a314 = units["unit_314"]["hp"];
+	int a315 = units["unit_315"]["hp"];
+	int a316 = units["unit_316"]["hp"];
+	int a317 = units["unit_317"]["hp"];
+	int a318 = units["unit_318"]["hp"];
+	int a319 = units["unit_319"]["hp"];
+	int a320 = units["unit_320"]["hp"];
+	int a321 = units["unit_321"]["hp"];
+	int a322 = units["unit_322"]["hp"];
+	int a323 = units["unit_323"]["hp"];
+	int a324 = units["unit_324"]["hp"];
+	int a325 = units["unit_325"]["hp"];
+	int a326 = units["unit_326"]["hp"];
+	int a327 = units["unit_327"]["hp"];
+	int a328 = units["unit_328"]["hp"];
+	int a329 = units["unit_329"]["hp"];
+	int a330 = units["unit_330"]["hp"];
+	int a331 = units["unit_331"]["hp"];
+	int a332 = units["unit_332"]["hp"];
+	int a333 = units["unit_333"]["hp"];
+	int a334 = units["unit_334"]["hp"];
+	int a335 = units["unit_335"]["hp"];
+	int a336 = units["unit_336"]["hp"];
+	int a337 = units["unit_337"]["hp"];
+	int a338 = units["unit_338"]["hp"];
+	int a339 = units["unit_339"]["hp"];
+	int a340 = units["unit_340"]["hp"];
+	int a341 = units["unit_341"]["hp"];
+	int a342 = units["unit_342"]["hp"];
+	int a343 = units["unit_343"]["hp"];
+	int a344 = units["unit_344"]["hp"];
+	int a345 = units["unit_345"]["hp"];
+	int a346 = units["unit_346"]["hp"];
+	int a347 = units["unit_347"]["hp"];
+	int a348 = units["unit_348"]["hp"];
+	int a349 = units["unit_349"]["hp"];
+	int a350 = units["unit_350"]["hp"];
+	int a351 = units["unit_351"]["hp"];
+	int a352 = units["unit_352"]["hp"];
+	int a353 = units["unit_353"]["hp"];
+	int a354 = units["unit_354"]["hp"];
+	int a355 = units["unit_355"]["hp"];
+	int a356 = units["unit_356"]["hp"];
+	int a357 = units["unit_357"]["hp"];
+	int a358 = units["unit_358"]["hp"];
+	int a359 = units["unit_359"]["hp"];
+	int a360 = units["unit_360"]["hp"];
+	int a361 = units["unit_361"]["hp"];
+	int a362 = units["unit_362"]["hp"];
+	int a363 = units["unit_363"]["hp"];
+	int a364 = units["unit_364"]["hp"];
+	int a365 = units["unit_365"]["hp"];
+	int a366 = units["unit_366"]["hp"];
+	int a367 = units["unit_367"]["hp"];
+	int a368 = units["unit_368"]["hp"];
+	int a369 = units["unit_369"]["hp"];
+	int a370 = units["unit_370"]["hp"];
+	int a371 = units["unit_371"]["hp"];
+	int a372 = units["unit_372"]["hp"];
+	int a373 = units["unit_373"]["hp"];
+	int a374 = units["unit_374"]["hp"];
+	int a375 = units["unit_375"]["hp"];
+	int a376 = units["unit_376"]["hp"];
+	int a377 = units["unit_377"]["hp"];
+	int a378 = units["unit_378"]["hp"];
+	int a379 = units["unit_379"]["hp"];
+	int a380 = units["unit_380"]["hp"];
+	int a381 = units["unit_381"]["hp"];
+	int a382 = units["unit_382"]["hp"];
+	int a383 = units["unit_383"]["hp"];
+	int a384 = units["unit_384"]["hp"];
+	int a385 = units["unit_385"]["hp"];
+	int a386 = units["unit_386"]["hp"];
+	int a387 = units["unit_387"]["hp"];
+	int a388 = units["unit_388"]["hp"];
+	int a389 = units["unit_389"]["hp"];
+	int a390 = units["unit_390"]["hp"];
+	int a391 = units["unit_391"]["hp"];
+	int a392 = units["unit_392"]["hp"];
+	int a393 = units["unit_393"]["hp"];
+	int a394 = units["unit_394"]["hp"];
+	int a395 = units["unit_395"]["hp"];
+	int a396 = units["unit_396"]["hp"];
+	int a397 = units["unit_397"]["hp"];
+	int a398 = units["unit_398"]["hp"];
+	int a399 = units["unit_399"]["hp"];
+	int a400 = units["unit_0"]["hp"];
+	int a401 = units["unit_1"]["hp"];
+	int a402 = units["unit_2"]["hp"];
+	int a403 = units["unit_3"]["hp"];
+	int a404 = units["unit_4"]["hp"];
+	int a405 = units["unit_5"]["hp"];
+	int a406 = units["unit_6"]["hp"];
+	int a407 = units["unit_7"]["hp"];
+	int a408 = units["unit_8"]["hp"];
+	int a409 = units["unit_9"]["hp"];
+	int a410 = units["unit_10"]["hp"];
+	int a411 = units["unit_11"]["hp"];
+	int a412 = units["unit_12"]["hp"];
+	int a413 = units["unit_13"]["hp"];
+	int a414 = units["unit_14"]["hp"];
+	int a415 = units["unit_15"]["hp"];
+	int a416 = units["unit_16"]["hp"];
+	int a417 = units["unit_17"]["hp"];
+	int a418 = units["unit_18"]["hp"];
+	int a419 = units["unit_19"]["hp"];
+	int a420 = units["unit_20"]["hp"];
+	int a421 = units["unit_21"]["hp"];
+	int a422 = units["unit_22"]["hp"];
+	int a423 = units["unit_23"]["hp"];
+	int a424 = units["unit_24"]["hp"];
+	int a425 = units["unit_25"]["hp"];
+	int a426 = units["unit_26"]["hp"];
+	int a427 = units["unit_27"]["hp"];
+	int a428 = units["unit_28"]["hp"];
+	int a429 = units["unit_29"]["hp"];
+	int a430 = units["unit_30"]["hp"];
+	int a431 = units["unit_31"]["hp"];
+	int a432 = units["unit_32"]["hp"];
+	int a433 = units["unit_33"]["hp"];
+	int a434 = units["unit_34"]["hp"];
+	int a435 = units["unit_35"]["hp"];
+	int a436 = units["unit_36"]["hp"];
+	int a437 = units["unit_37"]["hp"];
+	int a438 = units["unit_38"]["hp"];
+	int a439 = units["unit_39"]["hp"];
+	int a440 = units["unit_40"]["hp"];
+	int a441 = units["unit_41"]["hp"];
+	int a442 = units["unit_42"]["hp"];
+	int a443 = units["unit_43"]["hp"];
+	int a444 = units["unit_44"]["hp"];
+	int a445 = units["unit_45"]["hp"];
+	int a446 = units["unit_46"]["hp"];
+	int a447 = units["unit_47"]["hp"];
+	int a448 = units["unit_48"]["hp"];
+	int a449 = units["unit_49"]["hp"];
+	int a450 = units["unit_50"]["hp"];
+	int a451 = units["unit_51"]["hp"];
+	int a452 = units["unit_52"]["hp"];
+	int a453 = units["unit_53"]["hp"];
+	int a454 = units["unit_54"]["hp"];
+	int a455 = units["unit_55"]["hp"];
+	int a456 = units["unit_56"]["hp"];
+	int a457 = units["unit_57"]["hp"];
+	int a458 = units["unit_58"]["hp"];
+	int a459 = units["unit_59"]["hp"];
+	int a460 = units["unit_60"]["hp"];
+	int a461 = units["unit_61"]["hp"];
+	int a462 = units["unit_62"]["hp"];
+	int a463 = units["unit_63"]["hp"];
+	int a464 = units["unit_64"]["hp"];
+	int a465 = units["unit_65"]["hp"];
+	int a466 = units["unit_66"]["hp"];
+	int a467 = units["unit_67"]["hp"];
+	int a468 = units["unit_68"]["hp"];
+	int a469 = units["unit_69"]["hp"];
+	int a470 = units["unit_70"]["hp"];
+	int a471 = units["unit_71"]["hp"];
+	int a472 = units["unit_72"]["hp"];
+	int a473 = units["unit_73"]["hp"];
+	int a474 = units["unit_74"]["hp"];
+	int a475 = units["unit_75"]["hp"];
+	int a476 = units["unit_76"]["hp"];
+	int a477 = units["unit_77"]["hp"];
+	int a478 = units["unit_78"]["hp"];
+	int a479 = units["unit_79"]["hp"];
+	int a480 = units["unit_80"]["hp"];
+	int a481 = units["unit_81"]["hp"];
+	int a482 = units["unit_82"]["hp"];
+	int a483 = units["unit_83"]["hp"];
+	int a484 = units["unit_84"]["hp"];
+	int a485 = units["unit_85"]["hp"];
+	int a486 = units["unit_86"]["hp"];
+	int a487 = units["unit_87"]["hp"];
+	int a488 = units["unit_88"]["hp"];
+	int a489 = units["unit_89"]["hp"];
+	int a490 = units["unit_90"]["hp"];
+	int a491 = units["unit_91"]["hp"];
+	int a492 = units["unit_92"]["hp"];
+	int a493 = units["unit_93"]["hp"];
+	int a494 = units["unit_94"]["hp"];
+	int a495 = units["unit_95"]["hp"];
+	int a496 = units["unit_96"]["hp"];
+	int a497 = units["unit_97"]["hp"];
+	int a498 = units["unit_98"]["hp"];
+	int a499 = units["unit_99"]["hp"];
+	int a500 = units["unit_100"]["hp"];
+	int a501 = units["unit_101"]["hp"];
+	int a502 = units["unit_102"]["hp"];
+	int a503 = units["unit_103"]["hp"];
+	int a504 = units["unit_104"]["hp"];
+	int a505 = units["unit_105"]["hp"];
+	int a506 = units["unit_106"]["hp"];
+	int a507 = units["unit_107"]["hp"];
+	int a508 = units["unit_108"]["hp"];
+	int a509 = units["unit_109"]["hp"];
+	int a510 = units["unit_110"]["hp"];
+	int a511 = units["unit_111"]["hp"];
+	int a512 = units["unit_112"]["hp"];
+	int a513 = units["unit_113"]["hp"];
+	int a514 = units["unit_114"]["hp"];
+	int a515 = units["unit_115"]["hp"];
+	int a516 = units["unit_116"]["hp"];
+	int a517 = units["unit_117"]["hp"];
+	int a518 = units["unit_118"]["hp"];
+	int a519 = units["unit_119"]["hp"];
+	int a520 = units["unit_120"]["hp"];
+	int a521 = units["unit_121"]["hp"];
+	int a522 = units["unit_122"]["hp"];
+	int a523 = units["unit_123"]["hp"];
+	int a524 = units["unit_124"]["hp"];
+	int a525 = units["unit_125"]["hp"];
+	int a526 = units["unit_126"]["hp"];
+	int a527 = units["unit_127"]["hp"];
+	int a528 = units["unit_128"]["hp"];
+	int a529 = units["unit_129"]["hp"];
+	int a530 = units["unit_130"]["hp"];
+	int a531 = units["unit_131"]["hp"];
+	int a532 = units["unit_132"]["hp"];
+	int a533 = units["unit_133"]["hp"];
+	int a534 = units["unit_134"]["hp"];
+	int a535 = units["unit_135"]["hp"];
+	int a536 = units["unit_136"]["hp"];
+	int a537 = units["unit_137"]["hp"];
+	int a538 = units["unit_138"]["hp"];
+	int a539 = units["unit_139"]["hp"];
+	int a540 = units["unit_140"]["hp"];
+	int a541 = units["unit_141"]["hp"];
+	int a542 = units["unit_142"]["hp"];
+	int a543 = units["unit_143"]["hp"];
+	int a544 = units["unit_144"]["hp"];
+	int a545 = units["unit_145"]["hp"];
+	int a546 = units["unit_146"]["hp"];
+	int a547 = units["unit_147"]["hp"];
+	int a548 = units["unit_148"]["hp"];
+	int a549 = units["unit_149"]["hp"];
+	int a550 = units["unit_150"]["hp"];
+	int a551 = units["unit_151"]["hp"];
+	int a552 = units["unit_152"]["hp"];
+	int a553 = units["unit_153"]["hp"];
+	int a554 = units["unit_154"]["hp"];
+	int a555 = units["unit_155"]["hp"];
+	int a556 = units["unit_156"]["hp"];
+	int a557 = units["unit_157"]["hp"];
+	int a558 = units["unit_158"]["hp"];
+	int a559 = units["unit_159"]["hp"];
+	int a560 = units["unit_160"]["hp"];
+	int a561 = units["unit_161"]["hp"];
+	int a562 = units["unit_162"]["hp"];
+	int a563 = units["unit_163"]["hp"];
+	int a564 = units["unit_164"]["hp"];
+	int a565 = units["unit_165"]["hp"];
+	int a566 = units["unit_166"]["hp"];
+	int a567 = units["unit_167"]["hp"];
+	int a568 = units["unit_168"]["hp"];
+	int a569 = units["unit_169"]["hp"];
+	int a570 = units["unit_170"]["hp"];
+	int a571 = units["unit_171"]["hp"];
+	int a572 = units["unit_172"]["hp"];
+	int a573 = units["unit_173"]["hp"];
+	int a574 = units["unit_174"]["hp"];
+	int a575 = units["unit_175"]["hp"];
+	int a576 = units["unit_176"]["hp"];
+	int a577 = units["unit_177"]["hp"];
+	int a578 = units["unit_178"]["hp"];
+	int a579 = units["unit_179"]["hp"];
+	int a580 = units["unit_180"]["hp"];
+	int a581 = units["unit_181"]["hp"];
+	int a582 = units["unit_182"]["hp"];
+	int a583 = units["unit_183"]["hp"];
+	int a584 = units["unit_184"]["hp"];
+	int a585 = units["unit_185"]["hp"];
+	int a586 = units["unit_186"]["hp"];
+	int a587 = units["unit_187"]["hp"];
+	int a588 = units["unit_188"]["hp"];
+	int a589 = units["unit_189"]["hp"];
+	int a590 = units["unit_190"]["hp"];
+	int a591 = units["unit_191"]["hp"];
+	int a592 = units["unit_192"]["hp"];
+	int a593 = units["unit_193"]["hp"];
+	int a594 = units["unit_194"]["hp"];
+	int a595 = units["unit_195"]["hp"];
+	int a596 = units["unit_196"]["hp"];
+	int a597 = units["unit_197"]["hp"];
+	int a598 = units["unit_198"]["hp"];
+	int a599 = units["unit_199"]["hp"];
+	int sum = 0;
+	for (int i = 1; i <= rounds; ++i) {
+		a0 = (a0 + a5 + i) % 10007;
+		a9 = (a9 + a14 + i) % 10007;
+		a18 = (a18 + a23 + i) % 10007;
+		a27 = (a27 + a32 + i) % 10007;
+		a36 = (a36 + a41 + i) % 10007;
+		a45 = (a45 + a50 + i) % 10007;
+		a54 = (a54 + a59 + i) % 10007;
+		a63 = (a63 + a68 + i) % 10007;
+		a72 = (a72 + a77 + i) % 10007;
+		a81 = (a81 + a86 + i) % 10007;
+		a90 = (a90 + a95 + i) % 10007;
+		a99 = (a99 + a104 + i) % 10007;
+		a108 = (a108 + a113 + i) % 10007;
+		a117 = (a117 + a122 + i) % 10007;
+		a126 = (a126 + a131 + i) % 10007;
+		a135 = (a135 + a140 + i) % 10007;
+		a144 = (a144 + a149 + i) % 10007;
+		a153 = (a153 + a158 + i) % 10007;
+		a162 = (a162 + a167 + i) % 10007;
+		a171 = (a171 + a176 + i) % 10007;
+		a180 = (a180 + a185 + i) % 10007;
+		a189 = (a189 + a194 + i) % 10007;
+		a198 = (a198 + a203 + i) % 10007;
+		a207 = (a207 + a212 + i) % 10007;
+		a216 = (a216 + a221 + i) % 10007;
+		a225 = (a225 + a230 + i) % 10007;
+		a234 = (a234 + a239 + i) % 10007;
+		a243 = (a243 + a248 + i) % 10007;
+		a252 = (a252 + a257 + i) % 10007;
+		a261 = (a261 + a266 + i) % 10007;
+		a270 = (a270 + a275 + i) % 10007;
+		a279 = (a279 + a284 + i) % 10007;
+		a288 = (a288 + a293 + i) % 10007;
+		a297 = (a297 + a302 + i) % 10007;
+		a306 = (a306 + a311 + i) % 10007;
+		a315 = (a315 + a320 + i) % 10007;
+		a324 = (a324 + a329 + i) % 10007;
+		a333 = (a333 + a338 + i) % 10007;
+		a342 = (a342 + a347 + i) % 10007;
+		a351 = (a351 + a356 + i) % 10007;
+		a360 = (a360 + a365 + i) % 10007;
+		a369 = (a369 + a374 + i) % 10007;
+		a378 = (a378 + a383 + i) % 10007;
+		a387 = (a387 + a392 + i) % 10007;
+		a396 = (a396 + a401 + i) % 10007;
+		a405 = (a405 + a410 + i) % 10007;
+		a414 = (a414 + a419 + i) % 10007;
+		a423 = (a423 + a428 + i) % 10007;
+		a432 = (a432 + a437 + i) % 10007;
+		a441 = (a441 + a446 + i) % 10007;
+		a450 = (a450 + a455 + i) % 10007;
+		a459 = (a459 + a464 + i) % 10007;
+		a468 = (a468 + a473 + i) % 10007;
+		a477 = (a477 + a482 + i) % 10007;
+		a486 = (a486 + a491 + i) % 10007;
+		a495 = (a495 + a500 + i) % 10007;
+		a504 = (a504 + a509 + i) % 10007;
+		a513 = (a513 + a518 + i) % 10007;
+		a522 = (a522 + a527 + i) % 10007;
+		a531 = (a531 + a536 + i) % 10007;
+		a540 = (a540 + a545 + i) % 10007;
+		a549 = (a549 + a554 + i) % 10007;
+		a558 = (a558 + a563 + i) % 10007;
+		a567 = (a567 + a572 + i) % 10007;
+		a576 = (a576 + a581 + i) % 10007;
+		a585 = (a585 + a590 + i) % 10007;
+		a594 = (a594 + a599 + i) % 10007;
+		sum = (sum + a0 + a594) % 1000003;
+	}
+	sum = sum + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19;
+	sum = sum + a20 + a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29 + a30 + a31 + a32 + a33 + a34 + a35 + a36 + a37 + a38 + a39;
+	sum = sum + a40 + a41 + a42 + a43 + a44 + a45 + a46 + a47 + a48 + a49 + a50 + a51 + a52 + a53 + a54 + a55 + a56 + a57 + a58 + a59;
+	sum = sum + a60 + a61 + a62 + a63 + a64 + a65 + a66 + a67 + a68 + a69 + a70 + a71 + a72 + a73 + a74 + a75 + a76 + a77 + a78 + a79;
+	sum = sum + a80 + a81 + a82 + a83 + a84 + a85 + a86 + a87 + a88 + a89 + a90 + a91 + a92 + a93 + a94 + a95 + a96 + a97 + a98 + a99;
+	sum = sum + a100 + a101 + a102 + a103 + a104 + a105 + a106 + a107 + a108 + a109 + a110 + a111 + a112 + a113 + a114 + a115 + a116 + a117 + a118 + a119;
+	sum = sum + a120 + a121 + a122 + a123 + a124 + a125 + a126 + a127 + a128 + a129 + a130 + a131 + a132 + a133 + a134 + a135 + a136 + a137 + a138 + a139;
+	sum = sum + a140 + a141 + a142 + a143 + a144 + a145 + a146 + a147 + a148 + a149 + a150 + a151 + a152 + a153 + a154 + a155 + a156 + a157 + a158 + a159;
+	sum = sum + a160 + a161 + a162 + a163 + a164 + a165 + a166 + a167 + a168 + a169 + a170 + a171 + a172 + a173 + a174 + a175 + a176 + a177 + a178 + a179;
+	sum = sum + a180 + a181 + a182 + a183 + a184 + a185 + a186 + a187 + a188 + a189 + a190 + a191 + a192 + a193 + a194 + a195 + a196 + a197 + a198 + a199;
+	sum = sum + a200 + a201 + a202 + a203 + a204 + a205 + a206 + a207 + a208 + a209 + a210 + a211 + a212 + a213 + a214 + a215 + a216 + a217 + a218 + a219;
+	sum = sum + a220 + a221 + a222 + a223 + a224 + a225 + a226 + a227 + a228 + a229 + a230 + a231 + a232 + a233 + a234 + a235 + a236 + a237 + a238 + a239;
+	sum = sum + a240 + a241 + a242 + a243 + a244 + a245 + a246 + a247 + a248 + a249 + a250 + a251 + a252 + a253 + a254 + a255 + a256 + a257 + a258 + a259;
+	sum = sum + a260 + a261 + a262 + a263 + a264 + a265 + a266 + a267 + a268 + a269 + a270 + a271 + a272 + a273 + a274 + a275 + a276 + a277 + a278 + a279;
+	sum = sum + a280 + a281 + a282 + a283 + a284 + a285 + a286 + a287 + a288 + a289 + a290 + a291 + a292 + a293 + a294 + a295 + a296 + a297 + a298 + a299;
+	sum = sum + a300 + a301 + a302 + a303 + a304 + a305 + a306 + a307 + a308 + a309 + a310 + a311 + a312 + a313 + a314 + a315 + a316 + a317 + a318 + a319;
+	sum = sum + a320 + a321 + a322 + a323 + a324 + a325 + a326 + a327 + a328 + a329 + a330 + a331 + a332 + a333 + a334 + a335 + a336 + a337 + a338 + a339;
+	sum = sum + a340 + a341 + a342 + a343 + a344 + a345 + a346 + a347 + a348 + a349 + a350 + a351 + a352 + a353 + a354 + a355 + a356 + a357 + a358 + a359;
+	sum = sum + a360 + a361 + a362 + a363 + a364 + a365 + a366 + a367 + a368 + a369 + a370 + a371 + a372 + a373 + a374 + a375 + a376 + a377 + a378 + a379;
+	sum = sum + a380 + a381 + a382 + a383 + a384 + a385 + a386 + a387 + a388 + a389 + a390 + a391 + a392 + a393 + a394 + a395 + a396 + a397 + a398 + a399;
+	sum = sum + a400 + a401 + a402 + a403 + a404 + a405 + a406 + a407 + a408 + a409 + a410 + a411 + a412 + a413 + a414 + a415 + a416 + a417 + a418 + a419;
+	sum = sum + a420 + a421 + a422 + a423 + a424 + a425 + a426 + a427 + a428 + a429 + a430 + a431 + a432 + a433 + a434 + a435 + a436 + a437 + a438 + a439;
+	sum = sum + a440 + a441 + a442 + a443 + a444 + a445 + a446 + a447 + a448 + a449 + a450 + a451 + a452 + a453 + a454 + a455 + a456 + a457 + a458 + a459;
+	sum = sum + a460 + a461 + a462 + a463 + a464 + a465 + a466 + a467 + a468 + a469 + a470 + a471 + a472 + a473 + a474 + a475 + a476 + a477 + a478 + a479;
+	sum = sum + a480 + a481 + a482 + a483 + a484 + a485 + a486 + a487 + a488 + a489 + a490 + a491 + a492 + a493 + a494 + a495 + a496 + a497 + a498 + a499;
+	sum = sum + a500 + a501 + a502 + a503 + a504 + a505 + a506 + a507 + a508 + a509 + a510 + a511 + a512 + a513 + a514 + a515 + a516 + a517 + a518 + a519;
+	sum = sum + a520 + a521 + a522 + a523 + a524 + a525 + a526 + a527 + a528 + a529 + a530 + a531 + a532 + a533 + a534 + a535 + a536 + a537 + a538 + a539;
+	sum = sum + a540 + a541 + a542 + a543 + a544 + a545 + a546 + a547 + a548 + a549 + a550 + a551 + a552 + a553 + a554 + a555 + a556 + a557 + a558 + a559;
+	sum = sum + a560 + a561 + a562 + a563 + a564 + a565 + a566 + a567 + a568 + a569 + a570 + a571 + a572 + a573 + a574 + a575 + a576 + a577 + a578 + a579;
+	sum = sum + a580 + a581 + a582 + a583 + a584 + a585 + a586 + a587 + a588 + a589 + a590 + a591 + a592 + a593 + a594 + a595 + a596 + a597 + a598 + a599;
+	return sum;
+}
+
+void timed(string name, function body) {
+	auto from = time::engine_elapsed();
+	var answer = body();
+	print(`${name} ${answer}`);
+	print(`# ${name} ${time::engine_elapsed() - from}`);
+}
+var cfg = build();
+array<string> keys = [];
+for (int i = 0; i < 400; ++i) { keys.push(`unit_${i}`); }
+timed("build", []() { int n = 0; for (int i = 1; i <= 300; ++i) { var made = build(); n += made["curve"].size(); } return n; });
+timed("fights", []() { return fights(cfg, keys, 2000000); });
+timed("walk", []() { return walk(cfg, 2000); });
+timed("change", []() { return change(cfg, keys, 2000000); });
+timed("many_180", []() { return many_180(cfg["units"], 3000000); });
+timed("many_600", []() { return many_600(cfg["units"], 300000); });

@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -61,7 +61,7 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <h3 id="modules-and-the-interpreter">Modules and the interpreter<a class="hlink" href="#modules-and-the-interpreter" aria-label="link">&#8203;</a></h3>
 <div class="tablewrap"><table><thead><tr><th>pybind11 / Boost.Python</th><th>JaiScript</th></tr></thead><tbody>
 <tr><td><code>PYBIND11_MODULE(game, m)</code>, <code>PYBIND11_EMBEDDED_MODULE(game, m)</code>, <code>BOOST_PYTHON_MODULE(game)</code></td><td>bindings run against an engine: binder chains and <code>add_function</code> calls in a function the host calls per engine, or a <code>static jai::registrar&lt;T, void&gt;</code> per class applied with <code>jai::bind_registrar(eng)</code>. Script sees the names without an import</td></tr>
-<tr><td><code>py::scoped_interpreter guard{};</code>, <code>Py_Initialize()</code></td><td><code>auto eng = jai::engine::make();</code>; engines share nothing, so a program runs as many as it needs</td></tr>
+<tr><td><code>py::scoped_interpreter guard{};</code>, <code>Py_Initialize()</code></td><td><code>auto eng = jai::engine::make();</code>; engines share no script state, so a program runs as many as it needs</td></tr>
 <tr><td>the GIL, <code>py::gil_scoped_release</code> / <code>gil_scoped_acquire</code></td><td>no lock: an engine serves one thread at a time, and another thread makes its own engine</td></tr>
 <tr><td><code>py::exec(code)</code>, <code>py::eval_file(path)</code>, <code>bp::exec</code></td><td><code>eng-&gt;execute(code)</code>, <code>eng-&gt;execute_file(path)</code></td></tr>
 <tr><td><code>py::module_::import("enemies")</code>, <code>import enemies</code> in script</td><td><code>import "enemies.jai";</code>, resolved through <code>eng-&gt;add_include_path(dir)</code></td></tr>
@@ -85,7 +85,7 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <tr><td><code>.def_property("hp", &amp;Monster::health, &amp;Monster::setHealth)</code>, <code>.add_property(...)</code></td><td><code>.property("hp", &amp;Monster::health, &amp;Monster::setHealth)</code></td></tr>
 <tr><td><code>.def(py::self == py::self)</code>, <code>.def(bp::self == bp::self)</code></td><td><code>.method("==", &amp;Monster::operator==)</code>; <code>!=</code> follows from <code>==</code></td></tr>
 <tr><td><code>.def_static(...)</code>, <code>.staticmethod(...)</code></td><td><code>.static_method("name", fn)</code>, called as <code>Monster::name()</code></td></tr>
-<tr><td><code>py::enum_&lt;Mood&gt;</code>, <code>bp::enum_</code></td><td>an enum crosses as its integer; a script <code>enum</code> with the same values names them</td></tr>
+<tr><td><code>py::enum_&lt;Mood&gt;</code>, <code>bp::enum_</code></td><td><a href="../embedding/02-dynamic-binder.html#cpp-enums"><code>jai::enum_registrar&lt;Mood&gt;</code></a>: the enum is a script enum with the host&#x27;s numbers, its values crossing as its own type (<code>jai::enum_flags</code> for a <code>py::arithmetic()</code> flags enum); an enum no registrar names crosses as its integer</td></tr>
 <tr><td>a trampoline class with <code>PYBIND11_OVERRIDE</code>, <code>bp::wrapper</code></td><td>no counterpart. A script class can derive the bound class and override a method (<a href="../embedding/13-script-extensible.html">extend</a>), and the override runs wherever script calls it; a call C++ makes runs the C++ body. C++ reaches script through a <code>std::function</code> parameter or a signal</td></tr>
 <tr><td><code>py::dynamic_attr()</code></td><td>no ad-hoc attributes: a script class that derives the bound class declares its fields</td></tr>
 </tbody></table></div>
@@ -107,6 +107,12 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 
 <h2 id="a-class-converted">A class converted<a class="hlink" href="#a-class-converted" aria-label="link">&#8203;</a></h2>
 <p>The <code>Entity</code> and <code>Monster</code> classes of <a href="06-from-chaiscript.html#classes-in-full">From ChaiScript</a> (two constructors, an overloaded method, a getter and setter pair, an operator, a base class), and a function that throws:</p>
+<div class="tabs" id="game-tabs">
+<div class="tab-list" role="tablist" aria-label="The module in pybind11 and in JaiScript" hidden>
+<button type="button" role="tab" id="game-tab-pybind" aria-controls="game-pybind" aria-selected="true">pybind11</button>
+<button type="button" role="tab" id="game-tab-jai" aria-controls="game-jai" aria-selected="false" tabindex="-1">JaiScript</button>
+</div>
+<div class="tab-panel" id="game-pybind" role="tabpanel" aria-labelledby="game-tab-pybind" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (pybind11)</span><pre><code class="lang-cpp">#include &lt;pybind11/embed.h&gt;
 #include &lt;pybind11/operators.h&gt;
 
@@ -137,6 +143,8 @@ PYBIND11_EMBEDDED_MODULE(game, m) {
     m.attr("HOST_SEED") = 42;
 }</code></pre></div>
 <p>The Boost.Python module has the same lines under the spellings in the tables above; its first constructor is an argument of <code>class_</code> (<code>class_&lt;Monster, bases&lt;Entity&gt;, std::shared_ptr&lt;Monster&gt;&gt;("Monster", init&lt;&gt;())</code>).</p>
+</div>
+<div class="tab-panel" id="game-jai" role="tabpanel" aria-labelledby="game-tab-jai" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (JaiScript)</span><pre><code class="lang-cpp">#include &lt;jaiscript/jaiscript.hpp&gt;
 #include &lt;jaiscript/stdlib/stdlib.hpp&gt;
 
@@ -160,7 +168,15 @@ void bind_game(jai::engine&amp; eng) {
     eng.add_function("load_level", &amp;load_level);
     eng.add_global("HOST_SEED", int64_t{42});
 }</code></pre></div>
+</div>
+</div>
 <p>The same session in each script:</p>
+<div class="tabs" id="session-tabs">
+<div class="tab-list" role="tablist" aria-label="The session in Python and in JaiScript" hidden>
+<button type="button" role="tab" id="session-tab-python" aria-controls="session-python" aria-selected="true">Python</button>
+<button type="button" role="tab" id="session-tab-jai" aria-controls="session-jai" aria-selected="false" tabindex="-1">JaiScript</button>
+</div>
+<div class="tab-panel" id="session-python" role="tabpanel" aria-labelledby="session-tab-python" tabindex="0">
 <div class="codeblock cb-plain"><span class="cb-label">python</span><pre><code class="lang-plain">import game
 m = game.Monster("ogre", 30)
 m.damage(5)
@@ -171,17 +187,27 @@ try:
     game.load_level("")
 except RuntimeError as e:
     print("script caught:", e)</code></pre></div>
+</div>
+<div class="tab-panel" id="session-jai" role="tabpanel" aria-labelledby="session-tab-jai" tabindex="0">
 <div class="codeblock cb-jai" data-host="bind_game above"><span class="cb-label">jaiscript (with the host above)</span><pre><code class="lang-jai">var m = Monster("ogre", 30);
 m.damage(5);
 m.damage(10, 1.5);
 m.hp -= 100;
 print(m.name, " hp=", m.hp, " alive=", m.alive(), " max=", m.max_hp, " ", m.describe(), " ", describe(m));
 try { load_level(""); } catch (e) { print("script caught: ", e); }</code></pre></div>
+</div>
+</div>
 <div class="codeblock cb-output"><span class="cb-label">output (both)</span><pre><code class="lang-output">ogre hp=0 alive=false max=100 monster ogre monster ogre
 script caught: level name is empty</code></pre></div>
 <p>(Python prints <code>False</code> where the JaiScript line prints <code>false</code>.) Only the holder argument has no counterpart.</p>
 
 <h2 id="calling-into-script">Calling into script<a class="hlink" href="#calling-into-script" aria-label="link">&#8203;</a></h2>
+<div class="tabs" id="calls-tabs">
+<div class="tab-list" role="tablist" aria-label="Calls into script in pybind11 and in JaiScript" hidden>
+<button type="button" role="tab" id="calls-tab-pybind" aria-controls="calls-pybind" aria-selected="true">pybind11</button>
+<button type="button" role="tab" id="calls-tab-jai" aria-controls="calls-jai" aria-selected="false" tabindex="-1">JaiScript</button>
+</div>
+<div class="tab-panel" id="calls-pybind" role="tabpanel" aria-labelledby="calls-tab-pybind" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (pybind11)</span><pre><code class="lang-cpp">py::scoped_interpreter guard{};
 py::module_::import("game");                                     // registers Monster before one crosses
 py::object main = py::module_::import("__main__");
@@ -197,6 +223,8 @@ try {
 } catch (const py::error_already_set&amp; e) {
     std::cerr &lt;&lt; e.what();
 }</code></pre></div>
+</div>
+<div class="tab-panel" id="calls-jai" role="tabpanel" aria-labelledby="calls-tab-jai" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (JaiScript)</span><pre><code class="lang-cpp">auto eng = jai::engine::make();
 jai::stdlib::register_all(eng);
 bind_game(*eng);
@@ -213,6 +241,8 @@ try {
 } catch (const jai::script_exception&amp; e) {
     std::cerr &lt;&lt; e.what();                                       // from script
 }</code></pre></div>
+</div>
+</div>
 
 <h2 id="python-habits">Python habits that get a different answer<a class="hlink" href="#python-habits" aria-label="link">&#8203;</a></h2>
 <p>JaiScript's semantics are C++'s. A dynamic-language habit that changes is usually covered in <a href="01-from-javascript.html">From JavaScript</a> and <a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a>. The spellings:</p>
@@ -244,7 +274,7 @@ print(c.count, " ", scores.size(), " ", copy.size(), " ", 7 / 2, " ", 7.0 / 2, "
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

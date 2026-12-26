@@ -5,13 +5,13 @@
 
 #include <jaiscript/serialization/serialization_metadata.hpp>
 #include <jaiscript/serialization/traits.hpp> //jai::access, named non-dependently by the load_and_construct probe below
+#include <jaiscript/detail/published_copy.hpp>
 #include <jaiscript/detail/static_type_name.hpp>
 
 #include <cstdio>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <string>
 #include <typeindex>
 #include <unordered_map>
@@ -321,12 +321,23 @@ private:
         void* (*adjust)(void*); // Derived* -> Base* (stateless, so a plain function pointer)
     };
 
-    // dynamic_binder::base_class<>() and runtime registrars write here from whichever thread builds an engine
-    mutable std::shared_mutex mutex_;
-    std::unordered_map<std::type_index, type_entry> by_rtti_;
-    std::unordered_map<std::string, const type_entry*> by_name_;
-    // Direct Derived->Base adjusters; adjust_to_base() composes them transitively
-    std::unordered_map<std::type_index, std::vector<base_edge>> base_edges_;
+    struct tables {
+        std::unordered_map<std::type_index, const type_entry*> by_rtti;
+        std::unordered_map<std::string, const type_entry*> by_name;
+        // Direct Derived->Base adjusters; adjust_to_base() composes them transitively
+        std::unordered_map<std::type_index, std::vector<base_edge>> base_edges;
+        bool has_edge(std::type_index derived, std::type_index base) const;
+    };
+
+    const tables& read() const { return published_.read(tables_, mutex_); }
+
+    // dynamic_binder::base_class<>() and runtime registrars write from whichever thread builds an engine; what repeats itself for
+    // each engine asks the published copy first
+    mutable std::mutex mutex_;
+    std::unordered_map<std::type_index, type_entry> entries_;
+    tables tables_;
+    ::jai::detail::published_copy<tables> published_;
+    std::vector<decltype(entries_)::node_type> replaced_;   // another thread may still be using one
 };
 
 // Free-function entry points named ahead of this header by jai::registrar and

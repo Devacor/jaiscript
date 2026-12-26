@@ -12,7 +12,7 @@ int CHOSEN_HUE;
 array<string> HUE_NAMES = ["Swamp Green", "Teal", "Olive", "Mud Brown", "Blue Steel", "Brick Red", "Royal Purple", "Mint",
 	"Tan", "Charcoal", "Albino", "Emerald", "Crimson", "Moss", "Gold", "Ocean"];
 
-array<string> TM_MAIN = ["Single player", "Host a game", "Join a game", "Quit"];
+array<string> TM_MAIN = ONLINE ? ["Single player", "Host a game", "Join a game", "Quit"] : ["Single player", "Quit"];
 
 // ---- the title's pages: main, host, join, connecting, failed
 string TM_PAGE;
@@ -65,7 +65,7 @@ void recent_save() {
 	string text = "GATORQUEST-SERVERS 1\n";
 	for (int i = 0; i < RECENT_ADDR.size(); ++i) { text += `server ${RECENT_ADDR[i]} ${RECENT_PORT[i]} ${RECENT_NAME[i]}\n`; }
 	file::make_directories(save_dir());
-	file::write(recent_path(), text);
+	auto _ = file::write(recent_path(), text);
 }
 
 void recent_remove(int i) {
@@ -263,9 +263,9 @@ string title_key(string k) {
 		else if (k == "right") { TM_HUE = (TM_HUE + 1) % 16; }
 		else if (k == "enter") {
 			if (TM_SEL == 0) { return "single"; }
+			if (TM_SEL == TM_MAIN.size() - 1) { return "quit"; }
 			if (TM_SEL == 1) { tm_open("host"); TM_SEL = 1; return ""; }
 			if (TM_SEL == 2) { tm_open("join"); if (TM_ADDR != "") { TM_SEL = 2; } return ""; }
-			return "quit";
 		}
 		else { tm_edit_name(k); }
 		return "";
@@ -295,7 +295,7 @@ string title_key(string k) {
 		else if (TM_SEL < back && (k == "delete" || k == "backspace")) {
 			recent_remove(TM_SEL - 3);
 			recent_save();
-			TM_SEL = imin(TM_SEL, 2 + RECENT_ADDR.size());
+			TM_SEL = math::min(TM_SEL, 2 + RECENT_ADDR.size());
 		}
 		return "";
 	}
@@ -317,7 +317,7 @@ array<string> title_pane(int w, int rows) {
 	array<string> out;
 	pane_begin(w);
 	pane_add("1;38;2;40;30;10;48;2;120;190;70", " \xe2\x98\xbc GATOR QUEST ");
-	pane_add("38;2;120;190;70", " " + string::repeat("\xe2\x96\x93", imax(0, w - 16)));
+	pane_add("38;2;120;190;70", " " + string::repeat("\xe2\x96\x93", math::max(0, w - 16)));
 	out.push(pane_end());
 	string cursor = FRAME % 20 < 10 ? "_" : " ";
 	string red = "38;2;240;100;80";
@@ -380,7 +380,7 @@ array<string> title_pane(int w, int rows) {
 		string step = TM_SAID ? "waiting for the host to let us in" : "opening the connection";
 		int dots = (FRAME / 8) % 4;
 		out.push(pane_line(SGR_TEXT, "   " + step + string::repeat(".", dots), w));
-		out.push(pane_line(SGR_DIM, `   ${imax(0, NOW_MS - TM_T0) / 1000} s`, w));
+		out.push(pane_line(SGR_DIM, `   ${math::max(0, NOW_MS - TM_T0) / 1000} s`, w));
 	} else {
 		out.push(rule(TM_FAIL_TITLE, w));
 		tm_wrapped(out, red, TM_FAIL, w);
@@ -440,7 +440,7 @@ string title_screen(bool has_save, int auto_frames) {
 	while (true) {
 		int frame_start = cast<int>(time::engine_elapsed() * 1000);
 		NOW_MS = loop_clock_ms();
-		int dt = imin(250, NOW_MS - last);
+		int dt = math::min(250, NOW_MS - last);
 		last = NOW_MS;
 		acc = acc + dt;
 		frames = frames + 1;
@@ -495,7 +495,7 @@ string title_frame(bool has_save) {
 	int ly = VH / 8 + 2;
 	draw_logo(logo, (VW - lw) / 2, ly, scale, t);
 	string sub = TM_PAGE == "host" ? "HOST A GAME" : (TM_PAGE == "join" || TM_PAGE == "connecting" || TM_PAGE == "failed" ? "JOIN A GAME" : "A SWAMP IN NEED OF A HERO");
-	if (TM_PAGE == "main") { sub = sub.substr(0, iclamp(t - 40, 0, sub.size())); }
+	if (TM_PAGE == "main") { sub = sub.substr(0, math::clamp(t - 40, 0, sub.size())); }
 	draw_text_px(sub, (VW - text_px_width(sub, 1)) / 2, ly + 5 * scale + 6, rgb(250, 220, 120), COL_BLACK, 1);
 	int gs = VH >= 130 ? 4 : (VH >= 100 ? 3 : 2);
 	int gy = ly + 5 * scale + 16;
@@ -564,7 +564,7 @@ int run_title_shots() {
 		string frame = title_frame(false);
 		frame_hash = mix32(frame_hash, text_checksum(frame));
 		string name = dir + "/title_" + pages[i];
-		file::write(name + ".ans", frame);
+		auto _ = file::write(name + ".ans", frame);
 		string sketch = "";
 		array<string> pane = title_pane(PANE_WIDTH, VIEW_ROWS);
 		string ramp = " .:-=+*#%@";
@@ -573,12 +573,12 @@ int run_title_shots() {
 			for (int x = 0; x < VW; ++x) {
 				int a = PIX[(r * 2) * VW + x];
 				int b = PIX[(r * 2 + 1) * VW + x];
-				int lum = (PAL_R[a] * 3 + PAL_G[a] * 5 + PAL_B[a] * 2 + PAL_R[b] * 3 + PAL_G[b] * 5 + PAL_B[b] * 2) / 20;
-				row += ramp.substr(iclamp(lum * 10 / 256, 0, 9), 1);
+				int lum = math::dot(PAL_RGB[a] + PAL_RGB[b], math::ivec3(3, 5, 2)) / 20;
+				row += ramp.substr(math::clamp(lum * 10 / 256, 0, 9), 1);
 			}
 			sketch += row + strip_sgr(pane[r]) + "\n";
 		}
-		file::write(name + ".txt", sketch + title_keys_hint() + "\n");
+		auto _ = file::write(name + ".txt", sketch + title_keys_hint() + "\n");
 		png_write_canvas(name + ".png", 3);
 	}
 	print(`wrote ${pages.size()} title page captures to ${dir} (FRAME_HASH ${frame_hash})`);

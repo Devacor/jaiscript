@@ -1,0 +1,285 @@
+// eventsim: a discrete-event simulation of a service desk. A timer queue runs
+// callbacks (lambdas capturing state by value and by reference) and coroutine
+// processes (maintenance, an auditor) that yield their next delay.
+
+const int HASH_MOD = 1000000007;
+const int SERVERS = 4;
+const int CUSTOMERS = 4000;
+const int SEEDS = 6;
+const int MAX_QUEUE = 12;
+
+class Rng {
+    int state = 1;
+    Rng(int seed) { state = seed; }
+    int next() {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        return state;
+    }
+    int below(int n) { return (next() / 65536) % n; }
+}
+
+class Event {
+    int time;
+    int seq;
+    function<void()> action;
+}
+
+class Scheduler {
+    array<Event> queue;    // sorted latest first, so the next event is at the back
+    int now = 0;
+    int seq = 0;
+    int fired = 0;
+
+    bool later(const Event& e, int time, int order) {
+        return e.time > time || (e.time == time && e.seq > order);
+    }
+
+    void at(int time, function<void()> action) {
+        int order = seq;
+        seq++;
+        int lo = 0;
+        int hi = queue.size();
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (later(queue[mid], time, order)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        queue.insert(lo, Event{time, order, action});
+    }
+
+    void after(int delay, function<void()> action) {
+        at(now + delay, action);
+    }
+
+    bool run_next() {
+        if (queue.empty()) {
+            return false;
+        }
+        Event e = queue.pop();
+        now = e.time;
+        fired++;
+        e.action();
+        return true;
+    }
+}
+
+class Shop {
+    Scheduler sched;
+    Rng rng = Rng(1);
+    array<int> busy;        // the customer at each server, -1 when idle
+    array<bool> up;         // false while a server is being repaired
+    array<int> waiting;     // customer ids in arrival order
+    map<int, int> arrived;  // customer id -> arrival time
+    int served = 0;
+    int reneged = 0;
+    int balked = 0;
+    int total_wait = 0;
+    int max_queue = 0;
+    int log_hash = 0;
+
+    Shop(int seed) {
+        rng = Rng(seed);
+        busy = array<int>(SERVERS, -1);
+        up = array<bool>(SERVERS, true);
+    }
+
+    void note(int code) {
+        log_hash = (log_hash * 31 + code + sched.now) % HASH_MOD;
+    }
+
+    int free_server() {
+        for (int s = 0; s < SERVERS; s++) {
+            if (up[s] && busy[s] < 0) {
+                return s;
+            }
+        }
+        return -1;
+    }
+
+    void start(int id, int s) {
+        busy[s] = id;
+        total_wait += sched.now - arrived[id];
+        int duration = 3 + rng.below(10);
+        note(1);
+        sched.after(duration, [this, id, s]() { finish(id, s); });
+    }
+
+    void finish(int id, int s) {
+        busy[s] = -1;
+        served++;
+        arrived.erase(id);
+        note(2);
+        pull_next(s);
+    }
+
+    void pull_next(int s) {
+        if (up[s] && busy[s] < 0 && !waiting.empty()) {
+            int next = waiting[0];
+            waiting.remove(0);
+            start(next, s);
+        }
+    }
+
+    void arrive(int id) {
+        arrived[id] = sched.now;
+        int s = free_server();
+        if (s >= 0) {
+            start(id, s);
+            return;
+        }
+        if (waiting.size() >= MAX_QUEUE) {
+            balked++;
+            arrived.erase(id);
+            note(3);
+            return;
+        }
+        waiting.push(id);
+        if (waiting.size() > max_queue) {
+            max_queue = waiting.size();
+        }
+        int patience = 10 + rng.below(25);
+        sched.after(patience, [this, id]() {
+            int at = waiting.index_of(id);
+            if (at >= 0) {
+                waiting.remove(at);
+                arrived.erase(id);
+                reneged++;
+                note(4);
+            }
+        });
+    }
+}
+
+// A server runs for a while, goes down for repair, comes back, a few times over.
+coroutine int maintenance(shared_ptr<Shop> shop, int server, int cycles) {
+    for (int c = 0; c < cycles; c++) {
+        yield 60 + shop.rng.below(80);
+        shop.up[server] = false;
+        shop.note(5 + server);
+        yield 8 + shop.rng.below(12);
+        shop.up[server] = true;
+        shop.note(10 + server);
+        shop.pull_next(server);
+    }
+}
+
+// Every period, look at how long the oldest waiting customer has waited.
+coroutine int auditor(shared_ptr<Shop> shop, int period, int audits) {
+    for (int a = 0; a < audits; a++) {
+        yield period;
+        int oldest = 0;
+        for (int id : shop.waiting) {
+            int waited = shop.sched.now - shop.arrived[id];
+            if (waited > oldest) {
+                oldest = waited;
+            }
+        }
+        shop.note(100 + oldest);
+    }
+}
+
+// Step a process; while it yields a delay, come back after that delay.
+void drive(shared_ptr<Shop> shop, coroutine<int> proc) {
+    int delay = 0;
+    if (proc.advance(delay)) {
+        shop.sched.after(delay, [shop, proc]() { drive(shop, proc); });
+    }
+}
+
+class SimResult {
+    int served = 0;
+    int reneged = 0;
+    int balked = 0;
+    int total_wait = 0;
+    int max_queue = 0;
+    int fired = 0;
+    int end_time = 0;
+    int samples = 0;
+    int queue_area = 0;
+    int busy_area = 0;
+    int log_hash = 0;
+}
+
+SimResult run_sim(int seed) {
+    auto shop = make_shared<Shop>(seed);
+    int next_id = 0;
+    int samples = 0;
+    int queue_area = 0;
+    int busy_area = 0;
+
+    function<void()> arrival;
+    arrival = [&next_id, &arrival, shop]() {
+        next_id++;
+        shop.arrive(next_id);
+        if (next_id < CUSTOMERS) {
+            shop.sched.after(1 + shop.rng.below(3), arrival);
+        }
+    };
+    shop.sched.at(0, arrival);
+
+    function<void()> sample;
+    sample = [&]() {
+        samples++;
+        queue_area += shop.waiting.size();
+        for (int b : shop.busy) {
+            if (b >= 0) {
+                busy_area++;
+            }
+        }
+        if (next_id < CUSTOMERS || !shop.waiting.empty()) {
+            shop.sched.after(5, sample);
+        }
+    };
+    shop.sched.at(0, sample);
+
+    for (int s = 0; s < SERVERS; s++) {
+        drive(shop, maintenance(shop, s, 16));
+    }
+    drive(shop, auditor(shop, 37, 200));
+
+    while (shop.sched.run_next()) {
+    }
+
+    SimResult result;
+    result.served = shop.served;
+    result.reneged = shop.reneged;
+    result.balked = shop.balked;
+    result.total_wait = shop.total_wait;
+    result.max_queue = shop.max_queue;
+    result.fired = shop.sched.fired;
+    result.end_time = shop.sched.now;
+    result.samples = samples;
+    result.queue_area = queue_area;
+    result.busy_area = busy_area;
+    result.log_hash = shop.log_hash;
+    return result;
+}
+
+print("eventsim: {} runs, {} customers, {} servers", SEEDS, CUSTOMERS, SERVERS);
+
+print("begin");
+int checksum = 0;
+SimResult total;
+for (int run = 1; run <= SEEDS; run++) {
+    SimResult r = run_sim(run * 7919);
+    checksum = (checksum * 1000003 + r.log_hash) % HASH_MOD;
+    total.served += r.served;
+    total.reneged += r.reneged;
+    total.balked += r.balked;
+    total.total_wait += r.total_wait;
+    total.fired += r.fired;
+    total.end_time += r.end_time;
+    total.samples += r.samples;
+    total.queue_area += r.queue_area;
+    total.busy_area += r.busy_area;
+    if (r.max_queue > total.max_queue) {
+        total.max_queue = r.max_queue;
+    }
+}
+print("end");
+print("served {} reneged {} balked {} wait {} max_queue {}", total.served, total.reneged, total.balked, total.total_wait, total.max_queue);
+print("events {} time {} samples {} queue_area {} busy_area {}", total.fired, total.end_time, total.samples, total.queue_area, total.busy_area);
+print("checksum {}", checksum);

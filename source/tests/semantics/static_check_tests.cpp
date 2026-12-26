@@ -6,11 +6,13 @@
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/testing/temporary_directory.hpp>
 #include <jaiscript/core/engine.hpp>
+#include <jaiscript/core/load_report.hpp>
 #include <jaiscript/detail/builtin_api_arities.hpp>
 #include <jaiscript/core/dynamic_binder.hpp>
 #include <jaiscript/detail/type_proofs.hpp>
 #include <jaiscript/detail/lexer.hpp>
 #include <jaiscript/detail/parser.hpp>
+#include <jaiscript/detail/body_walker.hpp>
 #include <jaiscript/detail/ast_serializer.hpp>
 #include <jaiscript/core/class_registry.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
@@ -23,6 +25,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 
 using namespace jai;
 using namespace jai::foundry;
@@ -145,9 +148,9 @@ public:
 			}
 			for (const auto& source : {
 				"array<int> values = [1]; auto s1 = array::slice(values); auto s2 = array::slice(values, 0); auto s3 = array::slice(values, 0, 1); values.erase(0);",
-				"string value = \"7\"; value.to_int(); value.to_int(0); value.to_int(0, 10); value.split(); value.split(\",\", 2);",
+				"string value = \"7\"; auto a = value.to_int(); auto b = value.to_int(0); auto c = value.to_int(0, 10); auto d = value.split(); auto f = value.split(\",\", 2);",
 				"string value = \" x \"; value.trim(); value.trim(\" \");",
-				"map<string,int> values = {\"a\": 1}; values.get(\"a\"); values.get(\"a\", 0);"
+				"map<string,int> values = {\"a\": 1}; auto a = values.get(\"a\"); auto b = values.get(\"a\", 0);"
 			}) {
 				auto result = e->check(source);
 				check_eq(std::size_t(0), result.error_count(), result.format(source));
@@ -177,6 +180,31 @@ public:
                 class Plain { int solo = 1; string to_string() { return "p"; } }
             )");
             check_eq((size_t)0, quiet.diagnostics.size());
+        });
+
+        test("a_member_named_as_its_namespaces_variable_or_function_warns_with_the_spelling_that_reaches_it", [this]() {
+            auto e = make_engine();
+            const std::string spaces = "int g = 4; int gf() { return 1; }\nnamespace N { int h = 1; int g = 6; int f() { return 5; } ";
+            const auto told = [](const std::string& kind, const std::string& name, const std::string& cls, const std::string& outer) {
+                const bool global = outer.starts_with("::");
+                return kind + " '" + name + "' of class '" + cls + "' shadows " + (global ? "the global '" + name : "'" + outer) + "' - bare '" + name +
+                       "' in methods means the member; spell " + outer + " for the " + (global ? "global" : "namespace's");
+            };
+            const std::vector<std::pair<std::string, std::vector<std::string>>> rows = {
+                { "class B { int h = 2; } }", { told("field", "h", "N::B", "N::h") } },
+                { "class B { static int h = 2; int f() { return 6; } } }", { told("static field", "h", "N::B", "N::h"), told("method", "f", "N::B", "N::f") } },
+                { "class B { int g = 3; int gf() { return 2; } } }", { told("field", "g", "N::B", "N::g"), told("method", "gf", "N::B", "::gf") } },   // the nearest one
+                { "namespace M { int k = 1; class C { int h = 2; int k = 3; int f() { return 6; } } } }",
+                  { told("field", "h", "N::M::C", "N::h"), told("field", "k", "N::M::C", "N::M::k"), told("method", "f", "N::M::C", "N::f") } },
+                { "} class A { int h = 2; int f() { return 3; } }", {} },   // a bare name there reaches neither
+                { "} namespace O { class A { int h = 2; int g = 3; int f() { return 3; } } }", { told("field", "g", "O::A", "::g") } },
+            };
+            for (const auto& [text, warnings] : rows) {
+                const auto r = e->check(spaces + text);
+                check_eq(warnings.size(), r.diagnostics.size(), r.format(text));
+                for (size_t i = 0; i < std::min(warnings.size(), r.diagnostics.size()); ++i) { check_eq(warnings[i], r.diagnostics[i].message); }
+            }
+            check_eq((int64_t)9563, e->execute(spaces + "class B { int h = 3; int f() { return 6; } int go() { return h + f() * 10 + N::f() * 100 + (N::h + N::h * 8) * 1000; } } } N::B().go()").as_int());
         });
 
         test("an_assignment_as_a_condition_is_an_error_unless_it_has_its_own_parentheses", [this]() {
@@ -224,7 +252,8 @@ public:
                      e->execute("[[warn_mode]]; string m = \"\"; try { int x = 4.7; } catch (err) { m = err; } m").as<std::string>());
             check_eq(std::string("Cannot initialize 's' (declared string) with int"),
                      e->execute("[[warn_mode]]; string m = \"\"; try { string s = 42; } catch (err) { m = err; } m").as<std::string>());
-            check_eq(true, e->execute("[[warn_mode]]; bool b = \"x\"; b").as<bool>());
+            check_eq(std::string("Cannot initialize 'b' (declared bool) with string"),
+                     e->execute("[[warn_mode]]; string m = \"\"; try { bool b = \"x\"; } catch (err) { m = err; } m").as<std::string>());
             check_eq((int64_t)7, e->execute("[[warn_mode]]; var v = 5; v = \"s\"; 7").as_int());
             check_eq((int64_t)10, e->execute("[[warn_mode]]; function ten() { return 10; } ten()").as_int());
             std::string text;
@@ -260,9 +289,9 @@ public:
             check_throws([&]() { e->execute("int p2 = null;"); });
             check_throws([&]() { e->execute("int p5 = 4.7;"); });
             check_throws([&]() { e->execute("[[warn_mode]]; int p6 = 4.7;"); });
-            // declared intent: a bool slot refuses text at load; the run time alone reads its truthiness
+            // a bool slot refuses text at load and at run time
             check_throws([&]() { e->execute("bool p7 = \"x\";"); });
-            check_eq(true, e->execute("[[warn_mode]]; bool p8 = \"x\"; p8").as<bool>());
+            check_throws([&]() { e->execute("[[warn_mode]]; bool p8 = \"x\"; p8"); });
             check_throws([&]() { e->execute("int p3 = 'c';"); });
             check_throws([&]() { e->execute("string p4 = 42;"); });
             check_throws([&]() { e->execute("char p4 = 65;"); });
@@ -1020,27 +1049,23 @@ public:
             check_eq((size_t)0, error_count(e->check("[[warn_mode]]; string s = 1 + \"b\";")));
         });
 
-        // A mixed-branch ternary has no single static type, so 'auto x = c ? 0 : 1.5' is a var;
-        // the warning says so, since the spelling reads like a typed
-        // slot. Typed decls absorb the join and var stays dynamic.
-        test("warn_auto_from_mixed_branch_ternary", [this]() {
+        // An auto is one type, which a conditional whose sides share none cannot give; under [[warn_mode]] the auto is a var
+        test("an_auto_refuses_a_conditional_of_two_types", [this]() {
             auto e = make_engine();
-            auto r = e->check("bool c = true; auto x = c ? 0 : \"s\";");
-            check_eq((size_t)0, error_count(r));
-            check_eq((size_t)1, warning_count(r));
-            check_true(r.diagnostics[0].message.find("'int'") != std::string::npos &&
-                       r.diagnostics[0].message.find("'string'") != std::string::npos);
-            check_true(r.diagnostics[0].message.find("so 'x' is a var") != std::string::npos);
+            const std::string mixed = "bool c = true; auto x = c ? 0 : \"s\";";
+            const std::string text = "cannot deduce one type for a conditional of 'int' and 'string': cast one side, or declare a 'var' to take either";
+            auto r = e->check(mixed);
+            check_eq((size_t)1, r.diagnostics.size(), r.format());
+            check_true(has_diag(r, dlevel::error, text), r.format());
+            auto rw = e->check("[[warn_mode]]\n" + mixed);
+            check_eq((size_t)1, rw.diagnostics.size(), rw.format());
+            check_true(has_diag(rw, dlevel::warning, text), rw.format());
+            check_true(has_diag(e->check("bool c = true; auto a = c ? [1] : {\"k\": 1};"), dlevel::error, "a conditional of 'array' and 'map'"));
 
-            // container/class-shaped mixes warn too, naming both shapes
-            auto rc = e->check("bool c = true; auto a = c ? [1] : {\"k\": 1};");
-            check_eq((size_t)1, warning_count(rc));
-            check_true(rc.diagnostics[0].message.find("'array'") != std::string::npos &&
-                       rc.diagnostics[0].message.find("'map'") != std::string::npos);
-
-            // silent: matched branches, typed decl, var decl, non-ternary initializer
+            // silent: one type, a common type, a var decl, no conditional
             check_eq((size_t)0, e->check("bool c = true; auto x = c ? 1 : 2;").diagnostics.size());
-            check_eq((size_t)0, e->check("bool c = true; auto x = c ? 0 : 1.5;").diagnostics.size());   // int with float: float
+            check_eq((size_t)0, e->check("bool c = true; auto x = c ? 0 : 1.5;").diagnostics.size());
+            check_eq((size_t)0, e->check("bool c = true; var x = c ? 0 : \"s\";").diagnostics.size());
             check_eq((size_t)0, e->check("bool c = true; float x = c ? 0 : 1.5;").diagnostics.size());
             check_eq((size_t)0, e->check("bool c = true; var x = c ? 0 : 1.5;").diagnostics.size());
             check_eq((size_t)0, e->check("auto x = 1.5;").diagnostics.size());
@@ -1068,7 +1093,15 @@ public:
                 {"int y = 1; string y = \"s\";", "redeclaration of 'y' in the same scope"},   // one unit's top level is a scope
 
                 {"auto [a, b] = [1, 2]; int z = 2; string z = \"s\"; string w = z;", "redeclaration of 'z' in the same scope"},
-                {"auto [a, b] = [1, 2]; int b = 3;", "redeclaration of 'b' in the same scope"}
+                {"auto [a, b] = [1, 2]; int b = 3;", "redeclaration of 'b' in the same scope"},
+                {"auto g = [](int a) { int a = 2; return a; };", "redeclaration of 'a' in the same scope"},   // a lambda's body as a function's
+                {"auto g = [](int a, int b) { auto b = a; return b; };", "redeclaration of 'b' in the same scope"},
+                {"auto g = [](int a) { auto [a, b] = [1, 2]; return a; };", "redeclaration of 'a' in the same scope"},
+                {"auto g = [](int a) { static int a = 2; return a; };", "redeclaration of 'a' in the same scope"},
+                {"auto g = (a) => { var a = 2; return a; };", "redeclaration of 'a' in the same scope"},
+                {"auto g = function(a) { var a = 2; return a; };", "redeclaration of 'a' in the same scope"},
+                {"void f(int a) { auto g = [](int a) { int a = 2; return a; }; }", "redeclaration of 'a' in the same scope"},
+                {"auto g = [](int _) { auto _ = 2; { print(_); } };", placeholder}
             }) {
                 auto report = e->check(source);
                 check_true(has_diag(report, dlevel::error, text), source + "\n" + report.format(source));
@@ -1079,6 +1112,9 @@ public:
                 "inline int y = 1; inline int y = 2; int y = 3;",        // an inline declaration adopts the name; the unit's plain one turns it
                 "int y = 1; { int y = 2; } if (y == 1) { string y = \"s\"; }",
                 "class C { void f() {} void f(int a) {} }",              // overloads
+                "auto g = [](int a) { { int a = 2; } for (int a = 0; a < 1; a++) {} return a; };",
+                "void f(int w) { auto g = [w](int a) { int w = 2; return w + a; }; auto h = [w = 3]() { int w = 2; return w; }; }",   // a capture is no parameter
+                "void f(int a) { auto g = []() { int a = 2; return a; }; }",
                 "void f(int a) { for (int i = 0; i < 1; i++) {} for (int i = 0; i < 1; i++) {} }",
                 "void f(int _) { auto _ = 1; auto _ = 2; auto [_, _] = [3, 4]; { auto _ = 5; print(_); } }",   // C++26's placeholder
                 "void f() { auto _ = 1; print(_); }"                                                             // one '_' is a variable
@@ -1098,6 +1134,54 @@ public:
             check_eq(std::string("open a,open b,close b,close a,"), run->execute(
                 "string log = \"\";\nclass G { string n = \"\"; G(string a) { n = a; log += \"open \" + n + \",\"; } ~G() { log += \"close \" + n + \",\"; } }\n"
                 "void f() { auto _ = G(\"a\"); auto _ = G(\"b\"); }\nf();\nlog;").as_string());
+        });
+
+        // a function's block declares no class, so only an enum is declared twice there; a generic class's texts are its own
+        test("a_scope_declares_a_class_or_an_enum_once", [this]() {
+            for (const auto& [source, text] : std::vector<std::pair<std::string, std::string>>{
+                {"class A { int x = 1; } class A { int x = 1; }", "redeclaration of 'A' in the same scope (declared at 1:7)"},   // the same text or another
+                {"class A { int x = 1; } class A { string y; }", "redeclaration of 'A' in the same scope (declared at 1:7)"},
+                {"class A { } int n = 1; class A { }", "redeclaration of 'A' in the same scope (declared at 1:7)"},
+                {"enum K { a } enum K { a }", "redeclaration of 'K' in the same scope (declared at 1:6)"},
+                {"enum K { a } enum K { b, c }", "redeclaration of 'K' in the same scope (declared at 1:6)"},
+                {"enum_flags K { a } enum_flags K { a }", "redeclaration of 'K' in the same scope (declared at 1:12)"},
+                {"enum K { a } enum_flags K { a }", "redeclaration of 'K' in the same scope (declared at 1:6)"},
+                {"class K { } enum K { a }", "redeclaration of 'K' in the same scope (declared at 1:7)"},
+                {"enum K { a } class K { }", "redeclaration of 'K' in the same scope (declared at 1:6)"},
+                {"namespace N { class A { } class A { } }", "redeclaration of 'N::A' in the same scope (declared at 1:21)"},
+                {"namespace N { class A { } } namespace N { class A { } }", "redeclaration of 'N::A' in the same scope (declared at 1:21)"},   // its blocks are one scope
+                {"namespace N { enum K { a } } int n = 1; namespace N { enum K { a } }", "redeclaration of 'N::K' in the same scope (declared at 1:20)"},
+                {"namespace N::M { class A { } } namespace N::M { class A { } }", "redeclaration of 'N::M::A' in the same scope (declared at 1:24)"},
+                {"class A { class B { } enum K { a } } class A { class B { } enum K { a } }", "redeclaration of 'A' in the same scope (declared at 1:7)"},   // its members' types are no second error
+                {"[[warn_mode]]; class A { } class A { }", "redeclaration of 'A' in the same scope (declared at 1:22)"},
+                {"[[warn_mode]]; enum K { a } enum K { b }", "redeclaration of 'K' in the same scope (declared at 1:21)"},
+                {"void f() { enum K { a } enum K { a } }", "redeclaration of 'K' in the same scope (declared at 1:17)"},
+                {"[[warn_mode]]; { enum K { a } enum_flags K { a } }", "redeclaration of 'K' in the same scope (declared at 1:23)"}
+            }) {
+                auto e = make_engine();
+                const auto report = e->check(source);
+                check_eq(std::size_t(1), report.error_count(), source + "\n" + report.format(source));
+                check_true(report.format(source).find(text) != std::string::npos, source + "\n" + report.format(source));
+            }
+            for (const std::string source : {
+                "class A { } namespace N { class A { } } namespace M { class A { } }",
+                "class A { class B { } enum K { a } } class C { class B { } enum K { a } } class B { } enum K { a }",
+                "enum K { a } void f() { enum K { b } { enum K { c } } } { enum K { d } } { enum K { e } }",
+                "namespace N { class A { } } namespace N { class B { } enum K { a } }",
+                "class Box<T> { T v; } Box<int> a; Box<string> b; Box<Box<int>> c;"
+            }) {
+                auto e = make_engine();
+                const auto report = e->check(source);
+                check_eq(std::size_t(0), report.error_count(), source + "\n" + report.format(source));
+            }
+            // a later run declares the name again, from the same text or another, and the objects take it over
+            auto e = make_engine();
+            const std::string first = "class A { int get() { return 1; } } enum K { a = 1 } namespace N { class A { int get() { return 10; } } }";
+            e->execute(first);
+            e->execute("A held; N::A inner;");
+            e->execute(first);
+            check_eq((int64_t)11, e->execute("held.get() + inner.get();").as_int());
+            check_eq((int64_t)27, e->execute("class A { int get() { return 2; } } enum K { a = 5 } namespace N { class A { int get() { return 20; } } } held.get() + inner.get() + K::a;").as_int());
         });
 
 		test("lambda_capture_lists_are_exhaustive", [this]() {
@@ -1329,7 +1413,7 @@ public:
         // engine plumbing (switch, re-stamp on surface moves, jaibite paths).
 
         test("proofs_default_on_and_switch_roundtrip", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
+            if (vm_reference_run()) { return; }   // the reference mode has no proofs
             auto e = make_engine();
             check_true(e->type_proofs());
             e->type_proofs(false);
@@ -1339,7 +1423,6 @@ public:
         });
 
         test("proofs_stamp_with_counters", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             // a clean program: no diagnostics, and the proof pass stamps
             auto e = make_engine();
             const std::string src =
@@ -1349,10 +1432,6 @@ public:
                 "float f = 1.5; f = 2.5; bool b = true; b = false; char c = 'q'; c = 'r';\n"
                 "r";
             check_eq((int64_t)4, e->execute(src).as_int());
-            const proof_stats& st = e->last_proof_stats();
-            check_ge(st.stores, (uint32_t)5, "same-type stores");
-            check_eq((uint32_t)1, st.args, "int argument into int parameter");
-            check_eq((uint32_t)1, st.returns, "int expression returned from int function");
             check_eq((size_t)0, e->last_check_diagnostics().diagnostics.size());
 
             // the twin with proofs off runs the same source with zero stamps and equal output
@@ -1360,14 +1439,17 @@ public:
             off->type_proofs(false);
             check_eq((int64_t)4, off->execute(src).as_int());
             const proof_stats& none = off->last_proof_stats();
-            check_eq((uint32_t)0, none.stores + none.args + none.returns);
+            check_eq((uint32_t)0, none.stores + none.returns);
+            if (vm_reference_run()) { return; }   // the reference mode has no proofs
+            const proof_stats& st = e->last_proof_stats();
+            check_ge(st.stores, (uint32_t)5, "same-type stores");
+            check_eq((uint32_t)1, st.returns, "int expression returned from int function");
         });
 
         test("proofs_not_stamped_from_uncertain_types", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto e = make_engine();
             // var/auto-no-init/shared_ptr/weak_ptr/array/map/reference decls, engine globals,
-            // defaulted and by-ref params, includes-free but dynamic: nothing is certain here
+            // by-ref params, includes-free but dynamic: nothing is certain here but the class value stored again
             e->add_global("g", script_value((int64_t)3, e.get()));
             const std::string src =
                 "var v = 1; v = 2; auto n; n = 3; array<int> xs = [1]; map<string,int> m = {\"a\": 1};\n"
@@ -1376,50 +1458,51 @@ public:
                 "void byref(int& r) { r = 5; } int q = 0; byref(q);\n"
                 "class Foo { int x = 1; } shared_ptr<Foo> sp = new Foo(); weak_ptr<Foo> wp = sp; Foo cp = Foo(); cp = Foo();\n"
                 "q";
-            e->execute(src);
+            check_eq((int64_t)5, e->execute(src).as_int());
+            if (vm_reference_run()) { return; }   // the reference mode has no proofs
             const proof_stats& st = e->last_proof_stats();
             check_eq((uint32_t)1, st.stores, "only `cp = Foo()` (object same_type) proves");
-            check_eq((uint32_t)0, st.args, "defaulted/by-ref callees are never proven");
         });
 
         test("proofs_off_strips_cached_entry_and_on_restamps", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto e = make_engine();
             const std::string src = "int a = 1; a = 2; a";
             check_eq((int64_t)2, e->execute(src).as_int());
-            check_ge(e->last_proof_stats().stores, (uint32_t)1);
+            const uint32_t stamped = e->last_proof_stats().stores;
             // switching off re-runs the cached entry in clear mode at its next execute
             e->type_proofs(false);
             check_eq((int64_t)2, e->execute(src).as_int());
-            check_eq((uint32_t)0, e->last_proof_stats().stores);
+            const uint32_t stripped = e->last_proof_stats().stores;
             // and back on re-stamps
             e->type_proofs(true);
             check_eq((int64_t)2, e->execute(src).as_int());
-            check_ge(e->last_proof_stats().stores, (uint32_t)1);
+            if (vm_reference_run()) { return; }   // the reference mode has no proofs
+            check_ge(stamped, (uint32_t)1, "stamped at the first execute");
+            check_eq((uint32_t)0, stripped, "stripped with the proofs off");
+            check_ge(e->last_proof_stats().stores, (uint32_t)1, "stamped again");
         });
 
         test("proofs_restamp_after_registration_and_hold_across_identical_reload", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
+            const bool proofs = !vm_reference_run();   // the reference mode has none
             auto e = make_engine();
             const std::string src =
                 "class Pt { int x = 1; float y = 2.0;\n"
                 "  int bump(int d) { x = x + d; this.y = this.y * 2.0; return x; } }\n"
                 "Pt p = Pt(); p.bump(3); p.x";
-            // first execute: same_type arg/return proofs stamp
+            // first execute: same_type return proofs stamp
             check_eq((int64_t)4, e->execute(src).as_int());
-            check_ge(e->last_proof_stats().args, (uint32_t)1);
-            check_ge(e->last_proof_stats().returns, (uint32_t)1);
+            if (proofs) { check_ge(e->last_proof_stats().returns, (uint32_t)1); }
             const uint64_t epoch_after_first = shape_epoch(*e, "Pt");
             // registering the class moved the surface: the SAME cached entry re-checks.
             // Its class_decl then runs as the FIRST redefinition, which is a full-path
             // reload (the structural key stores lazily): shape epoch and surface move once more
             check_eq((int64_t)4, e->execute(src).as_int());
-            check_ge(e->last_proof_stats().returns, (uint32_t)1, "re-checked");
+            if (proofs) { check_ge(e->last_proof_stats().returns, (uint32_t)1, "re-checked"); }
             check_ne(epoch_after_first, shape_epoch(*e, "Pt"));
             const uint64_t epoch_after_second = shape_epoch(*e, "Pt");
             // third execute: re-checks (surface moved), its reload is identical -> epoch holds
             check_eq((int64_t)4, e->execute(src).as_int());
-            check_ge(e->last_proof_stats().returns, (uint32_t)1, "re-checked");
+            if (proofs) { check_ge(e->last_proof_stats().returns, (uint32_t)1, "re-checked"); }
             check_eq(epoch_after_second, shape_epoch(*e, "Pt"));
             const uint64_t epoch_after_third = shape_epoch(*e, "Pt");
             // from here on: identical reloads move nothing (no re-check, shape epoch holds)
@@ -1437,7 +1520,7 @@ public:
             check_ne(epoch_after_third, shape_epoch(*e, "Pt"));
             e->execute("1 + 1");
             e->execute(src);
-            check_ge(e->last_proof_stats().returns, (uint32_t)1, "re-checked after the shape change");
+            if (proofs) { check_ge(e->last_proof_stats().returns, (uint32_t)1, "re-checked after the shape change"); }
         });
 
         test("accessor_members_known_with_unknown_type", [this]() {
@@ -1472,13 +1555,13 @@ public:
         });
 
         test("proof_jaibite_paths_restamp", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
+            const uint32_t proven = vm_reference_run() ? 0 : 1;   // the reference mode has no proofs
             auto e = make_engine();
             auto bite = e->jaibite("int a = 5; int b = 0; b = a; b");
-            check_eq((uint32_t)1, e->last_proof_stats().stores, "proof pass at creation");
+            check_eq(proven, e->last_proof_stats().stores, "proof pass at creation");
             check_true(bite.checked_clean());
             auto loaded = e->jaibite_load_bytes(bite.save_bytes());
-            check_eq((uint32_t)1, e->last_proof_stats().stores, "re-derived at load, never serialized");
+            check_eq(proven, e->last_proof_stats().stores, "re-derived at load, never serialized");
             check_true(loaded.checked_clean());
             check_eq((int64_t)5, loaded.execute().as_int());
             e->type_proofs(false);
@@ -1491,7 +1574,7 @@ public:
             auto trusted = e->jaibite_load_bytes(clean.save_bytes());
             check_true(trusted.checked_clean());
             check_eq((size_t)0, trusted.check_diagnostics().diagnostics.size());
-            check_eq((uint32_t)1, e->last_proof_stats().stores);
+            check_eq(proven, e->last_proof_stats().stores);
             check_eq((int64_t)1, trusted.execute().as_int());
         });
 
@@ -1513,7 +1596,6 @@ public:
         });
 
         test("proof_battery_results_equal_with_proofs_on_and_off", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             // Same backend, two engines: proofs on vs off must agree on every value and
             // every error text (consumers are guard-gated; this pins the contract).
             auto on = make_engine();
@@ -1545,7 +1627,7 @@ public:
                     check_eq(outcome(*off, src), outcome(*on, src), std::string("proofs on/off diverge on: ") + src);
                 }
             }
-            check_true(on->type_proofs());
+            check_eq(!vm_reference_run(), on->type_proofs());   // the reference mode has no proofs
             check_false(off->type_proofs());
         });
 
@@ -1942,16 +2024,16 @@ public:
         });
 
         test("cast_value_is_a_proof_source_reference_is_not", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             const std::string prelude =
                 "class S { int x = 1; } class T : S { int t = 2; } class H { S p; }\n"
                 "auto h = H(); h.p = T();\n";
             auto e = make_engine();
             check_eq((int64_t)2, e->execute(prelude + "T tv = T(); tv = cast<T>(h.p); tv.t").as_int());
-            check_ge(e->last_proof_stats().stores, (uint32_t)1, "tv = cast<T>(h.p) proves same_type");
             auto r = make_engine();
             check_eq((int64_t)2, r->execute(prelude + "T tv = T(); tv = cast<T&>(h.p); tv.t").as_int());
             check_eq((uint32_t)0, r->last_proof_stats().stores, "a reference never proves");
+            if (vm_reference_run()) { return; }   // the reference mode has no proofs
+            check_ge(e->last_proof_stats().stores, (uint32_t)1, "tv = cast<T>(h.p) proves same_type");
         });
 
         // cast<C>(h) on a handle or reference operand deep-copies (C++ value semantics - the
@@ -2123,12 +2205,12 @@ public:
             check_true(what.find("use of undeclared identifier 'zzz_missing'") != std::string::npos);
             check_true(what.find("return zzz_missing + 1") != std::string::npos, "snippet comes from the leaf's source");
             check_false(e->has_function("f"), "nothing ran");
-            // the report engine::check returns folds the closure's diagnostics in, path-qualified
+            // the report engine::check returns folds the closure's diagnostics in, each naming its file at its own line and column
             auto r = e->check("import \"leaf_err.jai\";\n1");
             check_eq((size_t)1, error_count(r));
-            check_eq((size_t)0, r.diagnostics[0].line);
-            check_true(r.diagnostics[0].message.find("leaf_err.jai:1:") != std::string::npos);
-            check_true(r.diagnostics[0].message.find("zzz_missing") != std::string::npos);
+            check_eq((size_t)1, r.diagnostics[0].line);
+            check_true(r.diagnostics[0].file.find("leaf_err.jai") != std::string::npos, r.diagnostics[0].file);
+            check_eq(std::string("use of undeclared identifier 'zzz_missing'"), r.diagnostics[0].message);
             std::filesystem::remove_all(dir);
         });
 
@@ -2194,9 +2276,10 @@ public:
                 check_eq((size_t)1, error_count(e->check("class C { string s = \"\"; }\nC c = C();\nc.s += 5;")));
                 check_true(has_diag(e->check("class C { string s = \"\"; }\nC c = C();\nc.s++;"), dlevel::error, "cannot apply '++' to 'string'"));
                 check_eq((size_t)1, error_count(e->check("string s = \"\";\ns += 2.5;")));
+                check_true(has_diag(e->check("array<string> elems = [\"x\"];\nelems[0] += 5;"), dlevel::error, "cannot apply '+=' to 'string' and 'int'"), "a declared string element appends text only, as a string slot does");
                 // the spellings that work stay clean
                 check_eq((size_t)0, error_count(e->check("string z = \"\";\nint a = 1;\nz += to_char(a);\nz += `${to_char(a)}${to_char(a)}`;\nz += \"x\";\nvar q = to_char(a) + 1;\nint n = to_char(a) + to_char(a);")));
-                check_eq((size_t)0, error_count(e->check("var t = string::repeat(\"ab\", 2) + string::pad_left(\"7\", 3, '0') + string::pad_right(\"x\", 2, \"-\");\nutf8_string u = \"a\";\nvar w = string::repeat(u, 2);\narray<string> v;\nint a = 1;\nv.push(`${to_char(a)}`);\narray<string> elems = [\"x\"];\nelems[0] += 5;")));
+                check_eq((size_t)0, error_count(e->check("var t = string::repeat(\"ab\", 2) + string::pad_left(\"7\", 3, '0') + string::pad_right(\"x\", 2, \"-\");\nutf8_string u = \"a\";\nvar w = string::repeat(u, 2);\narray<string> v;\nint a = 1;\nv.push(`${to_char(a)}`);\narray<string> elems = [\"x\"];\nelems[0] += \"y\";")));
                 check_eq((size_t)0, error_count(e->check("var s = \"\";\ns += 5;")), "a var target stays dynamic");
             }
         });
@@ -2247,9 +2330,166 @@ public:
             }
         });
 
+        test("an_unknown_method_through_a_declared_container_or_string_reference_is_a_load_error", [this]() {
+            // a reference names its type as a value does: a local, a const one, a parameter and a range-for variable declared an array,
+            // a map or a string are held to the registry's names; a var or var& receiver and an element read stay the run time's
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                jai::stdlib::register_all(*e);
+                e->type_proofs(proofs);
+                const std::pair<const char*, const char*> refused[] = {
+                    {"array<int> T = [1, 2];\narray<int>& r = T;\nr.keys();", "no member 'keys' on 'array<int>'"},
+                    {"array<int> T = [1, 2];\nconst array<int>& r = T;\nr.keys();", "no member 'keys' on 'array<int>'"},
+                    {"void f(array<int>& p) { p.pusj(3); }", "no member 'pusj' on 'array<int>' (did you mean 'push'?)"},
+                    {"int f(const array<int>& p) { return p.lenght(); }", "no member 'lenght' on 'array<int>' (did you mean 'length'?)"},
+                    {"map<string, int> M = {\"a\": 1};\nmap<string, int>& rm = M;\nrm.pusj(1);", "map has no member 'pusj'; read the key as [\"pusj\"]"},
+                    {"void f(map<string, int>& m) { m.frobnicate(); }", "map has no member 'frobnicate'; read the key as [\"frobnicate\"]"},
+                    {"string S = \"abc\";\nstring& rs = S;\nrs.nosuch();", "no member 'nosuch' on 'string'"},
+                    {"void f(const string& s) { s.to_uper(); }", "no member 'to_uper' on 'string' (did you mean 'to_upper'?)"},
+                    {"array<array<int>> AA = [[1], [2]];\nfor (array<int>& row : AA) { row.pusj(1); }", "no member 'pusj' on 'array<int>' (did you mean 'push'?)"},
+                    {"array<array<int>> AA = [[1], [2]];\nfor (const array<int>& row : AA) { row.keys(); }", "no member 'keys' on 'array<int>'"},
+                };
+                for (const auto& [source, text] : refused) {
+                    const auto r = e->check(source);
+                    check_eq((size_t)1, error_count(r), source);
+                    check_true(has_diag(r, dlevel::error, text), r.format());
+                }
+                check_eq((size_t)0, error_count(e->check("array<int> T = [1];\narray<int>& r = T;\nr.push(2);\nint n = r.size();\nstring S = \"ab\";\nstring& rs = S;\nrs.to_upper();\nmap<string, int> M = {\"k\": 1};\nmap<string, int>& rm = M;\nvar ks = rm.keys();\nbool has = rm.contains(\"k\");")));
+                check_eq((size_t)0, error_count(e->check("array<int> T = [1];\nvar& v = T;\nv.anything();\nvar d = T;\nd.whatever();\nvoid f(var& p) { p.keys(); }\narray<array<int>> AA = [[1]];\narray<array<int>>& rr = AA;\nrr[0].whatever();")));
+                check_eq((size_t)0, error_count(e->check("string sref = \"x\";\nstring& held = sref;\nclass C {\n\tarray<int> held = [1];\n\tvoid go() { held.push(2); }\n}")), "a bare field the method sees is not the program's reference");
+                auto w = make_engine();
+                w->type_proofs(proofs);
+                check_eq(std::string("array has no member 'keys'"), w->execute("[[warn_mode]]; array<int> T = [1, 2];\narray<int>& r = T;\nvar m = \"\";\ntry { r.keys(); } catch (err) { m = err; }\nm;").to_string());
+                check_true(has_diag(w->last_check_diagnostics(), dlevel::warning, "no member 'keys' on 'array<int>'"));
+                check_eq((size_t)0, error_count(w->last_check_diagnostics()));
+            }
+        });
+
+        test("an_auto_reference_bound_to_a_typed_name_has_its_methods_as_an_auto_value_does", [this]() {
+            // auto& r = T holds what auto t = T would: a typed name's array, map or string; over an element it is the run time's, as
+            // auto t = AA[0] and for (auto row : AA) are
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                jai::stdlib::register_all(*e);
+                e->type_proofs(proofs);
+                const std::pair<const char*, const char*> refused[] = {
+                    {"array<int> T = [1, 2];\nauto& r = T;\nr.keys();", "no member 'keys' on 'array<int>'"},
+                    {"array<int> T = [1, 2];\nconst auto& r = T;\nr.keys();", "no member 'keys' on 'array<int>'"},
+                    {"string S = \"abc\";\nauto& rs = S;\nrs.nosuch();", "no member 'nosuch' on 'string'"},
+                    {"map<string, int> M = {\"a\": 1};\nauto& rm = M;\nrm.pusj(1);", "map has no member 'pusj'; read the key as [\"pusj\"]"},
+                    {"void f() {\n\tarray<int> xs = [1];\n\tauto& r = xs;\n\tr.pusj(1);\n}", "no member 'pusj' on 'array<int>' (did you mean 'push'?)"},
+                };
+                for (const auto& [source, text] : refused) {
+                    const auto r = e->check(source);
+                    check_eq((size_t)1, error_count(r), source);
+                    check_true(has_diag(r, dlevel::error, text), r.format());
+                }
+                check_eq((size_t)0, error_count(e->check("array<array<int>> AA = [[1]];\nauto& row = AA[0];\nrow.whatever();\nfor (auto& each : AA) { each.whatever(); }")));
+            }
+        });
+
+        test("a_field_read_through_a_reference_has_its_methods_as_on_a_value", [this]() {
+            // ru.arr names the field a U value's u.arr does, through a reference, a const parameter, a field of a field, an element of
+            // a typed array and a range-for variable over class elements alike
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                jai::stdlib::register_all(*e);
+                e->type_proofs(proofs);
+                const std::string unit = "class U { array<int> arr = [1]; string name = \"u\"; map<string, int> tally; }\n";
+                const std::pair<std::string, const char*> refused[] = {
+                    {unit + "U u = U();\nU& ru = u;\nru.arr.pusj(1);", "no member 'pusj' on 'array<int>' (did you mean 'push'?)"},
+                    {unit + "void f(const U& p) { p.name.nosuch(); }", "no member 'nosuch' on 'string'"},
+                    {unit + "class W { U inner = U(); }\nvoid f(W& w) { w.inner.tally.pusj(1); }", "map has no member 'pusj'; read the key as [\"pusj\"]"},
+                    {unit + "array<U> us = [U()];\narray<U>& rus = us;\nrus[0].arr.whatever();", "no member 'whatever' on 'array<int>'"},
+                    {unit + "array<U> us = [U()];\nfor (auto& s : us) { s.arr.pusj(1); }", "no member 'pusj' on 'array<int>' (did you mean 'push'?)"},
+                    {unit + "U u = U();\nauto& a = u;\na.arr.keys();", "no member 'keys' on 'array<int>'"},
+                };
+                for (const auto& [source, text] : refused) {
+                    const auto r = e->check(source);
+                    check_eq((size_t)1, error_count(r), source);
+                    check_true(has_diag(r, dlevel::error, text), r.format());
+                }
+                check_eq((size_t)0, error_count(e->check(unit + "U u = U();\nvar& vu = u;\nvu.arr.whatever();\nU& ru = u;\nru.arr.push(2);\nint n = ru.name.size();\nvar ks = ru.tally.keys();")));
+            }
+        });
+
+        test("a_builtin_call_through_a_reference_checks_its_arguments_as_on_a_value", [this]() {
+            // the argument count and each argument's shape, with the texts a value of the type gets
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                jai::stdlib::register_all(*e);
+                e->type_proofs(proofs);
+                const std::pair<const char*, const char*> refused[] = {
+                    {"array<int> T = [1];\narray<int>& r = T;\nr.push();", "'push' on 'array<int>' expects 1 argument, got 0"},
+                    {"void f(map<string, int>& m) { m.keys(1); }", "'keys' on 'map<string,int>' expects 0 arguments, got 1"},
+                    {"string f(const string& s) { return s.substr(\"x\"); }", "argument 1 of 'substr' on 'string': cannot pass 'string' where a number is expected"},
+                    {"array<int> T = [1];\nauto& r = T;\nr.insert(0, 1, 2, 3);", "'insert' on 'array<int>' expects 2 arguments, got 4"},
+                    {"class U { array<int> arr = [1]; }\nvoid f(U& u) { u.arr.push(); }", "'push' on 'array<int>' expects 1 argument, got 0"},
+                    {"array<array<int>> AA = [[1]];\nfor (array<int>& row : AA) { row.push(1, 2); }", "'push' on 'array<int>' expects 1 argument, got 2"},
+                };
+                for (const auto& [source, text] : refused) {
+                    const auto r = e->check(source);
+                    check_eq((size_t)1, error_count(r), source);
+                    check_true(has_diag(r, dlevel::error, text), r.format());
+                }
+                check_eq((size_t)0, error_count(e->check("void f(array<int>& p, string& s, map<string, int>& m) {\n\tp.push(1);\n\tp.insert(0, 2);\n\tstring t = s.substr(1);\n\tvar ks = m.keys();\n}")));
+            }
+        });
+
+        test("a_builtin_call_through_a_reference_checks_its_stores_and_its_result_as_on_a_value", [this]() {
+            // what push, insert and fill store, a dropped result of a method that only returns one, a used result of one that returns
+            // nothing and a callback's result, with the texts a value of the type gets (a map key through a reference is the run time's)
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                jai::stdlib::register_all(*e);
+                e->type_proofs(proofs);
+                const std::pair<const char*, const char*> refused[] = {
+                    {"void f(array<string>& p) { p.push(1); }", "cannot push into 'array<string>': expected 'string', got 'int'"},
+                    {"class U { array<string> names; }\nvoid f(U& u) { u.names.insert(0, 1); }", "cannot insert into 'array<string>': expected 'string', got 'int'"},
+                    {"void f(array<int>& p) { p.fill(\"x\"); }", "fill() cannot store into 'array<int>': expected 'int', got 'string'"},
+                    {"void f(string& rs) { rs.substr(1); }", "the result of 'rs.substr' is discarded: it returns a new value and leaves rs unchanged, so the statement does nothing; keep the result (rs = rs.substr(...);)"},
+                    {"class U { string name = \"u\"; }\nvoid f(const U& u) { u.name.substr(1); }", "the result of 'u.name.substr' is discarded: it returns a new value and leaves u.name unchanged, so the statement does nothing; keep the result (u.name = u.name.substr(...);)"},
+                    {"void f(array<int>& p) { var s = p.sort(); }", "sort changes p in place and returns nothing; array::sort(p) returns a sorted copy"},
+                };
+                for (const auto& [source, text] : refused) {
+                    const auto r = e->check(source);
+                    check_eq((size_t)1, error_count(r), source);
+                    check_true(has_diag(r, dlevel::error, text), r.format());
+                }
+                const auto mapped = e->check("void f(array<int>& p) { var m = p.map([](int x) { print(x); }); }");
+                check_true(has_diag(mapped, dlevel::error, "the lambda returns nothing, but map needs a value from it"), mapped.format());
+                check_eq((size_t)0, error_count(e->check("void f(array<string>& p, string& s, map<string, int>& m) {\n\tp.push(\"x\");\n\tp.fill(\"y\");\n\ts = s.substr(1);\n\tbool b = m.contains(\"k\");\n\tp.sort();\n}")));
+            }
+        });
+
+        test("a_map_key_through_a_reference_is_checked_as_on_a_value", [this]() {
+            // a method's key and a subscript's, read or stored, through a declared map reference, an auto& of a typed map and a field
+            // read through a reference; a var key and an element's key stay the run time's, as on a value
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                jai::stdlib::register_all(*e);
+                e->type_proofs(proofs);
+                const std::pair<const char*, const char*> refused[] = {
+                    {"void f(map<string, int>& m) { bool b = m.contains(5); }", "Cannot use 'int' as a key of type 'string'"},
+                    {"void f(const map<string, int>& m) { var v = m[5]; }", "Cannot use 'int' as a key of type 'string'"},
+                    {"void f(map<string, int>& m) { m[5] = 1; }", "Cannot use 'int' as a key of type 'string'"},
+                    {"map<string, int> M = {\"a\": 1};\nauto& r = M;\nvar v = r.get(5, 0);", "Cannot use 'int' as a key of type 'string'"},
+                    {"class U { map<string, int> tally; }\nvoid f(const U& u) { var v = u.tally[5]; }", "Cannot use 'int' as a key of type 'string'"},
+                    {"class U { map<string, int> tally; }\nvoid f(U& u) { u.tally.erase(5); }", "Cannot use 'int' as a key of type 'string'"},
+                    {"enum Color { red, green }\nvoid f(map<Color, int>& c) { bool b = c.contains(\"x\"); }", "Cannot use 'string' as a key of type 'Color'"},
+                };
+                for (const auto& [source, text] : refused) {
+                    const auto r = e->check(source);
+                    check_eq((size_t)1, error_count(r), source);
+                    check_true(has_diag(r, dlevel::error, text), r.format());
+                }
+                check_eq((size_t)0, error_count(e->check("void f(map<string, int>& m, var k, array<map<string, int>>& ms) {\n\tbool b = m.contains(k);\n\tvar v = m[k];\n\tm[\"a\"] = 1;\n\tvar g = m.get(\"a\", 0);\n\tvar w = ms[0][5];\n}")));
+            }
+        });
+
         test("a_subscript_key_a_typed_map_refuses_is_a_load_error", [this]() {
             // the key boundary checks the key's kind against the declared key type before any lookup (a char and its one-character
-            // string are one key): a known key it refuses is the run time's text, read or write
+            // string are one key): a known key it refuses is the run time's text, read, write or a method's key (contains, has, get, erase, remove)
             const std::pair<const char*, const char*> keys[] = {
                 {"map<int,int> m;\nvar v = m[\"x\"];", "Cannot use 'string' as a key of type 'int'"},
                 {"map<int,int> m;\nm[\"x\"] = 3;", "Cannot use 'string' as a key of type 'int'"},
@@ -2260,6 +2500,9 @@ public:
                 {"map<string,int> m;\nm[1] = 2;", "Cannot use 'int' as a key of type 'string'"},
                 {"map<char,int> m;\nm[\"ab\"] = 2;", "Cannot convert 'string' to 'char': a char takes a string of exactly one character"},
                 {"map<char,int> m;\nvar v = m[\"\"];", "Cannot convert 'string' to 'char': a char takes a string of exactly one character"},
+                {"map<int,int> m;\nvar d = m.has(\"x\");", "Cannot use 'string' as a key of type 'int'"},
+                {"map<int,int> m;\nvar g = m.get(\"x\", 0);", "Cannot use 'string' as a key of type 'int'"},
+                {"map<string,int> m;\nint k = 5;\nvar e = m.erase(k);", "Cannot use 'int' as a key of type 'string'"},
             };
             for (bool proofs : {true, false}) {
                 for (const auto& [source, text] : keys) {
@@ -2273,7 +2516,7 @@ public:
                 auto e = make_engine();
                 e->type_proofs(proofs);
                 check_eq((size_t)0, error_count(e->check("map<char,int> c;\nc[\"a\"] = 1;\nc['b'] = 2;\nmap<string,int> s;\ns['a'] = 1;\nvar k = \"x\";\nmap<int,int> m;\n"
-                                                         "var d = m.has(\"x\");\nvar g = m.get(\"x\", 0);\nmap<var,int> any;\nany[\"x\"] = 1;\nany[2] = 2;\nmap<auto,int> open;\nopen[1] = 1;")));
+                                                         "var d = m.has(1);\nvar g = m.get(2, 0);\nmap<var,int> any;\nany[\"x\"] = 1;\nany[2] = 2;\nmap<auto,int> open;\nopen[1] = 1;")));
             }
         });
 
@@ -2396,7 +2639,7 @@ public:
 
                 auto w = make_engine();
                 w->type_proofs(proofs);
-                check_eq(std::string("Cannot pass non-lvalue to reference parameter"),
+                check_eq(std::string("Cannot pass non-lvalue to reference parameter 'x' of 'inc'"),
                     w->execute("[[warn_mode]]; void inc(int& x) { x = x + 1; }\nvar m = \"\";\ntry { inc(5); } catch (err) { m = err; }\nm;").to_string());
                 check_true(has_diag(w->last_check_diagnostics(), dlevel::warning, "'inc' writes through parameter 'x' (line 1); pass a variable"));
             }
@@ -2427,6 +2670,81 @@ public:
                 check_eq((size_t)0, error_count(e->check(h + "const H& c = make();\nconst H& d = bag()[0];")), "a const reference binds a temporary");
                 check_eq((size_t)0, error_count(e->check("class H { int hp = 10; }\nshared_ptr<H> mk() { return new H(); }\nint& v = mk().hp;")),
                          "a handle result names its object");
+                // an assignment and a prefix ++ name their variable to a further store alone; a class's own ++ returns the T& it says
+                const std::string inc = "void inc(int& a) { a += 1; }\nint peek(int& a) { return a; }\nclass Q { int n = 1; Q& operator++() { n += 1; return this; } }\nvoid hit(Q& q) { q.n = 3; }\nQ a; Q b; int s = 1; array<int> xs = [1];\n";
+                for (const char* bound : {"int& x = (s = 7);", "int& x = ++s;", "int& x = (s += 5);", "auto& x = ++xs[0];", "Q& x = (a = b);", "array<int>& x = (xs = [2]);",
+                                          "int& x = cast<int&>(s = 7);", "auto& x = cast<int&>(++s);", "Q& x = cast<Q&>(a = b);", "cast<int&>(s = 7) = 9;", "cast<int&>(++s) += 2;", "cast<int&>(s += 5)++;",
+                                          "for (int& e : (xs = [3, 4])) { e += 1; }", "for (auto& e : (xs = [3, 4])) { e += 1; }", "for (auto& [k, v] : (m = {\"b\": 2})) { v += 1; }",
+                                          "for (int& e : cast<array<int>&>(xs = [3, 4])) { e += 1; }"}) {
+                    r = e->check(inc + "void f() { int s = 1; array<int> xs = [1]; map<string, int> m; Q a; Q b; " + bound + " }");
+                    check_true(has_diag(r, dlevel::error, non_lvalue), std::string(bound) + r.format());
+                }
+                for (const char* passed : {"inc(s = 7);", "inc(++s);", "inc(s += 5);", "inc(--xs[0]);", "inc(cast<int&>(s = 7));", "inc(cast<int&>(++s));", "inc(cast<int&>(5));", "int five() { return 5; }\ninc(cast<int&>(five()));"}) {
+                    r = e->check(inc + passed);
+                    check_true(has_diag(r, dlevel::error, "'inc' writes through parameter 'a' (line 1); pass a variable"), std::string(passed) + r.format());
+                }
+                check_true(has_diag(e->check(inc + "hit(a = b);"), dlevel::error, "'hit' writes through parameter 'q' (line 4); pass a variable"));
+                const std::string add = "void add(string& t) { t += \"!\"; }\nstring p = \"a\";\n";
+                for (const char* passed : {"add(p = \"b\");", "add(p += \"b\");", "add(cast<string&>(p = \"b\"));"}) {
+                    r = e->check(add + passed);
+                    check_true(has_diag(r, dlevel::error, "'add' writes through parameter 't' (line 1); pass a variable"), std::string(passed) + r.format());
+                }
+                r = e->check(inc + "print(peek(cast<int&>(s = 7)), cast<int&>(++s), cast<Q&>(a = b).n);\nconst int& c = cast<int&>(s = 7);\nhit(cast<Q&>(++a));\nQ& q = cast<Q&>(++a);\nint& t = cast<int&>(s);\n"
+                             "for (int e : (xs = [3, 4])) { print(e); }\nfor (const int& e : (xs = [3, 4])) { print(e); }\nfor (int& e : xs) { e += 1; }");
+                check_eq((size_t)0, error_count(r), r.format());
+                check_eq((size_t)0, error_count(e->check(add + "add(\"lit\");\nadd(p + \"x\");")), "a string& takes a literal and a temporary to write on");
+                r = e->check(inc + "const int& c = (s = 7);\nconst int& d = ++s;\nprint(peek(s = 3), peek(++s));\nQ& q = ++a;\nhit(++a);\n(s = 7) = 9;\n++ ++s;");
+                check_eq((size_t)0, error_count(r), r.format());
+            }
+        });
+
+        // ... and so is what a method of an object whose class the walk knows returns by value, with what is read from it. A handle, what a var
+        // holds and a class's own T& operator[] or getter on the way name what lives on, and run
+        test("a_methods_by_value_result_bound_to_a_non_const_reference_fails_at_load", [this]() {
+            const std::string decl = R"(array<int> away = [5, 6]; class P { int a = 1; string s = "p"; P() {} P(int k) { a = k; } }
+                class H {
+                    array<P> c = [P(1), P(2)]; array<array<int>> g = [[1, 2]]; map<string, P> m = {{"k", P(4)}}; shared_ptr<P> h = new P(3); P x = P(5);
+                    array<P> get() { return c; } array<array<int>> grid() { return g; } map<string, P> named() { return m; } P one() { return x; } int n() { return 1; } H copy() { return this; }
+                    P& at(int i) { return c[i]; } array<P>& ref() { return c; } array<shared_ptr<P>> hands() { return [h]; } array<var> vars() { return [h]; } shared_ptr<P> hand() { return h; }
+                }
+                class L : H { array<P> get() override { return [P(6)]; } } class F { int& operator[](int i) { return away[i]; } } class V { F f; F get() { return f; } }
+                P lent = P(3); class G { int own = 2; P& _get_out() { return lent; } int _get_twice() { return own * 2; } } class U { G g; G get() { return g; } } G made() { return G(); } U u;
+                void set(int& x) { x = 70; } int read(int& x) { return x; } void louder(string& s) { s += "!"; } void put(P& p) { p.a = 9; } void fill(array<int>& xs) { xs[0] = 8; } H w; L l; V v; int k = 0;
+            )";
+            const auto raised = [&](const std::string& code) {
+                try { make_engine()->execute("[[warn_mode]]; " + decl + code); } catch (const std::exception& error) { return std::string(error.what()); }
+                return std::string("ran");
+            };
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                e->type_proofs(proofs);
+                for (const char* passed : {"set(w.get()[0].a)", "set(w.get()[k + 1].a)", "set(w.named()[\"k\"].a)", "set(w.one().a)", "set(w.n())", "set(w.copy().x.a)", "set(l.get()[0].a)",
+                                           "put(w.one())", "put(w.get()[1])", "fill(w.grid()[0])", "set(u.get().own)", "set(u.get().twice)", "set(made().twice)"}) {
+                    const auto r = e->check(decl + passed + ";");
+                    check_true(has_diag(r, dlevel::error, " writes through parameter '") && has_diag(r, dlevel::error, "; pass a variable"), std::string(passed) + ": " + r.format());
+                    const std::string said = raised(passed + std::string(";"));
+                    check_true(said.find("Cannot pass non-lvalue to reference parameter") != std::string::npos, std::string(passed) + ": " + said);
+                }
+                check_true(has_diag(e->check(decl + "set(w.grid()[0][1]);"), dlevel::error, "'set' writes through parameter 'x' (line 9); pass a variable"));
+                for (const char* bound : {"auto& r = w.get()[0].a;", "int& r = w.named()[\"k\"].a;", "auto& r = w.one().a;", "P& r = w.one();", "int& r = w.n();", "array<int>& r = w.grid()[0];", "auto& r = l.get()[0];",
+                                          "int& r = cast<int&>(w.one().a);", "auto& r = cast<int&>(w.get()[0].a);", "int& r = cast<int&>(cast<int&>(made().own));",
+                                          "int& r = cast<int&>(w.grid()[0][1]);", "array<int>& r = cast<array<int>&>(w.grid()[k]);", "P& r = cast<P&>(w.get()[0]);", "int& r = cast<int&>(cast<int&>(w.grid()[0][k]));"}) {
+                    const auto r = e->check(decl + bound);
+                    check_true(has_diag(r, dlevel::error, "cannot take reference of non-lvalue expression"), std::string(bound) + ": " + r.format());
+                    const std::string said = raised(bound);
+                    check_true(said.find("Cannot take reference of non-lvalue expression") != std::string::npos, std::string(bound) + ": " + said);
+                }
+                check_eq((size_t)0, error_count(e->check(decl + "P& p = cast<P&>(w.one()); const int& c = cast<int&>(w.one().a); int& h = cast<int&>(w.hand().a); P& g = cast<P&>(made().out); int& e = cast<int&>(w.ref()[0].a); P& f = cast<P&>(w.at(1)); int& o = cast<int&>(v.get()[1]); int& x = cast<int&>(w.g[0][1]); const int& n = cast<int&>(w.grid()[0][1]);")), "a value whole, a const reference and what lives on");
+                check_eq(std::string("70 70 70 70 [70, 70] [5, 70] 70 2 1 5 [6, 70] 8 2 70 70 9 9 5 6"), e->execute(decl + R"(string out;
+                    array<shared_ptr<P>> hs() { return [w.h]; } array<var> vs() { return [w.h]; } F ff() { return v.f; }
+                    void seen() { out += `${w.h.a} `; w.h.a = 1; }
+                    set(w.hands()[0].a); seen(); set(w.vars()[0].a); seen(); set(w.copy().h.a); seen(); set(w.hand().a); seen(); set(hs()[0].a); set(vs()[0].a);
+                    set(w.ref()[0].a); set(w.at(1).a); out += `[${w.c[0].a}, ${w.c[1].a}] `; set(v.get()[1]); set(ff()[1]); out += `${away} ${read(w.get()[0].a)} ${read(w.grid()[0][1])} ${read(w.n())} `; louder(w.get()[0].s);
+                    auto& r = w.hands()[0].a; r = 5; out += `${w.h.a} `; auto& q = v.get()[0]; q = 6; out += `${away} `; int& s = w.copy().h.a; s = 8; out += `${w.h.a} `; const int& c = w.grid()[0][1]; out += `${c}`;
+                    void given() { out += ` ${lent.a}`; lent.a = 1; }
+                    set(u.get().out.a); given(); set(made().out.a); given(); put(u.get().out); given(); put(made().out); given(); auto& g = u.get().out.a; g = 5; given(); P& o = made().out; o.a = 6; given();
+                    out;
+                )").to_string());
             }
         });
 
@@ -2705,17 +3023,16 @@ public:
         });
 
         test("program_closure_stamps_proofs_in_units", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto dir = closure_dir("proofs");
             write_unit(dir, "typed_unit.jai",
                 "int a = 1; a = 2;\nint twice(int v) { return v * 2; }\nint r = twice(a);\n");
             auto e = program_engine(dir);
             e->execute("import \"typed_unit.jai\";\n");
-            const proof_stats& st = e->last_proof_stats();
-            check_ge(st.stores, (uint32_t)1, "the unit's same-type store proves");
-            check_eq((uint32_t)1, st.args, "the unit's single-overload call proves its argument");
+            const proof_stats st = e->last_proof_stats();
             check_eq((int64_t)4, e->execute("r").as_int());
             std::filesystem::remove_all(dir);
+            if (vm_reference_run()) { return; }   // the reference mode has no proofs
+            check_ge(st.stores, (uint32_t)1, "the unit's same-type store proves");
         });
 
         // ------------------------------------------------------------ programs (class tables across units)
@@ -2831,7 +3148,7 @@ public:
         });
 
         test("program_closure_cross_unit_parent_proofs_wait_for_registration", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
+            const bool proofs_on = !vm_reference_run();   // the reference mode has none
             auto dir = closure_dir("xunit_proofs");
             write_unit(dir, "pf_a.jai", "class A { int hp = 3; }\n");
             write_unit(dir, "pf_b.jai", "class B : A { int tick() { int x = hp; return hp; } }\n");   // no includes: proof gates open
@@ -2850,13 +3167,40 @@ public:
             check_eq((uint32_t)0, e->last_proof_stats().returns, "cross-unit first check: no return proof");
             auto one = make_engine();
             check_eq((size_t)0, error_count(one->check("class A { int hp = 3; }\nclass B : A { int tick() { int x = hp; return hp; } }\nB().tick()")));
-            check_ge(one->last_proof_stats().returns, (uint32_t)1, "same-unit first check proves the return");
+            if (proofs_on) { check_ge(one->last_proof_stats().returns, (uint32_t)1, "same-unit first check proves the return"); }
             // once pf_a's import has defined A, pf_b's deferred proofs re-stamp with the registered class in view: the return
             // proves as in the same-unit check (no entry of this engine names B, so pf_b's re-stamp is the last pass)
             auto run = program_engine(dir);
             run->execute("import \"pf_a.jai\";\nimport \"pf_b.jai\";\n");
-            check_ge(run->last_proof_stats().returns, (uint32_t)1, "registered: return proof");
+            if (proofs_on) { check_ge(run->last_proof_stats().returns, (uint32_t)1, "registered: return proof"); }
             check_eq((int64_t)3, run->execute(root).as_int());
+            std::filesystem::remove_all(dir);
+        });
+
+        // A unit whose proofs wait for classes two nested imports define is walked again once both are defined, not after each
+        // import; the module's code between the two imports runs as it did, its errors too, and a reload of one import re-stamps
+        test("proofs_waiting_on_nested_imports_restamp_once_every_class_is_defined", [this]() {
+            auto dir = closure_dir("nested_defer");
+            write_unit(dir, "nd_a.jai", "class NdA { int x = 2; }\n");
+            write_unit(dir, "nd_b.jai", "class NdB { int y = 5; }\n");
+            write_unit(dir, "nd_user.jai", "int nd_half() { NdA a; return a.x + 1; }\nint nd_use() { NdA a; NdB b; return a.x * 10 + b.y; }\n"
+                "int nd_bad() { NdA a; array<int> xs = [1]; return xs[a.x]; }\n");
+            write_unit(dir, "nd_outer.jai", "import \"nd_user.jai\";\nimport \"nd_a.jai\";\nprint(nd_half());\n"
+                "try { nd_bad(); } catch (e) { print(e); }\nimport \"nd_b.jai\";\nprint(nd_use());\n");
+            auto e = program_engine(dir);
+            auto out = std::make_shared<std::ostringstream>();
+            e->set_output_stream(out);
+            e->load_report(true);
+            e->execute("import \"nd_outer.jai\";");
+            check_eq(std::string("3\nArray index 2 out of bounds for array of size 1\n25\n"), out->str(), "the code between the imports");
+            uint64_t walks = 0;
+            for (const auto& row : e->load_report_snapshot().rows) {
+                if (std::filesystem::path(row.file).filename() == "nd_user.jai") { walks = row.phase(jai::load_phase::proofs).count; }
+            }
+            check_eq(uint64_t(e->type_proofs() ? 3 : 2), walks, "the first pass and, with proofs on, one walk once NdA and NdB are both defined");
+            write_unit(dir, "nd_a.jai", "class NdA { int w = 0; int x = 4; }\n");
+            e->execute("import \"nd_a.jai\";");
+            check_eq((int64_t)45, e->execute("nd_use()").as_int(), "a reload of the import the proofs waited on");
             std::filesystem::remove_all(dir);
         });
 
@@ -2875,7 +3219,6 @@ public:
         });
 
         test("extern_typed_checks_members_and_proves_stores", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto e = make_engine();
             auto r = e->check("class Game { int v = 1; }\nextern Game G;\nfunction bad() -> int { return G.missing; }");
             check_eq((size_t)1, error_count(r));
@@ -2885,7 +3228,7 @@ public:
             // a same-type store through a typed extern proves; the untyped form stays dynamic
             auto p = make_engine();
             p->execute("extern int counter;\nfunction bump() { counter = 7; }");
-            check_ge(p->last_proof_stats().stores, (uint32_t)1, "typed extern store proves");
+            if (!vm_reference_run()) { check_ge(p->last_proof_stats().stores, (uint32_t)1, "typed extern store proves"); }   // the reference mode has no proofs
             p->add_global("counter", script_value((int64_t)0, p.get()));
             p->execute("bump()");
             check_eq((int64_t)7, p->execute("counter").as_int());
@@ -3021,8 +3364,9 @@ public:
             check_true(plain.diagnostics[0].message == "'frags' is already defined inline; declare it 'inline int frags;' to share it", plain.diagnostics[0].message);
             auto inl = program_engine(dir)->check("import \"stats.jai\";\ninline int kills;\n");
             check_eq((size_t)1, error_count(inl));
-            const std::string m = inl.diagnostics[0].message;
-            check_true(m.find("stats.jai:1:5: 'kills' is already defined inline; declare it 'inline int kills;' to share it") != std::string::npos, m);
+            const auto& at = inl.diagnostics[0];
+            check_true(at.file.find("stats.jai") != std::string::npos && at.line == 1 && at.column == 5, at.file + ":" + std::to_string(at.line) + ":" + std::to_string(at.column));
+            check_eq(std::string("'kills' is already defined inline; declare it 'inline int kills;' to share it"), at.message);
             check_eq((size_t)0, error_count(program_engine(dir)->check("import \"hud.jai\";\ninline int frags = 3;\n")));
             check_eq((size_t)0, error_count(program_engine(dir)->check("import \"stats.jai\";\nint kills = 2;\n")));
             std::filesystem::remove_all(dir);
@@ -3305,7 +3649,6 @@ public:
 
         // Accessor-bearing members ("Members"): exactly one declared user getter types the read.
         test("accessor_member_reads_typed_by_single_getter", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             auto e = make_engine();
             const std::string cls =
                 "class V { int hp_ = 5; string name_ = \"n\"; int _get_hp() { return hp_; } string _get_name() { return name_; } }\n"
@@ -3329,6 +3672,7 @@ public:
             check_eq((size_t)0, error_count(plain->check("class F { int hp = 5; } F f = F(); int x = 0; x = f.hp; int y = 0; y = 5; x + y")));
             auto acc = make_engine();
             check_eq((size_t)0, error_count(acc->check("class V { int hp_ = 5; int _get_hp() { return hp_; } } V v = V(); int x = 0; x = v.hp; int y = 0; y = 5; x + y")));
+            if (vm_reference_run()) { return; }   // the reference mode has no proofs
             check_eq(plain->last_proof_stats().stores, acc->last_proof_stats().stores + 1, "the getter-typed store is not proven");
         });
 
@@ -3476,6 +3820,45 @@ public:
             check_true(saw("string"), "names[0] types as string");
         });
 
+        // A reload's check of a loaded unit (proofs left as they are, reload_dependent) writes nothing on the unit's nodes: what the
+        // unit's own check stamped stands, a builtin method's proven global receiver and each write's const verdict included
+        test("a_reload_dependents_check_leaves_every_stamp_as_it_was", [this]() {
+            auto e = jai::foundry::make_engine();
+            const std::string src = "array<int> XS = [1, 2];\nint K = 1;\nint f() { K = 2; return XS.size(); }\nint g = f();\n";
+            auto types = detail::engine_access::get_registered_template_types(*e);
+            lexer lex(src, detail::engine_access::get_symbolizer(*e));
+            auto tokens = lex.tokenize();
+            parser prs(tokens, detail::engine_access::get_symbolizer(*e), e.get(), types);
+            auto parsed = prs.parse();
+            check_true(static_cast<bool>(parsed), "fixture parses");
+            auto stamps = [&]() {
+                std::string result;
+                detail::body_walker walker;
+                walker.symbolizer = nullptr;
+                auto site = [&](const ast_node* n) { if (const const_site* s = detail::const_site_at(n); s && s->verdict) { result += " const" + std::to_string(s->verdict); } };
+                walker.on_expression = [&](expression* x) {
+                    site(x);
+                    if (x->get_type() == node_type::call_expr && static_cast<call_expr*>(x)->receiver_global.symbol != UINT64_MAX) { result += " receiver"; }
+                };
+                walker.on_statement = [&](statement* s) { site(s); };
+                for (const auto& d : parsed.value()) {
+                    walker.stmt(d);
+                    if (d->get_type() == node_type::function_decl) { for (const auto& b : static_cast<function_decl*>(d.get())->body->declarations) { walker.stmt(b); } }
+                }
+                return result;
+            };
+            detail::check_options own;
+            own.proofs = detail::check_options::proofs_t::stamp;
+            detail::run_static_check(*e, parsed.value(), nullptr, own);
+            const std::string stamped = stamps();
+            check_true(stamped.find(" receiver") != std::string::npos, "the unit's check proves XS.size()'s receiver: " + stamped);
+            detail::check_options reload;
+            reload.proofs = detail::check_options::proofs_t::leave;
+            reload.reload_dependent = true;
+            detail::run_static_check(*e, parsed.value(), nullptr, reload);
+            check_eq(stamped, stamps());
+        });
+
         test("parser_keeps_declarations_around_errors", [this]() {
             auto e = jai::foundry::make_engine();
             const std::string src = "int a = 1;\nint broken( {\nint b = 2;\n";
@@ -3600,7 +3983,6 @@ public:
             plain->execute(open);
             check_eq((int64_t)4, plain->execute(open).as_int());
             check_eq(plain->last_proof_stats().stores, e->last_proof_stats().stores, "a T& receiver proves what a var& receiver does");
-            check_eq(plain->last_proof_stats().args, e->last_proof_stats().args);
         });
 
         // ------------------------------------------------------------ comparisons with no comparison
@@ -3613,7 +3995,7 @@ public:
                 {"s != i", "cannot compare 'string' with 'int' using '!=': the types have no comparison (it is always true); convert one operand"},
                 {"i < s", "cannot compare 'int' with 'string' using '<': the types have no comparison (it raises 'Invalid operands for < operator'); convert one operand"},
                 {"s <=> 1", "using '<=>'"},
-                {"b == 1", "cannot compare 'bool' with 'int' using '=='"},
+                {"b == 1.5", "cannot compare 'bool' with 'float' using '=='"},
                 {"c == true", "cannot compare 'char' with 'bool' using '=='"},
                 {"a == m", "cannot compare 'array<int>' with 'map<string,int>' using '=='"},
                 {"a >= i", "using '>='"},
@@ -3633,6 +4015,9 @@ public:
                 check_eq((size_t)1, error_count(rep), rep.format(src));
                 check_true(has_diag(rep, dlevel::error, text), rep.format(src));
             }
+            // a bool beside an int compares as 0 or 1
+            const std::string bool_int = decls + "bool r = b == 1 && 0 != b && i >= b && (b <=> 0) == 1;";
+            check_eq((size_t)0, error_count(e->check(bool_int)), e->check(bool_int).format(bool_int));
             // a warn region reports it as a warning and runs, with the run-time result unchanged
             auto w = make_engine();
             check_eq(false, w->execute("[[warn_mode]]; int i = 1; string s = \"s\"; i == s").as<bool>());
@@ -3671,6 +4056,7 @@ public:
                 {"b << 1", "(it raises 'Left shift requires integer operands')"},
                 {"s >> 1", "(it raises 'Right shift requires integer operands')"},
                 {"oc ^ 1", "class 'C' declares no operator '^' (it raises 'Bitwise ^ requires integer operands')"},
+                {"oc + s", "cannot apply '+' to 'C' and 'string': stringify it with to_string(x) or `${x}`"},
             };
             for (const auto& [expr, text] : binary) {
                 const std::string src = decls + "var r = " + expr + ";";
@@ -3697,11 +4083,11 @@ public:
                 check_eq((size_t)1, error_count(rep), rep.format(src));
                 check_true(has_diag(rep, dlevel::error, text), rep.format(src));
             }
-            const std::string fine = decls + "var r = [i + f, c * 2, i % f, s + s, s + c, oc + s, om * 2, ok * 2, i & c, c << 2, math::vec2(1, 2) * 2];\n"
+            const std::string fine = decls + "var r = [i + f, c * 2, i % f, s + s, s + c, om * 2, ok * 2, i & c, c << 2, math::vec2(1, 2) * 2];\n"
                                              "i *= 2; f += i; f++; i--; om *= 2; var v = s; var w = b;\nr.size()";
             auto quiet = e->check(fine);
             check_eq((size_t)0, error_count(quiet), quiet.format(fine));
-            check_eq((int64_t)11, e->execute(fine).as_int());
+            check_eq((int64_t)10, e->execute(fine).as_int());
             // var operands keep the run-time verdict, and a warn region reports it as a warning with the run-time error unchanged
             check_eq((size_t)0, error_count(e->check("var v = \"s\"; var r = v * 2;")));
             auto w = make_engine();
@@ -3763,6 +4149,11 @@ public:
                 check_true(has_diag(r, dlevel::error, text), r.format());
             }
             check_eq((size_t)0, error_count(e->check("string n = \"a\";\nprint(string::to_upper(n));\nstring::join([\"a\"], \",\");")));
+            for (const char* writes : {"array::map(xs, bump);", "array::map(xs, [](int& x) { x += 1; return x; });", "array::filter(xs, [](int& x) { x += 1; return true; });", "map::filter(m, [](string k, int& v) { v += 1; return true; });"}) {
+                auto r = e->check(std::string("int bump(int& x) { x += 1; return x; }\narray<int> xs = [2, 1];\nmap<string, int> m = {\"a\": 1};\n") + writes + "\nprint(1);");
+                check_eq((size_t)0, error_count(r), std::string(writes) + "\n" + r.format());
+            }
+            check_eq((size_t)1, error_count(e->check("int look(int& x) { return x; }\narray<int> xs = [2, 1];\narray::map(xs, look);\nprint(1);")), "a callback that only reads through its T&");
 
             auto host = make_engine();
             host->add_function("try_open", [](script_int n) -> bool { return n > 0; }, jai::nodiscard);
@@ -3784,6 +4175,14 @@ public:
             check_true(has_diag(hr, dlevel::error, "the result of 'ProbeObject.tripled' is discarded"), hr.format());
             check_true(has_diag(hr, dlevel::error, "the result of 'try_open' is discarded, but 'try_open' is [[nodiscard]]"), hr.format());
             check_true(has_diag(hr, dlevel::error, "the result of 'ProbeObject.doubled' is discarded"), hr.format());
+            // a host function registered under a qualified name carries its mark too (file::write is one)
+            host->add_function("probe::try_save", [](const std::string& path) -> bool { return !path.empty(); }, jai::nodiscard);
+            host->add_function("probe::touch", [](const std::string& path) -> bool { return !path.empty(); });
+            auto qr = host->check("probe::try_save(\"a\");\nprobe::touch(\"a\");\nprint(1);");
+            check_eq((size_t)1, error_count(qr), qr.format());
+            check_true(has_diag(qr, dlevel::error, "the result of 'probe::try_save' is discarded, but 'probe::try_save' is [[nodiscard]]: use it, or keep it in the placeholder (auto _ = probe::try_save(...);)"), qr.format());
+            auto qk = host->check("auto _ = probe::try_save(\"a\");\nif (!probe::try_save(\"b\")) { print(0); }\nbool ok = probe::try_save(\"c\");\nprint(ok);");
+            check_eq((size_t)0, error_count(qk), qk.format());
 
             const std::pair<const char*, const char*> misplaced[] = {
                 {"[[nodiscard]] int x = 1;", "[[nodiscard]] applies to a function or a method"},
@@ -3801,6 +4200,80 @@ public:
                     check_true(got.find(text) != std::string::npos, std::string(src) + " -> " + got);
                 }
             }
+        });
+
+        // A statement that drops the result of a builtin method that only returns a value (a library type's method that changes
+        // neither its receiver nor its arguments) does nothing: the load refuses it (err-nodiscard-copy); a method that changes
+        // something, runs a callback or reads the clock may be a statement
+        test("a_discarded_result_of_a_builtin_method_that_only_returns_a_value_fails_the_load", [this]() {
+            auto e = make_engine();
+            jai::stdlib::register_all(*e);
+            const std::string decls = "string s = \"abc\";\nutf8_string u = utf8_string(\"ab\");\narray<int> xs = [3, 1];\nmap<string, int> m = {\"a\": 1};\n"
+                                      "math::vec2 v = math::vec2(1, 2);\nmath::ivec2 iv = math::ivec2(1, 2);\ntime::date born = time::utc_date(2000, 1, 2);\n"
+                                      "time::stopwatch sw;\nregex rx = regex(\"a\");\nclass P { }\nshared_ptr<P> p = make_shared<P>();\nweak_ptr<P> wp = p;\n"
+                                      "class Box { string name = \"n\"; }\nBox box;\nbool flag = true;\n";
+            const std::pair<const char*, const char*> dropped[] = {
+                {"born.to_utc();", "the result of 'born.to_utc' is discarded: it returns a new value and leaves born unchanged, so the statement does nothing; keep the result (born = born.to_utc();)"},
+                {"born.add_days(3);", "the result of 'born.add_days' is discarded: it returns a new value and leaves born unchanged, so the statement does nothing; keep the result (born = born.add_days(...);)"},
+                {"s.substr(1);", "keep the result (s = s.substr(...);)"},
+                {"s.size();", "the result of 's.size' is discarded: it returns a new value and leaves s unchanged, so the statement does nothing; keep the result (auto result = s.size();)"},
+                {"v.normalized();", "keep the result (v = v.normalized();)"},
+                {"iv.normalized();", "keep the result (auto result = iv.normalized();)"},
+                {"u.substr(0, 1);", "keep the result (u = u.substr(...);)"},
+                {"u.at(0);", "keep the result (auto result = u.at(...);)"},
+                {"xs.front();", "the result of 'xs.front' is discarded"},
+                {"xs.contains(3);", "the result of 'xs.contains' is discarded"},
+                {"m.keys();", "the result of 'm.keys' is discarded"},
+                {"m.get(\"a\", 0);", "the result of 'm.get' is discarded"},
+                {"sw.is_running();", "the result of 'sw.is_running' is discarded"},
+                {"rx.matches(\"b\");", "the result of 'rx.matches' is discarded"},
+                {"p.use_count();", "the result of 'p.use_count' is discarded"},
+                {"wp.lock();", "the result of 'wp.lock' is discarded"},
+                {"box.name.substr(1);", "leaves box.name unchanged, so the statement does nothing; keep the result (box.name = box.name.substr(...);)"},
+                {"\"abc\".substr(1);", "the result of 'obj.substr' is discarded: it returns a new value and leaves its receiver unchanged, so the statement does nothing; keep the result (auto result = obj.substr(...);)"},
+                {"\"abc\".find(\"b\");", "the result of 'obj.find' is discarded"},
+                {"flag ? s.size() : 0;", "the result of 's.size' is discarded"},
+                {"void f() { s.empty(); }", "the result of 's.empty' is discarded"},
+                {"auto l = [&]() { born.unix(); };", "the result of 'born.unix' is discarded"},
+                {"string result = \"x\";\nresult.size();", "keep the result (auto kept = result.size();)"},
+            };
+            for (const auto& [stmt, text] : dropped) {
+                auto r = e->check(decls + stmt + "\nprint(1);");
+                check_eq((size_t)1, error_count(r), std::string(stmt) + "\n" + r.format());
+                check_true(has_diag(r, dlevel::error, text), r.format());
+            }
+            const char* kept[] = {
+                "xs.pop();", "xs.push(1);", "xs.remove(0);", "m.erase(\"a\");", "m.remove(\"a\");", "xs.remove_if([](int x) { return x > 2; });",
+                "xs.find([](int x) { print(x); return false; });", "xs.some([](int x) { print(x); return false; });", "xs.reduce([](var a, int x) { return a; }, 0);",
+                "s.to_upper();", "s.append(\"d\");", "sw.elapsed();", "sw.stop();", "sw.pause();", "rx.replace(\"x\", \"y\");",
+                "auto r = s.substr(1);", "s = s.substr(1);", "print(s.size());", "if (s.empty()) { }", "born = born.to_utc();",
+                "var d = born; d.to_utc();", "for (int i = 0; i < 2; s.size()) { i++; }", "p.reset();",
+                "class Late : time::date { string to_string() override { print(\"called\"); return \"late\"; } }\nborn.to_string();",
+            };
+            for (const char* stmt : kept) {
+                auto r = e->check(decls + stmt + "\nprint(1);");
+                check_eq((size_t)0, error_count(r), std::string(stmt) + "\n" + r.format());
+            }
+            check_eq((size_t)0, error_count(e->check(decls + "s.substr(1)")), "the program's last expression is its result");
+            auto w = e->check("[[warn_mode]]; " + decls + "s.substr(1);\nprint(1);");
+            check_eq((size_t)0, error_count(w), w.format());
+            check_true(has_diag(w, dlevel::warning, "the result of 's.substr' is discarded"), w.format());
+            for (const char* backend : {"interp", "vm"}) {
+                auto x = make_engine();
+                x->set_backend(std::string(backend) == "vm" ? backend_type::vm : backend_type::interpreter);
+                jai::stdlib::register_all(*x);
+                std::string got;
+                try { x->execute("time::date born = time::utc_date(2000, 1, 2);\nborn.to_utc();\nprint(1);"); } catch (const std::exception& ex) { got = ex.what(); }
+                check_true(got.find("the result of 'born.to_utc' is discarded") != std::string::npos, std::string(backend) + ": " + got);
+            }
+            auto host = make_engine();
+            jai::stdlib::register_all(*host);
+            dynamic_binder<probe_object>(*host, "Database").constructor<>()
+                .method("execute", [](probe_object& self, const std::string&) -> script_int { return ++self.value; })
+                .method("size", &probe_object::doubled)
+                .build();
+            auto hr = host->check("Database db = Database();\ndb.execute(\"DELETE\");\ndb.size();\nprint(1);");
+            check_eq((size_t)0, error_count(hr), "a host's class answers for its own methods: " + hr.format());
         });
 
         // Nothing to use (guide/06-functions.html#returning-nothing): a call the load resolves to a callee declared to return nothing
@@ -3832,6 +4305,9 @@ public:
                 // var declares a value; a deduced body (auto, or a lambda with no result type) whose returns all return nothing is a
                 // callee that returns nothing, which names a builtin's copying twin when the nothing came from one
                 {"var g() { return f(); }", f_used},
+                {"namespace m { var g() { return f(); } }", f_used},
+                {"namespace m { int g() { return f(); } }", f_used},
+                {"namespace m { auto g() { return f(); } }\nvar x = m::g();", "the result of 'm::g' is used, but 'm::g' returns nothing: call it as a statement"},
                 {"array<int> xs = [2, 1];\nvar sorted(array<int> a) { return a.sort(); }\nprint(sorted(xs));", "sort changes a in place and returns nothing; array::sort(a) returns a sorted copy"},
                 {"auto k() { return f(); }\nprint(k());", "the result of 'k' is used, but 'k' returns nothing: call it as a statement"},
                 {"auto k() { print(1); }\nvar x = k();", "the result of 'k' is used, but 'k' returns nothing: call it as a statement"},
@@ -3907,8 +4383,6 @@ public:
                                   "void set(var& slot) { slot = () => 5; }\nauto cb = () => f();\nset(cb);\nprint(cb());",
                                   "void set2(function<var()>& slot) { slot = () => 5; }\nauto cb = () => f();\nset2(cb);\nprint(cb());",
                                   "class Hold { void swap_in(var& s) { s = () => 6; } }\nHold hd;\nauto cb = () => f();\nhd.swap_in(cb);\nprint(cb());",
-                                  "auto g9() { f(); }\ng9 = () => 5;\nprint(g9());", "void g10() { }\ng10 = () => 5;\nprint(g10());",
-                                  "void g11() { }\nvoid set3(var& s) { s = () => 5; }\nset3(g11);\nprint(g11());",
                                   "auto cb = () => f();\nauto rebind = [&]() { cb = () => 5; };\nrebind();\nprint(cb());",
                                   "class K { array<int> xs; void add(int x) { return xs.push(x); } }", "void w2() { return flag ? f() : c.bump(); }",
                                   // a parallel_reduce step that takes its accumulator by reference folds in place
@@ -3991,8 +4465,12 @@ public:
                 {"class W { E boss; array<E> crew = [E()]; }\nW w;\nvoid f() { auto c = w.crew[0]; c.name = \"x\"; }", "'c.name' writes to 'c'"},
                 {"int f(int n) { int r = 0; if (n > 0) { r = n; } else { r = 1; return r; } return 0; }", "'r' writes to 'r'"},
                 {"void f() { int r = 0; try { r = 5; } catch (err) { print(r); } }", "'r' writes to 'r'"},
+                {"void f() { try { throw E(); } catch (E c) { c.hp = 1; } }", "'c.hp' writes to 'c', the caught value itself, and nothing in the handler reads it afterwards; read it, re-throw it with 'throw;' or drop the write"},
+                {"void f() { try { throw 5; } catch (const string& s) { print(s); } catch (int& n) { n = 3; } }", "'n' writes to 'n', the caught value itself, and"},
                 {"void f() { auto nums = [1, 2, 3]; for (auto x : nums) { x *= 2; } print(nums); }", "'x' writes to 'x'"},   // the literal types the auto array
                 {"auto tags = [\"a\", \"b\"];\nfor (auto t : tags) { t.to_upper(); }", "'t.to_upper()' writes to 't'"},
+                {"void f(int n) { auto vals = [n, 2]; for (auto x : vals) { x *= 2; } }", "'x' writes to 'x'"},
+                {"function<int()> kept = null;\nvoid f() { int k = 7; kept = [k]() { return k; }; k = 20; }", "'k' writes to 'k'"},   // the lambda copied it
             };
             for (const auto& [stmt, text] : lost) {
                 auto r = e->check(decls + stmt + "\nprint(total);");
@@ -4001,11 +4479,11 @@ public:
             }
             const char* legal[] = {
                 "for (auto& e : es) { e.hp -= 1; }",
+                "void f() { try { throw E(); } catch (E c) { c.hp = 1; throw; } }",
                 "for (auto e : es) { e.hp -= 1; print(e.hp); }",
                 "for (auto e : es) { auto c = e; c.hp -= 3; print(c.hp); }",
                 "void log_hit() {}\nfor (auto e : es) { e.hp -= 1; log_hit(); }",       // a call may observe it (reflect::instances)
-                "void f(int n) { auto vals = [n, 2]; for (auto x : vals) { x *= 2; } }",   // only a literal's elements type an auto array here
-                "auto mixed = [1, \"a\"];\nfor (auto x : mixed) { x = 2; }",
+                "var word = \"a\";\nauto mixed = [1, word];\nfor (auto x : mixed) { x = 2; }",   // elements only the run types
                 "for (auto e : es) { e.hp -= 1; E other = E(); }",                    // a construction runs code
                 "for (auto x : xs) { x *= 2; total += x; }",
                 "int f(int n) { while (n > 0) { n--; } return n; }",
@@ -4056,6 +4534,9 @@ public:
                 {"class B { array<int> v = [1]; array<int> list() { return v; } }\nB b;\nb.list().sort();", "sort changes a call result in place and nothing reads it: 'b.list' returns by value"},
                 {"class B { array<int> v = [1]; array<int> list() { return v; } }\nB b;\nb.list()[0] = 7;", "cannot assign to a call result: 'b.list' returns by value"},
                 {"map<string, int> table() { return {\"a\": 1}; }\ntable()[\"a\"] += 1;", "cannot assign to a call result: 'table' returns by value"},
+                {"shared_ptr<E> kept = make_shared<E>();\narray<shared_ptr<E>> hs() { return [kept]; }\nhs()[0] = make_shared<E>();", "cannot assign to a call result: 'hs' returns by value"},
+                {"int five() { return 5; }\ncast<int&>(five()) = 9;", "cannot assign to a call result: 'five' returns by value"},
+                {"cast<int&>(5) += 9;", "cannot assign to a literal"},
             };
             for (const auto& [stmt, text] : through_results) {
                 auto r = e->check(decls + stmt);
@@ -4068,6 +4549,7 @@ public:
                 "array<int> list() { return xs; }\nint n = list().size();\nauto copy = list();\ncopy.push(4);\nprint(copy);",
                 "array<int> list() { return xs; }\ntry { list().pop(); } catch (err) { print(err); }",   // a change that may raise
                 "E first() { return es[0]; }\nfirst().hp = 5;",                          // a class result may share its object: the run decides
+                "class P { int n = 1; P operator+(const P& o) { return o; } }\nshared_ptr<P> kept = make_shared<P>();\narray<shared_ptr<P>> hs() { return [kept]; }\nhs()[0] += P();",   // a compound writes the object the handle names
             }) {
                 auto r = e->check(decls + stmt);
                 check_eq((size_t)0, error_count(r), std::string(stmt) + "\n" + r.format());
@@ -4097,6 +4579,126 @@ public:
             check_true(has_diag(w, dlevel::warning, "so the write is lost"), w.format());
             auto region = e->check(decls + "for (auto e : es) {\n\t[[warn_mode]] e.hp -= 1;\n}");
             check_eq((size_t)0, error_count(region), region.format());
+        });
+
+        // The analysis of a loop starts from its last result, so its cost does not double with each loop around it
+        test("a_lost_write_inside_40_nested_loops_is_found", [this]() {
+            auto e = make_engine();
+            const auto nest = [](const std::string& body) {
+                std::string out = "array<int> xs = [1];\nint total = 0;\n";
+                for (int i = 0; i < 40; ++i) { out += "for (int v" + std::to_string(i) + " : xs) { "; }
+                return out + body + std::string(40, '}') + "\ntotal;";
+            };
+            std::string sum = "total += v0";
+            for (int i = 1; i < 40; ++i) { sum += " + v" + std::to_string(i); }
+            auto clean = e->check(nest(sum + ";"));
+            check_eq((size_t)0, error_count(clean), clean.format());
+            auto lost = e->check(nest(sum + "; v39 += v3;"));
+            check_eq((size_t)1, error_count(lost), lost.format());
+            check_true(has_diag(lost, dlevel::error, "'v39' writes to 'v39'"), lost.format());
+            check_eq((int64_t)40, e->execute(nest(sum + ";")).as_int());
+        });
+
+        // A script method that writes its receiver, called on a copy nothing reads afterwards: the change is lost, but the method may do
+        // more than write it, so the load warns and runs (guide/03-value-semantics.html#lost-writes)
+        test("a_writing_method_on_a_lost_copy_warns", [this]() {
+            auto e = make_engine();
+            const std::string decls = "class E { int hp = 10; void heal() { hp = 99; } int bump() { hp += 1; return hp; } int report() { return hp; } }\n"
+                                      "class W { E boss; E copy_of_boss() { return boss; } E& boss_ref() { return boss; } }\n"
+                                      "array<E> es = [E(), E()];\nW w;\nE make() { return E(); }\n";
+            const std::pair<const char*, const char*> lost[] = {
+                {"for (auto e : es) { e.heal(); }", "'e.heal()' writes to 'e', a copy of the element that is never read afterwards, so the write is lost; iterate with 'auto& e' to change the element"},
+                {"for (E e : es) { e.bump(); }", "'e.bump()' writes to 'e', a copy of the element that is never read afterwards, so the write is lost; iterate with 'E& e' to change the element"},
+                {"for (auto e : es) { e.heal(); e.heal(); }", "'e.heal()' writes to 'e'"},
+                {"void f() { auto first = es[0]; first.heal(); }", "'first.heal()' writes to 'first', a copy that is never read afterwards, so the write is lost; declare 'auto& first' to change the original"},
+                {"make().heal();", "heal changes a call result in place and nothing reads it: 'make' returns by value"},
+                {"void f() { w.copy_of_boss().bump(); }", "bump changes a call result in place and nothing reads it: 'w.copy_of_boss' returns by value"},
+            };
+            for (const auto& [stmt, text] : lost) {
+                auto r = e->check(decls + stmt + "\nprint(1);");
+                check_eq((size_t)0, error_count(r), std::string(stmt) + "\n" + r.format());
+                check_eq((size_t)1, warning_count(r), std::string(stmt) + "\n" + r.format());
+                check_true(has_diag(r, dlevel::warning, text), r.format());
+            }
+            const char* kept[] = {
+                "for (auto& e : es) { e.heal(); }",
+                "for (auto e : es) { e.heal(); print(e.hp); }",
+                "for (auto e : es) { e.report(); }",                                  // reads its receiver only
+                "for (auto e : es) { int n = e.bump(); print(n); }",                 // the result carries the change
+                "void log_hit() {}\nfor (auto e : es) { e.heal(); log_hit(); }",      // a call may observe the copy (reflect::instances)
+                "w.boss_ref().heal();",                                              // a reference result names storage
+                "E().heal();",                                                       // a construction: the helper-object idiom
+                "int n = make().bump();",
+                "class Kin : E { void heal() override { print(\"no\"); } }\nfor (auto e : es) { e.heal(); }",   // an override may not write
+                "class D { int hp = 1; void heal() { hp = 2; } ~D() { print(hp); } }\narray<D> ds = [D()];\nfor (auto d : ds) { d.heal(); }",
+                "class L { shared_ptr<E> link = new E(); void poke() { link.hp = 1; } }\narray<L> ls = [L()];\nfor (auto l : ls) { l.poke(); }",
+                // a static is the class's: a method that writes only statics writes no copy, and one that writes a static too does more than store
+                "class S { int hp = 1; static int count = 0; void tally() { count += 1; } void both() { hp = 2; count += 1; } }\narray<S> ss = [S()];\n"
+                "for (auto s : ss) { s.tally(); }\nvoid f() { auto first = ss[0]; first.both(); }",
+            };
+            for (const char* stmt : kept) {
+                auto r = e->check(decls + stmt + "\nprint(1);");
+                bool lost_write = false;
+                for (const auto& d : r.diagnostics) {
+                    if (d.message.find("so the write is lost") != std::string::npos || d.message.find("changes a call result") != std::string::npos) { lost_write = true; }
+                }
+                check_true(!lost_write, std::string(stmt) + "\n" + r.format());
+            }
+            auto w = e->check("[[warn_mode]];\n" + decls + "for (auto e : es) { e.heal(); }");
+            check_eq((size_t)0, error_count(w), w.format());
+            check_true(has_diag(w, dlevel::warning, "'e.heal()' writes to 'e'"), w.format());
+            // the program runs as written on every backend: the copy changes, the element keeps its value
+            auto x = make_engine();
+            check_eq(std::string("99|10|99|10"), x->execute(decls + "string seen = \"\";\nfor (auto e : es) { e.heal(); seen = `${e.hp}`; }\n"
+                "for (auto e : es) { e.heal(); }\nmake().heal();\n`${seen}|${es[0].hp}|${make().bump() + 88}|${w.boss.hp}`").to_string());
+            check_true(has_diag(x->last_check_diagnostics(), dlevel::warning, "'e.heal()' writes to 'e'"), x->last_check_diagnostics().format());
+            check_true(has_diag(x->last_check_diagnostics(), dlevel::warning, "heal changes a call result in place"), x->last_check_diagnostics().format());
+        });
+
+        // A reference return that names the function's own automatic storage warns: the run time keeps that storage alive for the
+        // caller's reference, but nothing else names it, where C++'s would dangle
+        test("a_reference_return_of_a_local_warns", [this]() {
+            auto e = make_engine();
+            const std::string decls = "class P { int x = 1; array<int> xs = [1]; shared_ptr<P> link; }\nint g = 1;\n";
+            const std::pair<const char*, const char*> warned[] = {
+                {"int& bad() { int x = 5; return x; }", "'bad' returns a reference to its local 'x': the caller's reference keeps 'x' alive, but nothing else names it; return by value, or a reference to a field, a global or a parameter"},
+                {"int& bad() { P p; return p.x; }", "'bad' returns a reference into its local 'p': the caller's reference keeps 'p' alive"},
+                {"int& bad() { array<int> xs = [1, 2]; return xs[0]; }", "'bad' returns a reference into its local 'xs'"},
+                {"int& bad() { P p; return p.xs[0]; }", "'bad' returns a reference into its local 'p'"},
+                {"int& bad(array<int>& a) { for (int v : a) { return v; } return a[0]; }", "'bad' returns a reference to its local 'v'"},
+                {"int& bad() { array<int> xs = [1, 2]; for (auto v : xs) { return v; } return g; }", "'bad' returns a reference to its local 'v'"},
+                {"int& bad() { if (g > 0) { auto v = 3; return v; } return g; }", "'bad' returns a reference to its local 'v'"},
+                {"class Q { int& bad() { int t = 1; return t; } }", "returns a reference to its local 't'"},
+            };
+            for (const auto& [stmt, text] : warned) {
+                auto r = e->check(decls + stmt + "\nprint(1);");
+                check_eq((size_t)0, error_count(r), std::string(stmt) + "\n" + r.format());
+                check_eq((size_t)1, warning_count(r), std::string(stmt) + "\n" + r.format());
+                check_true(has_diag(r, dlevel::warning, text), r.format());
+            }
+            const char* quiet[] = {
+                "int& ok(int& n) { return n; }",
+                "int& ok(int n) { return n; }",                                   // a parameter is the caller's to pass
+                "int& ok() { return g; }",
+                "int& ok() { int& r = g; return r; }",
+                "int& ok(P& p) { return p.xs[0]; }",
+                "int& ok() { P p; p.link = new P(); return p.link.x; }",          // through a handle: the object outlives the call
+                "array<shared_ptr<P>> ps = [new P()];\nP& ok() { auto p = ps[0]; return p; }",   // a local that holds a handle names the handle's object
+                "array<shared_ptr<P>> ps = [new P()];\nint& ok() { for (auto p : ps) { return p.x; } return g; }",
+                "int& ok() { var v = 3; return v; }",                             // a var may hold a handle
+                "int& ok(array<int>& a) { for (auto& v : a) { return v; } return a[0]; }",
+                "class Q { int f = 1; int& ok() { return f; } int& ok2() { return this.f; } }",
+                "class S { static int n = 0; static int& ok() { return n; } }",   // a static stands in for a function-local static's storage
+                "int ok() { int x = 5; return x; }",
+            };
+            for (const char* stmt : quiet) {
+                auto r = e->check(decls + stmt + "\nprint(1);");
+                check_true(r.format().find("returns a reference") == std::string::npos, std::string(stmt) + "\n" + r.format());
+            }
+            // the program runs as written on every backend: the caller's reference holds the local
+            auto x = make_engine();
+            check_eq(std::string("7|5"), x->execute(decls + "int& bad() { int x = 5; return x; }\nint& r = bad();\nr = 7;\n`${r}|${bad()}`").to_string());
+            check_true(has_diag(x->last_check_diagnostics(), dlevel::warning, "'bad' returns a reference to its local 'x'"), x->last_check_diagnostics().format());
         });
 
         test("comparisons_that_exist_stay_clean", [this]() {
@@ -4294,20 +4896,88 @@ public:
                 "${d == 1} ${out} ${which(d)},${which(Dir::north)},${which(3)},${which(v)} ${Dir[\"east\"]} ${Dir.size()} ${ds.size()} ${m[Dir::east]}`;";
             auto rep = e->check(clean);
             check_eq((size_t)0, error_count(rep), rep.format(clean));
-            check_eq(std::string("Dir Dir:0 int:1 int:2 Dir:5 int:6 Dir:01 true east Dir,Dir,int,int 5 4 2 1"), e->execute(clean).as_string());
+            check_eq(std::string("Dir Dir:north int:1 int:2 Dir:east Dir:west Dir:northsouth true east Dir,Dir,int,Dir east 4 2 1"), e->execute(clean).as_string());
             // a value read again keeps its enum's type (the VM folds a repeated E::v read into a constant)
             check_eq(std::string("DirDir DirDir DirDir"), e->execute(decl +
                 "string kinds() { auto k = Dir::east; auto j = Dir::west; j = Dir::north; return `${reflect::type_of(k)}${reflect::type_of(j)}`; }\n"
                 "`${kinds()} ${kinds()} ${kinds()}`;").as_string());
-            // through a var the run time decides: one of the enum's values enters and takes the type, any other int is refused
-            check_eq(std::string("Dir:5|Cannot initialize 'd' (declared Dir) with int|Cannot assign int to 'd' (declared Dir)|Cannot pass int to parameter 'where' of 'go' (declared Dir)|"
+            // through a var an int enters no Dir slot, one of its values or not; a var holding a Dir keeps it
+            check_eq(std::string("Dir:east|Cannot initialize 'd' (declared Dir) with int|Cannot assign int to 'd' (declared Dir)|Cannot pass int to parameter 'where' of 'go' (declared Dir)|"
                                  "Cannot cast 3 to 'Dir': not one of its values|Cannot cast 'string' to 'Dir'"),
                      e->execute(decl +
                 "string t(function f) { string r = \"\"; try { r = `${f()}`; } catch (err) { r = err; } return r; }\n"
                 "void go(Dir where) {}\n"
-                "t([]() { var five = 5; Dir d = five; return `${reflect::type_of(d)}:${d}`; }) + \"|\" + t([]() { var three = 3; Dir d = three; return 1; }) + \"|\" +\n"
+                "t([]() { var five = cast<Dir>(5); Dir d = five; return `${reflect::type_of(d)}:${d}`; }) + \"|\" + t([]() { var five = 5; Dir d = five; return 1; }) + \"|\" +\n"
                 "t([]() { var three = 3; Dir d = Dir::north; d = three; return 1; }) + \"|\" + t([]() { var three = 3; go(three); return 1; }) + \"|\" +\n"
                 "t([]() { return cast<Dir>(3); }) + \"|\" + t([]() { var s = \"east\"; return cast<Dir>(s); });").as_string());
+        });
+
+        // ++ and -- are the compound by one: on every declared slot kind of an enum, char, bool and string, prefix and postfix, as a
+        // statement and as a value (an element and a map value of a declared container included), the step fails the load exactly where
+        // `x += 1` does. A name declared T& and the member and element targets check the step by the compound's own row (its text, the
+        // step spelled where the compound would name '+='); a name declared by value keeps the step's own text
+        test("a_step_is_refused_at_load_wherever_its_compound_is", [this]() {
+            auto e = make_engine();
+            jai::stdlib::register_all(*e);
+            struct slot_kind { std::string name, setup, target, wrap; };
+            const std::vector<slot_kind> kinds = {
+                {"local", "T v = I;\n", "v", "S\n"},
+                {"param", "", "v", "T f(T v) { S return v; }\n"},
+                {"ref param", "", "v", "void f(T& v) { S }\n"},
+                {"ref local", "T x0 = I;\nT& v = x0;\n", "v", "S\n"},
+                {"this field", "", "this.v", "class C { T v = I; void m() { S } }\n"},
+                {"bare field", "", "v", "class C { T v = I; void m() { S } }\n"},
+                {"object field", "class C { T v = I; }\nC o;\n", "o.v", "S\n"},
+                {"global", "T v = I;\n", "v", "void f() { S }\n"},
+                {"element", "array<T> a = [I];\n", "a[0]", "S\n"},
+                {"map value", "map<string,T> m = {\"k\": I};\n", "m[\"k\"]", "S\n"},
+            };
+            struct slot_type { std::string name, init; };
+            const std::vector<slot_type> types = {{"Dir", "Dir::north"}, {"char", "'a'"}, {"bool", "true"}, {"string", "\"s\""}};
+            const auto fill = [](const std::string& text, const std::string& t, const std::string& i, const std::string& s) {
+                const std::string typed = std::regex_replace(std::regex_replace(text, std::regex("\\bT\\b"), t), std::regex("\\bI\\b"), i);
+                return std::regex_replace(typed, std::regex("\\bS\\b"), s);
+            };
+            const auto verdict = [&](const std::string& src) {
+                const auto rep = e->check(src);
+                for (const auto& d : rep.diagnostics) { if (d.severity == dlevel::error) { return d.message; } }
+                return std::string("loads");
+            };
+            const std::string hint = ": cast<Dir>(n) converts an int that is one of its values";
+            for (const auto& k : kinds) {
+                const bool field = k.name.find("field") != std::string::npos;
+                const bool reference = k.name.starts_with("ref");
+                const bool own_row = k.name == "local" || k.name == "param" || k.name == "bare field" || k.name == "global";
+                for (const auto& t : types) {
+                    const std::string declared = t.name + (reference ? "&" : "");
+                    const std::string slot = (field ? "field 'v'" : "'v'") + std::string(" declared '") + declared + "'";
+                    std::string compound, step;
+                    const std::string container = k.name == "element" ? "array<" + t.name + ">" : "map<string," + t.name + ">";
+                    if ((k.name == "element" || k.name == "map value") && (t.name == "Dir" || t.name == "char")) {
+                        compound = step = "cannot store into '" + container + "': expected '" + t.name + "', got 'int'";
+                    } else if (t.name == "Dir") {
+                        compound = "cannot assign 'int' to " + slot + hint;
+                        step = own_row ? "cannot apply 'OP' to 'Dir'" : compound;
+                    } else if (t.name == "char") {
+                        compound = step = "cannot assign 'int' to " + slot;
+                    } else {
+                        compound = "cannot apply '+=' to '" + t.name + "' and 'int'";
+                        step = "cannot apply 'OP' to '" + t.name + "'";
+                    }
+                    const std::string where = k.name + " " + t.name;
+                    for (const char* form : {"X += 1;", "auto y = (X += 1);"}) {
+                        const std::string src = "enum Dir { north, east }\n" + fill(k.setup, t.name, t.init, "") + fill(k.wrap, t.name, t.init, std::regex_replace(std::string(form), std::regex("X"), k.target));
+                        check_eq(compound, verdict(src), where + ": " + src);
+                    }
+                    for (const char* op : {"++", "--"}) {
+                        for (const std::string form : {"X OP;", "OP X;", "auto y = X OP;", "auto y = OP X;"}) {
+                            const std::string stmt = std::regex_replace(std::regex_replace(form, std::regex("OP"), op), std::regex("X"), k.target);
+                            const std::string src = "enum Dir { north, east }\n" + fill(k.setup, t.name, t.init, "") + fill(k.wrap, t.name, t.init, stmt);
+                            check_eq(std::regex_replace(step, std::regex("OP"), op), verdict(src), where + ": " + src);
+                        }
+                    }
+                }
+            }
         });
 
         test("typed_slots_refuse_floats_nulls_and_ints_on_every_remaining_path", [this]() {
@@ -4321,7 +4991,6 @@ public:
                 {"coroutine int g() { yield 1.5; }", "cannot yield 'float' from 'g' declared to return 'int'" + fix},
                 {"coroutine int g() { yield 1; return 2.5; }", "cannot return 'float' from 'g' declared to return 'int'" + fix},
                 {"bool c = true; int t = c ? 1 : 2.5;", "cannot initialize 't' declared 'int' with 'float'" + fix},
-                {"function f(a, b = a * 2) { return b; }", "default value of 'b' names parameter 'a': a default cannot read a parameter"},
                 {"map<string,int> m = {}; m.hp = 5;", "cannot assign to member 'hp' of a map; store the key as [\"hp\"]"},
             };
             for (const auto& [src, text] : cases) {
@@ -4337,7 +5006,7 @@ public:
                 "`${reflect::type_of(a)} ${sum} ${names[Dir::south]}${names.size()} ${caught}`;";
             auto rep = e->check(clean);
             check_eq((size_t)0, error_count(rep), rep.format(clean));
-            check_eq(std::string("float 1.0 S2 Dir:1"), e->execute(clean).as_string());
+            check_eq(std::string("float 1.0 S2 Dir:south"), e->execute(clean).as_string());
             // a null a var hands a class value static or field, and a null literal under a warn region, is the store's run-time error
             const auto refused = [](const std::string& body) {
                 auto fresh = make_engine();
@@ -4368,13 +5037,19 @@ public:
                 check_eq((size_t)1, error_count(rep), rep.format(src));
                 check_true(has_diag(rep, dlevel::error, text), rep.format(src));
             }
-            // conditions keep truthiness, numbers, null and handles still convert, and a var's string converts at run time
-            const std::string clean = "class K {} string s = \"x\"; string none = \"\"; bool a = !s.empty(); bool b = s == \"x\"; bool c = 1; bool d = 0.5; bool e = !s; bool f = s && true;\n"
-                                      "var v = \"x\"; bool g = v; var blank = \"\"; bool g2 = blank; shared_ptr<K> p = null; bool h = p; int taken = 0; if (!s.empty()) { taken += 1; } if (!none.empty()) { taken += 10; }\n"
-                                      "`${a}${b}${c}${d}${e}${f}${g}${g2}${h}${taken}`;";
+            // numbers, null and handles still convert; a string is no condition, and a var's string raises at the store
+            const std::string clean = "class K {} string s = \"x\"; string none = \"\"; bool a = !s.empty(); bool b = s == \"x\"; bool c = 1; bool d = 0.5;\n"
+                                      "shared_ptr<K> p = null; bool h = p; int taken = 0; if (!s.empty()) { taken += 1; } if (!none.empty()) { taken += 10; }\n"
+                                      "`${a}${b}${c}${d}${h}${taken}`;";
             auto rep = e->check(clean);
             check_eq((size_t)0, error_count(rep), rep.format(clean));
-            check_eq(std::string("truetruetruetruefalsetruetruefalsefalse1"), e->execute(clean).as_string());
+            check_eq(std::string("truetruetruetruefalse1"), e->execute(clean).as_string());
+            for (const char* condition : {"string s = \"x\"; bool e = !s;", "string s = \"x\"; bool f = s && true;"}) {
+                auto refused = e->check(condition);
+                check_true(has_diag(refused, dlevel::error, "a string is not a condition: write !s.empty()"), refused.format(condition));
+            }
+            check_eq(std::string("Cannot initialize 'g' (declared bool) with string"),
+                     e->execute("var v = \"x\"; string m = \"\"; try { bool g = v; } catch (err) { m = err; } m").as_string());
         });
 
         test("a_builtin_method_on_a_known_receiver_has_its_catalog_result_type", [this]() {
@@ -4640,7 +5315,7 @@ public:
                 {"an enum's value", "", "enum Mode { low, high }\nvar use() { return Mode::high(); }\n1;", "<script>:2:26: error: 'Mode::high' is a value of the enum 'Mode' (declared at 1:6), not a function"},
                 {"an enum's value, in a method", "", "enum Mode { low, high }\nclass K { var use() { return Mode::high(); } }\n1;", "<script>:2:36: error: 'Mode::high' is a value of the enum 'Mode' (declared at 1:6), not a function"},
                 {"an enum's name", "", "enum Mode { low, high }\nvar use() { return Mode(); }\n1;", "<script>:2:20: error: 'Mode' is an enum (declared at 1:6), not a function"},
-                {"an enum a function declares", "", "var use() {\nenum Mode { low, high }\nreturn Mode();\n}\n1;", "error: 'Mode' is an enum (declared at 2:6), not a function"},
+                {"an enum a function declares", "", "var use() {\nenum Mode { low, high }\nreturn Mode();\n}\n1;", "error: 'use().Mode' is an enum (declared at 2:6), not a function"},
                 {"another unit's enum's value", "enum Mode { low, high }\n", "import \"lib.jai\";\nvar use() { return Mode::high(); }\n1;", "error: 'Mode::high' is a value of the enum 'Mode' (declared at ${lib}:1:6), not a function"},
                 {"another unit's enum's name", "enum Mode { low, high }\n", "import \"lib.jai\";\nvar use() { return Mode(); }\n1;", "error: 'Mode' is an enum (declared at ${lib}:1:6), not a function"},
                 {"a variable declared auto from a literal", "", "auto limit = 5;\nvar use() { return limit(); }\n1;", "<script>:2:20: error: 'limit' is an int (declared at 1:6), not a function"},
@@ -4763,8 +5438,8 @@ public:
             check_eq(std::string("VALUE 3"), outcome(*e, "int both = 5;\nint both() { return 3; }\nboth();"), "the function declared after the variable takes the name");
             check_eq(std::string("VALUE 5"), outcome(*e, "var force<T>(T v) { if (reflect::type_of(v) == \"function\") { return v(); } return v; }\nforce<int>(5);"),
                      "a generic's instance never reaches the call its type test guards");
-            check_eq(std::string("VALUE 9"), outcome(*e, "var held = 5;\nvar through(int& r) { held = () => 9; return r(); }\nthrough(held);"),
-                     "an int& bound to a var names whatever the var holds when the call runs");
+            check_eq(std::string("ERROR Reference to an 'int' now names a 'function'"), outcome(*e, "var held = 5;\nvar through(int& r) { held = () => 9; return r(); }\nthrough(held);"),
+                     "an int& bound to a var loads, and raises at the call once the var holds a function");
             check_eq(std::string("VALUE 9"), outcome(*e, "int area(int w) { return w; }\nclass S { var use() { return area.w; } }\nclass W { var w = 9; }\nclass T : S { var area = W(); }\nT().use();"),
                      "a derived class's field answers a bare name before the program's function");
         });

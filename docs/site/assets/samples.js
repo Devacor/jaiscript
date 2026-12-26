@@ -5,10 +5,20 @@
 (function () {
   "use strict";
   var WORKER = new URL("sample-worker.js", document.currentScript.src).href;
+  var BUILD = new URL("../play/engine/build.json", document.currentScript.src).href;
   var BUDGET = 20;
   var LIMIT = 200000;
   var SGR = new RegExp(String.fromCharCode(27) + "\\[([0-9;?]*)([A-Za-z])", "g");
-  var worker = null, running = null, waiting = [];
+  var worker = null, running = null, waiting = [], versioned = null;
+
+  // The worker's address ends with the engine build's id (build.json, which build_play.py writes) and the worker ends the
+  // engine's with it: a browser keeps a file by its address, so a page's samples never run on a kept engine of another build
+  function workerAddress() {
+    versioned = versioned || fetch(BUILD, { cache: "no-store" })
+      .then(function (reply) { return reply.ok ? reply.json() : null; })
+      .then(function (build) { return build ? WORKER + "?v=" + build.id : WORKER; }, function () { return WORKER; });
+    return versioned;
+  }
 
   function codeOf(block) { return block.querySelector("pre > code"); }
 
@@ -157,31 +167,35 @@
     running = waiting.shift() || null;
     if (!running) return;
     var job = running, decoder = new TextDecoder(), started = performance.now();
-    if (!worker) worker = new Worker(WORKER);
     job.out.block.classList.add("cb-ran");
     if (job.out.label) job.out.label.textContent = "running in your browser…";
     job.out.code.textContent = "";
-    worker.onmessage = function (message) {
-      var data = message.data;
-      if (data.out && job.text.length < LIMIT) {
-        job.text += decoder.decode(data.out, { stream: true });
-        if (job.text.length >= LIMIT) job.text = job.text.slice(0, LIMIT) + "\n[output cut at " + LIMIT + " characters]";
-        paint(job.out.code, job.text.replace(/\r/g, ""));
-      }
-      if (data.exit !== undefined) {
-        var ms = Math.round(performance.now() - started);
-        finish(job, data.exit === 0 ? "ran in your browser in " + ms + " ms" : "exit code " + data.exit);
-        next();
-      }
-      if (data.failed !== undefined) {
-        job.text += "\n" + data.failed;
-        worker.terminate();
-        worker = null;
-        finish(job, "the engine did not load");
-        next();
-      }
-    };
-    worker.postMessage({ files: job.files, main: job.main, budget: job.budget });
+    workerAddress().then(function (address) {
+      if (running !== job) return;
+      if (!worker) worker = new Worker(address);
+      worker.onerror = function () { worker.onmessage({ data: { failed: "" } }); };
+      worker.onmessage = function (message) {
+        var data = message.data;
+        if (data.out && job.text.length < LIMIT) {
+          job.text += decoder.decode(data.out, { stream: true });
+          if (job.text.length >= LIMIT) job.text = job.text.slice(0, LIMIT) + "\n[output cut at " + LIMIT + " characters]";
+          paint(job.out.code, job.text.replace(/\r/g, ""));
+        }
+        if (data.exit !== undefined) {
+          var ms = Math.round(performance.now() - started);
+          finish(job, data.exit === 0 ? "ran in your browser in " + ms + " ms" : "exit code " + data.exit);
+          next();
+        }
+        if (data.failed !== undefined) {
+          job.text += "\n" + data.failed;
+          worker.terminate();
+          worker = null;
+          finish(job, "the engine did not load");
+          next();
+        }
+      };
+      worker.postMessage({ files: job.files, main: job.main, budget: job.budget });
+    });
   }
 
   // Stops a sample that is running or waiting. One stopped before it printed anything shows what it showed before.
@@ -226,40 +240,43 @@
     return job;
   }
 
-  var runnable = document.querySelectorAll(".codeblock[data-run]");
-  for (var r = 0; r < runnable.length; r++) {
-    (function (block) {
-      var tools = document.createElement("div");
-      tools.className = "cb-tools";
-      var run = button("run", "▶ run", "Run the sample");
-      var resetButton = button("reset", "reset", "Put the sample and its output back");
-      var out = null, job = null;
-      var active = function () { return job && (running === job || waiting.indexOf(job) >= 0); };
-      var trigger = function () {
-        if (active()) { cancel(job); return; }
-        if (!out || !out.block.parentNode) out = outputFor(block);
-        block.classList.add("cb-touched");
-        job = start(block, run, out);
-      };
-      var resetCode = makeEditable(block, trigger);
-      resetButton.addEventListener("click", function () {
-        if (active()) cancel(job);
-        job = null;
-        if (resetCode) resetCode();
-        if (out) {
-          restore(out);
-          out = null;
-        }
-        block.classList.remove("cb-touched");
-      });
-      run.addEventListener("click", trigger);
-      var copy = block.querySelector(".cb-copy");
-      tools.appendChild(resetButton);
-      tools.appendChild(run);
-      if (copy) tools.appendChild(copy);
-      block.appendChild(tools);
-    }(runnable[r]));
+  // Gives a block its Run and Reset. The function it returns stops a run that is under way
+  function runnable(block) {
+    var tools = document.createElement("div");
+    tools.className = "cb-tools";
+    var run = button("run", "▶ run", "Run the sample");
+    var resetButton = button("reset", "reset", "Put the sample and its output back");
+    var out = null, job = null;
+    var active = function () { return job && (running === job || waiting.indexOf(job) >= 0); };
+    var trigger = function () {
+      if (active()) { cancel(job); return; }
+      if (!out || !out.block.parentNode) out = outputFor(block);
+      block.classList.add("cb-touched");
+      job = start(block, run, out);
+    };
+    var resetCode = makeEditable(block, trigger);
+    resetButton.addEventListener("click", function () {
+      if (active()) cancel(job);
+      job = null;
+      if (resetCode) resetCode();
+      if (out) {
+        restore(out);
+        out = null;
+      }
+      block.classList.remove("cb-touched");
+    });
+    run.addEventListener("click", trigger);
+    var copy = block.querySelector(".cb-copy");
+    tools.appendChild(resetButton);
+    tools.appendChild(run);
+    if (copy) tools.appendChild(copy);
+    block.appendChild(tools);
+    return function () { if (active()) cancel(job); };
   }
+  if (window.JaiDocs) window.JaiDocs.runnable = runnable;
+
+  var marked = document.querySelectorAll(".codeblock[data-run]");
+  for (var r = 0; r < marked.length; r++) runnable(marked[r]);
   var files = document.querySelectorAll(".codeblock[data-file]");
   for (var f = 0; f < files.length; f++) makeEditable(files[f], null);
 }());

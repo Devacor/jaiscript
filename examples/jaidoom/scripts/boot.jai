@@ -12,6 +12,10 @@ import "wad.jai";
 import "sound.jai";
 import "mus.jai";
 
+// The runner has these two; the site's page, which brings the WAD itself, does not
+extern function download;
+extern function zip_extract;
+
 var BOOT_FREEDOOM_VERSION = "0.13.0";
 var BOOT_FREEDOOM_URL = "https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip";
 var BOOT_FREEDOOM_ZIP_SHA = "3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59";
@@ -226,7 +230,7 @@ function boot_write_sources(bool shareware) -> void {
 		text += "  sha256:  " + BOOT_SHAREWARE_SHA + "  (" + to_string(BOOT_SHAREWARE_SIZE) + " bytes)\n\n";
 	}
 	text += "cache/<wad>/*.wav and *.mid are decoded from the lumps of the WAD named by the folder\nand carry that WAD's license.\n";
-	file::write(wad_dir() + "SOURCES.txt", text);
+	auto _ = file::write(wad_dir() + "SOURCES.txt", text);
 }
 
 // The whole sweep. interactive: terminal loading screen with the shareware question;

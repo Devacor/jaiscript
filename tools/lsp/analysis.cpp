@@ -120,7 +120,7 @@ void surface_of(const std::vector<jai::declaration_ptr>& decls, std::string& out
 				break;
 			case jai::node_type::enum_decl: {
 				auto* e = static_cast<const jai::enum_decl*>(d.get());
-				out += "e " + std::string(e->name) + "{";
+				out += (e->is_flags ? "f " : "e ") + std::string(e->name) + "{";
 				for (size_t i = 0; i < e->values.size(); ++i) { out += std::string(e->values[i].first) + "=" + std::to_string(e->numbers[i]) + ","; }
 				out += "}";
 				break;
@@ -128,6 +128,7 @@ void surface_of(const std::vector<jai::declaration_ptr>& decls, std::string& out
 			case jai::node_type::class_decl: {
 				auto* c = static_cast<const jai::class_decl*>(d.get());
 				out += "c " + std::string(c->name) + (c->nocopy ? "!" : "") + ":";
+				for (const auto& type : c->nested_types) { out += std::string(type.name) + std::to_string(static_cast<int>(type.visibility)) + ","; }
 				for (auto b : c->base_classes) { out += std::string(b) + ","; }
 				out += "{";
 				for (const auto& m : c->members) {
@@ -414,7 +415,7 @@ void workspace::parse(unit& u, bool publish) {
 			u.decls = std::move(prs.recovered_declarations());
 			u.parse_ok = false;
 			u.salvaged = salvage_names(u.tokens);
-			jai::detail::run_ast_marking_passes(u.decls, jai::detail::engine_access::get_symbolizer(eng));
+			jai::detail::run_ast_marking_passes(u.decls, jai::detail::engine_access::get_symbolizer(eng), &eng);
 			std::string all;
 			for (const auto& e : prs.get_errors()) { all += e + "\n"; }
 			if (all.empty()) { all = eng.format_error(result); }

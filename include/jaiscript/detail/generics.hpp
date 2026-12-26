@@ -9,9 +9,11 @@
 
 #include "lexer.hpp"
 #include <jaiscript/detail/member_display_name.hpp>
+#include <jaiscript/detail/source_loading.hpp>
 #include <jaiscript/core/type_info.hpp>
 #include <jaiscript/core/types.hpp>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -70,11 +72,14 @@ namespace jai::detail {
 		std::vector<std::string_view> member_variables;   // symbolizer storage
 		std::vector<std::string_view> member_functions;
 		std::vector<std::string> bases;
+		std::vector<std::string> imports;   // the literal paths its text imports: units of its file's program, as a plain function's are
+		std::map<std::string, std::string> class_answers;   // what the names in the text are to the classes around it (parser::class_member), for an instance's parse
 		source_location location;    // the name's
-		// the stamp its file's text was loaded with (the engine sets it at every load of that text); unset = the host
-		// supplied the text, and the engine never read the file
+		// the stamp its file's text was loaded with and that text's identity (the engine sets them at every load of that
+		// text); unset = the host supplied the text, and the engine never read the file
 		mutable uint64_t file_mtime = 0, file_size = 0;
 		mutable bool file_stamped = false;
+		mutable jaibite_source_identity file_identity;
 
 		// "Stack", "shop::Stack", "wire::decode", "Request::json"
 		std::string qualified_name() const {
@@ -148,8 +153,8 @@ namespace jai::detail {
 	// parameter matching the one at its place: largest<T>(array<T>) and largest<U>(array<U>) are one declaration)
 	bool same_generic_signature(const generic_definition& a, const generic_definition& b);
 
-	// The stamp of a definition's tokens: kinds, spellings, literal values, lines and columns
-	uint64_t generic_stamp(const std::vector<token>& tokens);
+	// The stamp of a definition's tokens: kinds, spellings, literal values, lines and columns; and of what the classes around it answered
+	uint64_t generic_stamp(const std::vector<token>& tokens, const std::map<std::string, std::string>& class_answers);
 
 	// A definition keeps its tokens after the lexer that made them is gone, and a literal's lexeme points into that lexer's copy
 	// of the source: every kept spelling moves into the symbolizer, so each lexeme is symbolizer storage or a static string as a

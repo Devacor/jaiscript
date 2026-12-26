@@ -133,6 +133,74 @@ public:
             });
         });
 
+        // an untyped array of objects given to a typed one, or the reverse, holds copies as an equal type's copy does: `what`, the source's own value (3), the
+        // copy constructors that ran, one an object of the source. A result nothing else holds gives its objects, and a const T& names the source itself
+        test("an_array_converted_to_another_element_type_copies_its_objects", [this]() {
+            auto eng = make_engine();
+            const std::string expected = "parameter 3 2; element parameter 3 1; nested parameter 3 2; map of arrays 3 1; typed to var 3 2; plain class to var 3 0; const reference 3 0; "
+                "declaration 3 2; assignment 3 2; nested declaration 3 2; nested assignment 3 2; push 3 2; element store 3 2; field 3 2; nested field 3 2; var declaration 3 2; "
+                "var assignment 3 2; a call's result 0 0; a call's result assigned 0 0; a call's result declared 0 0; return 3 2; ";
+            check_eq(expected, eng->execute(R"(
+				int copies = 0;
+				class P { int v = 3; string t = "t"; P() {} P(const P& o) { v = o.v; copies += 1; } }
+				class S { int v = 3; }
+				class H { array<P> flat; array<array<P>> f; }
+				void g(array<P> p) { p[0].v += 1; }
+				void n(array<array<P>> p) { p[0][0].v += 1; }
+				void h(array<var> p) { p[0].v += 1; }
+				void o(map<string, array<P>> p) { p["a"][0].v += 1; }
+				int c(const array<P>& p) { return p[0].v; }
+				array<P> r(var l) { return l; }
+				var made() { return [P(), P()]; }
+				string counted(string what, int v) { string s = `${what} ${v} ${copies}; `; copies = 0; return s; }
+				string run() {
+					string s = "";
+					var l = [P(), P()]; var ll = [[P()], [P()]]; array<P> ps = [P(), P()]; array<S> qs = [S(), S()]; var m = {"a": [P()]}; array<var> held = [[P()], [P()]];
+					copies = 0;
+					g(l); s += counted("parameter", l[0].v);
+					g(held[0]); s += counted("element parameter", held[0][0].v);
+					n(ll); s += counted("nested parameter", ll[0][0].v);
+					o(m); s += counted("map of arrays", m["a"][0].v);
+					h(ps); s += counted("typed to var", ps[0].v);
+					h(qs); s += counted("plain class to var", qs[0].v);
+					s += counted("const reference", c(l));
+					array<P> a = l; a[0].v += 1; s += counted("declaration", l[0].v);
+					a = l; a[0].v += 1; s += counted("assignment", l[0].v);
+					array<array<P>> b = ll; b[0][0].v += 1; s += counted("nested declaration", ll[0][0].v);
+					b = ll; b[0][0].v += 1; s += counted("nested assignment", ll[0][0].v);
+					b.push(l); b[2][0].v += 1; s += counted("push", l[0].v);
+					b[0] = l; b[0][0].v += 1; s += counted("element store", l[0].v);
+					H k = H(); k.flat = l; k.flat[0].v += 1; s += counted("field", l[0].v);
+					k.f = ll; k.f[0][0].v += 1; s += counted("nested field", ll[0][0].v);
+					array<var> w = ps; w[0].v += 1; s += counted("var declaration", ps[0].v);
+					w = ps; w[0].v += 1; s += counted("var assignment", ps[0].v);
+					g(made()); s += counted("a call's result", 0);
+					a = made(); s += counted("a call's result assigned", 0);
+					array<P> d = made(); s += counted("a call's result declared", 0);
+					a = r(l); a[0].v += 1; s += counted("return", l[0].v);
+					return s;
+				}
+				run();
+            )").as_string());
+        });
+
+        test("a_builtin_stores_copies_of_an_untyped_arrays_objects", [this]() {
+            auto eng = make_engine();
+            check_eq(std::string("push 3; insert 3; fill 3 3; resize 3 3; map 3; "), eng->execute(R"(
+				class P { int v = 3; string t = "t"; P() {} P(const P& o) { v = o.v; } }
+				string run() {
+					string s = ""; var l = [P(), P()]; array<array<P>> b = []; map<string, array<P>> m;
+					b.push(l); b[0][0].v += 1; s += `push ${l[0].v}; `;
+					b.insert(0, l); b[0][0].v += 1; s += `insert ${l[0].v}; `;
+					b.fill(l); b[0][0].v += 1; s += `fill ${l[0].v} ${b[1][0].v}; `;
+					b.resize(4, l); b[3][0].v += 1; s += `resize ${l[0].v} ${b[2][0].v}; `;
+					m["b"] = l; m["b"][0].v += 1; s += `map ${l[0].v}; `;
+					return s;
+				}
+				run();
+            )").as_string());
+        });
+
         test("literal_handles_share", [this]() {
             auto eng = make_engine();
             register_tracked_object(*eng);

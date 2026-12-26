@@ -1,0 +1,12 @@
+int run(int n) {
+	map<int, int> m = {};
+	for (int i = 0; i < 1024; ++i) {
+		m[i * 7919 + 100000] = i;
+	}
+	for (int i = 0; i < n; ++i) {
+		m[(i & 1023) * 7919 + 100000] = i;
+	}
+	return m[5 * 7919 + 100000];
+}
+
+print(run(10000000));

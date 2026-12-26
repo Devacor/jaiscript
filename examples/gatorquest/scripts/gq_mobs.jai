@@ -110,11 +110,14 @@ int mob_push() {
 int occ_index(int w, int x, int y) { return W_OFF[w] + y * W_W[w] + x; }
 
 int mob_at(int w, int x, int y) {
-	if (!in_world(w, x, y)) { return -1; }
-	return OCC[occ_index(w, x, y)] - 1;
+	int ww = W_W[w];
+	if (x < 0 || y < 0 || x >= ww || y >= W_H[w]) { return -1; }
+	return OCC[W_OFF[w] + y * ww + x] - 1;
 }
 
+// a ghost stands on no tile, so whoever it drifts through keeps theirs
 void occ_set(int m) {
+	if (mob_ghost(m)) { return; }
 	int w = MOB_WORLD[m];
 	if (in_world(w, MOB_X[m], MOB_Y[m])) { OCC[occ_index(w, MOB_X[m], MOB_Y[m])] = m + 1; }
 }
@@ -153,7 +156,7 @@ string mob_the(int m) {
 
 int mob_spawn(int kind, int w, int x, int y) {
 	int m = mob_alloc();
-	MonDef d = MONS[kind];
+	const MonDef& d = MONS[kind];
 	MOB_KIND[m] = kind;
 	MOB_SER[m] = NEXT_SER;
 	NEXT_SER = NEXT_SER + 1;
@@ -323,8 +326,8 @@ bool mob_step_away(int m, int tx, int ty) {
 
 // Bresenham sight line; the end tiles do not block
 bool los(int w, int x0, int y0, int x1, int y1) {
-	int dx = iabs(x1 - x0);
-	int dy = iabs(y1 - y0);
+	int dx = math::abs(x1 - x0);
+	int dy = math::abs(y1 - y0);
 	int sx = x0 < x1 ? 1 : -1;
 	int sy = y0 < y1 ? 1 : -1;
 	int err = dx - dy;
@@ -346,8 +349,9 @@ int nearest_player(int w, int x, int y, int r) {
 	int best = -1;
 	int bestd = r + 1;
 	for (int s = 0; s < CHARS.size(); ++s) {
-		if (!CHARS[s].active) { continue; }
-		int m = CHARS[s].mob;
+		const Character& c = CHARS[s];
+		if (!c.active) { continue; }
+		int m = c.mob;
 		if (!mob_live(m) || MOB_WORLD[m] != w) { continue; }
 		int d = cheb(x, y, MOB_X[m], MOB_Y[m]);
 		if (d < bestd) { bestd = d; best = m; }
@@ -360,7 +364,7 @@ array<int> find_free_spot(int w, int x0, int y0, int maxr, int mask) {
 	for (int r = 0; r <= maxr; ++r) {
 		for (int dy = -r; dy <= r; ++dy) {
 			for (int dx = -r; dx <= r; ++dx) {
-				if (iabs(dx) != r && iabs(dy) != r) { continue; }
+				if (math::abs(dx) != r && math::abs(dy) != r) { continue; }
 				int x = x0 + dx;
 				int y = y0 + dy;
 				if (!in_world(w, x, y) || OCC[occ_index(w, x, y)] != 0) { continue; }
@@ -383,7 +387,8 @@ void spawners_tick() {
 		if (SP_ALIVE[s] >= SP_MAX[s] || TICK < SP_NEXT[s]) { continue; }
 		int w = SP_W[s];
 		int kind = SP_KIND[s];
-		bool boss = MONS[kind].boss;
+		const MonDef& md = MONS[kind];
+		bool boss = md.boss;
 		if (boss && TICK < W_BOSS_T[w]) { continue; }
 		int x = SP_X[s] + rnd_range(-SP_RAD[s], SP_RAD[s]);
 		int y = SP_Y[s] + rnd_range(-SP_RAD[s], SP_RAD[s]);
@@ -406,7 +411,7 @@ void spawners_tick() {
 		MOB_HOMEX[m] = SP_X[s];
 		MOB_HOMEY[m] = SP_Y[s];
 		// one in fifteen tier-2+ spawns is an elite: tougher, shinier, better loot
-		if (!boss && MONS[kind].tier >= 2 && MONS[kind].fac == Fac.monster && rnd(15) == 0) {
+		if (!boss && md.tier >= 2 && md.fac == Fac.monster && rnd(15) == 0) {
 			MOB_FLAGS[m] = MOB_FLAGS[m] | MF_ELITE;
 			MOB_HPMAX[m] = MOB_HPMAX[m] * 2;
 			MOB_HP[m] = MOB_HPMAX[m];

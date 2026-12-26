@@ -15,16 +15,39 @@
 #include "fuzz_harness.hpp"
 #include "fuzz_math_band.hpp"
 #include "fuzz_regex_band.hpp"
+#include "fuzz_flags_band.hpp"
+#include "fuzz_enum_band.hpp"
+#include "fuzz_forms_band.hpp"
+#include "fuzz_image_band.hpp"
+#include "fuzz_reload_band.hpp"
 #include "fuzz_callargs_band.hpp"
+#include "fuzz_operand_band.hpp"
 #include "fuzz_return_band.hpp"
 #include "fuzz_less_than_band.hpp"
 #include "fuzz_store_band.hpp"
+#include "fuzz_inline_band.hpp"
+#include "fuzz_kinds_band.hpp"
+#include "fuzz_leaf_band.hpp"
+#include "fuzz_locals_band.hpp"
+#include "fuzz_values_band.hpp"
 #include "fuzz_const_band.hpp"
 #include "fuzz_defaults_band.hpp"
 #include "fuzz_falloff_band.hpp"
+#include "fuzz_name_reach_band.hpp"
+#include "fuzz_handle_band.hpp"
+#include "fuzz_unwind_band.hpp"
 #include "fuzz_generics_band.hpp"
+#include "fuzz_runtime_unit_band.hpp"
+#include "fuzz_busy_band.hpp"
 #include "fuzz_block_band.hpp"
+#include "fuzz_alias_band.hpp"
+#include "fuzz_receiver_band.hpp"
+#include "fuzz_refusal_band.hpp"
+#include "fuzz_boundary_band.hpp"
 #include "fuzz_local_alias_band.hpp"
+#include "fuzz_loose_band.hpp"
+#include "fuzz_map_binding_band.hpp"
+#include "fuzz_compose_band.hpp"
 
 #include <algorithm>
 #include <string>
@@ -89,7 +112,7 @@ namespace jai::fuzz {
 	// so a band raises only where the backends disagree.
 	class element_arg_band {
 	public:
-		explicit element_arg_band(uint64_t seed) : rng_(mix64(seed + 0x5851F42D4C957F2DULL)) {}
+		explicit element_arg_band(uint64_t seed) : rng_(mix64(seed + 0x5851F42D4C957F2DULL)), typed_rng_(mix64(seed + 0x2545F4914F6CDD1DULL)) {}
 
 		bool wanted(band_mode mode) {
 			const bool roll = rng_.chance(30);
@@ -126,7 +149,7 @@ namespace jai::fuzz {
 
 	private:
 		static constexpr unsigned K_I = 1, K_F = 2, K_B = 4, K_S = 8, K_A = 16, K_NUM = K_I | K_F;
-		struct table { std::string name; bool rows = false; std::vector<std::vector<unsigned>> cells; };
+		struct table { std::string name; bool rows = false; std::vector<std::vector<unsigned>> cells; const char* scalar = nullptr; };
 		struct operand { std::string text; unsigned kinds = 0; bool element = false; };
 		struct loop_ctx {
 			int shape = 0;
@@ -138,6 +161,7 @@ namespace jai::fuzz {
 		};
 
 		fuzz_rng rng_;
+		fuzz_rng typed_rng_;   // a table of one scalar kind, declared typed: its own stream, so the draws above stay where they were
 		int names_ = 0;
 		table flat_, rows_;
 		std::vector<std::string> callees_, main_;
@@ -181,6 +205,15 @@ namespace jai::fuzz {
 				t.cells.emplace_back();
 				for (int i = 0; i < len; ++i) t.cells.back().push_back(rng_.chance(static_cast<uint32_t>(deviate)) ? random_kind() : home[static_cast<size_t>(i % period)]);
 			}
+			// most flat tables and some row tables hold one scalar kind under a typed declaration (an element of array<int> runs no user code,
+			// a var's may), so the band keeps closing cell loops over element arguments beside the var tables that capture ahead of operators
+			if (typed_rng_.chance(75) && (!rows || typed_rng_.chance(40))) {
+				static constexpr unsigned kinds[] = {K_I, K_F, K_I, K_S};
+				static constexpr const char* const names[] = {"int", "float", "int", "string"};
+				const uint32_t k = typed_rng_.below(4);
+				for (auto& row : t.cells) { for (auto& cell : row) { cell = kinds[k]; } }
+				t.scalar = names[k];
+			}
 			return t;
 		}
 		std::string decl_text(const table& t) {
@@ -189,8 +222,9 @@ namespace jai::fuzz {
 				for (size_t j = 0; j < row.size(); ++j) { if (j) s += ", "; s += cell_text(row[j]); }
 				return s + "]";
 			};
-			if (!t.rows) return "var " + t.name + " = " + row_text(t.cells[0]) + ";";
-			std::string s = "var " + t.name + " = [";
+			const std::string typed = t.scalar ? std::string("array<") + t.scalar + ">" : std::string();
+			if (!t.rows) return (t.scalar ? typed : std::string("var")) + " " + t.name + " = " + row_text(t.cells[0]) + ";";
+			std::string s = (t.scalar ? "array<" + typed + ">" : std::string("var")) + " " + t.name + " = [";
 			for (size_t r = 0; r < t.cells.size(); ++r) { if (r) s += ", "; s += row_text(t.cells[r]); }
 			return s + "];";
 		}
@@ -327,14 +361,17 @@ namespace jai::fuzz {
 			for (size_t i = 0; i < a.size(); ++i) { if (i) s += sep; s += a[i].text; }
 			return s;
 		}
+		// a spelled parameter type takes every kind its argument can hold, or the call raises and the rest of the segment never runs
 		std::string param_type(unsigned kinds) {
 			if (rng_.chance(40)) { switch (rng_.below(3)) { case 0: return ""; case 1: return "var "; default: return "auto "; } }
 			if ((kinds & ~(K_NUM | K_B)) == 0) {
 				static constexpr const char* const t[] = {"int ", "float ", "string "};
 				const char* const drawn = t[rng_.below(3)];
+				if (kinds & K_B) { return kinds == K_B ? "bool " : "var "; }
+				if (drawn == t[2]) { return (kinds & K_F) ? t[1] : t[0]; }   // the draw that once spelled string, which no number fits
 				return (kinds & K_F) && drawn == t[0] ? t[1] : drawn;   // an int parameter takes no float element
 			}
-			return "string ";
+			return kinds == K_S ? "string " : "var ";
 		}
 		std::string callee(const std::vector<operand>& a, bool& returns) {
 			const std::string name = "zf" + std::to_string(names_++);
@@ -359,7 +396,7 @@ namespace jai::fuzz {
 				static constexpr const char* const ops[] = {"++", "--", " += 2", " -= 1"};
 				const std::string key = "zh[`" + body + "`]";
 				const uint32_t op = rng_.below(5);
-				keyed = (op == 4 ? "++" + key : key + ops[op]) + "; zout = zout + `${" + key + "};`; ";
+				keyed = key + " = zh.get(`" + body + "`, 0); " + (op == 4 ? "++" + key : key + ops[op]) + "; zout = zout + `${" + key + "};`; ";
 			}
 			if (returns) callees_.push_back(sig + ") -> string { " + keyed + "return " + text + "; }");
 			else callees_.push_back(sig + (rng_.chance(50) ? ") -> void" : ")") + " { " + keyed + "zout = zout + " + text + "; }");
@@ -399,9 +436,10 @@ namespace jai::fuzz {
 	public:
 		generator(uint64_t seed, int max_expr_depth = 4, band_mode band = band_mode::never, band_mode math_mode = band_mode::never,
 		          band_mode call_args_mode = band_mode::never, band_mode blocks_mode = band_mode::never, band_mode local_alias_mode = band_mode::never,
-		          band_mode regex_mode = band_mode::never)
+		          band_mode regex_mode = band_mode::never, band_mode compose_mode = band_mode::never, band_mode flags_mode = band_mode::never,
+		          band_mode enum_mode = band_mode::never, band_mode reload_mode = band_mode::never, band_mode forms_mode = band_mode::never)
 			: rng_(mix64(seed + 0xD1B54A32D192ED03ULL)), max_depth_(max_expr_depth), seed_(seed), band_(band), math_(math_mode), call_args_(call_args_mode),
-			  blocks_(blocks_mode), local_alias_(local_alias_mode), regex_(regex_mode), block_(seed) {}
+			  blocks_(blocks_mode), local_alias_(local_alias_mode), regex_(regex_mode), compose_(compose_mode), flags_(flags_mode), enum_(enum_mode), reload_(reload_mode), forms_(forms_mode), block_(seed) {}
 
 		program generate() {
 			program p;
@@ -431,6 +469,21 @@ namespace jai::fuzz {
 			global_store_band sband(seed_);   // a global stored through a computed index: under the element band's switch
 			const bool store_roll = sband.roll();
 			if (band_ == band_mode::always || (band_ == band_mode::sometimes && store_roll)) { p.segments.push_back(sband.emit()); p.labels.push_back("global-store"); }
+			inline_band iband(seed_);   // an array of a class of scalar fields (inline on the VM, boxed on the interpreter): under the element band's switch
+			const bool inline_roll = iband.roll();
+			if (band_ == band_mode::always || (band_ == band_mode::sometimes && inline_roll)) { p.segments.push_back(iband.emit()); p.labels.push_back("inline"); }
+			locals_band lcband(seed_);   // functions whose class-value locals the VM keeps in frame cells: under the element band's switch
+			const bool locals_roll = lcband.roll();
+			if (band_ == band_mode::always || (band_ == band_mode::sometimes && locals_roll)) { p.segments.push_back(lcband.emit()); p.labels.push_back("locals"); }
+			values_band vband(seed_);   // value classes through every position the VM may hold as slot groups: under the element band's switch
+			const bool values_roll = vband.roll();
+			if (band_ == band_mode::always || (band_ == band_mode::sometimes && values_roll)) {
+				values_band::emitted made = vband.emit();
+				for (size_t i = 0; i < made.segments.size(); ++i) {
+					p.segments.push_back(std::move(made.segments[i]));
+					p.labels.push_back(made.labels[i]);
+				}
+			}
 			math_band mband(seed_);
 			const bool math_roll = mband.roll();
 			if (math_ == band_mode::always || (math_ == band_mode::sometimes && math_roll)) {
@@ -443,6 +496,15 @@ namespace jai::fuzz {
 				p.segments.push_back(std::move(text));
 				p.labels.push_back("math");
 			}
+			live_alias_band aband(seed_);   // a reference to an element live across a call that changes its table: under the block-shapes switch
+			const bool alias_roll = aband.roll();
+			if (blocks_ == band_mode::always || (blocks_ == band_mode::sometimes && alias_roll)) { p.segments.push_back(aband.emit()); p.labels.push_back("live-alias"); }
+			receiver_band recvband(seed_);   // a method's loop over its receiver's fields while another name may be the receiver: under the block-shapes switch
+			const bool receiver_roll = recvband.roll();
+			if (blocks_ == band_mode::always || (blocks_ == band_mode::sometimes && receiver_roll)) { p.segments.push_back(recvband.emit()); p.labels.push_back("receiver"); }
+			boundary_tail_band btband(seed_);   // a loop whose body ends in a boundary statement, its update or increment after it: under the block-shapes switch
+			const bool tail_roll = btband.roll();
+			if (blocks_ == band_mode::always || (blocks_ == band_mode::sometimes && tail_roll)) { p.segments.push_back(btband.emit()); p.labels.push_back("boundary-tail"); }
 			call_args_band cband(seed_);
 			const bool call_args_roll = cband.roll();
 			if (call_args_ == band_mode::always || (call_args_ == band_mode::sometimes && call_args_roll)) { p.segments.push_back(cband.emit()); p.labels.push_back("call-args"); }
@@ -471,12 +533,55 @@ namespace jai::fuzz {
 			falloff_band fband(seed_);   // results of callees that end without returning a value: under the call-arguments band's switch
 			const bool falloff_roll = fband.roll();
 			if (call_args_ == band_mode::always || (call_args_ == band_mode::sometimes && falloff_roll)) { p.segments.push_back(fband.emit()); p.labels.push_back("fall-off"); }
+			name_reach_band nband(seed_);   // one name at program scope and in a class, read, written and called by functions the class's methods call: under the call-arguments band's switch
+			const bool name_reach_roll = nband.roll();
+			if (call_args_ == band_mode::always || (call_args_ == band_mode::sometimes && name_reach_roll)) { p.segments.push_back(nband.emit()); p.labels.push_back("name-reach"); }
+			handle_band hband(seed_);   // handles through locals and fields of this, with destructors that log: under the call-arguments band's switch
+			const bool handle_roll = hband.roll();
+			if (call_args_ == band_mode::always || (call_args_ == band_mode::sometimes && handle_roll)) { p.segments.push_back(hband.emit()); p.labels.push_back("handles"); }
+			unwind_band uband(seed_);   // operators, subscripts and text conversions that throw under a store, a declaration or a test: under the call-arguments band's switch
+			const bool unwind_roll = uband.roll();
+			if (call_args_ == band_mode::always || (call_args_ == band_mode::sometimes && unwind_roll)) { p.segments.push_back(uband.emit()); p.labels.push_back("unwind"); }
+			operand_band opband(seed_);   // an operand whose variable, field or element is stored to while the operator, method or function that took it runs: under the call-arguments band's switch
+			const bool operand_roll = opband.roll();
+			if (call_args_ == band_mode::always || (call_args_ == band_mode::sometimes && operand_roll)) { p.segments.push_back(opband.emit()); p.labels.push_back("operand"); }
 			local_alias_band lband(seed_);
 			const bool local_alias_roll = lband.roll();
 			if (local_alias_ == band_mode::always || (local_alias_ == band_mode::sometimes && local_alias_roll)) { p.segments.push_back(lband.emit()); p.labels.push_back("local-alias"); }
+			map_binding_band mbband(seed_);   // map bindings beside writes of their maps: under the read-only local band's switch
+			const bool map_binding_roll = mbband.roll();
+			if (local_alias_ == band_mode::always || (local_alias_ == band_mode::sometimes && map_binding_roll)) { p.segments.push_back(mbband.emit()); p.labels.push_back("map-binding"); }
+			loose_container_band looseband(seed_);   // an array or a map that names no type for what it holds, read as a typed parameter's: under the read-only local band's switch
+			const bool loose_roll = looseband.roll();
+			if (local_alias_ == band_mode::always || (local_alias_ == band_mode::sometimes && loose_roll)) { p.segments.push_back(looseband.emit()); p.labels.push_back("loose-container"); }
 			regex_band rband(seed_);
 			const bool regex_roll = rband.roll();
 			if (regex_ == band_mode::always || (regex_ == band_mode::sometimes && regex_roll)) { p.segments.push_back(rband.emit()); p.labels.push_back("regex"); }
+			flags_band flband(seed_);
+			const bool flags_roll = flband.roll();
+			if (flags_ == band_mode::always || (flags_ == band_mode::sometimes && flags_roll)) { p.segments.push_back(flband.emit()); p.labels.push_back("flags"); }
+			enum_band eband(seed_);
+			const bool enum_roll = eband.roll();
+			if (enum_ == band_mode::always || (enum_ == band_mode::sometimes && enum_roll)) { p.segments.push_back(eband.emit()); p.labels.push_back("enum"); }
+			reload_band rlband(seed_);
+			const bool reload_roll = rlband.roll();
+			if (reload_ == band_mode::always || (reload_ == band_mode::sometimes && reload_roll)) {
+				p.segments.push_back(rlband.emit());
+				p.labels.push_back("hot-reload");
+				for (std::string& unit : rlband.cycle()) { p.segments.push_back(std::move(unit)); p.labels.push_back("hot-reload cycle"); }
+			}
+			forms_band fmband(seed_);   // kinds x sources x forms x contexts, each cell held to the text its literal prints
+			const bool forms_roll = fmband.roll();
+			if (forms_ == band_mode::always || (forms_ == band_mode::sometimes && forms_roll)) { p.segments.push_back(fmband.emit()); p.labels.push_back(k_forms_label); }
+			text_image_band tiband(seed_);   // a string's calls against the same calls on a utf8_string of longer characters: under the forms band's switch
+			const bool image_roll = tiband.roll();
+			if (forms_ == band_mode::always || (forms_ == band_mode::sometimes && image_roll)) { p.segments.push_back(tiband.emit()); p.labels.push_back(k_forms_label); }
+			switch_band swband(seed_);   // switches whose text the generator walks itself: under the forms band's switch
+			const bool switch_roll = swband.roll();
+			if (forms_ == band_mode::always || (forms_ == band_mode::sometimes && switch_roll)) { p.segments.push_back(swband.emit()); p.labels.push_back(k_forms_label); }
+			kinds_band kdband(seed_);   // loops compiled around one kind of value, then given others: under the forms band's switch
+			const bool kinds_roll = kdband.roll();
+			if (forms_ == band_mode::always || (forms_ == band_mode::sometimes && kinds_roll)) { p.segments.push_back(kdband.emit()); p.labels.push_back(k_forms_label); }
 			p.segments.push_back(join());
 			p.labels.push_back("main");
 
@@ -493,6 +598,25 @@ namespace jai::fuzz {
 				p.segments.push_back(join());
 				p.labels.push_back("reload");
 			}
+			compose_band coband(seed_);   // contexts x places x effects with their twins: the run's first segment, so its results come first
+			const bool compose_roll = coband.roll();
+			if (compose_ == band_mode::always || (compose_ == band_mode::sometimes && compose_roll)) {
+				compose_band::rendered made = coband.emit();
+				p.segments.insert(p.segments.begin(), made.text);
+				p.labels.insert(p.labels.begin(), "compose");
+				for (auto& [t, text] : made.twins) { p.twins.emplace_back(compose_band::twin_name(t), std::move(text)); }
+				p.twin_drawn = compose_band::twin_name(made.drawn);
+			}
+			leaf_band lfband(seed_);   // small functions copied into the loops that call them, and what a copy leaves to the function's own code: under the call-arguments band's switch
+			const bool leaf_roll = lfband.roll();
+			if (call_args_ == band_mode::always || (call_args_ == band_mode::sometimes && leaf_roll)) { p.segments.push_back(lfband.emit()); p.labels.push_back("leaf"); }
+			refusal_band rfband(seed_);   // calls that refuse an argument now and then, from a method that goes on with its own fields: under the same switch, the run's last segment
+			const bool refusal_roll = rfband.roll();
+			if (call_args_ == band_mode::always || (call_args_ == band_mode::sometimes && refusal_roll)) { p.segments.push_back(rfband.emit()); p.labels.push_back("refusal"); }
+			runtime_unit_band ruband(seed_);   // every segment reaches a unit through a computed path: under the call-arguments band's switch, never on every seed
+			if (call_args_ != band_mode::never && ruband.roll()) { ruband.apply(p); }
+			busy_band bzband(seed_);   // what runs unasked runs loops and a try first: under the forms band's switch, never on every seed
+			if (forms_ != band_mode::never && bzband.roll()) { bzband.apply(p); }
 			return p;
 		}
 
@@ -507,6 +631,12 @@ namespace jai::fuzz {
 		band_mode blocks_;
 		band_mode local_alias_;
 		band_mode regex_;
+		band_mode compose_;
+		band_mode flags_;
+		band_mode enum_;
+		band_mode reload_;
+		band_mode forms_;
+		uint64_t edges_ = 0, resumes_ = 0, indices_ = 0;   // the turns of the deliberate edges, unguarded resumes and raw indices
 		block_band block_;
 		bool blocks_on_ = false;
 		bool wrapped_ = false;
@@ -516,6 +646,7 @@ namespace jai::fuzz {
 		std::vector<func_info> funcs_;
 		std::vector<std::vector<var_info>> scopes_;
 		std::vector<std::string> lines_;
+		std::vector<std::string> moved_;   // the int variables stored to so far, but for a ++ or a bump, which only add, and the arrays pushed to
 		int loop_depth_ = 0;
 		int stmt_nesting_ = 0;
 		bool in_function_ = false;
@@ -600,16 +731,33 @@ namespace jai::fuzz {
 		}
 
 		// ---------- literals ----------
+		// an int64 edge in one draw of the edge rows in fifty (a counter, so the draws stay as they were): arithmetic on the rest stays in
+		// range and the program runs on, while the overflow paths keep a deliberate share
 		std::string int_literal() {
 			switch (pick_weighted({55, 18, 10, 7, 5, 5})) {
 				case 0: return std::to_string(rng_.range(0, 12));
 				case 1: return std::to_string(rng_.range(-20, 120));
 				case 2: return std::to_string(rng_.range(-100000, 100000));
-				case 3: return "9223372036854775807";           // INT64_MAX
-				case 4: return "(-9223372036854775807 - 1)";    // INT64_MIN without literal-overflow
-				case 5: return std::to_string(rng_.range(0, 1) ? 4611686018427387904LL : -4611686018427387904LL);
+				case 3: return edge_turn() ? "9223372036854775807" : "99991";           // INT64_MAX
+				case 4: return edge_turn() ? "(-9223372036854775807 - 1)" : "-99989";   // INT64_MIN without literal-overflow
+				case 5: {
+					const bool positive = rng_.range(0, 1) != 0;
+					if (edge_turn()) return std::to_string(positive ? 4611686018427387904LL : -4611686018427387904LL);
+					return positive ? "65536" : "-65536";
+				}
 				default: return "1";
 			}
+		}
+		bool edge_turn() { return ++edges_ % 50 == 0; }
+		// a resume of a coroutine that may have finished: guarded but one in ten, which keeps the completed-coroutine raise
+		void resume(const std::string& a_handle, const std::string& a_result) {
+			if (++resumes_ % 10 == 0) { lines_.push_back("auto " + a_result + " = " + a_handle + ".next();"); lines_.push_back("print(" + a_result + ");"); return; }
+			lines_.push_back("if (!" + a_handle + ".done()) { auto " + a_result + " = " + a_handle + ".next(); print(" + a_result + "); }");
+		}
+		// an index kept in bounds but one in twenty, which keeps the out-of-bounds raise and the fused index chain as written
+		std::string guarded_index(const std::string& a_array, const std::string& a_index) {
+			if (++indices_ % 20 == 0) return a_index;
+			return "math::abs(" + a_index + ") % math::max(" + a_array + ".size(), 1)";
 		}
 		std::string float_literal() {
 			static constexpr const char* const lits[] = {"0.0", "1.0", "-1.5", "2.5", "3.25", "0.5", "100.125", "-0.25", "1000000.0", "0.001"};
@@ -688,7 +836,7 @@ namespace jai::fuzz {
 							const class_info& ci = classes_[o->class_idx];
 							for (const auto& fld : ci.fields)
 								if (fld.second == vt::arr)
-									return o->name + "." + fld.first + "[" + std::to_string(rng_.range(0, 2)) + "]";
+									return o->name + "." + fld.first + "[" + guarded_index(o->name + "." + fld.first, std::to_string(rng_.range(0, 2))) + "]";
 						}
 					}
 					if (const var_info* a = random_var(vt::arr)) {
@@ -701,10 +849,10 @@ namespace jai::fuzz {
 									const int by2 = static_cast<int>(rng_.range(1, 2));
 									idx += std::string(" ") + iops[rng_.below(5)] + " " + std::to_string(by2);
 								}
-								return a->name + "[" + idx + "]";
+								return a->name + "[" + guarded_index(a->name, idx) + "]";
 							}
 						}
-						return a->name + "[" + std::to_string(rng_.range(0, 2)) + "]";
+						return a->name + "[" + guarded_index(a->name, std::to_string(rng_.range(0, 2))) + "]";
 					}
 					return int_leaf_or_var();
 				}
@@ -977,9 +1125,13 @@ namespace jai::fuzz {
 			(void)depth;
 			int n = static_cast<int>(rng_.range(1, 3));
 			std::string out = "{";
+			vt values = vt::i;   // one type for every value, as an auto map requires; an entry drawn of the other type still draws its expression
 			for (int i = 0; i < n; ++i) {
 				if (i) out += ", ";
-				out += "\"k" + std::to_string(i) + "\": " + expr(rng_.chance(70) ? vt::i : vt::s, 0);
+				const vt drawn = rng_.chance(70) ? vt::i : vt::s;
+				if (i == 0) values = drawn;
+				const std::string value = expr(drawn, 0);
+				out += "\"k" + std::to_string(i) + "\": " + (drawn == values ? value : values == vt::i ? std::to_string(i) : "\"k\"");
 			}
 			return out + "}";
 		}
@@ -987,16 +1139,35 @@ namespace jai::fuzz {
 		std::string obj_expr(int depth) {
 			(void)depth;
 			if (classes_.empty()) return int_literal();
+			return obj_among(-1);
+		}
+
+		bool derives_from(int a_class, int a_base) const {
+			if (a_base < 0) return true;
+			for (int c = a_class; c >= 0; c = classes_[static_cast<size_t>(c)].base_idx) { if (c == a_base) return true; }
+			return false;
+		}
+
+		// an object of the class a_kin_of or of one derived from it (any class for -1), its class noted for the declaration it may
+		// initialize; obj_expr's draws, narrowed to the kin
+		std::string obj_among(int a_kin_of) {
 			if (rng_.chance(55)) {
-				if (const var_info* v = random_var(vt::obj)) return spell(v);
+				if (const var_info* v = random_var(vt::obj); v && derives_from(v->class_idx, a_kin_of)) {
+					if (v->class_idx >= 0) last_obj_class_ = v->class_idx;
+					return spell(v);
+				}
 			}
-			const class_info& ci = classes_[rng_.below(static_cast<uint32_t>(classes_.size()))];
+			std::vector<int> kin;
+			for (int c = 0; c < static_cast<int>(classes_.size()); ++c) { if (derives_from(c, a_kin_of)) kin.push_back(c); }
+			const int cidx = kin[rng_.below(static_cast<uint32_t>(classes_.size())) % kin.size()];
+			const class_info& ci = classes_[static_cast<size_t>(cidx)];
 			int arity = ci.ctor_arities.empty() ? 0 : ci.ctor_arities[rng_.below(static_cast<uint32_t>(ci.ctor_arities.size()))];
 			std::string out = ci.name + "(";
 			for (int i = 0; i < arity; ++i) {
 				if (i) out += ", ";
 				out += int_expr(1);
 			}
+			last_obj_class_ = cidx;
 			return out + ")";
 		}
 
@@ -1023,9 +1194,10 @@ namespace jai::fuzz {
 			return out + ")";
 		}
 		// An object of exactly this class (a variable in scope, else a construction) - mostly;
-		// one draw in eight hands over any object so the exact-class rejection stays exercised
+		// one draw in eight hands over an object of the class or one derived from it, which the parameter takes too
 		std::string obj_of_class(int class_idx) {
-			if (class_idx < 0 || static_cast<size_t>(class_idx) >= classes_.size() || rng_.chance(12)) { return obj_expr(1); }
+			if (class_idx < 0 || static_cast<size_t>(class_idx) >= classes_.size()) { return obj_expr(1); }
+			if (rng_.chance(12)) { return obj_among(class_idx); }
 			if (rng_.chance(60)) {
 				std::vector<const var_info*> same;
 				for (const auto& scope : scopes_) {
@@ -1050,10 +1222,10 @@ namespace jai::fuzz {
 				for (const auto& fld : ci.fields)
 					if (fld.second == vt::i) { opts.push_back(o->name + "." + fld.first); break; }
 				for (const auto& fld : ci.fields)
-					if (fld.second == vt::arr) { opts.push_back(o->name + "." + fld.first + "[" + std::to_string(rng_.range(0, 2)) + "]"); break; }
+					if (fld.second == vt::arr) { opts.push_back(o->name + "." + fld.first + "[" + guarded_index(o->name + "." + fld.first, std::to_string(rng_.range(0, 2))) + "]"); break; }
 			}
 			if (const var_info* a = random_var(vt::arr)) {
-				opts.push_back(a->name + "[" + std::to_string(rng_.range(0, 2)) + "]");
+				opts.push_back(a->name + "[" + guarded_index(a->name, std::to_string(rng_.range(0, 2))) + "]");
 				if (rng_.chance(25)) {
 					if (const var_info* iv = random_var(vt::i))
 						opts.push_back(a->name + "[" + iv->name + " % 2]");
@@ -1149,7 +1321,7 @@ namespace jai::fuzz {
 			if (ctor_kind == 0 && !base_needs_super) {
 				ci.ctor_arities.push_back(0); // implicit default ctor
 			} else {
-				bool used_super = base >= 0 && rng_.chance(70);
+				bool used_super = base >= 0 && (rng_.chance(70) || base_needs_super);   // a base with no default constructor takes super(...)
 				std::string sup = used_super ? super_call() : std::string();
 				if (ctor_kind == 3) { // delegation: C() : this(k) {}  +  C(int a)
 					lines_.push_back(ci.name + "(int a)" + sup + " { " + first_int_field + " = a; }");
@@ -1166,7 +1338,7 @@ namespace jai::fuzz {
 					ci.ctor_arities.push_back(1); // explicit ctor: no implicit default
 				}
 				if (rng_.chance(20)) { // ctor that throws
-					lines_.push_back(ci.name + "(string boom) { throw \"ctor-boom-" + ci.name + "\"; }");
+					lines_.push_back(ci.name + "(string boom)" + (base_needs_super ? super_call() : std::string()) + " { throw \"ctor-boom-" + ci.name + "\"; }");
 				}
 			}
 
@@ -1204,21 +1376,25 @@ namespace jai::fuzz {
 			// Operator methods (throwing variants exercise the operator-throw surface;
 			// the named-class-return spelling covers the typed-operator parse path that
 			// only `auto operator+` / `bool operator<` shapes left blind)
+			const bool base_plus = base >= 0 && classes_[base].has_op_plus, base_lt = base >= 0 && classes_[base].has_op_lt;
+			std::vector<std::string> unused;
 			if (rng_.chance(35)) {
 				ci.has_op_plus = true;
+				std::vector<std::string>& to = base_plus ? unused : lines_;
 				if (rng_.chance(20))
-					lines_.push_back("auto operator+(" + ci.name + " other) { throw \"op-plus-boom\"; }");
+					to.push_back("auto operator+(" + ci.name + " other) { throw \"op-plus-boom\"; }");
 				else if (rng_.chance(35))
-					lines_.push_back(ci.name + " operator+(" + ci.name + " other) { var r = other; r." + first_int_field + " = " + first_int_field + " + other." + first_int_field + "; return r; }");
+					to.push_back(ci.name + " operator+(" + ci.name + " other) { var r = other; r." + first_int_field + " = " + first_int_field + " + other." + first_int_field + "; return r; }");
 				else
-					lines_.push_back("auto operator+(" + ci.name + " other) { return " + first_int_field + " + other." + first_int_field + "; }");
+					to.push_back("auto operator+(" + ci.name + " other) { return " + first_int_field + " + other." + first_int_field + "; }");
 			}
 			if (rng_.chance(30)) {
 				ci.has_op_lt = true;
+				std::vector<std::string>& to = base_lt ? unused : lines_;
 				if (rng_.chance(20))
-					lines_.push_back("bool operator<(" + ci.name + " other) { throw \"op-lt-boom\"; }");
+					to.push_back("bool operator<(" + ci.name + " other) { throw \"op-lt-boom\"; }");
 				else
-					lines_.push_back("bool operator<(" + ci.name + " other) { return " + first_int_field + " < other." + first_int_field + "; }");
+					to.push_back("bool operator<(" + ci.name + " other) { return " + first_int_field + " < other." + first_int_field + "; }");
 			}
 
 			lines_.push_back("}");
@@ -1437,6 +1613,11 @@ namespace jai::fuzz {
 			}
 			lines_.push_back("coroutine int " + f.name + "(" + (takes_arg ? "int " + pname : std::string()) + ") {");
 			std::string acc = takes_arg ? pname : int_literal();
+			if (!takes_arg) {
+				const std::string local = fresh("ca");
+				lines_.push_back("int " + local + " = " + acc + ";");
+				acc = local;
+			}
 			int yields = static_cast<int>(rng_.range(1, 3));
 			for (int i = 0; i < yields; ++i) {
 				// statement-level yields plus yields in sub-expression positions (argument,
@@ -1538,6 +1719,7 @@ namespace jai::fuzz {
 					if (v->is_var_decl && rng_.chance(35)) rhs_t = vt::any; // var may retype
 					else if (rng_.chance(5)) rhs_t = (v->type == vt::s) ? vt::i : vt::s; // type-ladder violation
 					lines_.push_back(v->name + " = " + expr(rhs_t, max_depth_ - 1) + ";");
+					moved_.push_back(v->name);
 					break;
 				}
 				case 2: { // compound assign
@@ -1548,6 +1730,7 @@ namespace jai::fuzz {
 							std::string rhs = int_expr(1);
 							if (op[0] == '/' || op[0] == '%') rhs = "(" + rhs + " + 3)";
 							lines_.push_back(v->name + " " + op + " " + rhs + ";");
+							moved_.push_back(v->name);
 						} else {
 							lines_.push_back(v->name + " += " + string_expr(1) + ";");
 						}
@@ -1572,6 +1755,7 @@ namespace jai::fuzz {
 					std::string f = forms[rng_.below(4)];
 					size_t pos = f.find('%');
 					lines_.push_back(f.substr(0, pos) + lv + f.substr(pos + 1));
+					if (f.find("--") != std::string::npos) { moved_.push_back(lv); }
 					break;
 				}
 				case 5: { // call as statement
@@ -1671,7 +1855,16 @@ namespace jai::fuzz {
 			lines_.push_back("}");
 		}
 
+		// A loop whose body stores to its counter, or pushes to the array it walks, may never end: it leaves after more passes than any other loop makes. Made
+		// of no draw and no fresh name, so every other program stays as it was
+		void end_loop(const std::string& counter, const std::string& runs_over, size_t head, size_t moved) {
+			if (std::find(moved_.begin() + static_cast<std::ptrdiff_t>(moved), moved_.end(), runs_over) == moved_.end()) { return; }
+			lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(head) + 1, "if (++" + counter + "n > 9) { break; }");
+			lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(head), "int " + counter + "n = 0;");
+		}
+
 		void emit_cfor(int nesting) {
+			const size_t head = lines_.size(), moved = moved_.size();
 			std::string iv = fresh("i");
 			std::string bound = std::to_string(rng_.range(1, 6));
 			std::string step = rng_.chance(70) ? iv + "++" : "++" + iv;
@@ -1698,6 +1891,7 @@ namespace jai::fuzz {
 			--loop_depth_;
 			scopes_.pop_back();
 			lines_.push_back("}");
+			end_loop(iv, iv, head, moved);
 		}
 
 		void emit_range_for(int nesting) {
@@ -1707,16 +1901,18 @@ namespace jai::fuzz {
 			else target = array_expr(1);
 			bool by_ref = rng_.chance(30) && !target.empty() && target[0] != '[';
 			std::string ev = fresh("e");
+			const size_t head = lines_.size(), moved = moved_.size();
 			lines_.push_back("for (auto" + std::string(by_ref ? "&" : "") + " " + ev + " : " + target + ") {");
 			scopes_.push_back({});
 			declare(ev, vt::any);
 			++loop_depth_;
-			if (by_ref) lines_.push_back(ev + " = " + ev + " + " + std::to_string(rng_.range(1, 5)) + ";");
+			if (by_ref) { rng_.range(1, 5); lines_.push_back(ev + " = " + ev + " + " + ev + ";"); }   // an element of any kind joins itself; the draw stays
 			else lines_.push_back("print(" + ev + ");");
 			if (rng_.chance(35)) emit_stmt(nesting + 1);
 			--loop_depth_;
 			scopes_.pop_back();
 			lines_.push_back("}");
+			end_loop(ev, target, head, moved);
 			if (by_ref && arr) lines_.push_back("print(" + arr->name + "[0]);");
 			// map iteration variant
 			if (rng_.chance(25)) {
@@ -1733,6 +1929,7 @@ namespace jai::fuzz {
 			std::string g = fresh("g");
 			lines_.push_back("int " + g + " = 0;");
 			declare(g, vt::i);
+			const size_t head = lines_.size(), moved = moved_.size();
 			if (rng_.chance(40)) {
 				// ++ in the condition
 				lines_.push_back("while (++" + g + " < " + std::to_string(rng_.range(2, 7)) + ") {");
@@ -1753,6 +1950,7 @@ namespace jai::fuzz {
 				scopes_.pop_back();
 				lines_.push_back("}");
 			}
+			end_loop(g, g, head, moved);
 		}
 
 		void emit_try_catch(int nesting) {
@@ -1841,9 +2039,10 @@ namespace jai::fuzz {
 				lines_.push_back("print(" + lam + "());");
 				if (rng_.chance(50)) lines_.push_back("print(" + cap->name + ");");
 			} else if (cap) {
-				const char* capture = rng_.chance(50) ? "[=]" : "";
+				const bool bracketed = rng_.chance(50);
 				std::string p = fresh("q");
-				lines_.push_back("auto " + lam + " = " + capture + "(auto " + p + ") -> auto { return " + p + " + " + cap->name + "; };");
+				lines_.push_back(bracketed ? "auto " + lam + " = [=](auto " + p + ") -> auto { return " + p + " + " + cap->name + "; };"
+				                           : "auto " + lam + " = (auto " + p + ") => " + p + " + " + cap->name + ";");
 				lines_.push_back("print(" + lam + "(" + int_literal() + "));");
 			} else {
 				lines_.push_back("auto " + lam + " = [=](auto q) -> auto { return q * 2; };");
@@ -1868,8 +2067,7 @@ namespace jai::fuzz {
 				int resumes = static_cast<int>(rng_.range(1, 4));
 				for (int i = 0; i < resumes; ++i) {
 					std::string r = fresh("r");
-					lines_.push_back("auto " + r + " = " + h + ".next();");
-					lines_.push_back("print(" + r + ");");
+					resume(h, r);
 				}
 				declare(h, vt::any);
 			}
@@ -1878,11 +2076,11 @@ namespace jai::fuzz {
 		void emit_container_mutation() {
 			if (const var_info* a = random_var(vt::arr)) {
 				switch (rng_.below(5)) {
-					case 0: lines_.push_back(a->name + ".push(" + int_expr(1) + ");"); break;
+					case 0: lines_.push_back(a->name + ".push(" + int_expr(1) + ");"); moved_.push_back(a->name); break;
 					case 1: lines_.push_back(a->name + ".pop();"); break;
 					case 2: {
 						const std::string value = int_expr(1);
-						lines_.push_back(a->name + "[" + std::to_string(rng_.range(0, 2)) + "] = " + value + ";");
+						lines_.push_back(a->name + "[" + guarded_index(a->name, std::to_string(rng_.range(0, 2))) + "] = " + value + ";");
 						break;
 					}
 					case 3: lines_.push_back(a->name + ".sort();"); break;
@@ -1912,7 +2110,11 @@ namespace jai::fuzz {
 			std::string args;
 			for (size_t i = 0; i < rf->params.size(); ++i) {
 				if (i) args += ", ";
-				if (rf->params[i].is_ref) args += int_lvalue(); // plain var / obj.field / arr[i]
+				const bool dynamic_ref = rf->params[i].is_ref && rf->params[i].type == vt::any;
+				const var_info* dynamic = dynamic_ref ? random_var(vt::any) : nullptr;
+				if (dynamic_ref && !dynamic) { emit_decl(); return; }   // an int lvalue would refuse what the callee stores
+				if (dynamic) args += dynamic->name;
+				else if (rf->params[i].is_ref) args += int_lvalue(); // plain var / obj.field / arr[i]
 				else args += expr(rf->params[i].type, 1);
 			}
 			lines_.push_back(rf->name + "(" + args + ");");
@@ -1937,8 +2139,7 @@ namespace jai::fuzz {
 						int resumes = static_cast<int>(rng_.range(1, 3));
 						for (int i = 0; i < resumes; ++i) {
 							std::string r = fresh("r");
-							lines_.push_back("auto " + r + " = " + h + ".next();");
-							lines_.push_back("print(" + r + ");");
+							resume(h, r);
 						}
 						lines_.push_back("print(" + h + ".done());");
 						declare(h, vt::any);
@@ -1993,8 +2194,9 @@ namespace jai::fuzz {
 
 	inline program generate_program(uint64_t seed, int max_expr_depth = 4, band_mode band = band_mode::never, band_mode math_mode = band_mode::never,
 	                                band_mode call_args_mode = band_mode::never, band_mode blocks_mode = band_mode::never,
-	                                band_mode local_alias_mode = band_mode::never, band_mode regex_mode = band_mode::never) {
-		return generator(seed, max_expr_depth, band, math_mode, call_args_mode, blocks_mode, local_alias_mode, regex_mode).generate();
+	                                band_mode local_alias_mode = band_mode::never, band_mode regex_mode = band_mode::never, band_mode compose_mode = band_mode::never, band_mode flags_mode = band_mode::never,
+	                                band_mode enum_mode = band_mode::never, band_mode reload_mode = band_mode::never, band_mode forms_mode = band_mode::never) {
+		return generator(seed, max_expr_depth, band, math_mode, call_args_mode, blocks_mode, local_alias_mode, regex_mode, compose_mode, flags_mode, enum_mode, reload_mode, forms_mode).generate();
 	}
 
 } // namespace jai::fuzz

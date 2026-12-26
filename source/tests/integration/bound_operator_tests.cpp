@@ -1,11 +1,17 @@
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/dynamic_binder.hpp>
+#include <jaiscript/core/execution_backend.hpp>
+#include <jaiscript/detail/engine_access.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
 #include <jaiscript/detail/type_checker.hpp>
 
+#include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace jai;
 using namespace jai::foundry;
@@ -52,6 +58,34 @@ namespace bound_operator_hosts {
 		std::string to_string() const { return std::to_string(n) + "c"; }
 	};
 	inline cents operator*(const cents& a_left, const cents& a_right) { return cents(a_left.n * a_right.n); }
+	// a script class's C++ base that counts the copies it was made by and its assignments, and lends a part of itself
+	struct lent_part {
+		int64_t v = 0;
+	};
+	struct no_slot {};
+	template <class Slot, bool Assigns>
+	struct gauge : Slot {
+		int64_t n = 0;
+		int64_t copies = 0;
+		int64_t assigned = 0;
+		lent_part part;
+		explicit gauge(int64_t a_n) : n(a_n), part{ a_n } {}
+		gauge(const gauge& a_other) : Slot(), n(a_other.n), copies(a_other.copies + 1), part(a_other.part) {}
+		gauge& operator=(const gauge& a_other) {
+			if (a_other.n < 0) { throw std::runtime_error("refused"); }
+			n = a_other.n;
+			part = a_other.part;
+			++assigned;
+			return *this;
+		}
+		lent_part& child() { return part; }
+	};
+	struct fixed_gauge {
+		int64_t n = 0;
+		explicit fixed_gauge(int64_t a_n) : n(a_n) {}
+		fixed_gauge(const fixed_gauge&) = delete;
+		fixed_gauge& operator=(const fixed_gauge&) = delete;
+	};
 	// converts to an int, which gives no class operator of its own
 	struct handle {
 		int64_t id = 0;
@@ -123,7 +157,93 @@ public:
 		return eng;
 	}
 
+	// a program over a gauge it names $Base: one with no "=", one with a layer's slot, one whose binding binds "="
+	template <class T>
+	static std::string over_gauge(const std::string& a_backend, const std::string& a_base, std::string a_unit) {
+		auto eng = jai::foundry::make_default_engine();
+		eng->set_backend(a_backend == "interpreter" ? backend_type::interpreter : backend_type::vm);
+		if (a_backend == "vm-reference") { eng->vm_reference_mode(true); }
+		if (a_backend == "register form") { detail::engine_access::register_vm(*eng, true); }
+		stdlib::register_all(*eng);
+		dynamic_binder<bound_operator_hosts::lent_part>(*eng, "Lent").property("v", &bound_operator_hosts::lent_part::v).build();
+		dynamic_binder<bound_operator_hosts::fixed_gauge>(*eng, "Fixed").constructor<int64_t>().property("n", &bound_operator_hosts::fixed_gauge::n).build();
+		dynamic_binder<T> binder(*eng, a_base);
+		binder.template constructor<int64_t>().property("n", &T::n).property("copies", &T::copies).property("assigned", &T::assigned).method("child", &T::child);
+		if (a_base == "Assigned") { binder.method("=", [](T& a_self, const T& a_other) -> T& { return a_self = a_other; }); }
+		binder.build();
+		auto kept = std::make_shared<std::shared_ptr<T>>();
+		eng->add_function("pass", [](script_value a_object) { return a_object.as<std::shared_ptr<T>>(); });
+		eng->add_function("keep", [kept](script_value a_object) { *kept = a_object.as<std::shared_ptr<T>>(); });
+		eng->add_function("kept", [kept]() { return *kept; });
+		std::string program = "string log = \"\"; class B : $Base { int v = 0; array<int> xs = [0]; B(int a) : super(a) { v = a; xs = [a]; } B(const B& o) : super(o.n) { log += \"copy\"; v = o.v; } ~B() { log += `~${v}/${n}`; } }\n"
+		                      "class E : B { int w = 2; E(int a) : super(a) { w = a; } ~E() { log += `~E${w}`; } }\n" + a_unit;
+		for (size_t at = program.find("$Base"); at != std::string::npos; at = program.find("$Base", at)) { program.replace(at, 5, a_base); }
+		try { return eng->execute(program).to_string(); }
+		catch (const std::exception& error) { return std::string("throw: ") + error.what(); }
+	}
+	void over_every_gauge(const std::string& a_what, const std::string& a_unit, const std::string& a_copied, const std::string& a_assigned) {
+		using namespace bound_operator_hosts;
+		for (const char* backend : { "interpreter", "vm", "vm-reference", "register form" }) {
+			check_eq(a_copied, over_gauge<gauge<no_slot, false>>(backend, "Plain", a_unit), a_what + ", no =, " + backend);
+			check_eq(a_copied, over_gauge<gauge<script_extensible, false>>(backend, "Slotted", a_unit), a_what + ", no =, a slot, " + backend);
+			check_eq(a_assigned, over_gauge<gauge<no_slot, true>>(backend, "Assigned", a_unit), a_what + ", a bound =, " + backend);
+		}
+	}
+
 	void forge_tests() override {
+		// docs/site/embedding/02-dynamic-binder.html, guide/03 "Assignment, in full": as C++'s implicit operator=, whatever the base is
+		test("a_script_class_over_a_bound_one_is_assigned_in_place", [this]() {
+			struct row { const char* what; const char* unit; const char* expected; };
+			for (const row& r : std::vector<row>{
+				{ "a field", "B b = B(1); int& f = b.v; b = B(5); `${f} ${b.n}`", "5 5" },
+				{ "an array field", "B b = B(1); array<int>& x = b.xs; b = B(5); `${x} ${b.n}`", "[5] 5" },
+				{ "a B& parameter", "void set(B& p) { p = B(5); } B b = B(1); int& f = b.v; set(b); `${f} ${b.n}`", "5 5" },
+				{ "a method that assigns its own object", "class Q : $Base { int v = 0; Q(int a) : super(a) { v = a; } int again() { q = Q(7); return v * 10 + n; } } Q q = Q(1); `${q.again()}`", "77" },
+				{ "a member", "class H { B m = B(1); } H h; int& f = h.m.v; h.m = B(5); `${f} ${h.m.n}`", "5 5" },
+				{ "a member as its object is assigned", "class H { B m = B(1); } H h; H k; k.m = B(8); int& f = h.m.v; h = k; `${f} ${h.m.n}`", "8 8" },
+				{ "an element", "array<B> a = [B(1)]; int& f = a[0].v; a[0] = B(5); `${f} ${a[0].n}`", "5 5" },
+				{ "a map's value", "map<string, B> m; m[\"a\"] = B(1); int& f = m[\"a\"].v; m[\"a\"] = B(5); `${f} ${m[\"a\"].n}`", "5 5" },
+				{ "through a B&", "B b = B(1); B& r = b; int& f = b.v; r = B(5); `${f} ${b.n}`", "5 5" },
+				{ "the object a handle names", "shared_ptr<B> h = make_shared<B>(1); B& r = h; r = B(5); `${h.v} ${h.n}`", "5 5" },
+				{ "the object a var's handle names", "var h = make_shared<B>(1); var k = h; h = B(5); `${k.v} ${k.n}`", "5 5" },
+				{ "a converting constructor", "B b = B(1); int& f = b.v; b = 5; `${f} ${b.n}`", "5 5" },
+				{ "the temporary's destructor", "B b = B(1); b = B(5); log", "~5/5" },
+				{ "the temporary's destructor through a B&", "B b = B(1); B& r = b; r = B(5); log", "~5/5" },
+				{ "no copy constructor", "B b = B(1); B c = B(3); b = c; c.v = 9; c.n = 9; `${log}${b.v} ${b.n}`", "3 3" },
+				{ "itself", "B b = B(1); b = b; `${log}${b.v} ${b.n} ${b.copies} ${b.assigned}`", "1 1 0 0" },
+				{ "a subclass's value", "B b = B(1); int& f = b.v; b = E(7); `${f} ${b.n} ${reflect::type_of(b)} ${log}`", "7 7 E ~E7~7/7" },
+				{ "a subclass's object", "B b = E(7); int& f = b.v; b = B(1); `${f} ${b.n} ${reflect::type_of(b)} ${log}`", "1 1 B ~E7~1/1" },
+				{ "a base that cannot be copied", "class N : Fixed { int v = 0; N(int a) : super(a) { v = a; } } N b = N(1); b = N(5); `${b.v} ${b.n}`", "5 5" },
+				{ "one object to the host", "B b = B(1); b = B(5); var p = pass(b); `${reflect::type_of(p)} ${p.v} ${p.n}`", "B 5 5" },
+			}) { over_every_gauge(r.what, r.unit, r.expected, r.expected); }
+			over_every_gauge("the base's part", "B b = B(1); b = B(5); B& r = b; string first = `${b.copies} ${b.assigned}`; B c = B(6); r = c; `${first} ${b.copies} ${b.assigned}`", "1 0 1 0", "0 1 0 2");
+			over_every_gauge("a base that refuses", "B b = B(1); try { b = B(-1); } catch (e) { } `${b.v} ${b.n} ${b.xs}`", "-1 -1 [-1]", "1 1 [1]");
+			over_every_gauge("a reference into the base's part", "B b = B(1); var& c = b.child(); b = B(5); `${c.v} ${b.child().v}`", "1 5", "5 5");
+			over_every_gauge("the object the host kept", "B b = B(1); keep(b); b = B(5); var k = kept(); `${reflect::type_of(k) == \"B\"} ${k.n}`", "false 1", "true 5");
+			over_every_gauge("an object the host owns", "var p = $Base(1); keep(p); extend(p, B); B& r = p; r = B(5); var k = kept(); `${p.v} ${p.n} ${k.v} ${k.n}`", "5 5 0 1", "5 5 5 5");
+		});
+
+		// in a program of its own: a pair may hold any object, so its death in a region runs no destructor that writes a program variable
+		test("a_parallel_body_assigns_a_script_class_over_a_bound_one", [this]() {
+			auto eng = make_engine();
+			stdlib::register_all(eng);
+			check_eq(std::string("[22, 33, 44, 55]"), eng->execute("class P : pair { int v = 0; P(int a) : super(a, a) { v = a; } } int f(int x) { P b = P(x); int& r = b.v; b = P(x + 1); return r * 10 + b.v; } "
+				"array<int> xs = [1, 2, 3, 4]; parallel_for (auto& x : xs) { x = f(x); } `${xs}`").to_string());
+		});
+
+		test("a_rollback_gives_a_script_class_its_bound_part_back", [this]() {
+			using plain = bound_operator_hosts::gauge<bound_operator_hosts::no_slot, false>;
+			auto eng = make_engine();
+			stdlib::register_all(eng);
+			dynamic_binder<plain>(*eng, "Plain").constructor<int64_t>().property("n", &plain::n).build();
+			eng->execute("class B : Plain { int v = 0; B(int a) : super(a) { v = a; } } B b = B(1);");
+			{
+				auto scope = eng->snapshot();
+				check_eq(std::string("5 5"), eng->execute("b = B(5); `${b.v} ${b.n}`").to_string());
+			}
+			check_eq(std::string("1 1"), eng->execute("`${b.v} ${b.n}`").to_string());
+		});
+
 		test("bound_operators_answer_wherever_values_compare", [this]() {
 			auto eng = make_bound_engine();
 			eng->execute(R"(
@@ -185,6 +305,21 @@ public:
 			check_eq((int64_t)7, eng->execute("(10 - m).n").as_int());
 			check_eq((int64_t)1, eng->execute("(m - Meter(2)).n").as_int());
 			check_eq(true, eng->execute("m == 3 && 3 == m && m != 4 && 4 != m").as_bool());
+		});
+
+		test("a_bound_comparison_that_gives_a_number_is_read_as_a_condition", [this]() {
+			using bound_operator_hosts::meter;
+			auto eng = make_engine();
+			stdlib::register_all(eng);
+			dynamic_binder<meter>(*eng, "Meter")
+				.constructor<int64_t>()
+				.method("==", [](const meter& a_self, const meter& a_other) -> int64_t { return a_self.n == a_other.n ? 7 : 0; })
+				.method("==", [](int64_t a_left, const meter& a_right) -> int64_t { return a_left == a_right.n ? 7 : 0; })
+				.method("<", [](const meter& a_self, const meter& a_other) -> int64_t { return a_self.n < a_other.n ? 7 : 0; })
+				.method("<", [](int64_t a_left, const meter& a_right) -> int64_t { return a_left < a_right.n ? 7 : 0; })
+				.build();
+			check_eq(std::string("true false false true | true false | true false true false"), eng->execute("Meter a = Meter(3); Meter b = Meter(4); Meter c = Meter(3); "
+				"`${a == c} ${a == b} ${a != c} ${a != b} | ${a < b} ${b < a} | ${2 < a} ${5 < a} ${3 == a} ${4 == a}`;").to_string());
 		});
 
 		test("a_missing_bound_operator_names_the_binding_to_add", [this]() {

@@ -98,6 +98,15 @@ namespace jai::detail {
 		execution_limits* limits_;
 	};
 
+	// A budget check with a host call open (a builtin's work inside it, the entry of a script function it calls): the call's
+	// time so far is credited before the clock is read, and the call's clock goes on
+	inline void credit_open_host_call(execution_backend& a_backend, execution_limits& a_limits) noexcept {
+		if (!a_limits.host_since) { return; }
+		const uint64_t ticks = host_ticks_taken(a_limits);
+		a_limits.host_since = host_ticks_now(a_limits);
+		if (ticks) { credit_host_ticks(a_backend, a_limits, ticks); }
+	}
+
 	// Script running inside a host call (the host called back, executed, resumed a run): the call's time so far is credited
 	// before the script's first sample, and the call's clock starts again when the script returns
 	class host_time_pause {

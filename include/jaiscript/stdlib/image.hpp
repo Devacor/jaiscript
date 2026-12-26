@@ -18,7 +18,7 @@ namespace stdlib {
 
 	// The image:: module (source/implementation/stdlib/image.cpp), registered only by this call (never by register_all), and
 	// compiled only when JAISCRIPT_ENABLE_IMAGE is defined: the image class, image::load and image::data over the in-house
-	// PNG, JPEG and GIF codecs
+	// PNG, JPEG, GIF and WebP codecs
 	void register_image(engine& eng_ref, const image_limits& a_limits = {});
 
 } // namespace stdlib

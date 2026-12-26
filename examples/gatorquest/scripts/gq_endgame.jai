@@ -33,7 +33,7 @@ void outfit_hero(int slot, int tier) {
 	c.dex = 35 + tier * 7;
 	c.intel = 30 + tier * 5;
 	array<string> blade = ["Short Sword", "Cutlass", "Broadsword", "Katana", "Gator Tooth Blade", "Obsidian Greatsword"];
-	equip_new(slot, blade[imin(5, tier)]);
+	equip_new(slot, blade[math::min(5, tier)]);
 	equip_new(slot, tier >= 4 ? "Plate Cuirass" : (tier >= 2 ? "Chainmail Shirt" : "Leather Tunic"));
 	equip_new(slot, tier >= 3 ? "Iron Helm" : "Bucket Helm");
 	equip_new(slot, tier >= 4 ? "Plate Gauntlets" : "Chain Gloves");
@@ -67,7 +67,7 @@ int fight(int slot, int boss, int limit, array<int>& stats) {
 			array<int> p = find_free_spot(w, MOB_X[boss] + 1, MOB_Y[boss], 4, LAND_MASK);
 			mob_place(me, w, p[0], p[1]);
 		}
-		int hp_pct = MOB_HP[me] * 100 / imax(1, MOB_HPMAX[me]);
+		int hp_pct = MOB_HP[me] * 100 / math::max(1, MOB_HPMAX[me]);
 		if (hp_pct < 45) {
 			int idx = pack_index_of(slot, potion);
 			if (idx >= 0 && TICK >= CHARS[slot].potion_t) {
@@ -133,10 +133,10 @@ void tour_shot(string dir, string name) {
 	}
 	render_frame(CV);
 	png_write_canvas(dir + "/" + name + ".png", 3);
-	file::write(dir + "/" + name + ".txt", sketch_frame(CV));
+	auto _ = file::write(dir + "/" + name + ".txt", sketch_frame(CV));
 	string frame = compose_frame(CV);
 	TOUR_FRAME_HASH = mix32(TOUR_FRAME_HASH, text_checksum(frame));
-	file::write(dir + "/" + name + ".ans", frame);
+	auto _ = file::write(dir + "/" + name + ".ans", frame);
 	print("  " + name);
 }
 
@@ -220,7 +220,7 @@ int run_tour() {
 	tour_clock(12);
 	tour_ticks(12);
 	file::make_directories(dir + "/live");
-	file::write(dir + "/live/gq_live.jai", live_text("summer", 5, 16));
+	auto _ = file::write(dir + "/live/gq_live.jai", live_text("summer", 5, 16));
 	live_start(dir + "/live");
 	dev_start();
 	import_recheck_interval(0);
@@ -264,7 +264,7 @@ int run_endgame() {
 	int total_deaths = 0;
 	for (int k = 0; k < order.size(); ++k) {
 		int w = order[k];
-		int tier = imin(5, WORLDS[w].tier);
+		int tier = math::min(5, WORLDS[w].tier);
 		outfit_hero(0, tier);
 		travel(me, w, W_ARRIVE_X[w], W_ARRIVE_Y[w]);
 		int boss = boss_of_world(w);

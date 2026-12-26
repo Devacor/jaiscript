@@ -23,8 +23,14 @@ struct host_options {
 	int64_t ticks = 2000;            // smoke tick budget
 	int64_t warmup_ticks = 0;        // smoke: untimed ticks, then reboot the same runtime
 	int64_t workers = -1;            // parallel width; -1 = engine default, 0 = serial (ports: always serial)
+	int64_t spindown_us = -1;        // jai: engine::parallel_spindown_us (--spindown-us N); -1 = the engine's default
+	int64_t spinup_us = -1;          // jai: engine::parallel_spinup_us (--spinup-us N); -1 = the engine's default
 	uint32_t miss_every = 0;         // jai: engine::cells_miss_every (--miss-every N; a build with JAISCRIPT_MISS_INJECTION)
 	std::string coverage;            // jai: the vm's execution-coverage census written here at exit (--coverage FILE; a build with JAISCRIPT_VM_COVERAGE)
+	std::string disasm;              // jai: the listing of every chunk the vm compiles, written here as it compiles (--disasm FILE)
+	std::string manifest;            // jai: their manifests (--manifest FILE)
+	bool profile = false;            // jai: the script profiler over the session, its tables on stderr at exit (--profile)
+	std::string profile_file;        // jai: its speedscope document there instead (--profile=FILE)
 	bool param_alias = true;         // jai: engine::parameter_alias (--no-param-alias for an A/B on one binary)
 	bool local_alias = true;         // jai: engine::local_alias (--no-local-alias for an A/B on one binary)
 	int64_t width = 0;               // 0 = autodetect

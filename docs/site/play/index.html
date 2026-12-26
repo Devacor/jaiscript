@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Play in the Browser — JaiScript docs</title>
-<meta name="description" content="Write JaiScript and run it in the page, or play GLOOM, GRUBWELL and the demo reel: the JaiScript engine compiled to WebAssembly runs the scripts.">
+<meta name="description" content="JaiScript programs that run in the page: JaiScript Intro, a DOOM engine, a fighting game that winds back, a raycast shooter, a dungeon crawler, and a sandbox for your own.">
 <meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="JaiScript docs">
 <meta property="og:title" content="Play in the Browser — JaiScript docs">
-<meta property="og:description" content="Write JaiScript and run it in the page, or play GLOOM, GRUBWELL and the demo reel: the JaiScript engine compiled to WebAssembly runs the scripts.">
+<meta property="og:description" content="JaiScript programs that run in the page: JaiScript Intro, a DOOM engine, a fighting game that winds back, a raycast shooter, a dungeon crawler, and a sandbox for your own.">
 <meta property="og:image" content="https://jaiscript.com/assets/og-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html" class="active" aria-current="page">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html" class="active" aria-current="page">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -42,33 +42,239 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 </header>
 <div class="layout">
 
-<main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span>Play</nav>
-<article class="chapter play-page"><h1 id="play-in-the-browser">Play in the Browser<a class="hlink" href="#play-in-the-browser" aria-label="link">&#8203;</a></h1>
-<p>JaiScript running in this page: write a program in the sandbox, or play three of the <a href="../examples/index.html">example games</a>. The engine is compiled to WebAssembly and runs the same scripts the standalone runner runs, so what you play here is the game the runner plays: same frames, same seeds, same state hashes.</p>
+<main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span>Demos</nav>
+<article class="chapter play-page"><h1 id="demos">Demos<a class="hlink" href="#demos" aria-label="link">&#8203;</a></h1>
+<p>Every one of these is JaiScript, running live in this page. In the sandbox you write the program.</p>
 <div class="play-picker" role="group" aria-label="What to run">
-<button type="button" class="btn play-pick" data-game="sandbox" aria-pressed="true">SANDBOX</button>
-<button type="button" class="btn play-pick" data-game="demoreel" aria-pressed="false">DEMO REEL</button>
-<button type="button" class="btn play-pick" data-game="gloom" aria-pressed="false">GLOOM</button>
-<button type="button" class="btn play-pick" data-game="grubwell" aria-pressed="false">GRUBWELL</button>
+<button type="button" class="btn play-pick" id="jaiscript_intro" data-game="jaiscript_intro" aria-pressed="true">JAISCRIPT INTRO</button>
+<button type="button" class="btn play-pick" id="jaidoom" data-game="jaidoom" aria-pressed="false">JAIDOOM</button>
+<button type="button" class="btn play-pick" id="rollback_duel" data-game="rollback_duel" aria-pressed="false">ROLLBACK DUEL</button>
+<button type="button" class="btn play-pick" data-game="sandbox" aria-pressed="false">SANDBOX</button>
 </div>
-<section id="sandbox" class="play-panel" aria-label="Sandbox">
-<p class="sandbox-intro">Write JaiScript and run it here: the strict checker reads the whole program first, then the VM runs it. The program below is a small game, already running: click its output and the arrow keys or WASD walk the gator. It runs live: change a setting in the code and the running game takes it. Run starts a program over.</p>
-<div class="play-stage sandbox-output"><div id="sandbox-term" class="play-term" aria-label="Program output"></div></div>
+<div class="play-picker play-older" role="group" aria-label="Older demos"><span class="play-older-label">Older Demos</span>
+<button type="button" class="btn play-pick" id="gloom" data-game="gloom" aria-pressed="false">GLOOM</button>
+<button type="button" class="btn play-pick" id="grubwell" data-game="grubwell" aria-pressed="false">GRUBWELL</button>
+<button type="button" class="btn play-pick" id="gatorquest" data-game="gatorquest" aria-pressed="false">GATOR QUEST</button>
+<button type="button" class="btn play-pick" id="old_reel" data-game="old_reel" aria-pressed="false">OLD REEL</button>
+</div>
+<section id="sandbox" class="play-panel" aria-label="Sandbox" hidden>
+<p class="sandbox-intro">Every program here runs beside its code. Drag a number in the code left or right, or type over it: the running program takes the change and carries on from where it was.</p>
+<div class="sandbox-live">
+<div class="play-stage sandbox-output"><div id="sandbox-picture" class="play-term" role="img" aria-label="The picture the program draws"></div><div id="sandbox-term" class="play-term" aria-label="Program output" hidden></div></div>
 <div class="sandbox-tools"><label for="sandbox-sample">Start from</label> <select id="sandbox-sample"></select>
-<button type="button" id="sandbox-run" class="btn btn-primary">Run</button></div>
-<textarea id="sandbox-editor" class="sandbox-editor" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="JaiScript program"></textarea>
+<button type="button" id="sandbox-run" class="btn btn-primary">Run</button>
+<p id="sandbox-news" class="sandbox-news" role="status"></p></div>
+<div class="codeblock sandbox-code"><span class="cb-label cb-file">program.jai &middot; <span id="sandbox-hint"></span></span>
+<div class="sandbox-text"><div id="sandbox-wrong" class="sandbox-wrong" hidden></div><pre aria-hidden="true"><code id="sandbox-paint"></code></pre><textarea id="sandbox-editor" class="sandbox-editor" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="JaiScript program"></textarea></div></div>
+</div>
 </section>
-<section id="game" class="play-panel" aria-label="Game" hidden>
+<section id="game" class="play-panel" aria-label="Game">
 <div class="play-stage"><div id="play-term" class="play-term play-game" aria-label="Game screen: click it, then play with the keyboard"></div>
-<div id="play-cover" class="play-cover"><button type="button" id="play-run" class="btn btn-primary">Play GLOOM</button><p id="play-note" class="play-note"></p></div></div>
+<div id="play-cover" class="play-cover"><button type="button" id="play-run" class="btn btn-primary">Play JaiScript Intro</button><p id="play-note" class="play-note"></p></div></div>
+<div id="play-touch" class="play-touch" role="group" aria-label="Touch controls"></div>
 </section>
 <div class="play-bar"><span id="play-keys" class="play-keys"></span><span class="play-tools"><span id="play-audio" class="play-audio"></span><button type="button" id="play-stop" class="btn">Stop</button></span></div>
 <p id="play-status" class="play-status"></p>
+<section class="demo-about" data-about="jaiscript_intro">
+<h2 id="about-jaiscript_intro">JaiScript Intro<a class="hlink" href="#about-jaiscript_intro" aria-label="link">&#8203;</a></h2>
+<p>Somebody types two lines at a prompt, and the rest is what they turn on. Three times the lines are edited and saved while it runs, and each time the world becomes what they say: 3 minutes 48 seconds, <a href="../index.html#intro">live on the front page</a>.</p>
+<p>About 10,000 lines of JaiScript draw all of it in a terminal, with no picture, sample or font file. Every cell is one character with two colors, and the script plays the 9,000 notes of the score as well.</p>
+<div class="shots">
+<figure class="shot"><a href="img/intro-city.jpg"><img src="img/intro-city.jpg" width="1920" height="1088" loading="lazy" alt="The city: a whirl of lit house fronts, streets and terraces seen down the inside of a tube, in gold, slate and blue."></a><figcaption>The city, on the inside of a tube.</figcaption></figure>
+<figure class="shot"><a href="img/intro-tree.jpg"><img src="img/intro-tree.jpg" width="1920" height="1088" loading="lazy" alt="The tree: pink blossom on a cliff over a sea of clouds, under a planet with rings."></a><figcaption>The tree, over the clouds it grew out of.</figcaption></figure>
+<figure class="shot"><a href="img/intro-hole.jpg"><img src="img/intro-hole.jpg" width="1920" height="1088" loading="lazy" alt="The hole: a black disc ringed by light and by a wrung strip of pictures."></a><figcaption>The hole takes everything the intro has shown.</figcaption></figure>
+</div>
+<details class="demo-more"><summary>Run it in your terminal</summary>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell"># play it
+build/bin/jaiscript examples/jaiscript_intro/jaiscript_intro.jai
+# start at the ninth shot
+build/bin/jaiscript examples/jaiscript_intro/jaiscript_intro.jai -- shot 9
+# silent
+build/bin/jaiscript examples/jaiscript_intro/jaiscript_intro.jai -- music 0
+# headless: 48 frames across all of it, and the hash of their text
+build/bin/jaiscript examples/jaiscript_intro/jaiscript_intro.jai -- frames 48 every 137
+# headless: every frame as text, and song.wav
+build/bin/jaiscript examples/jaiscript_intro/jaiscript_intro.jai -- video DIR</code></pre></div>
+<p>It runs in the default terminal of Windows, macOS and Linux, and looks best in a large window with 24-bit color; where a machine cannot draw the heaviest shots in time, the picture gets smaller and the pace stays. In a terminal its sound plays on Windows. The hash of a headless run is the same on both backends, with any number of threads, and in the browser.</p>
+<div class="tablewrap"><table><thead><tr><th>key</th><th>action</th></tr></thead><tbody><tr><td><code>n</code> / space / right, left</td><td>next, previous shot</td></tr><tr><td><code>1</code>..<code>9</code>, <code>0</code></td><td>jump to that shot (<code>0</code> is the tenth)</td></tr><tr><td><code>p</code></td><td>pause</td></tr><tr><td><code>f</code></td><td>the largest picture the window allows, and back</td></tr><tr><td><code>h</code></td><td>the numbers in the corner on and off</td></tr><tr><td><code>u</code></td><td>as many frames as there is time for, instead of 30 or 60 a second</td></tr><tr><td><code>q</code> / <code>ESC</code></td><td>quit</td></tr></tbody></table></div>
+<p>The front page's video is the <code>video</code> run, drawn cell for cell by <code>docs/site_tools/render_reel_video.py</code>. <code>examples/jaiscript_intro/README.md</code> lists the shots, the other modes and how it is made.</p>
+</details>
+<p><a href="https://github.com/Devacor/jaiscript/tree/main/examples/jaiscript_intro">Read the source</a> in <code>examples/jaiscript_intro</code>.</p>
+</section>
+<section class="demo-about" data-about="jaidoom">
+<h2 id="about-jaidoom">JaiDoom<a class="hlink" href="#about-jaidoom" aria-label="link">&#8203;</a></h2>
+<p>A DOOM engine in about 10,000 lines of JaiScript, written from the public descriptions of DOOM's file formats: the textured renderer, monsters that fight you and each other, doors, lifts and secrets, the automap, saved games and demos.</p>
+<p><strong>The levels, art and sound are <a href="https://freedoom.github.io">Freedoom</a></strong>, a free game made for DOOM engines, here Phase 1 of version 0.13.0, unchanged, under its <a href="freedoom-license.txt">BSD license</a>. The page downloads it (10 MB) when you press Play. What you save here lasts until the page closes.</p>
+<p><strong>With friends</strong>, on the desktop version: one player picks HOST DEATHMATCH or HOST CO-OP in the menu, the others pick JOIN GAME and type that player's IP address. Over the internet the host's router has to forward TCP port 28666. Up to 16 can play. There is no password, so host among people you know.</p>
+<div class="shots">
+<figure class="shot shot-wide"><a href="img/jaidoom-fight.png"><img src="img/jaidoom-fight.png" width="1280" height="784" loading="lazy" alt="JaiDoom on Freedoom&#x27;s E1M1: a pink creature takes pistol fire in front of a row of monsters on a ledge above blue water, a large tentacled creature looms at the right, and the status bar along the bottom shows ammo 49, health 100% and the marine&#x27;s face."></a><figcaption>E1M1 by the water: the textured BSP renderer, sprites, the weapon and the status bar, in half blocks.</figcaption></figure>
+<figure class="shot"><a href="img/jaidoom-title.png"><img src="img/jaidoom-title.png" width="1280" height="784" loading="lazy" alt="The Freedoom Phase 1 title picture: an armored marine with a gun and a tentacled monster on a red background, the Freedoom logo above and PRESS ANY KEY below."></a><figcaption>The title screen, from the WAD's own TITLEPIC.</figcaption></figure>
+<figure class="shot"><a href="img/jaidoom-courtyard.png"><img src="img/jaidoom-courtyard.png" width="1280" height="784" loading="lazy" alt="A courtyard of the same map: a horned creature stands before a pillar marked with a blue cross, over a dirt floor with a patch of grass and a green potion, the pistol raised."></a><figcaption>A courtyard of the same map, mid-fight.</figcaption></figure>
+</div>
+<details class="demo-more"><summary>Run it in your terminal</summary>
+<p>It also plays the shareware episode of DOOM, and registered <code>doom.wad</code> or <code>doom2.wad</code> data you supply.</p>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell"># play
+build/bin/jaiscript examples/jaidoom/scripts/jaidoom.jai
+# another game file and map; a registered WAD goes into examples/jaidoom/wads
+build/bin/jaiscript examples/jaidoom/scripts/jaidoom.jai -- freedoom2 MAP01
+build/bin/jaiscript examples/jaidoom/scripts/jaidoom.jai -- doom2 MAP07
+# with friends
+build/bin/jaiscript examples/jaidoom/scripts/jaidoom.jai -- host [port] [coop]
+build/bin/jaiscript examples/jaidoom/scripts/jaidoom.jai -- join &lt;host&gt; [port]
+# headless: a demo and its hashes
+build/bin/jaiscript examples/jaidoom/scripts/p10_timedemo.jai</code></pre></div>
+<p>The first start downloads Freedoom. The game draws in 24-bit color where <code>COLORTERM</code> is <code>truecolor</code> or <code>24bit</code>, in Windows Terminal and in any Windows console, and in the xterm-256 palette elsewhere; <code>-- --truecolor</code> and <code>-- --256color</code> override it. <code>examples/jaidoom/README.md</code> has the controls and the rest of the commands.</p>
+<p><strong>The game data</strong> is not in the repository. On first launch the game downloads the Freedoom project's two free IWADs from Freedoom's own release and, if you accept the prompt, the shareware episode of DOOM, which id Software has allowed to be passed around unmodified since 1993. Each file is checked against a published SHA-256 (<code>crypto::sha256_file</code>) before it is kept, and <code>wads/SOURCES.txt</code> records where every file came from and under which license. When the game folder is read-only the downloads and saves go to the per-user data folder. JaiDoom is a fan project, not affiliated with or endorsed by id Software; DOOM is a trademark of id Software.</p>
+
+<p><strong>Netplay.</strong> The wire protocol is script: a host session runs a <code>net_server</code> star hub that assigns player slots, relays packets and is the co-op authority for monsters and doors; each client holds one <code>net_channel</code>, and every packet is a small JSON map. The netplay gate, <code>p9_netplay.jai</code>, runs the real host session against three scripted peers over loopback sockets (two in co-op), and a real client session against a scripted host.</p>
+<p>There is no C++ in the game. Its host surface is the runner's generic builtins: the keyboard (<code>read_key</code>, <code>key_down</code>), the terminal's size, files, sound, the <code>net_server</code>/<code>net_channel</code> socket classes and, for the first-launch fetch, the <code>download</code> class and <code>zip_extract</code>. Clocks and frame pacing come from the standard library's <code>time::</code>.</p>
+<p>What it exercises in the language:</p>
+<ul><li>The WAD loader parses the binary format with <code>binary::reader</code> and a <code>binary::layout</code>, and <code>binary::writer</code> builds the WAV, MIDI and BMP files it writes (<a href="../guide/09-containers-strings.html#binary-data">Containers &amp; Strings</a>).</li>
+<li>The playsim runs 16.16 fixed-point math with BAM angles on <code>int64</code> under checked overflow, so a math bug throws instead of corrupting the world.</li>
+<li>The framebuffer and all hot map data are <a href="../guide/09-containers-strings.html#typed-containers">typed arrays</a>, and enemy brains and platform movers are <a href="../guide/08-coroutines.html">coroutines</a>.</li></ul>
+<p>A recorded 3,984-tic playthrough replays to the same hashes on both backends.</p>
+</details>
+<p><a href="https://github.com/Devacor/jaiscript/tree/main/examples/jaidoom">Read the source</a> in <code>examples/jaidoom</code>.</p>
+</section>
+<section class="demo-about" data-about="rollback_duel">
+<h2 id="about-rollback_duel">Rollback Duel<a class="hlink" href="#about-rollback_duel" aria-label="link">&#8203;</a></h2>
+<p>Jai, a jackodile, against Devacor, a spectacular dragon. The game takes a <code>snapshot()</code> before every frame and keeps the last 300, fifteen seconds of play: hold <code>[</code> and the fight runs backwards, press <code>Space</code> and it goes on from there with a different ending. A round stops by itself when the loser lies still, so the whole fight before the last blow is there to be wound back. <code>R</code> lets an input arrive six frames late, which is how a networked fighting game uses the same call.</p>
+<div class="shots">
+<figure class="shot"><a href="img/rollback-duel.png"><img src="img/rollback-duel.png" width="960" height="640" loading="lazy" alt="Jai, an olive and yellow jackodile with a striped tail, lands a kick trailing green light on Devacor, a periwinkle and charcoal dragon with swept horns, under a red shrine gate in front of a setting sun."></a><figcaption>Jai lands a kick.</figcaption></figure>
+<figure class="shot"><a href="img/rollback-duel-ko.png"><img src="img/rollback-duel-ko.png" width="960" height="640" loading="lazy" alt="DEV WINS stands in large letters over the darkened arena: Devacor breathes fire in every colour over Jai, who lies on the floor, and along the bottom runs the strip of recorded frames."></a><figcaption>The round is over, and the strip along the bottom holds all of it.</figcaption></figure>
+</div>
+<details class="demo-more"><summary>Run it in your terminal</summary>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell">build/bin/jaiscript examples/rollback_duel/rollback_duel.jai
+# a whole match with four rollbacks against a clean run
+build/bin/jaiscript examples/rollback_duel/rollback_duel.jai -- --smoke</code></pre></div>
+<p>The game's state is program globals, which a rollback restores. The ring of checkpoints, the recorded inputs and the picture are locals, which it leaves alone; <a href="../embedding/23-snapshot-and-clone.html">Snapshots &amp; Engine Cloning</a> has the rules.</p>
+</details>
+<p><a href="https://github.com/Devacor/jaiscript/tree/main/examples/rollback_duel">Read the source</a> in <code>examples/rollback_duel</code>.</p>
+</section>
+<section class="demo-about" data-about="gloom">
+<h2 id="about-gloom">GLOOM: the five-language yardstick<a class="hlink" href="#about-gloom" aria-label="link">&#8203;</a></h2>
+<p>A real-time 2.5D raycast shooter in the terminal: a four-map episode of corridors, keycards, secrets and monsters, with textured floors and ceilings, dynamic lights, and sound synthesized at boot by the script. Frames of the seeded autopilot (<code>--smoke --look showcase</code>, seed 666):</p>
+<div class="shots">
+<figure class="shot shot-wide"><a href="img/gloom-fight.png"><img src="img/gloom-fight.png" width="800" height="640" loading="lazy" alt="GLOOM in play on E1M1: the pistol fires and its flash lights the brick walls and the flagstone floor orange; a grunt bursts in a white flash just ahead, its blood pooled on the floor, under a beamed ceiling; the status bar reads health 90, pistol 40, and the message line says GRUNT destroyed."></a><figcaption>E1M1, the Dimlit Antechamber: the muzzle flash lights the room as a grunt goes down.</figcaption></figure>
+<figure class="shot"><a href="img/gloom-title.png"><img src="img/gloom-title.png" width="800" height="640" loading="lazy" alt="The GLOOM title screen: the word GLOOM in pale, blood-dripping letters over a dark sky, a wall of fire burning along the bottom with embers drifting up, the line &#x27;a terminal raycaster, written in JaiScript&#x27;, &#x27;press FIRE to descend&#x27; and the keys."></a><figcaption>The title, burning.</figcaption></figure>
+<figure class="shot"><a href="img/gloom-tally.png"><img src="img/gloom-tally.png" width="800" height="640" loading="lazy" alt="The floor tally after E1M1: FLOOR CLEARED in gold block letters, kills 7 / 7 and secrets 1 / 1 at 100% with green bars, and a time of 1:06 against a par of 0:55."></a><figcaption>The tally: every kill and the secret, a little over par.</figcaption></figure>
+</div>
+<p>The same game, to the same spec, against the same C++ host and seeded RNG, was reimplemented in <strong>Squirrel, Lua, ChaiScript and Python</strong>, each written the way a competent user of that language would write it, and each reproduces the JaiScript reference bit-exactly at fixed state-hash checkpoints. The ports and the harness that times them are in <a href="https://github.com/Devacor/jaiscript_benchmarks">jaiscript_benchmarks</a>; the JaiScript side re-measures with <code>jai_gloom --smoke</code>.</p>
+<p>One minute of the game as played, its loading and its pictures included, is <span data-perf="games/gloom_rendered.jai">3.26&nbsp;s</span> of work, and <span data-perf="games/gloom_rendered.lua">3.42&nbsp;s</span> in its Lua 5.4 port (<a href="../performance/index.html#games">Performance</a>). The JaiScript version drives its enemy brains with <a href="../guide/08-coroutines.html#method-coroutines">coroutine methods</a> held in fields, builds its HUD with <a href="../guide/09-containers-strings.html#template-strings-format-specs">template strings</a>, and runs its wall rays and particle pool through <a href="../guide/16-parallel.html"><code>parallel_transform</code></a>, deterministic at any worker count.</p>
+<p>There are two looks over one simulation. The <em>showcase</em> look, the default in play, casts a ray per pixel column and textures and lights every pixel. The <em>reference</em> look, which the ports reproduce and <code>--smoke</code> draws by default, casts one ray per cell column over a flat floor and ceiling.</p>
+<details class="demo-more"><summary>Run it in your terminal</summary>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell"># play
+build/bin/jaiscript examples/gloom/gloom.jai
+# 2x3 subpixels, for a font with Unicode 13
+build/bin/jaiscript examples/gloom/gloom.jai -- --pix sext
+# a terminal without 24-bit color, and one without block glyphs
+build/bin/jaiscript examples/gloom/gloom.jai -- --256color
+build/bin/jaiscript examples/gloom/gloom.jai -- --ascii
+# edit scripts/tune.jai while you play
+build/bin/jaiscript examples/gloom/gloom.jai -- --dev
+# headless: 300 ticks and their hashes
+build/bin/jaiscript examples/gloom/gloom.jai -- --smoke --ticks 300</code></pre></div>
+<p><strong>Expected:</strong> <code>--smoke --ticks 300</code> prints the time a tick took, a hash of every frame, <code>1223158024</code>, and <code>STATE_HASH: 3580805725</code>. With <code>--look showcase</code> the frames hash to <code>20918499</code> and the <code>STATE_HASH</code> is the same.</p>
+<p><code>--dev</code> shows hot reload on a running game. <code>scripts/tune.jai</code> holds the look's dials (light, shake, bob, vignette, sound); save it while you play and the next frame shows the change. A mistake is rejected with its line and the game keeps the look it had. <code>look.jai</code>, <code>lights.jai</code>, <code>feel.jai</code> and <code>sound.jai</code> reload the same way. No reload can touch the simulation, so <code>STATE_HASH</code> cannot tell one happened.</p>
+<p>GLOOM draws in 24-bit color where <code>COLORTERM</code> is <code>truecolor</code> or <code>24bit</code> and in Windows Terminal, xterm-256 elsewhere; <code>--truecolor</code> and <code>--256color</code> override it.</p>
+<div class="tablewrap"><table><thead><tr><th>key</th><th>action</th></tr></thead><tbody><tr><td><code>w</code> / <code>s</code></td><td>move forward / back</td></tr><tr><td><code>a</code> / <code>d</code></td><td>strafe</td></tr><tr><td>left / right</td><td>turn</td></tr><tr><td>space / ctrl</td><td>fire</td></tr><tr><td><code>e</code></td><td>use: doors, suspicious walls, the exit switch</td></tr><tr><td>shift</td><td>run</td></tr><tr><td><code>1</code> <code>2</code> <code>3</code></td><td>pistol / scattergun / hexcaster</td></tr><tr><td><code>m</code></td><td>automap</td></tr><tr><td>esc or Ctrl+C</td><td>quit (the screen, cursor and colors come back)</td></tr></tbody></table></div>
+</details>
+<p><a href="https://github.com/Devacor/jaiscript/tree/main/examples/gloom">Read the source</a> in <code>examples/gloom</code>.</p>
+</section>
+<section class="demo-about" data-about="grubwell">
+<h2 id="about-grubwell">GRUBWELL: dungeons of the unwashed<a class="hlink" href="#about-grubwell" aria-label="link">&#8203;</a></h2>
+<p>A first-person, step-based dungeon crawler in about 6,900 lines of JaiScript, and under the pixels a complete roguelike: ten floors, kin and professions, skills, affix loot, identify-by-use potions, a boss. The view is a one-ray-per-column raycaster in half blocks, inside a cockpit of four views, a log, a map, a compass and a character panel.</p>
+<p>It is the easiest of these programs to read, and the <a href="../embedding/07-hot-reload.html">hot-reload</a> showpiece. Save any script while you play, or press <code>R</code>, and the game reloads it under the running dungeon and logs what it kept (floor, turn, monsters, items, HP). A broken edit is refused with its file, line and error, and the run goes on under the old rules.</p>
+<div class="shots">
+<figure class="shot shot-wide"><a href="img/grubwell-fight.png"><img src="img/grubwell-fight.png" width="1080" height="592" loading="lazy" alt="The GRUBWELL cockpit on floor 2, turn 187, in the mossy Mossrot Warrens: down the corridor ahead a glowing orange ember bolt flies at a Grublin, lighting the walls and floor around it; around the view sit the log, the map, the views behind, left and right with their wall sconces, the compass facing east, the character panel at 17 of 28 HP and the loot in sight."></a><figcaption>Turn 187 of the seed 6 smoke run: an Emberbolt in flight lights the corridor on its way to a Grublin.</figcaption></figure>
+<figure class="shot"><a href="img/grubwell-welcome.png"><img src="img/grubwell-welcome.png" width="1080" height="592" loading="lazy" alt="The first frame of a run: the banner FLOOR 1, MOSSROT WARRENS over the forward view, JAI&#x27;s statue a few steps ahead, a blade glinting on the floor among bones, and the log saying that something grunts past the statue."></a><figcaption>Floor 1 opens on a banner, JAI's statue, and the last one down's blade.</figcaption></figure>
+<figure class="shot"><a href="img/grubwell-reload.png"><img src="img/grubwell-reload.png" width="1080" height="592" loading="lazy" alt="Mid-run hot reload: the banner RELOADED, YOUR RUN KEPT over the forward view as a bright scanline sweeps down every pane; the log reads Reloaded 14 scripts, and Kept: floor 1, turn 60, 3 monsters, 2 items, HP 20 of 20, under an earlier refused reload of a missing file."></a><figcaption>A reload mid-run names what it kept; the refused one above it changed nothing.</figcaption></figure>
+<figure class="shot"><a href="img/grubwell-title.png"><img src="img/grubwell-title.png" width="1080" height="592" loading="lazy" alt="The GRUBWELL title screen: the name in green and gold block letters above a stone well that spirals down to a glowing green light, embers rising out of the glow and pairs of eyes in the brickwork, a menu offering a new descent, how to play, and leave, and a line saying R reloads the scripts mid-run, and so does saving one."></a><figcaption>The title looks down the Well.</figcaption></figure>
+<figure class="shot"><a href="img/grubwell-victory.png"><img src="img/grubwell-victory.png" width="1080" height="592" loading="lazy" alt="The victory page: VICTORY in cream and gold letters over rainbow flames rising from the bottom of the screen, and a box titled THE COLOR RETURNS with the run&#x27;s hero, level, kills, gold, turns and floor."></a><figcaption>Victory over Vexadrach (seed 5, god mode).</figcaption></figure>
+</div>
+<details class="demo-more"><summary>Run it in your terminal</summary>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell"># play
+build/bin/jaiscript examples/crawler/scripts/crawler.jai
+# a terminal without 24-bit color, and one without block glyphs
+build/bin/jaiscript examples/crawler/scripts/crawler.jai -- colors 256
+build/bin/jaiscript examples/crawler/scripts/crawler.jai -- ascii
+# headless: the pilot plays 1,500 turns
+build/bin/jaiscript examples/crawler/scripts/crawler.jai -- smoke turns 1500 seed 6
+# the same, with every script reloaded each hundred turns
+build/bin/jaiscript examples/crawler/scripts/crawler.jai -- smoke turns 1500 seed 6 reload-every 100</code></pre></div>
+<p>The cockpit wants a console of about 135x37; a smaller one gets the forward view alone, down to 80x24. It restores the screen, cursor and colours on every exit, Ctrl+C included.</p>
+<p><strong>Expected:</strong> the <code>smoke</code> run prints <code>STATE_HASH: 2459230215</code> (the pilot dies on floor 8 on turn 839), with <code>reload-every 100</code> too. The hash folds player, monsters, items, RNG state and facing. The README in <code>examples/crawler</code> lists the seeds it was verified with, including a god-mode autopilot that kills the boss on floor 10.</p>
+<div class="tablewrap"><table><thead><tr><th>key</th><th>action</th></tr></thead><tbody><tr><td><code>w</code> / <code>up</code></td><td>step forward; into a monster, attack</td></tr><tr><td><code>s</code> / <code>down</code></td><td>step back</td></tr><tr><td><code>a</code> <code>d</code> / <code>left</code> <code>right</code></td><td>turn 90 degrees</td></tr><tr><td><code>q</code> / <code>e</code></td><td>sidestep left, right</td></tr><tr><td><code>.</code></td><td>wait a turn</td></tr><tr><td><code>z</code></td><td>class skill, down your facing</td></tr><tr><td><code>g</code></td><td>pick up</td></tr><tr><td><code>i</code></td><td>the pack: a letter to look closer, then <code>e</code> use or equip, <code>d</code> drop</td></tr><tr><td><code>p</code> / <code>E</code></td><td>quaff the first potion / equip the best upgrade</td></tr><tr><td><code>&gt;</code></td><td>descend (on the stairs)</td></tr><tr><td><code>m</code></td><td>the overhead map; there <code>wasd</code>, <code>hjkl</code> and the arrows step by <strong>compass direction</strong>, and your facing follows</td></tr><tr><td><code>v</code></td><td>the forward view alone, or with LEFT, RIGHT and BEHIND around it</td></tr><tr><td><code>c</code> / <code>?</code></td><td>character sheet / keys</td></tr><tr><td><code>esc</code></td><td>pause: <code>s</code> save and quit, <code>q</code> quit, <code>r</code> reload the scripts</td></tr><tr><td><code>R</code></td><td>reload the scripts (saving one does the same)</td></tr><tr><td><code>S</code> / <code>Q</code></td><td>save and quit / quit (asks once more)</td></tr></tbody></table></div>
+</details>
+<p><a href="https://github.com/Devacor/jaiscript/tree/main/examples/crawler">Read the source</a> in <code>examples/crawler</code>.</p>
+</section>
+<section class="demo-about" data-about="gatorquest">
+<h2 id="about-gatorquest">Gator Quest<a class="hlink" href="#about-gatorquest" aria-label="link">&#8203;</a></h2>
+<p>An open-world RPG: you are a gator, and six tyrants each hoard a Relic Scale. Combat and magic, fishing, mining, smithing and cooking, quests and bosses, and in the terminal a shared world for up to 16 players.</p>
+<p><strong>In this page you play alone</strong>, and what you save lasts until the page closes. The terminal version adds hosting and joining, a dedicated server, client-side movement prediction and saves that stay.</p>
+<p>About 15,000 lines of script generate the world, the art, the sound and the music; no C++ is written for the game.</p>
+<p>Frames from the headless capture modes, <code>-- shot title</code> and <code>-- tour screen 150x44</code>:</p>
+<div class="shots">
+<figure class="shot shot-wide"><a href="img/gatorquest-town.png"><img src="img/gatorquest-town.png" width="1200" height="704" loading="lazy" alt="Gator Quest in Swampton at seven in the morning: stone streets and timber houses seen from above, the hero gator among townsfolk and guards, and the side panel with HP and MP bars, gold, the place and time, the equipped armor, a minimap and the journal log."></a><figcaption>Swampton in the morning.</figcaption></figure>
+<figure class="shot"><a href="img/gatorquest-title.png"><img src="img/gatorquest-title.png" width="1200" height="704" loading="lazy" alt="The Gator Quest title: GATOR QUEST and &#x27;A SWAMP IN NEED OF A HERO&#x27; in green and yellow pixel letters over the town, a name prompt reading CHOMPS in mud brown, and a side menu to play alone, host or join, with the story and the controls."></a><figcaption>The title: name your gator, pick a color, play alone, host or join.</figcaption></figure>
+<figure class="shot"><a href="img/gatorquest-night.png"><img src="img/gatorquest-night.png" width="1200" height="704" loading="lazy" alt="The same streets at ten at night: the town in deep blue shadow, lit only around the torches and the forge."></a><figcaption>The same streets after dark, lit by torches and the forge.</figcaption></figure>
+</div>
+<details class="demo-more"><summary>Run it in your terminal</summary>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell"># play (single player, host or join from the title)
+build/bin/jaiscript examples/gatorquest/scripts/gatorquest.jai
+# headless: a scripted session, then STATE_HASH
+build/bin/jaiscript examples/gatorquest/scripts/gatorquest.jai -- smoke
+# a dedicated host with no screen
+build/bin/jaiscript examples/gatorquest/scripts/gatorquest.jai -- serve port 28777
+# the movement-prediction test over loopback
+build/bin/jaiscript examples/gatorquest/scripts/gatorquest.jai -- predtest</code></pre></div>
+<p><strong>Expected:</strong> <code>-- smoke</code> prints the scripted session's journal and plan, then one <code>STATE_HASH</code> line, the same on both backends; <code>-- smoke ticks 2000 seed 1 bots 2</code> prints <code>STATE_HASH: 3218840367</code>. Use a terminal with 24-bit color and UTF-8, at least 100x30. <code>examples/gatorquest/README.md</code> has the controls, the multiplayer commands and the save layout.</p>
+<p>The sixteen-player limit is exercised over loopback: <code>-- nettest</code> runs a host and sixteen client sessions in one process and checks that a seventeenth is refused. <code>nettest2.ps1</code> runs a dedicated host and two scripted clients as three processes, and <code>-- predtest</code> a host and one client on a virtual clock at several simulated round-trip times.</p>
+<p><strong>Against Lua.</strong> A Lua 5.4 port of what the smoke session simulates, with generated LuaJIT and Luau twins, prints the JaiScript run's output line for line, <code>STATE_HASH</code> included, over 27 seed, tick and bot configurations. Like the GLOOM ports, it is in <a href="https://github.com/Devacor/jaiscript_benchmarks">jaiscript_benchmarks</a>. One minute of play, loading included, is <span data-perf="games/gatorquest.jai">1.21&nbsp;s</span> of work, in Lua <span data-perf="games/gatorquest.lua">1.14&nbsp;s</span> (<a href="../performance/index.html#games">Performance</a>).</p>
+</details>
+<p><a href="https://github.com/Devacor/jaiscript/tree/main/examples/gatorquest">Read the source</a> in <code>examples/gatorquest</code>.</p>
+</section>
+<section class="demo-about" data-about="old_reel">
+<h2 id="about-old_reel">Old Reel<a class="hlink" href="#about-old_reel" aria-label="link">&#8203;</a></h2>
+<p>A cold open and twelve auto-advancing truecolor scenes, scored to their own procedural soundtrack. Every effect is coded in <code>scenes/*.jai</code>, every frame is drawn in Unicode sextants (six pixels a cell), and the scenes read the score's kick, snare, chords and hits every frame.</p>
+<p>The scenes: EIGHT (the language&#x27;s features counted off around an 8-cube), DONUT (a torus ray traced in closed form), JULIA (a Julia set morphing in frame), LAVALAMP (ray tracing), PIPEDREAM (the pipes screensaver in 3D), BOIDS (a murmuration that flies geometry), GLOBHUNTER (a textured raycaster), CANYONRUN (VoxelSpace terrain in 16.16 fixed point), CHROME (a ray tracer of chrome and glass), OSSUARY (a skull on eight legs spinning an orb web), MAELSTROM (Navier-Stokes ink under a 3D wave tank), FINALE (fireworks over a skyline, and the credits).</p>
+<p>Frames from <code>jaiscript old_reel.jai -- shot N at T</code>, which writes scene N (from one) at T seconds to <code>shot.txt</code> and <code>shot.bmp</code>:</p>
+<div class="shots">
+<figure class="shot"><a href="img/old-reel-chrome.png"><img src="img/old-reel-chrome.png" width="800" height="640" loading="lazy" alt="CHROME: three mirrored spheres, gold, red and glass, bouncing over a red and cream checkerboard under a sunset sky, small chrome satellites orbiting them, each sphere reflecting the floor and the sky."></a><figcaption>CHROME, a ray tracer: one ray per pixel, every core (9 at 11).</figcaption></figure>
+<figure class="shot"><a href="img/old-reel-eight.png"><img src="img/old-reel-eight.png" width="800" height="640" loading="lazy" alt="EIGHT&#x27;s FOUR slide: the word FOUR and the caption HOT RELOAD, a code card of a loop importing rules.jai, a checklist, the 8-cube turning in a window over the hyperbolic plane, and a live panel where a reloaded script spins a star."></a><figcaption>EIGHT counts the language in, one slide a feature: FOUR reloads a script mid-scene (1 at 23.8).</figcaption></figure>
+<figure class="shot"><a href="img/old-reel-finale.png"><img src="img/old-reel-finale.png" width="800" height="640" loading="lazy" alt="FINALE: a night skyline of towers lit as level meters over black water, fireworks bursting in the sky, and the credits listing the twelve scenes between them."></a><figcaption>FINALE: fireworks over towers that meter the score, and the credits (12 at 24).</figcaption></figure>
+</div>
+<details class="demo-more"><summary>Run it in your terminal</summary>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell"># play it
+build/bin/jaiscript examples/old_reel/old_reel.jai
+# a terminal without 24-bit color, one without block glyphs, a font without sextants
+build/bin/jaiscript examples/old_reel/old_reel.jai -- color 256
+build/bin/jaiscript examples/old_reel/old_reel.jai -- ascii 1
+build/bin/jaiscript examples/old_reel/old_reel.jai -- pix half
+# headless: 1,700 frames, their hash and timing
+build/bin/jaiscript examples/old_reel/old_reel.jai -- frames 1700</code></pre></div>
+<p>It draws in 24-bit color under <code>COLORTERM=truecolor</code> (or <code>24bit</code>) and in Windows Terminal, and in the xterm-256 cube elsewhere.</p>
+<p><strong>Expected:</strong> <code>frames 1700</code> runs the whole reel headless and prints the time a frame took and the hash of them all, <code>2839066205</code>.</p>
+<div class="tablewrap"><table><thead><tr><th>key</th><th>action</th></tr></thead><tbody><tr><td><code>h</code></td><td>step the HUD: two quiet chips (the scene; ms per frame, cores and fps), then a full status bar and a key bar that fills as the scene plays, then off</td></tr><tr><td><code>f</code></td><td>freeze the clock (render keeps running)</td></tr><tr><td><code>n</code> / <code>p</code> / space / arrows</td><td>next / previous scene</td></tr><tr><td><code>1</code>..<code>9</code>, <code>0</code></td><td>jump straight to a scene (<code>0</code> is the finale)</td></tr><tr><td><code>q</code> / <code>ESC</code></td><td>quit</td></tr></tbody></table></div>
+<p>The reel doubles as a whole-program benchmark. At 100&times;40 cells a frame is 150&times;120 sextant pixels, and nine of the twelve scenes split their work across every core. The 1,700-frame smoke run hashes the same at every worker count, and the runner's frames are byte-identical on the VM and the interpreter.</p>
+</details>
+<p><a href="https://github.com/Devacor/jaiscript/tree/main/examples/old_reel">Read the source</a> in <code>examples/old_reel</code>.</p>
+</section>
+
+<h2 id="building-them">Run them in your terminal<a class="hlink" href="#building-them" aria-label="link">&#8203;</a></h2>
+<p>Build <code>jaiscript</code> once:</p>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell">git clone https://github.com/Devacor/jaiscript.git
+cd jaiscript
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --target jaiscript_runner</code></pre></div>
+<p>Then drag a program's file onto <code>build\bin\jaiscript.exe</code>:</p>
+<div class="tablewrap"><table><thead><tr><th>Program</th><th>File</th></tr></thead><tbody><tr><td>JaiScript Intro</td><td><code>examples/jaiscript_intro/jaiscript_intro.jai</code></td></tr><tr><td>JaiDoom</td><td><code>examples/jaidoom/scripts/jaidoom.jai</code></td></tr><tr><td>Rollback Duel</td><td><code>examples/rollback_duel/rollback_duel.jai</code></td></tr><tr><td>GLOOM</td><td><code>examples/gloom/gloom.jai</code></td></tr><tr><td>GRUBWELL</td><td><code>examples/crawler/scripts/crawler.jai</code></td></tr><tr><td>Gator Quest</td><td><code>examples/gatorquest/scripts/gatorquest.jai</code></td></tr><tr><td>Old Reel</td><td><code>examples/old_reel/old_reel.jai</code></td></tr></tbody></table></div>
+<p>On macOS and Linux, name the file instead: <code>build/bin/jaiscript examples/gloom/gloom.jai</code>.</p>
 
 <h2 id="what-runs-here">What runs here<a class="hlink" href="#what-runs-here" aria-label="link">&#8203;</a></h2>
-<p>The page downloads the engine (the library and the runner's console builtins, built with Emscripten), and for a game its <code>.jai</code> files, then runs the game's drag-drop shim, the file you would drop onto the runner. The VM compiles the scripts in the page; nothing is precompiled and nothing runs on a server. A small terminal screen draws the game's escape codes, and your keys reach the script's <code>key_down</code> and <code>read_key</code>.</p>
-<p>The sandbox has the standard library, with a file system that lasts until the page closes and the runner's console builtins (<code>key_down</code>, <code>read_key</code>, <code>term_cols</code>, <code>term_rows</code>). A program that runs 20 seconds without a <code>sleep</code> is stopped, and Stop ends one at once. A program that declares <code>bool frame()</code> runs live: <a href="sandbox/live.jai">live.jai</a> calls it frame after frame and imports the editor's text again as it changes, which <a href="../guide/10-modules.html">reloads</a> the functions and classes in place, gives a variable with an initializer its new value and keeps one declared without. An edit that does not check is named under the output and the program runs on with the code it had. The <a href="../guide/index.html">guide</a> has a runnable sample in every chapter; paste one in.</p>
-<p>The engine runs in a worker, where a script's <code>sleep()</code> sleeps as it does in the runner. A page that cannot share memory with the worker (one served over plain http, or a browser without that support) runs a stepped build in the worker instead, where every <code>sleep()</code> hands control back to the worker between frames; it is slower, and the page stays responsive either way. Sound plays through the page: GLOOM's effects as its script synthesizes them, and the demo reel's score, which the script writes as MIDI, through a small synthesizer in the page; the speaker button mutes it. In the worker the engine has WebAssembly threads too, so a script's <code>parallel_for</code> and <code>parallel_transform</code> spread over your cores as they do natively. WebAssembly still runs the VM slower than a native Release build: GLOOM and GRUBWELL keep their frame rate, and the demo reel, which draws every pixel of every scene, plays its heavier scenes slower than in a terminal.</p>
+<p>The page downloads the engine (the library and the runner's console builtins, built with Emscripten), and for a game its <code>.jai</code> files, then runs the game's drag-drop shim, the file you would drop onto the runner. Nothing is precompiled and nothing runs on a server. A small terminal screen draws the game's escape codes, and your keys reach the script's <code>key_down</code> and <code>read_key</code>.</p>
+<p>The sandbox has the standard library, with a file system that lasts until the page closes and the runner's console builtins (<code>key_down</code>, <code>read_key</code>, <code>term_cols</code>, <code>term_rows</code>). A program that declares <code>bool frame()</code> runs live: <a href="sandbox/live.jai">live.jai</a> calls it up to 60 times a second and imports the editor's text again as it changes, which <a href="../guide/10-modules.html">reloads</a> the functions and classes in place, gives a variable with an initializer its new value and keeps one declared without. A mistake is named under the picture with its line marked, and an edit that does not check leaves the program running on the code it had. Any other program runs once, when you pick it or press Run. A program that runs 20 seconds without a <code>sleep</code> is stopped, and Stop ends one at once. The <a href="../guide/index.html">guide</a> has a runnable sample in every chapter; paste one in.</p>
+<p>The engine runs in a worker with WebAssembly threads, so the page stays responsive, <code>sleep()</code> sleeps as it does in the runner, and <code>parallel_for</code> and <code>parallel_transform</code> spread over your cores. A page that cannot share memory with the worker (one served over plain http, or a browser without that support) runs a slower single-threaded build instead. The speaker button mutes the sound, and a touch screen gets a pad and buttons under each game. WebAssembly runs the VM slower than a native Release build: JaiDoom, GLOOM, GRUBWELL and Gator Quest keep their frame rate, JaiScript Intro draws a smaller picture where a shot is too heavy for the pace, and Old Reel, which draws every pixel of every scene, plays its heavier scenes slower than in a terminal.</p>
 </article>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css">
 <link rel="stylesheet" href="play.css">
@@ -82,7 +288,7 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

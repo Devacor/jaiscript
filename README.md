@@ -1,11 +1,20 @@
 # JaiScript
 
-JaiScript is an embedded scripting language for C++ engines: C++-flavored syntax, script
-classes with hot reload, coroutines, a three-rung type ladder (`int` / `auto` / `var`) with a
-static checker that is strict by default, value semantics with references by declaration, and
-two interchangeable backends — a tree-walking interpreter and a bytecode VM — kept at
-byte-for-byte parity by 3,900+ tests and a differential fuzzer. It has no dependencies and
-builds as a static library plus headers.
+C++-flavored scripting for C++ engines. Declare a field once and scripts read it, write it and save it. Edit a
+script while the game runs, and the world keeps its state.
+
+**[Play it in your browser](https://jaiscript.com/play/index.html)** ·
+**[Ten-minute tour](https://jaiscript.com/tour/index.html)** ·
+**[What's new](https://jaiscript.com/whats-new.html)** ·
+**[Documentation](https://jaiscript.com)**
+
+- **It reads like C++.** Value semantics, classes, overloads, generics, coroutines, and `parallel_for` over every core.
+- **Mistakes stop at load.** The checker reads the whole program before its first statement runs. `var` is the way out.
+- **Hot reload that keeps its state.** Live objects move to the edited class, field by field.
+- **It is about as fast as Lua 5.4** over whole programs, and every row of the
+  [measurements](https://jaiscript.com/performance/index.html) comes with its source.
+- **No dependencies.** A static library plus headers. A bytecode VM runs your scripts; a second, plain interpreter keeps
+  it honest: 9,200+ tests and a differential fuzzer want the same output from both, byte for byte.
 
 ## Get JaiScript
 
@@ -31,9 +40,8 @@ git clone --depth 1 https://github.com/Devacor/jaiscript.git && cmake -P jaiscri
 `CMakePresets.json` names a preset per toolchain (`windows-msvc`, `windows-clang`, `macos`, `macos-xcode`,
 `linux-gcc`, `linux-clang`); [docs/BUILD.md](docs/BUILD.md) has them and everything else.
 
-The documentation — a 20-chapter language guide, a 21-chapter embedding guide, language bridges
-and code migrations, the examples and a reference — is a static site in [`docs/site/`](docs/site/), published at
-[jaiscript.com](https://jaiscript.com). Open `docs/site/index.html` in a browser; a clone is all you need.
+The documentation at [jaiscript.com](https://jaiscript.com) is a static site in [`docs/site/`](docs/site/): open
+`docs/site/index.html` in a browser, and a clone is all you need.
 
 ## A taste
 
@@ -86,42 +94,41 @@ An engine is an object. There is no global interpreter state anywhere: every val
 engine, so two engines on two threads need no locks.
 
 ```cpp
-#include <jaiscript/core/engine.hpp>
-#include <jaiscript/core/dynamic_binder.hpp>
-#include <jaiscript/stdlib/stdlib.hpp>
-#include <cmath>
+#include <jaiscript/core/registrar.hpp>
+#include <jaiscript/properties/macros.hpp>
+#include <jaiscript/serialization/convenience.hpp>
+#include <iostream>
 
-struct Vec2 {
-    double x = 0, y = 0;
-    Vec2(double x, double y) : x(x), y(y) {}
-    double length() const { return std::sqrt(x * x + y * y); }
+class Cannon : public jai::property_owner<Cannon> {
+public:
+    JAI_PROPERTY((int64_t), shots, 0);           // scripts read and write it, saves keep it
+    JAI_METHOD(void, fire, ()) { shots += 1; }   // scripts call it
 };
 
-auto e = jai::engine::make();          // always a shared_ptr; the constructor is private
-jai::stdlib::register_all(e);          // formatted print, to_string, math, JSON, containers
+int main() {
+    auto eng = jai::engine::make();
+    jai::bind_registrar(eng);                    // binds the classes declared this way
+    eng->add_function("shake", [](double amount) { std::cout << "shake " << amount << "\n"; });
 
-e->add_function("sqrt", [](jai::script_float x) { return std::sqrt(x); });
+    auto cannon = std::make_shared<Cannon>();
+    eng->add_global("cannon", eng->make_object(cannon));   // the live object, not a copy
+    eng->execute("cannon.fire(); cannon.fire(); shake(0.5);");
 
-jai::dynamic_binder<Vec2>(*e, "Vec2")
-    .constructor<jai::script_float, jai::script_float>()
-    .property("x", &Vec2::x)
-    .property("y", &Vec2::y)
-    .method("length", &Vec2::length)
-    .build();
-
-double len = e->execute<double>("Vec2(3, 4).length()");      // 5.0
+    std::cout << jai::to_json(eng, *cannon) << "\n";
+    return 0;
+}
 ```
 
-One knob is worth knowing on day one:
-
-```cpp
-e->set_backend(jai::backend_type::interpreter);   // tree-walking interpreter instead of the VM; must come
-                                                  // before the first execute, in a program that links
-                                                  // jaiscript_interpreter
+```
+shake 0.5
+{
+  "shots": 2
+}
 ```
 
+A class you can't edit binds from outside with [`jai::dynamic_binder`](docs/site/embedding/02-dynamic-binder.html).
 The embedding guide covers the rest: binding inheritance and operators, `shared_ptr` handles,
-hot reload, precompiled `.jaibite` scripts, execution budgets, signals, and the debugger.
+hot reload, precompiled `.jaibite` scripts, time and memory limits, signals, the profiler and the debugger.
 
 ## What's in the box
 
@@ -154,9 +161,9 @@ advanced with `next()` by the host a frame at a time.
 
 **Everything else you reach for.** Lambdas with C++ capture lists, default arguments,
 host functions that take any number of arguments, template strings, `include` / `import` with a `.jaibite` disk cache, namespaces,
-enums, destructuring, `parallel_transform`, JSON and binary serialization, a `reflect::` API,
-a DAP debugger with a VS Code extension, an execution budget, a memory cap, and checked
-integer overflow.
+enums and flags, destructuring, `parallel_transform`, JSON and binary serialization, `snapshot()` and
+`rollback()`, vectors and colors in `math::`, a `reflect::` API, a profiler, a DAP debugger with a VS Code
+extension, an execution budget, a memory cap, and checked integer overflow.
 
 ## Build
 
@@ -198,7 +205,7 @@ out of it while you develop and turn it on for the build you ship.
 | `JAISCRIPT_BUILD_RUNNER` | top-level | The standalone runner / REPL (`jaiscript`) |
 | `JAISCRIPT_BUILD_LSP` | top-level | The language server (`jaiscript_lsp`) |
 | `JAISCRIPT_BUILD_SPIDER` | top-level | The web application host `jai_spider` and its SQLite (compiled from `tools/jai_spider/third_party/sqlite`) |
-| `JAISCRIPT_BUILD_EXAMPLES` | top-level | `jai_gloom`, `jai_crawler`, `jai_demoreel`, and in a top-level build `embed_quickstart` (the embedding quickstart's host) |
+| `JAISCRIPT_BUILD_EXAMPLES` | top-level | `jai_gloom`, `jai_crawler`, `jai_old_reel`, and in a top-level build `embed_quickstart` (the embedding quickstart's host) |
 | `JAISCRIPT_INTERPRETER` | top-level | `jaiscript_interpreter`, the library plus the tree-walking interpreter (the suite, the fuzzer, the runner and `jai_spider` link it) |
 | `JAISCRIPT_INSTALL` | top-level | Install rules and the `find_package(JaiScript)` package |
 | `JAISCRIPT_ENABLE_DEBUGGER` | ON | The DAP-over-TCP debug listener; turn it off for shipping builds |
@@ -248,25 +255,29 @@ script loads through the strict checker. Details in [`tools/jaiscript/README.md`
 
 ## Examples
 
-Five complete programs live in [`examples/`](examples): the four below, and JaiDoom after them.
+Seven complete programs live in [`examples/`](examples): the six below, and JaiDoom after them.
 Three have a C++ host that is a thin console shell — a VT terminal, key input, a clock — and *all*
-of the actual program in script; Gator Quest and JaiDoom run on the stock runner alone.
+of the actual program in script; the others run on the stock runner alone.
 
+- **JaiScript Intro** (`examples/jaiscript_intro`) — nineteen shots and their music, drawn and played
+  by one script in the terminal, four minutes long.
 - **GLOOM** (`examples/gloom`) — a real-time raycast shooter: four maps, keycards, secrets,
   enemy brains as coroutines, particles through `parallel_transform`.
 - **GRUBWELL** (`examples/crawler`) — a step-based first-person dungeon crawler, and the hot
   reload showpiece: run it with `--dev`, edit a script, press `R`, and the dungeon changes
   under you.
-- **demoreel** (`examples/demoreel`) — eleven truecolor demoscene scenes, every pixel computed
-  by script on the VM; press `r` after editing a scene file and the change appears mid-scene.
 - **Gator Quest** (`examples/gatorquest`) — a terminal RPG across six realms, with combat, spells,
   crafting, bots and netplay; the world, the art, the sound effects and the music are generated
   by the scripts. It needs nothing but the runner:
   `build/bin/jaiscript examples/gatorquest/scripts/gatorquest.jai`.
+- **Rollback Duel** (`examples/rollback_duel`) — a fighting game that takes a `snapshot()` every frame: hold `[` and the
+  fight runs backwards, press space and it goes on from there.
+- **Old Reel** (`examples/old_reel`) — twelve truecolor demoscene scenes, every pixel computed
+  by script on the VM; press `r` after editing a scene file and the change appears mid-scene.
 
 Each runs from a `.jai` entry script on the runner, and each ships a self-check that plays itself
 headlessly and prints a deterministic state hash (`--smoke` for the hosted three, `-- smoke` after
-Gator Quest's script). The interpreter and the VM have to produce the same one.
+Gator Quest's script, `-- --smoke` after Rollback Duel's, `-- frames 48 every 137` after JaiScript Intro's). The interpreter and the VM have to produce the same one.
 
 A larger demo, **JaiDoom** (`examples/jaidoom`), is a DOOM-format engine written from scratch
 in script: WAD loader, BSP renderer, playsim, savegames, demo playback and 16-player netplay.
@@ -298,9 +309,8 @@ Bugs and questions: [github.com/Devacor/jaiscript/issues](https://github.com/Dev
 
 ## Status
 
-JaiScript 0.6 beta, released 22 November 2026. The language, both backends, the embedding API and
-the `.jaibite` format are complete and covered by 3,900+ tests run on both backends and a
-differential fuzzer. Beta means the C++ API may still change between minor versions;
+JaiScript 0.8 beta, released 26 December 2026. The language, the embedding API and the `.jaibite` format are
+complete. Beta means the C++ API may still change between minor versions;
 [`docs/site/stability.html`](docs/site/stability.html) lists what is settled and what may change
 before 1.0.
 

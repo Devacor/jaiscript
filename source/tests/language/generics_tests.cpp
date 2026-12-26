@@ -137,7 +137,7 @@ public:
 			check_true(contains(failure(*e, "class A<A> {}"), "'A' is the generic's own name: its type parameter needs another"));
 			check_true(contains(failure(*e, "class A<T : > {}"), "expected a class after ':': 'T : Base' bounds T by a class"));
 			check_true(contains(failure(*e, "void f<T>(T x) {} void g() { T h<T>(T x) { return x; } }"),
-				"generic 'h' is declared inside a function body: a generic is declared at program scope, in a namespace or in a class"));
+				"generic 'h' is declared inside a block or a function body: a generic is declared at program scope, in a namespace or in a class"));
 			check_true(contains(failure(*e, "auto f = []<T>(T x) { return x; };"),
 				"a lambda takes no type parameters: give it auto parameters ([](auto x) { ... }), which take any type"));
 			check_true(contains(failure(*e, "T f<T>(T x) { return x; } function g = f<int>;"),
@@ -417,7 +417,7 @@ public:
 		test("every_kind_of_type_is_an_argument", [this]() {
 			auto e = stdlib_engine();
 			e->execute("class Cell<T> { T v; }");
-			check_eq(std::string("Cell<Color>:1"), e->execute("enum Color { red, green } Cell<Color> c; c.v = Color::green; reflect::type_of(c) + \":\" + to_string(c.v);").as_string());
+			check_eq(std::string("Cell<Color>:green"), e->execute("enum Color { red, green } Cell<Color> c; c.v = Color::green; reflect::type_of(c) + \":\" + to_string(c.v);").as_string());
 			check_near(3.0, e->execute("Cell<math::vec2> c; c.v = math::vec2(1, 2); c.v.x + c.v.y;").as_float(), 1e-9);
 			check_eq((int64_t)4, e->execute("Cell<map<string, int>> m; m.v[\"a\"] = 4; m.v[\"a\"];").as_int());
 			check_eq((int64_t)8, e->execute("Cell<function> f; f.v = (x) => x * 2; f.v(4);").as_int());
@@ -590,9 +590,9 @@ public:
 			check_true(contains(failure(*e, "class Crate<T> { T v; }\nauto a = Crate<Thing>();\nclass Thing { int n = 0; }"), "'Thing' is used before its declaration (line 3)" + order));
 			check_true(contains(failure(*e, "int n = twice<int>(1);\nT twice<T>(T x) { return x + x; }"),
 				"'twice' is called before its declaration (line 2): top-level code runs in order, so declare it above the call or make the call after it"));
-			// a type above the generic is a run-time error, as a plain class's is, and says what the instance waits for
-			check_true(contains(failure(*e, "Holder<int> h;\nclass Holder<T> { T held; }"), "'Holder<int>' is not declared yet: it waits for 'Holder'"));
-			check_true(contains(failure(*e, "Plain p;\nclass Plain { int n = 0; }"), "No constructor found for class 'Plain'"));
+			check_true(contains(failure(*e, "Holder<int> h;\nclass Holder<T> { T held; }"), "'Holder' is used before its declaration (line 2)" + order));
+			check_true(contains(failure(*e, "auto h = new Holder<int>();\nclass Holder<T> { T held; }"), "'Holder' is used before its declaration (line 2)" + order));
+			check_true(contains(failure(*e, "Plain p;\nclass Plain { int n = 0; }"), "'Plain' is used before its declaration (line 2)" + order));
 		});
 
 		test("a_functions_instance_is_declared_the_moment_its_generic_is", [this]() {
@@ -603,6 +603,13 @@ public:
 			check_true(contains(failure(*stdlib_engine(), "int f() { return twice(2); }\nint r = f();\nT twice<T>(T x) { return x + x; }"), waits));
 			check_true(contains(failure(*stdlib_engine(), "namespace m { int f() { return twice(2); } }\nint r = m::f();\nnamespace m { T twice<T>(T x) { return x + x; } }"),
 				"'m::twice<int>' is not declared yet: it waits for 'm::twice'"));
+			// a plain function or class an earlier unit declared under the name changes nothing of that: the generic is declared below
+			{
+				auto held = stdlib_engine();
+				held->execute("int twice(int x) { return x + 100; }\nclass Holder { int n = 1; }");
+				check_true(contains(failure(*held, "float f() { return twice<float>(1.5); }\nfloat r = f();\nT twice<T>(T x) { return x + x; }"), "'twice<float>' is not declared yet: it waits for 'twice'"));
+				check_true(contains(failure(*held, "int g() { Holder<int> h; return 1; }\nint r = g();\nclass Holder<T> { T held; }"), "'Holder<int>' is not declared yet: it waits for 'Holder'"));
+			}
 			// from its generic's declaration on it is there: a function above calls it once the declaration has run
 			auto e = stdlib_engine();
 			check_eq((int64_t)4, e->execute("int f() { return twice<int>(2); }\nT twice<T>(T x) { return x + x; }\nf();").as_int());
@@ -825,9 +832,10 @@ public:
 				"class Box<T> { int get() { return 2; } }\n"
 				"T twice<T>(T x) { return x + x; }\n"
 				"before + \"|\" + to_string(a.get()) + \",\" + to_string(call());\n").as_string());
+			e->execute("class Plain { int get() { return 1; } } Plain p;");
 			check_eq(std::string("1|2"), e->execute(
-				"class Plain { int get() { return 1; } }\nPlain p;\nstring was = to_string(p.get());\nclass Plain { int get() { return 2; } }\nwas + \"|\" + to_string(p.get());\n").as_string(),
-				"a class declared twice in a unit: each declaration runs where it stands");
+				"string was = to_string(p.get());\nclass Plain { int get() { return 2; } }\nwas + \"|\" + to_string(p.get());\n").as_string(),
+				"a class a later unit declares again: the declaration runs where it stands");
 		});
 
 		test("a_generic_function_and_method_declared_again_reach_their_callers", [this]() {
@@ -1159,8 +1167,10 @@ public:
 				"of(math::tau * 2.0) + \" \" + of(s.substr(1).size()) + \" \" + of(to_string(n).size()) + \" \" + of(names.back().size());"));
 			// so a line that can never succeed is the load's error, in the slot's own text
 			check_true(contains(refusal("if (false) { array<int> q = to_string(5); }"), "cannot initialize 'q' declared 'array<int>' with 'string': expected 'array<int>', got 'string'"));
+			// a string's pieces are the array<string> the catalog states
+			check_eq(std::string("array<string> array<string>"), text("of(s.split(\",\")) + \" \" + of(s.lines());"));
 			// what no declaration states is still not known: a var's method and element, a builtin's open result
-			for (const char* unknown : {"var v = s; id(v.substr(1));", "var v = s; id(v[1]);", "id(s.split(\",\"));"}) {
+			for (const char* unknown : {"var v = s; id(v.substr(1));", "var v = s; id(v[1]);", "id(u.explode(\",\"));"}) {
 				check_true(contains(refusal(unknown), "cannot deduce T for 'id': argument 1's type is not known at load; write id<T>(...)"), unknown);
 			}
 		});
@@ -1209,8 +1219,9 @@ public:
 			spaced->execute("namespace wire {\n" + generic + "}\n");
 			check_eq(std::string("5|abab"), spaced->execute("to_string(wire::twice(2)) + \"|\" + wire::twice(\"ab\");").as_string());
 			check_eq(std::string("5|abab"), spaced->execute("namespace wire { string probe() { return to_string(twice(2)) + \"|\" + twice(\"ab\"); } }\nwire::probe();").as_string());
-			// and from another file of the import closure, in either order: by its qualified name, by its bare name in a third
-			// file's block of the namespace, and in the generic's own file
+			// and from another file of the import closure: by its qualified name, by its bare name in a third file's block of the
+			// namespace, and in the generic's own file when the plain function's file loads first (namespace code reads bare names
+			// where it is written: loaded after, the plain function is a later unit's member there)
 			write_unit(directory, "wire_plain.jai", "namespace wire {\n" + plain + "}\n");
 			write_unit(directory, "wire_generic.jai", "namespace wire {\n" + generic + "string inside() { return to_string(twice(2)) + \"|\" + twice(\"ab\"); }\n}\n");
 			const std::string wire_calls = "namespace wire { string probe() { return to_string(twice(2)) + \"|\" + twice(\"ab\"); } }\n"
@@ -1218,7 +1229,12 @@ public:
 			const std::string wire_root = write_unit(directory, "wire_root.jai", "import \"wire_plain.jai\";\nimport \"wire_generic.jai\";\n" + wire_calls);
 			const std::string wire_other = write_unit(directory, "wire_other.jai", "import \"wire_generic.jai\";\nimport \"wire_plain.jai\";\n" + wire_calls);
 			check_eq(std::string("5|abab|5|abab|5|abab"), stdlib_engine()->execute_file(wire_root).as_string());
-			check_eq(std::string("5|abab|5|abab|5|abab"), stdlib_engine()->execute_file(wire_other).as_string());
+			try {
+				const std::string after = stdlib_engine()->execute_file(wire_other).as_string();
+				check_true(false, "the generic's file loaded first: " + after);
+			} catch (const std::exception& e) {
+				check_true(contains(e.what(), "Undefined variable 'twice': 'wire::twice' was declared by a unit loaded after this code; write wire::twice, or reload this unit"), e.what());
+			}
 			// a method, static or not, of a class this unit declares or an earlier one did
 			const std::string tool = "class Tool {\n\tint twice(int x) { return x + x + 1; }\n\tT twice<T>(T x) { return x + x; }\n"
 				"\tstatic int make(int x) { return x + 1; }\n\tstatic T make<T>(T x) { return x; }\n}\n";
@@ -1938,15 +1954,27 @@ public:
 					return "ERR: " + std::string(error.what());
 				}
 			};
+			// each case twice: its units parsed, and loaded from the cache files an earlier engine wrote for them
 			int made = 0;
 			for (const auto& s : shapes) {
 				for (const auto& [how, route_name] : routes) {
-					const std::string what = s.name + ", " + route_name;
+				for (const bool cached : {false, true}) {
+					const std::string what = s.name + ", " + route_name + (cached ? ", from cache files" : "");
 					const auto directory = unit_directory("verdict_" + std::to_string(made++));
+					const std::string lib = write_unit(directory, "lib.jai", s.v1);
+					if (cached && how != route::executed_string && how != route::strings_only) {
+						auto earlier = make_engine();
+						earlier->add_include_path(directory.string());
+						if (how == route::module || how == route::module_run_again) {
+							write_unit(directory, "user.jai", "import \"lib.jai\";\n" + s.user);
+							earlier->execute("import \"user.jai\";");
+						} else {
+							earlier->execute_file(write_unit(directory, "root.jai", "import \"lib.jai\";\n" + s.user + (how == route::root_file ? "int tick() { import(\"lib.jai\"); return use(); }\n" : "")));
+						}
+					}
 					auto e = make_engine();
 					e->add_include_path(directory.string());
 					e->import_recheck_interval(0);
-					const std::string lib = write_unit(directory, "lib.jai", s.v1);
 					auto stamp = std::filesystem::last_write_time(lib);
 					const auto edit = [&] {
 						write_unit(directory, "lib.jai", s.v2);
@@ -2010,6 +2038,7 @@ public:
 					}
 					if (reloads && s.reload == 'a') { check_true(before != after, what + ": the edit applies: " + after); }
 					if (reloads && s.reload == 'd' && !rejects) { check_eq(before, after, what + ": what the text drops stays for the unit that uses it"); }
+				}
 				}
 			}
 		});
@@ -2118,17 +2147,21 @@ public:
 			check_eq(std::string("934|9"), e->execute("to_string(use()) + \"|\" + to_string(named_size());").as_string());
 		});
 
-		test("a_unit_that_instantiates_another_files_generic_keeps_no_jaibite_cache", [this]() {
+		test("a_unit_that_instantiates_another_files_generic_keeps_a_jaibite_cache_that_follows_that_file", [this]() {
 			const auto directory = unit_directory("cache");
-			const std::string lib = write_unit(directory, "lib.jai", "class Box<T> {\n\tT item;\n}\nBox<int> own;\n");
-			const std::string user = write_unit(directory, "user.jai", "import \"lib.jai\";\nBox<string> b;\nb.item = \"x\";\nb.item;\n");
+			const auto lib_text = [](const std::string& twice) { return "class Box<T> {\n\tT item;\n\tT twice() { return " + twice + "; }\n}\nBox<int> own;\n"; };
+			const std::string lib = write_unit(directory, "lib.jai", lib_text("item"));
+			const std::string user = write_unit(directory, "user.jai", "import \"lib.jai\";\nBox<string> b;\nb.item = \"x\";\nb.twice();\n");
 			auto e = stdlib_engine();
 			check_eq(std::string("x"), e->execute_file(user).as_string());
-			// lib.jai instantiates its own generic: cached with its instance. user.jai rests on lib.jai's text: no cache holds it
+			// lib.jai instantiates its own generic: cached with its instance. user.jai rests on lib.jai's text: its cache names that text
 			check_true(std::filesystem::exists(jaibite_cache_beside(lib)));
-			check_false(std::filesystem::exists(jaibite_cache_beside(user)));
+			check_true(std::filesystem::exists(jaibite_cache_beside(user)));
 			auto again = stdlib_engine();
 			check_eq(std::string("x"), again->execute_file(user).as_string());   // the cached lib.jai still declares its generic
+			write_unit(directory, "lib.jai", lib_text("item + item"));
+			auto edited = stdlib_engine();
+			check_eq(std::string("xx"), edited->execute_file(user).as_string(), "the cached user.jai does not stand for another lib.jai");
 		});
 
 		test("a_jaibite_keeps_a_generic_and_its_instances", [this]() {
@@ -2477,6 +2510,9 @@ public:
 			check_eq(std::string("5|1"), e->execute(box + "function<int(int)> inc = (int a) => a + 1; auto g = pick<function<int(int)>>(inc);"
 				" int n = 0; function<void()> bump = () => { n += 1; }; pick<function<void()>>(bump)(); `${g(4)}|${n}`;").as_string());
 			// a reference parameter, a class and a second parameter are spelled as the signature's own name spells them
+			// one that names a namespace's class: the instance's name holds '(' and '::', and is a name like any other
+			check_eq(std::string("4|Box<function<int(N::Z)>>|4"), e->execute(box + "namespace N { class Z { int q = 4; } } int q_of(N::Z z) { return z.q; }"
+				" Box<function<int(N::Z)>> z; z.v = q_of; `${z.v(N::Z())}|${reflect::type_of(z)}|${pick<function<int(N::Z)>>(q_of)(N::Z())}`;").as_string());
 			check_eq(std::string("5|Box<function<void(Item&,int)>>"), e->execute(box + "class Item { int n = 1; } void grow(Item& it, int by) { it.n += by; }"
 				" Box<function<void(Item&, int)>> g; g.v = grow; Item it; g.v(it, 4); `${it.n}|${reflect::type_of(g)}`;").as_string());
 			// a parameter inside a signature or a coroutine type takes a callable argument the same way

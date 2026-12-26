@@ -149,10 +149,13 @@ public:
 	static constexpr size_t statement_cache_limit = 256;
 
 	database() = default;
-	database(std::shared_ptr<sqlite_connection> shared, jai::engine* owner) :
+	database(std::shared_ptr<sqlite_connection> shared, jai::engine* owner, std::string path = {}) :
 		connection_(std::move(shared)),
-		eng_(owner) {
+		eng_(owner),
+		path_(std::move(path)) {
 	}
+
+	const std::string& path() const noexcept { return path_; }
 
 	static database open(const std::string& path, jai::engine* owner) {
 		sqlite3* handle = nullptr;
@@ -166,7 +169,7 @@ public:
 		sqlite3_extended_result_codes(handle, 1);
 		// WAL: readers never wait for the writer, and a commit costs one sync instead of two
 		sqlite3_exec(handle, "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL", nullptr, nullptr, nullptr);
-		return database(std::make_shared<sqlite_connection>(handle), owner);
+		return database(std::make_shared<sqlite_connection>(handle), owner, path);
 	}
 
 	bool is_open() const { return connection_ && connection_->handle; }
@@ -638,6 +641,7 @@ private:
 
 	std::shared_ptr<sqlite_connection> connection_;
 	jai::engine* eng_ = nullptr;
+	std::string path_;
 	std::unordered_map<std::string, sql_template> templates_;
 	std::vector<std::vector<jai::script_value>> array_elements_;   // the elements an array argument binds, alive until bound
 };
@@ -674,6 +678,7 @@ void bind_typed_database_method(Binder& binder, const char* name, Body body, Opt
 inline void register_database(jai::engine& eng, const std::filesystem::path& app_dir) {
 	jai::dynamic_binder<sql_fragment>(eng, "sql_fragment")
 		.method("text", [](const sql_fragment& self) { return self.get_text(); })
+		.clone_by_copy()
 		.build();
 	auto binder = jai::dynamic_binder<database>(eng, "database");
 	binder.constructor<>();
@@ -707,6 +712,12 @@ inline void register_database(jai::engine& eng, const std::filesystem::path& app
 	binder.method("in_transaction", [](database& self) { return self.in_transaction(); });
 	binder.method("is_open", [](const database& self) { return self.is_open(); });
 	binder.method("close", [](database& self) { self.close(); });
+	binder.engine_clone_function([](const database& orig, jai::engine& target_eng) -> std::shared_ptr<database> {
+		if (!orig.is_open() || orig.path().empty()) {
+			return std::make_shared<database>();
+		}
+		return std::make_shared<database>(database::open(orig.path(), &target_eng));
+	});
 	binder.build();
 	for (const char* method : {"database.execute", "database.query", "database.query_one", "database.value"}) {
 		eng.constant_argument(method, 0, k_sql_refusal);

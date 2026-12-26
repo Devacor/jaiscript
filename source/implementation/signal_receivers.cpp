@@ -53,7 +53,7 @@ bool is_program_function(const script_value& a_value) {
 	return function.target<script_static_method_dispatch>() != nullptr;
 }
 
-// The name a load finds the function by, or empty for one the program gives none (a block's function, a host callable)
+// The name a load finds the function by, or empty for one the program gives none (a body's or a block's function, a host callable)
 std::string program_function_name(engine& a_engine, const script_value& a_function) {
 	const script_function& function = a_function.deref().as_function();
 	if (const auto* dispatch = function.target<script_static_method_dispatch>()) {
@@ -61,17 +61,20 @@ std::string program_function_name(engine& a_engine, const script_value& a_functi
 	}
 	if (const auto* thunk = function.target<script_callable_thunk>()) {
 		const script_callable& payload = thunk->payload;
+		const detail::namespace_member* home = payload.kind == script_callable::kind_type::function && payload.fn ? &payload.fn->home
+		                                     : payload.kind == script_callable::kind_type::overload_set && payload.overloads() ? &payload.overloads()->home : nullptr;
+		if (home && home->space) { return symbol_text(a_engine, home->space) + "::" + symbol_text(a_engine, home->member); }   // a namespace's function
 		std::string result;
 		if (payload.kind == script_callable::kind_type::static_method) {
 			if (payload.cls() && payload.cls()->is_script_class() && payload.ast()) { result = payload.cls()->get_name() + "::" + std::string(payload.ast()->name); }
 		} else if (payload.kind == script_callable::kind_type::overload_set && payload.overloads()) {
 			result = symbol_text(a_engine, payload.overloads()->name_id);
-		} else if (payload.kind == script_callable::kind_type::function && payload.fn && payload.fn->declared && !payload.fn->block_defined) {
+		} else if (payload.kind == script_callable::kind_type::function && payload.fn && payload.fn->declared && !payload.fn->declaring_scope_raw) {
 			result = std::string(payload.fn->name);
 		}
 		return !result.empty() && (result.find("::") != std::string::npos || a_engine.has_function(result)) ? result : std::string();
 	}
-	for (const auto& [space_id, space] : engine_access::script_namespaces(a_engine)) {
+	for (const auto& [space_id, space] : engine_access::script_namespaces(a_engine)) {   // a namespace's coroutine
 		if (!space || !space->scope) { continue; }
 		for (const auto& [member_id, declarations] : space->functions) {
 			const script_value* cell = space->scope->get_own_value_ptr(member_id);
@@ -154,10 +157,10 @@ const char* unsaveable_capture(const script_value& a_value) {
 // A lambda's value captures by name: a converted closure's cells, or the capture environment the lambda closes over
 std::map<std::string, script_value> source_lambda_captures(engine& a_engine, const script_defined_function& a_lambda) {
 	std::map<std::string, script_value> result;
-	if (a_lambda.captures) {
-		const auto& ids = *a_lambda.captures->ids;
-		for (size_t i = 0; i < ids.size() && i < a_lambda.captures->cells.size(); ++i) {
-			result.emplace(symbol_text(a_engine, ids[i]), a_lambda.captures->cells[i].deref());
+	if (a_lambda.converted()) {
+		const auto& ids = *a_lambda.captures_storage.ids;
+		for (size_t i = 0; i < ids.size() && i < a_lambda.captures_storage.size(); ++i) {
+			result.emplace(symbol_text(a_engine, ids[i]), a_lambda.captures_storage.at(i).deref());
 		}
 	} else if (a_lambda.closure_env) {
 		for (const auto& [name, value] : a_lambda.closure_env->get_local_variables()) {

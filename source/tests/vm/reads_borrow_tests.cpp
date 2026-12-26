@@ -2,6 +2,7 @@
 // link where it lives and copy only the final value, so a read moves no count and runs no destructor. A link the walk cannot serve
 // (a getter, an operator, null, a reload, a worker) reads as before, with its protective copy. Each case holds the interpreter, the
 // vm and the vm-reference backend to one result.
+#include "../agreed_answer.hpp"
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
@@ -34,7 +35,7 @@ public:
 
 	void same_everywhere(const std::vector<std::string>& steps, const std::string& expected, const std::string& what, size_t workers = 1) {
 		const std::string reference = run(backend::interpreter, steps, workers);
-		if (!expected.empty()) { check_eq(expected, reference, what + " (interpreter)"); }
+		check_answer(expected, reference, what + " (interpreter)");
 		check_true(reference.find("throw:") == std::string::npos, what + " runs: " + reference);
 		check_eq(reference, run(backend::vm, steps, workers), what + " (vm)");
 		check_eq(reference, run(backend::vm_reference, steps, workers), what + " (vm-reference)");
@@ -56,6 +57,26 @@ function reads(var n, var w) -> int {
 }
 0;)JAI", "var before = L.use_count(); var s = reads(n, w); to_string(s) + \":\" + to_string(L.use_count() - before);" },
 				"0|750:0|", "chains");
+		});
+
+		// the element a handle's own builtin is called on is read where it lives, as a variable is: its owners are the count
+		test("a_handle_builtin_on_an_element_counts_the_owners", [this]() {
+			same_everywhere({ R"JAI(
+class Q { int id = 0; }
+shared_ptr<Q> q = make_shared<Q>();
+array<shared_ptr<Q>> top = [q];
+map<string, shared_ptr<Q>> m = {"a": q};
+array<array<shared_ptr<Q>>> nest = [[q]];
+class Box { array<shared_ptr<Q>> hs; int elem(int i) { return hs[i].use_count(); } bool alone() { return hs[0].unique(); } }
+Box b; b.hs = [q];
+array<shared_ptr<Q>> pair = [make_shared<Q>()];
+shared_ptr<Q> second = pair[0];
+array<shared_ptr<Q>> one = [make_shared<Q>()];
+int in_fn() { array<shared_ptr<Q>> loc = [q]; return loc[0].use_count(); }
+0;)JAI", R"JAI(to_string(top[0].use_count()) + " " + to_string(m["a"].use_count()) + " " + to_string(nest[0][0].use_count()) + " " + to_string(b.elem(0)) + " " +
+to_string(in_fn()) + " " + to_string(top[0].cpp_ref_count()) + " " + to_string(q.use_count()) + " " + to_string(pair[0].use_count()) + " " +
+to_string(pair[0].unique()) + " " + to_string(one[0].unique()) + " " + to_string(one[0].use_count()) + " " + to_string(b.alone());)JAI" },
+				"0|5 5 5 5 6 5 5 2 false true 1 false|", "element receivers");
 		});
 
 		test("a_getter_mid_chain_reads_through_the_general_path_with_its_copy", [this]() {
@@ -148,7 +169,7 @@ f();
 				"0|[\"drop\", \"~Mid\", \"r1\", \"dropm\", \"~Mid\", \"r2\", \"drop\", \"~Mid\", \"top\", \"f\"]|", "receivers");
 		});
 
-		test("a_chain_over_a_temporary_holds_it_until_the_outer_read_completes", [this]() {
+		test("a_chain_over_a_temporary_holds_it_to_the_end_of_the_full_expression", [this]() {
 			same_everywhere({ R"JAI(
 var log = [];
 class Leaf { int v = 6; ~Leaf() { log.push("~Leaf"); } }
@@ -180,9 +201,9 @@ function reads(int k, var j) {
 				"\"c\", \"~Mid:x\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:z\", \"~Leaf\", \"made\", \"peek\", \"~Leaf\", \"~Top\", \"~Mid:z\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:x\", \"~Leaf\", \"~Mid:t\", \"~Leaf\", "
 				"\"d\", \"~Mid:x\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:z\", \"~Leaf\", \"made\", \"peek\", \"~Leaf\", \"~Top\", \"~Mid:z\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:x\", \"~Leaf\", \"~Mid:t\", \"~Leaf\", "
 				"\"e\", \"~Mid:x\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:z\", \"~Leaf\", \"made\", \"op[]\", \"peek\", \"~Mid:z\", \"~Leaf\", \"~Leaf\", \"~Top\", \"~Mid:z\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:x\", \"~Leaf\", \"~Mid:t\", \"~Leaf\", "
-				"\"f\", \"~Mid:x\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:z\", \"~Leaf\", \"made\", \"~Top\", \"~Mid:z\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:x\", \"~Leaf\", \"~Mid:t\", \"~Leaf\", \"peek\", \"~Leaf\", \"~Mid:g\", \"~Leaf\", "
+				"\"f\", \"~Mid:x\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:z\", \"~Leaf\", \"made\", \"peek\", \"~Leaf\", \"~Mid:g\", \"~Leaf\", \"~Top\", \"~Mid:z\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:x\", \"~Leaf\", \"~Mid:t\", \"~Leaf\", "
 				"\"h\", \"~Mid:x\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:z\", \"~Leaf\", \"made\", \"peek\", \"~Leaf\", \"~Top\", \"~Mid:z\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:x\", \"~Leaf\", \"~Mid:t\", \"~Leaf\", "
-				"\"i\", \"~Mid:x\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:z\", \"~Leaf\", \"made\", \"~Top\", \"~Mid:z\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:x\", \"~Leaf\", \"peek\", \"~Leaf\", \"~Mid:t\", \"~Leaf\", \"end\"]|"
+				"\"i\", \"~Mid:x\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:z\", \"~Leaf\", \"made\", \"peek\", \"~Leaf\", \"~Mid:t\", \"~Leaf\", \"~Top\", \"~Mid:z\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:x\", \"~Leaf\", \"~Mid:t\", \"~Leaf\", \"end\"]|"
 				"[\"~Mid:x\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:z\", \"~Leaf\", \"made\", \"peek\", \"~Leaf\", \"~Top\", \"~Mid:z\", \"~Leaf\", \"~Mid:y\", \"~Leaf\", \"~Mid:x\", \"~Leaf\", \"~Mid:t\", \"~Leaf\"]|", "temporaries");
 		});
 

@@ -2,6 +2,9 @@
 #include <jaiscript/testing/temporary_directory.hpp>
 #include <jaiscript/jaiscript.hpp>
 #include <jaiscript/core/script_namespace.hpp>
+#include <jaiscript/core/coroutine.hpp>
+#include <jaiscript/core/execution_backend.hpp>
+#include <jaiscript/detail/environment.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
 #include "../case_table.hpp"
 #include <filesystem>
@@ -46,10 +49,16 @@ struct program_files {
     }
 };
 
+// what namespace code raises reading bare a member that a unit loaded after it declares
+std::string later_member(const std::string& a_space, const std::string& a_member) {
+    const std::string qualified = a_space + "::" + a_member;
+    return "Undefined variable '" + a_member + "': '" + qualified + "' was declared by a unit loaded after this code; write " + qualified + ", or reload this unit";
+}
+
 // the source's last value as text, or what its load or run raised
 std::string outcome(jai::engine& a_engine, const std::string& a_source) {
     try {
-        return a_engine.execute(a_source).to_string();
+        return execute_units(a_engine, a_source).to_string();
     } catch (const std::exception& e) {
         return std::string(e.what());
     }
@@ -80,8 +89,8 @@ public:
                 check_eq(std::string("7"), run(utils + "class C { int add = 5; } using utils::add; var c = C(); c.add + add(1, 1)"), std::string("a member name after '.' stays") + be);
                 check_eq(std::string("x7"), run(utils + "using utils::LIMIT; `x${LIMIT}`"), std::string("a template string's splice") + be);
                 check_eq(std::string("3"), run(utils + "function g() -> int { using utils::add; return add(1, 2); } g()"), std::string("inside a function") + be);
-                check(run(utils + "using utils::add; int add = 3;").find("by a using declaration") != std::string::npos, std::string("the name cannot be declared again") + be);
-                check(run(utils + "using utils::add; function add() {}").find("by a using declaration") != std::string::npos, std::string("nor as a function") + be);
+                check(run(utils + "using utils::add; int add = 3;").find("'add' names utils::add here") != std::string::npos, std::string("the name cannot be declared again") + be);
+                check(run(utils + "using utils::add; function add() {}").find("'add' names utils::add here") != std::string::npos, std::string("nor as a function") + be);
                 check(run("using vec3;").find("names no namespace") != std::string::npos, std::string("a using declaration takes a qualified name") + be);
                 check(run(utils + "using utils::add; using utils::add;").find("already named by a using declaration") != std::string::npos, std::string("one name, one using") + be);
                 // file-local: a later string of the same engine does not see it
@@ -396,6 +405,54 @@ public:
             });
         });
 
+        // @ is the variable, N::b in one program and b in the other
+        test("a_store_by_the_qualified_name_is_the_plain_variables_store", [this]() {
+            const std::string classes = R"(
+                string log = "";
+                class C { int v = 0; C(int a) { v = a; } C(const C& o) { log += "copy"; v = o.v; } ~C() { log += `~${v}`; } C operator+(int k) { return C(v + k); } }
+                class A { int v = 0; A(int a) { v = a; } A& operator=(int k) { log += `=${k}`; v = k; return this; } }
+            )";
+            struct row { std::string type, first, store, expected; };
+            const std::vector<row> rows = {
+                {"C", "C(1)", "@ = C(5);", "~5|5"}, {"C", "C(1)", "C c = C(3); @ = c;", "|3"}, {"C", "C(1)", "C d = (@ = C(5));", "copy~5|5"},
+                {"C", "C(1)", "@ = 7;", "~7|7"}, {"C", "C(1)", "@ = make_shared<C>(8);", "~8|8"}, {"C", "C(1)", "@ += 2;", "~3|3"}, {"C", "C(1)", "@ = @;", "|1"},
+                {"auto", "C(1)", "@ = C(5);", "~5|5"}, {"var", "C(1)", "@ = C(5);", "~1|5"}, {"var", "C(1)", "C c = C(3); @ = c;", "copy~1|3"},
+                {"var", "C(1)", "C d = (@ = C(5));", "~1copy|5"}, {"var", "C(1)", "@ += 2;", "~1|3"}, {"var", "null", "@ = C(3);", "|3"},
+                {"var", "make_shared<C>(1)", "shared_ptr<C> k = @; @ = C(5); log += `k${k.v}`;", "~5k5|5"},
+                {"var", "A(1)", "@ = 3;", "=3|3"}, {"shared_ptr<A>", "make_shared<A>(1)", "@ = 3;", "=3|3"}, {"A", "A(1)", "@ = 3;", "=3|3"},
+            };
+            const auto spelled = [](std::string text, const std::string& name) {
+                for (size_t at = 0; (at = text.find('@', at)) != std::string::npos; at += name.size()) { text.replace(at, 1, name); }
+                return text;
+            };
+            for (const row& r : rows) {
+                const std::string declared = r.type + " b = " + r.first + "; ", used = r.store + " log + \"|\" + to_string(@.v)";
+                for (const bool qualified : {true, false}) {
+                    auto eng = make_engine();
+                    jai::stdlib::register_all(*eng);
+                    check_eq(r.expected, outcome(*eng, classes + (qualified ? "namespace N { " + declared + "} " : declared) + spelled(used, qualified ? "N::b" : "b")),
+                        (qualified ? "N::b, " : "b, ") + r.type + ": " + r.store);
+                }
+            }
+        });
+
+        // ns::C::s names the class a namespace declares, for a store and a reference as for a read
+        test("a_namespace_class_static_stores_through_every_path", [this]() {
+            check_stdlib_results<std::string>({
+                {R"(
+                namespace ns { class Q { static int B = 12; static float F = 1.5; } }
+                namespace outer::inner { class R { static int C = 1; } }
+                void bump(int& x) { x += 100; }
+                ns::Q::B = 20; string o = to_string(ns::Q::B);
+                ns::Q::B += 5; ++ns::Q::B; o += " " + to_string(ns::Q::B);
+                ns::Q::F = 3; outer::inner::R::C = 7; o += " " + to_string(ns::Q::F) + " " + to_string(outer::inner::R::C);
+                bump(ns::Q::B); o += " " + to_string(ns::Q::B);
+                int& r = ns::Q::B; r = 1; o += " " + to_string(ns::Q::B);
+                o
+            )", "20 26 3.0 7 126 1"},
+            });
+        });
+
         test("namespace_initializers_nested_stores_and_member_calls_read_the_cells", [this]() {
             check_stdlib_ints({
                 {R"(
@@ -422,9 +479,8 @@ public:
         test("host_registered_namespace_entry_is_read_only", [&]() {
             auto eng = make_engine();
             jai::stdlib::register_all(*eng);
-            auto& ns = detail::engine_access::script_namespaces(*eng)[detail::engine_access::symbolize(*eng, "cfg")];
-            if (!ns) { ns = std::make_shared<script_namespace_data>(); }
-            ns->variables[detail::engine_access::symbolize(*eng, "host")] = script_value(static_cast<script_int>(5), eng.get());
+            detail::engine_access::set_namespace_entry(*eng, detail::engine_access::symbolize(*eng, "cfg"), detail::engine_access::symbolize(*eng, "host"),
+                                                       script_value(static_cast<script_int>(5), eng.get()));
             auto result = eng->execute(R"(
                 namespace cfg { var own = 1; function peek() { return cfg::host * 10 + own; } }
                 var out = to_string(cfg::host) + " " + to_string(cfg::peek());
@@ -505,8 +561,9 @@ public:
             std::filesystem::remove(module);
         });
 
-        // Every namespace block of a program adds to the one namespace, so a bare name in a namespace's code is the member any
-        // file of the program declares, as a type and as a value, whichever file is imported first
+        // Every namespace block of a program adds to the one namespace, so a bare name in a namespace's code is the member another
+        // file of the program declares: as a type whichever file is imported first, as a value when that file loads before the code's
+        // own (lexical lookup, as of the unit; one loaded after is the error that names the member)
         test("a_namespaces_code_finds_bare_the_members_another_file_declares", [&]() {
             const std::string declaring = R"(
                 int base = 1000;
@@ -557,12 +614,13 @@ public:
             check_each(std::vector<std::pair<std::string, std::string>>{
                 {"include \"declaring.jai\"; include \"naming.jai\"; report()", expected},   // one unit: what every program below must match
                 {"import \"declaring.jai\"; import \"naming.jai\"; report()", expected},
-                {"import \"naming.jai\"; import \"declaring.jai\"; report()", expected},
+                {"import \"naming.jai\"; import \"declaring.jai\"; report()", later_member("shop", "tax")},
                 {"import \"naming_imports.jai\"; report()", expected},
-                {"void load() { import \"declaring.jai\"; }\n" + naming + "\nload(); report()", expected},
+                {"void load() { import \"declaring.jai\"; }\n" + naming + "\nload(); report()", later_member("shop", "tax")},
                 {"import \"declaring.jai\"; import \"naming_subclass.jai\"; shop::crate()", "5"},
                 {"import \"naming_using.jai\"; import \"declaring.jai\"; `${outside()} ${other::inside()}`", "14 4"},
-                {"import \"naming_hidden.jai\"; import \"declaring.jai\"; shop::hidden()", "12"},   // the namespace's int hides the unit's own global string
+                {"import \"declaring.jai\"; import \"naming_hidden.jai\"; shop::hidden()", "12"},   // the namespace's int hides the unit's own global string
+                {"import \"naming_hidden.jai\"; import \"declaring.jai\"; shop::hidden()", later_member("shop", "tax")},
                 // top-level code still runs in import order: the name resolves at load, its declaration has not run
                 {"import \"naming_subclass.jai\"; import \"declaring.jai\"; shop::crate()", "Base class 'shop::Item' not found"},
                 {"import \"naming_early.jai\"; import \"declaring.jai\"; shop::early", "Undefined variable 'tax'"},
@@ -614,7 +672,9 @@ public:
                         "import \"naming.jai\"; import \"declaring.jai\"; shop::use(); 1",
                     }) {
                         const std::string got = outcome(*files.engine(), program);
-                        check_true(use.second.empty() ? got == "1" : got.find(use.second) != std::string::npos, program + "\n" + code + "\n" + got);
+                        const bool after = use.second.empty() && prefix.empty() && program.starts_with("import \"naming.jai\"");   // its members load after it
+                        const std::string want = after ? "was declared by a unit loaded after this code" : use.second;
+                        check_true(want.empty() ? got == "1" : got.find(want) != std::string::npos, program + "\n" + code + "\n" + got);
                     }
                 }
             });
@@ -663,9 +723,10 @@ public:
                 "shop::use() + local() + K().run()"));
             const std::string dropped = outcome(*files.engine(), "import \"quiet.jai\"; void drop() { quiet(1); } 1");
             check_true(dropped.find("the result of 'quiet' is discarded") != std::string::npos, dropped);
-            // code that runs before the member's declaration reaches what is outside the namespace under the name, so a name both
-            // declare is judged as the member only where the member's declaration stands above the use
-            check_eq(std::string("1"), outcome(*files.engine(), "namespace a { int v = 1; } namespace a::b { int g() { int k = v; return k; } int z = g(); string v = \"s\"; } a::b::z"));
+            // a name both declare is judged as the member only where the member's declaration stands above the use; the function
+            // reads the member its own file declares further down, and a call before that declaration has run raises
+            const std::string early = outcome(*files.engine(), "namespace a { int v = 1; } namespace a::b { int g() { int k = v; return k; } int z = g(); string v = \"s\"; } a::b::z");
+            check_true(early.find("Undefined variable 'v'") != std::string::npos && early.find("loaded after") == std::string::npos, early);
             files.write("early.jai", "string base = \"program\"; int tax(string s) { return 5; } namespace shop { string early() { string s = base; return s + to_string(tax(s)); } } string first = shop::early();");
             check_eq(std::string("program5"), outcome(*files.engine(), "import \"early.jai\"; import \"declaring.jai\"; first"));
         });
@@ -691,16 +752,17 @@ public:
         // root alone, and a member the declaring file drops fails the cached unit's load
         test("a_cached_check_of_namespace_code_follows_the_file_that_declares_its_names", [&]() {
             const std::string declaring = "namespace shop { class Item { int price = 3; } int tax(int p) { return p + 1; } int base = 10; }";
-            check_each(std::vector<std::string>{
-                "import \"declaring.jai\"; import \"naming.jai\"; shop::total()",
-                "import \"naming.jai\"; import \"declaring.jai\"; shop::total()",
-            }, [&](const std::string& root) {
+            check_each(std::vector<std::pair<std::string, std::string>>{
+                {"import \"declaring.jai\"; import \"naming.jai\"; shop::total()", "14"},
+                {"import \"naming.jai\"; import \"declaring.jai\"; shop::total()", later_member("shop", "tax")},
+            }, [&](const auto& c) {
+                const std::string& root = c.first;
                 program_files files("cache");
                 files.write("declaring.jai", declaring);
                 files.write("naming.jai", "namespace shop { int total() { Item i; return tax(i.price) + base; } }");
-                check_eq(std::string("14"), outcome(*files.engine(true), root), "the load that writes the caches");
+                check_eq(c.second, outcome(*files.engine(true), root), "the load that writes the caches");
                 auto cached = files.engine(true);
-                check_eq(std::string("14"), outcome(*cached, root), "the load that reads them");
+                check_eq(c.second, outcome(*cached, root), "the load that reads them");
                 check_eq((uint64_t)1, detail::engine_access::check_walk_count(*cached), "the root's text alone is checked again");
                 files.write("declaring.jai", "namespace shop { class Item { int price = 3; } int levy(int p) { return p + 1; } int base = 10; }");
                 const std::string refused = outcome(*files.engine(true), root);
@@ -736,23 +798,24 @@ public:
                 namespace a { namespace b { Level bottom = Level::low; enum Side { left, right } } }
             )";
             check_each(std::vector<std::pair<std::string, std::string>>{
-                {"`${shop::Kind::b} ${shop::Kind.c} ${shop::Kind::d} ${Kind::other} ${shop::outer()} ${reflect::type_of(Kind::plain)}`", "1 6 7 41 41 Kind"},
+                {"`${shop::Kind::b} ${shop::Kind.c} ${shop::Kind::d} ${Kind::other} ${shop::outer()} ${reflect::type_of(Kind::plain)}`", "b c d other 41 Kind"},
                 {"`${shop::next(shop::Kind::a)} ${reflect::type_of(shop::next(shop::Kind::b))} ${shop::all()} ${shop::named()} ${shop::word(shop::Kind::c)} ${shop::through_lambda()}`",
-                 "1 shop::Kind [0, 7] {\"first\": 0, \"last\": 7} c 8"},
+                 "b shop::Kind [a, d] {\"first\": a, \"last\": d} c 8"},
                 {"shop::Item i; `${i.kind} ${reflect::type_of(i.kind)} ${i.bump()} ${reflect::type_of(shop::Item::first())} ${i.tags} ${reflect::fields(i)[0][\"type\"]} ${reflect::fields(i)[1][\"type\"]}`",
-                 "1 shop::Kind 6 shop::Kind [0, 6] shop::Kind array<shop::Kind>"},
+                 "b shop::Kind c shop::Kind [a, c] shop::Kind array<shop::Kind>"},
                 {"shop::Kind k; array<shop::Kind> ks = [shop::Kind::b]; map<string, shop::Kind> m; m[\"x\"] = k; shop::Kind same(shop::Kind v) { return v; }\n"
-                 "`${k} ${reflect::type_of(k)} ${reflect::type_of(ks[0])} ${reflect::type_of(same(cast<shop::Kind>(6)))} ${reflect::type_of(m[\"x\"])}`", "0 shop::Kind shop::Kind shop::Kind shop::Kind"},
+                 "`${k} ${reflect::type_of(k)} ${reflect::type_of(ks[0])} ${reflect::type_of(same(cast<shop::Kind>(6)))} ${reflect::type_of(m[\"x\"])}`", "a shop::Kind shop::Kind shop::Kind shop::Kind"},
                 {"var out = \"\"; try { cast<shop::Kind>(9); } catch (e) { out = e; } out", "Cannot cast 9 to 'shop::Kind': not one of its values"},
-                {"string s = \"\"; for (auto [name, n] : shop::Kind) { s += name + \"=\" + to_string(n) + \" \"; } s + to_string(shop::count())", "a=0 b=1 c=6 d=7 4"},
+                {"string s = \"\"; for (auto [name, n] : shop::Kind) { s += name + \"=\" + to_string(n) + \" \"; } s + to_string(shop::count())", "a=a b=b c=c d=d 4"},
                 {"var v = shop::Kind::b; shop::Kind k = v; var out = \"\"; try { throw shop::Kind::c; } catch (shop::Kind e) { out = reflect::type_of(e); }\n"
-                 "`${reflect::type_of(v)} ${reflect::type_of(k)} ${shop::over(k)} ${shop::over(1)} ${out}`", "int shop::Kind kind int shop::Kind"},
-                {"shop::Item i; i.bump(); string j = to_json(i); shop::Item back = from_json(j); shop::Kind k = from_json(to_json(shop::Kind::d));\n"
-                 "shop::Item binary = from_binary(to_binary(i)); array<shop::Kind> ks = from_json(\"[0, 6]\");\n"
+                 "`${reflect::type_of(v)} ${reflect::type_of(k)} ${shop::over(k)} ${shop::over(1)} ${out}`", "shop::Kind shop::Kind kind int shop::Kind"},
+                {"shop::Item i; i.bump(); string j = to_json(i); shop::Item back = from_json(j); shop::Kind k = from_json<shop::Kind>(to_json(shop::Kind::d));\n"
+                 "shop::Item binary = from_binary(to_binary(i)); array<shop::Kind> ks = from_json<array<shop::Kind>>(\"[0, 6]\");\n"
                  "`${j} ${reflect::type_of(back.kind)} ${back.kind} ${reflect::type_of(back.tags[1])} ${reflect::type_of(k)} ${k} ${reflect::type_of(binary.kind)} ${reflect::type_of(binary.tags[1])} ${reflect::type_of(ks[1])}`",
-                 "{\"$type\":\"shop::Item\",\"$val\":{\"kind\":6,\"tags\":[0,6]}} shop::Kind 6 shop::Kind shop::Kind 7 shop::Kind shop::Kind shop::Kind"},
-                {"`${shop::later} ${reflect::type_of(shop::later)} ${a::b::top()} ${reflect::type_of(a::b::bottom)} ${a::b::Level::high} ${reflect::type_of(a::b::Side::right)}`", "7 shop::Kind 2 a::b::Level 2 a::b::Side"},
-                {"using a::b::Level, shop::Item; Level l = Level::high; array<Level> ls = [l, Level.low]; Item i; `${l} ${reflect::type_of(ls[1])} ${reflect::type_of(i.kind)}`", "2 a::b::Level shop::Kind"},
+                 "{\"$type\":\"shop::Item\",\"$val\":{\"kind\":6,\"tags\":[0,6]}} shop::Kind c shop::Kind shop::Kind d shop::Kind shop::Kind shop::Kind"},
+                {"var out = \"\"; try { shop::Kind k = from_json(\"7\"); } catch (e) { out = e; } out", "Cannot initialize 'k' (declared shop::Kind) with int"},
+                {"`${shop::later} ${reflect::type_of(shop::later)} ${a::b::top()} ${reflect::type_of(a::b::bottom)} ${a::b::Level::high} ${reflect::type_of(a::b::Side::right)}`", "d shop::Kind high a::b::Level high a::b::Side"},
+                {"using a::b::Level, shop::Item; Level l = Level::high; array<Level> ls = [l, Level.low]; Item i; `${l} ${reflect::type_of(ls[1])} ${reflect::type_of(i.kind)}`", "high a::b::Level shop::Kind"},
                 {"namespace shop { int local() { enum Kind { x = 9, y } return Kind::y + Kind.size(); } int after() { return Kind::c; } } `${shop::local()} ${shop::after()}`", "12 6"},
                 // the checker's rules, under the qualified name
                 {"shop::Kind[\"a\"] = 5;", "error: cannot assign to 'shop::Kind[...]': 'shop::Kind' is const (declared at 4:26)"},
@@ -779,7 +842,7 @@ public:
             // a later run names what an earlier one declared: the engine knows the enum, its values are the run's to find
             check_each(std::vector<std::pair<std::string, std::string>>{
                 {"shop::Kind k = shop::Kind::b; Kind g = Kind::other; namespace shop { Kind again(Kind v) { return v == Kind::b ? Kind::c : v; } }\n"
-                 "`${reflect::type_of(k)} ${reflect::type_of(g)} ${shop::again(k)} ${reflect::type_of(shop::again(k))}`", "shop::Kind Kind 6 shop::Kind"},
+                 "`${reflect::type_of(k)} ${reflect::type_of(g)} ${shop::again(k)} ${reflect::type_of(shop::again(k))}`", "shop::Kind Kind c shop::Kind"},
                 {"shop::Kind k = 2;", "error: cannot initialize 'k' declared 'shop::Kind' with 'int': cast<shop::Kind>(n) converts an int that is one of its values"},
                 {"shop::Kind::zzz", "No value 'zzz' in enum 'shop::Kind'"},
                 {"shop::Kind[\"a\"] = 5;", "error: cannot assign to 'shop::Kind[...]': 'shop::Kind' is const"},
@@ -793,10 +856,10 @@ public:
             });
             // a unit that declares the enum where it names it, in any order
             check_each(std::vector<std::pair<std::string, std::string>>{
-                {"namespace shop { enum Kind { a, b } Kind k = Kind::b; } shop::Kind j = shop::k; `${j} ${reflect::type_of(j)}`", "1 shop::Kind"},
-                {"namespace shop { enum Kind { a, b } class Kind2 {} enum Other { Kind2, Kind = 5 } } `${shop::Other::Kind2} ${shop::Other::Kind}`", "0 5"},
-                {"namespace shop { Kind first() { return Kind::a; } enum Kind { a = 3, b } } `${shop::first()} ${reflect::type_of(shop::first())}`", "3 shop::Kind"},
-                {"namespace shop { enum Kind { a, b } } namespace shop { enum Kind { c, d, e } } `${shop::Kind}`", "{\"c\": 0, \"d\": 1, \"e\": 2}"},
+                {"namespace shop { enum Kind { a, b } Kind k = Kind::b; } shop::Kind j = shop::k; `${j} ${reflect::type_of(j)}`", "b shop::Kind"},
+                {"namespace shop { enum Kind { a, b } class Kind2 {} enum Other { Kind2, Kind = 5 } } `${shop::Other::Kind2} ${shop::Other::Kind}`", "Kind2 Kind"},
+                {"namespace shop { Kind first() { return Kind::a; } enum Kind { a = 3, b } } `${shop::first()} ${reflect::type_of(shop::first())}`", "a shop::Kind"},
+                {"namespace shop { enum Kind { a, b } } @@ namespace shop { enum Kind { c, d, e } } `${shop::Kind}`", "{\"c\": c, \"d\": d, \"e\": e}"},
                 {"namespace shop { enum Kind { a, b = Kind::zzz } }", "parse failed:\n<script>:1:37: error: enum value 'b' names 'zzz', which is not an earlier value of 'shop::Kind'"},
             }, [&](const auto& c) {
                 auto eng = make_engine();
@@ -822,7 +885,7 @@ public:
                     return `${shop::pick(1)} ${reflect::type_of(shop::pick(0))} ${reflect::type_of(shop::both()[1])} ${reflect::type_of(t.kind)} ${reflect::type_of(t.named["x"])} ${shop::table()}`;
                 }
             )";
-            const std::string expected = "1 shop::Kind shop::Kind shop::Kind shop::Kind 2";
+            const std::string expected = "b shop::Kind shop::Kind shop::Kind shop::Kind 2";
             program_files files("enums");
             files.write("declaring.jai", "enum Kind { global = 9 } namespace shop { enum Kind { a, b } }");
             files.write("naming.jai", naming);
@@ -836,9 +899,9 @@ public:
                 {"import \"declaring.jai\"; import \"naming.jai\"; report()", expected},
                 {"import \"naming.jai\"; import \"declaring.jai\"; report()", expected},
                 {"import \"naming_imports.jai\"; report()", expected},
-                {"import \"naming_using.jai\"; import \"declaring.jai\"; `${outside()} ${reflect::type_of(outside())} ${Kind::global}`", "1 shop::Kind 9"},
-                {"import \"declaring.jai\"; import \"declaring_again.jai\"; `${shop::Kind}`", "{\"c\": 0, \"d\": 1, \"e\": 2}"},
-                {"import \"declaring_again.jai\"; import \"declaring.jai\"; `${shop::Kind}`", "{\"a\": 0, \"b\": 1}"},
+                {"import \"naming_using.jai\"; import \"declaring.jai\"; `${outside()} ${reflect::type_of(outside())} ${Kind::global}`", "b shop::Kind global"},
+                {"import \"declaring.jai\"; import \"declaring_again.jai\"; `${shop::Kind}`", "{\"c\": c, \"d\": d, \"e\": e}"},
+                {"import \"declaring_again.jai\"; import \"declaring.jai\"; `${shop::Kind}`", "{\"a\": a, \"b\": b}"},
                 {"import \"naming_value.jai\"; import \"declaring.jai\"; shop::wrong()", "No value 'zzz' in enum 'shop::Kind'"},
                 {"import \"naming_slot.jai\"; import \"declaring.jai\"; shop::slot()",
                  "error: cannot initialize 'k' declared 'shop::Kind' with 'int': cast<shop::Kind>(n) converts an int that is one of its values"},
@@ -870,7 +933,8 @@ public:
                 {"namespace shop { " + twice + tax + "int go() { return @twice(@tax(1)); } } shop::go()", "4", ""},
                 {"namespace shop { " + twice + "int go() { return @twice(@tax(1)); } " + tax + "} shop::go()", "4", ""},
                 {"import \"tax.jai\"; namespace shop { " + twice + "int go() { return @twice(@tax(1)); } } shop::go()", "4", ""},
-                {"namespace shop { " + twice + "int go() { return @twice(@tax(1)); } } import \"tax.jai\"; shop::go()", "4", ""},
+                {"namespace shop { " + twice + "int go() { return shop::twice(shop::tax(1)); } } import \"tax.jai\"; shop::go()", "4", ""},
+                {"namespace shop { " + twice + "int go() { return twice(tax(1)); } } import \"tax.jai\"; shop::go()", later_member("shop", "tax"), ""},
                 {"import \"twice.jai\"; namespace shop { " + tax + "int go() { return @twice(@tax(1)); } } shop::go()", "4", ""},
                 {"namespace shop { " + twice + "auto loose(p) { return p; } int go() { return @twice(@loose(1)); } } shop::go()",
                  "cannot deduce T for 'twice': argument 1's type is not known at load; write twice<T>(...)", ""},
@@ -947,7 +1011,7 @@ public:
             check_each(std::vector<std::pair<std::string, std::string>>{
                 {declaring + naming + "report()", expected},
                 {"import \"declaring.jai\"; import \"naming.jai\"; report()", expected},
-                {"import \"naming.jai\"; import \"declaring.jai\"; report()", expected},
+                {"import \"naming.jai\"; import \"declaring.jai\"; report()", later_member("outer::inner", "k")},
                 {"import \"nested_later.jai\"; namespace outer { int use() { return inner::late(); } } outer::use()", "8"},
                 {"namespace outer { int use() { return inner::late(); } } import \"nested_later.jai\"; outer::use()", "8"},
                 {"import \"using_relative.jai\"; outer::use()", "4"},
@@ -1146,6 +1210,361 @@ public:
             )");
             const std::string text = result.as<std::string>();
             check_eq(std::string("bound:5|passed|77"), text);
+        });
+
+        // A namespace's name holds what a program-scope declaration of the same declarations holds: one declaration's function,
+        // the overload set of several, a coroutine's mint, each over its unit's view of the namespace
+        test("a_namespace_function_is_the_value_a_program_declaration_is", [&]() {
+            auto eng = make_engine();
+            eng->execute(R"(
+                namespace ns { int one(int a) { return a + 1; } int two(int a) { return 1; } int two(string s) { return 2; } coroutine int gen(int n) { yield n; } }
+            )");
+            const auto& ns = detail::engine_access::script_namespaces(*eng)[detail::engine_access::symbolize(*eng, "ns")];
+            auto cell = [&](const char* name) { return ns->scope->get_own_value_ptr(detail::engine_access::symbolize(*eng, name)); };
+            auto thunk_of = [&](const char* name) -> const script_callable_thunk* {
+                const script_value* v = cell(name);
+                return v && v->is_function() ? v->as_function().target<script_callable_thunk>() : nullptr;
+            };
+            const auto* one = thunk_of("one");
+            check_true(one && one->payload.kind == script_callable::kind_type::function && one->payload.fn, "one declaration: its function");
+            check_true(one && one->payload.fn->closure_env && one->payload.fn->closure_env->viewed_scope() == ns->scope.get(), "over its unit's view of the namespace");
+            const auto* two = thunk_of("two");
+            check_true(two && two->payload.kind == script_callable::kind_type::overload_set && two->payload.overloads() &&
+                       two->payload.overloads()->members.size() == 2, "two declarations: their overload set");
+            const script_value* gen = cell("gen");
+            check_true(gen && gen->is_function() && gen->as_function().target<coroutine_mint>(), "a coroutine: its mint");
+        });
+
+        // ns::f, using ns::f, a::b::f, ::f and a bare f in the namespace's code each run the function their name holds
+        test("every_spelling_of_a_namespace_call_runs_its_function", [this]() {
+            check_stdlib_results<std::string>({
+                {R"(
+                namespace ns { int f(int k) { return k + 1; } int inner(int n) { int s = 0; for (int i = 0; i < n; ++i) { s += f(i); } return s; } }
+                namespace a::b { int f(int k) { return k * 2; } int g(int n) { int s = 0; for (int i = 0; i < n; ++i) { s += f(i); } return s; } }
+                int f(int k) { return k + 100; }
+                int outer(int n) { int s = 0; for (int i = 0; i < n; ++i) { s += ns::f(i) + a::b::f(i) + ::f(i) + f(i); } return s; }
+                `${outer(10)} ${ns::inner(10)} ${a::b::g(10)}`
+            )", "2235 55 90"},
+                {R"(
+                namespace ns { int f(int k) { return k + 1; } }
+                using ns::f;
+                int run(int n) { int s = 0; for (int i = 0; i < n; ++i) { s += f(i); } return s; }
+                to_string(run(10))
+            )", "55"},
+                {R"(
+                namespace ns {
+                    int f(int a) { return 1; }
+                    int f(string s) { return 2; }
+                    int f(float x) { return 3; }
+                    int f(int a, int b) { return 4; }
+                    coroutine int gen(int n) { yield n; yield n * 2; }
+                    coroutine int gen(string s) { yield 7; }
+                    int gen(int a, int b) { return a + b; }
+                    void bump(int& x, int by) { x += by; }
+                    void push(array<int>& xs, int v) { xs.push(v); }
+                    int dflt(int a, int b = 10) { return a + b; }
+                }
+                int total = 0;
+                for (int i = 0; i < 3; ++i) { total += ns::f(i) + ns::f("s") + ns::f(1.5) + ns::f(i, i); }
+                int sum = 0;
+                for (var v : ns::gen(5)) { sum += v; }
+                int sum2 = 0;
+                for (var v : ns::gen("q")) { sum2 += v; }
+                int x = 1;
+                for (int i = 0; i < 4; ++i) { ns::bump(x, i); }
+                array<int> xs = [1];
+                ns::push(xs, 9);
+                array<int> e = [10, 20];
+                ns::bump(e[1], 5);
+                `${total} ${sum} ${sum2} ${ns::gen(2, 3)} ${x} ${xs.size()} ${e[1]} ${ns::dflt(1)} ${ns::dflt(1, 2)}`
+            )", "30 15 7 5 7 2 25 11 3"},
+            });
+        });
+
+        // A namespace function's frame reads its namespace's names wherever it is entered (global code, its own recursion, a sibling, a
+        // nested namespace, a loop's block), and a program function it calls reads the program's
+        test("a_namespace_functions_frames_read_their_namespace_wherever_they_are_entered", [this]() {
+            check_stdlib_results<std::string>({
+                {R"(
+                int g = 1;
+                int read_g(int x) { int s = 0; for (int i = 0; i < x; ++i) { s += g; } return s; }
+                int h(int x) { return x + g; }
+                namespace ns {
+                    int g = 100;
+                    int fib(int n) { if (n < 2) { return n + g - 100; } return fib(n - 1) + fib(n - 2); }
+                    int leaf(int a, int b) { return a * b + 1; }
+                    int both(int n) { int t = 0; for (int i = 0; i < n; ++i) { t += ::g + g + read_g(2) + h(i) + leaf(i, 3); } return t; }
+                    namespace inner { int deep(int n) { int t = 0; for (int i = 0; i < n; ++i) { t += g + fib(5) + leaf(i, i); } return t; } }
+                }
+                int run(int n) { int s = 0; for (int i = 0; i < n; ++i) { s += ns::leaf(i, 2) + ns::fib(6) + ns::inner::deep(2); } return s; }
+                `${ns::fib(15)} ${ns::both(10)} ${run(20)} ${ns::inner::deep(30)}`
+            )", "610 1230 4820 11735"},
+            });
+        });
+
+        // A sibling's call inlined where its caller stands in the namespace's environment answers as the call would: before and after an
+        // override of the callee, from a lambda of the caller's (another environment), and for a callee that reads a namespace variable
+        test("a_namespace_siblings_inlined_call_answers_as_the_call", [&]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(*eng);
+            eng->execute(R"(
+                namespace ns {
+                    int base = 5;
+                    int leaf(int k) { return k * 3 + 1; }
+                    int reads(int k) { return k + base; }
+                    int run(int n) { int s = 0; for (int i = 0; i < n; ++i) { s += leaf(i) + reads(i); } return s; }
+                    int through(int n) { function g = [](int i) -> int { return leaf(i); }; int s = 0; for (int i = 0; i < n; ++i) { s += g(i); } return s; }
+                }
+            )");
+            check_eq(std::string("240 145"), eng->execute("`${ns::run(10)} ${ns::through(10)}`;").as<std::string>(), "the sibling calls");
+            eng->execute("namespace ns { int leaf(int k) override { return k; } } ns::base = 100;");
+            check_eq(std::string("1090 45"), eng->execute("`${ns::run(10)} ${ns::through(10)}`;").as<std::string>(), "after an override and a store");
+        });
+
+        // A call no declaration takes falls to a static method of a class sharing the namespace's name, else the overload miss: one
+        // declaration's arity, an overload set's, a coroutine's, through a function value as through the name
+        test("a_namespace_call_no_declaration_takes_falls_to_the_class_then_the_miss", [this]() {
+            const std::string misses = R"(
+                string err(function f) { try { f(); return "ok"; } catch (e) { return e; } }
+                string out = "";
+                out += err([]() { ns::one(1, 2, 3); }) + "\n";
+                out += err([]() { ns::one("x"); }) + "\n";
+                out += err([]() { ns::two(1, 2); }) + "\n";
+                out += err([]() { ns::two([1]); }) + "\n";
+                out += err([]() { ns::tie(1, 1); }) + "\n";
+                out += err([]() { ns::gen(1, 2); }) + "\n";
+                out += err([]() { ns::mix(1, 2); }) + "\n";
+                out += err([]() { ns::inner(); }) + "\n";
+                out += err([]() { ns::nope(1); }) + "\n";
+                function h = ns::one;
+                out += err([]() { h(1, 2, 3); }) + "\n";
+            )";
+            const std::string declarations = R"(
+                [[warn_mode]];
+                namespace ns {
+                    int one(int a) { return a + 1; }
+                    int two(int a) { return 1; }
+                    int two(string s) { return 2; }
+                    int tie(int a, float b) { return 1; }
+                    int tie(float a, int b) { return 2; }
+                    coroutine int gen(int n) { yield n; yield n + 1; }
+                    coroutine int mix(int n) { yield n; }
+                    int mix(string s) { return 7; }
+                    int inner() { return one(1, 2); }
+                }
+            )";
+            check_stdlib_results<std::string>({
+                {declarations + misses + "out", "No overload of 'one' takes (int, int, int)\n"
+                                                "Cannot pass string to parameter 'a' of 'one' (declared int)\n"
+                                                "No overload of 'two' takes (int, int)\n"
+                                                "No overload of 'two' takes (array)\n"
+                                                "Ambiguous call to 'tie' with (int, int): 'tie(int, float)' and 'tie(float, int)' match equally\n"
+                                                "No overload of 'gen' takes (int, int)\n"
+                                                "No overload of 'mix' takes (int, int)\n"
+                                                "No overload of 'one' takes (int, int)\n"
+                                                "Undefined variable 'ns::nope'\n"
+                                                "No overload of 'one' takes (int, int, int)\n"},
+                {declarations + R"(
+                class ns {
+                    static int one(int a, int b) { return a * b; }
+                    static int one(int a, int b, int c) { return a + b + c; }
+                    static int two(int a, int b) { return a - b; }
+                    static int gen(int a, int b) { return 99; }
+                    static void bump(int& x, int by) { x += by; }
+                }
+                namespace ns { int bump(int a) { return -1; } }
+                int v = 1;
+                ns::bump(v, 5);
+                )" + misses + "out + `${ns::one(3, 4)} ${ns::two(9, 2)} ${ns::gen(1, 2)} ${ns::inner()} ${v}`",
+                 "ok\n"
+                 "Cannot pass string to parameter 'a' of 'one' (declared int)\n"
+                 "ok\n"
+                 "'two' expects 2 arguments, got 1\n"
+                 "Ambiguous call to 'tie' with (int, int): 'tie(int, float)' and 'tie(float, int)' match equally\n"
+                 "ok\n"
+                 "No overload of 'mix' takes (int, int)\n"
+                 "ok\n"
+                 "class ns has no static member 'nope'\n"
+                 "ok\n"
+                 "12 7 99 2 6"},
+            });
+        });
+
+        // A script static method called with fewer arguments than it declares raises its arity text (the in-loop entry binds none)
+        test("a_static_method_called_short_raises_its_arity", [this]() {
+            check_stdlib_results<std::string>({
+                {R"(
+                [[warn_mode]];
+                class C { static int three(int a, int b, int c) { return a + b + c; } }
+                string out = "";
+                try { C::three(1, 2); } catch (e) { out = e; }
+                out
+            )", "'three' expects 3 arguments, got 2"},
+            });
+        });
+
+        // A later unit's overload, an override and a reload of one overload reach a call site that already ran the name
+        test("a_namespace_functions_later_declarations_reach_its_running_call_sites", [&]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(*eng);
+            eng->execute("namespace ns { int f(int a) { return a + 1; } } int run(var v) { int s = 0; for (int i = 0; i < 3; ++i) { s += ns::f(v); } return s; }");
+            check_eq(int64_t(6), eng->execute("run(1);").as_int(), "one declaration");
+            eng->execute("namespace ns { int f(string s) { return 100; } }");
+            check_eq(std::string("6 300"), eng->execute("`${run(1)} ${run(\"x\")}`;").as<std::string>(), "a later unit's overload joins it");
+            eng->execute("namespace ns { int f(int a) override { return a * 10; } }");
+            check_eq(std::string("60 300"), eng->execute("`${run(2)} ${run(\"x\")}`;").as<std::string>(), "an override replaces its overload");
+
+            const auto dir = jai::foundry::test_temp_directory();
+            const auto module = dir / "ns_overload_reload_module.jai";
+            { std::ofstream(module) << "namespace mod { int f(int a) { return 1; } int f(string s) { return 2; } }\n"; }
+            auto reloading = make_engine();
+            jai::stdlib::register_all(*reloading);
+            reloading->add_include_path(dir.string());
+            reloading->execute("import \"ns_overload_reload_module.jai\"; function reload() -> bool { return import(\"ns_overload_reload_module.jai\"); } "
+                               "int run(var v) { int s = 0; for (int i = 0; i < 3; ++i) { s += mod::f(v); } return s; }");
+            check_eq(std::string("3 6"), reloading->execute("`${run(1)} ${run(\"x\")}`;").as<std::string>());
+            std::filesystem::last_write_time(module, std::filesystem::last_write_time(module) + std::chrono::seconds(2));
+            { std::ofstream(module, std::ios::trunc) << "namespace mod { int f(int a) { return 30; } int f(string s) { return 2; } }\n"; }
+            std::filesystem::last_write_time(module, std::filesystem::last_write_time(module) + std::chrono::seconds(4));
+            check_true(reloading->execute("reload();").as_bool(), "the touched module re-ran");
+            check_eq(std::string("90 6"), reloading->execute("`${run(1)} ${run(\"x\")}`;").as<std::string>(), "the reloaded overload runs");
+            std::filesystem::remove(module);
+        });
+
+        // A library module registered after a namespace's function already ran is what that function's next call reads by bare name,
+        // as the module's own functions do
+        test("a_namespace_function_reads_a_library_module_registered_after_its_first_call", [&]() {
+            auto eng = make_engine();
+            eng->execute(R"(
+                [[warn_mode]];
+                namespace crypto { int same(string a, string b) { try { return constant_time_equals(a, b) ? 1 : 0; } catch (e) { return -1; } } }
+                int run() { int s = 0; for (int i = 0; i < 3; ++i) { s += crypto::same("a", "a"); } return s; }
+            )");
+            check_eq(int64_t(-3), eng->execute("run();").as_int(), "before the module: an undefined name");
+            jai::stdlib::register_crypto_functions(*eng);
+            check_eq(int64_t(3), eng->execute("run();").as_int(), "after the module: its entry");
+        });
+
+        // A namespace function reads the namespace's host entries by bare name as they stand: one registered before its declaration,
+        // one registered after, one registered again, an enclosing namespace's; a later unit's declaration of the name is read by the
+        // code written after it
+        test("a_namespace_function_reads_host_entries_registered_before_and_after_it", [&]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(*eng);
+            auto integer = [&](int64_t v) { return script_value(static_cast<script_int>(v), eng.get()); };
+            eng->add_global("cfg::scale", integer(3));
+            eng->execute("[[warn_mode]]; namespace cfg { int apply(int v) { return v * scale + offset; } } int run() { int s = 0; for (int i = 0; i < 2; ++i) { s += cfg::apply(2); } return s; }");
+            eng->add_global("cfg::offset", integer(4));
+            check_eq(int64_t(20), eng->execute("run();").as_int(), "an entry registered after the declaration");
+            eng->add_global("cfg::scale", integer(5));
+            check_eq(int64_t(28), eng->execute("run();").as_int(), "an entry registered again");
+            eng->execute("[[warn_mode]]; namespace outer::inner { int get() { return k + 1; } }");
+            eng->add_global("outer::k", integer(7));
+            check_eq(int64_t(8), eng->execute("outer::inner::get();").as_int(), "an enclosing namespace's entry registered after");
+            eng->add_global("hid::v", integer(1));
+            eng->execute("namespace hid { int get() { return v; } }");
+            check_eq(int64_t(1), eng->execute("hid::get();").as_int(), "the host's entry");
+            eng->execute("namespace hid { int v = 50; }");
+            check_eq(int64_t(1), eng->execute("hid::get();").as_int(), "a later unit's declaration leaves it to the code written before");
+            eng->execute("namespace hid { int after() { return v; } }");
+            check_eq(int64_t(50), eng->execute("hid::after();").as_int(), "the code written after reads the declaration");
+        });
+
+        // Namespace code reads a bare name where it is written (C++ lexical lookup, as of its unit): its own unit's members and those
+        // of the units loaded before it, never a member a unit loaded later declares, mid-call or after; free functions, methods and
+        // lambdas written outside the namespace read the program scope. The census of every shape the dynamic lookup answered
+        // differently on the vm and the interpreter
+        test("namespace_code_reads_bare_names_where_it_is_written", [&]() {
+            program_files files("lexical");
+            files.write("nsg.jai", "namespace ns { int g = 7; }");
+            files.write("nsh.jai", "namespace ns { int h() { return 70; } }");
+            files.write("nsig.jai", "namespace ns { namespace inner { int g = 7; } }");
+            files.write("loc7.jai", "int g = 7;");
+            files.write("locs.jai", "string g = \"seven\";");
+            files.write("newg.jai", "int newg = 9;");
+            const std::string later = later_member("ns", "g");
+            check_each(std::vector<std::tuple<std::string, std::string, std::string>>{
+                {"an import inside the function", R"(int g = 1; namespace ns { function f() -> string { string out = to_string(g); import "nsg.jai"; return out + "," + to_string(g); } } ns::f() + " " + ns::f())", "1,1 1,1"},
+                {"an import by a function it calls", R"(int g = 1; function bring() { import "nsg.jai"; } namespace ns { function f() -> string { string out = to_string(g); bring(); return out + "," + to_string(g); } } ns::f() + " " + ns::f())", "1,1 1,1"},
+                {"an import between two calls", R"(int g = 1; namespace ns { function f() -> int { return g; } } string a = to_string(ns::f()); import "nsg.jai"; a + " " + to_string(ns::f()))", "1 1"},
+                {"its own unit declares the member further down, before the call", R"(int g = 1; namespace ns { function f() -> int { return g; } } namespace ns { int g = 7; } to_string(ns::f()))", "7"},
+                {"a free function called from namespace code", R"(int g = 1; function h() -> int { return g; } namespace ns { int g = 7; function f() -> int { return h(); } } to_string(ns::f()) + " " + to_string(h()))", "1 1"},
+                {"a free function after its caller's scoped include", R"(int g = 1; string P = "loc7.jai"; function h() -> int { return g; } function f() -> string { include(P); return to_string(g) + "," + to_string(h()); } f())", "7,1"},
+                {"a free function's own scoped include", R"(int g = 1; string P = "loc7.jai"; function f() -> string { string a = to_string(g); include(P); return a + "," + to_string(g); } f() + " " + to_string(g))", "1,7 1"},
+                {"a free function reads a global declared after it", R"(function f() -> int { return g; } int g = 5; to_string(f()))", "5"},
+                {"a free function reads a global its own import declares", R"(function f() -> string { import "newg.jai"; return to_string(newg); } f())", "9"},
+                {"a namespace class's method", R"(int g = 1; namespace ns { class C { int m() { return g; } } } ns::C c; string a = to_string(c.m()); import "nsg.jai"; a + " " + to_string(c.m()))", "1 1"},
+                {"a program class's method called from namespace code", R"(int g = 1; class C { int m() { return g; } } namespace ns { int g = 7; function f() -> int { C c; return c.m(); } } to_string(ns::f()))", "1"},
+                {"a lambda a namespace function made", R"(int g = 1; namespace ns { function mk() { return []() { return g; }; } } var l = ns::mk(); string a = to_string(l()); import "nsg.jai"; a + " " + to_string(l()) + " " + to_string(ns::mk()()))", "1 1 1"},
+                {"a capturing lambda, mid-call", R"(int g = 1; namespace ns { function run() -> string { int k = 0; auto l = [&]() { return g + k; }; string a = to_string(l()); import "nsg.jai"; return a + "," + to_string(l()); } } ns::run())", "1,1"},
+                {"a suspended coroutine", R"(int g = 1; namespace ns { coroutine int co() { yield g; yield g; } } auto h = ns::co(); string a = to_string(h.next()); import "nsg.jai"; a + " " + to_string(h.next()))", "1 1"},
+                {"a function declared in a free function's body", R"(int g = 1; string P = "loc7.jai"; function f() -> string { function inner() -> int { return g; } string a = to_string(inner()); include(P); return a + "," + to_string(inner()); } f())", "1,7"},
+                {"a bare call", R"(int h() { return 1; } namespace ns { function f() -> int { return h(); } } string a = to_string(ns::f()); import "nsh.jai"; a + " " + to_string(ns::f()))", "1 1"},
+                {"a namespace class's static method", R"(int g = 1; namespace ns { class C { static int s() { return g; } } } string a = to_string(ns::C::s()); import "nsg.jai"; a + " " + to_string(ns::C::s()))", "1 1"},
+                {"a hot loop around the import", R"(int g = 0; namespace ns { function f() -> string { string out = ""; for (int i = 0; i < 3; ++i) { out += to_string(g) + ","; if (i == 0) { import "nsg.jai"; } } return out; } } ns::f())", "0,0,0,"},
+                {"a free function after an include that retypes the name", R"(int g = 1; string P = "locs.jai"; function h() -> string { return to_string(g); } function f() -> string { include(P); return to_string(g) + "," + h(); } f())", "seven,1"},
+                {"a program lambda called from namespace code", R"(int g = 1; var l = []() { return g; }; namespace ns { int g = 7; function f() -> int { return l(); } } to_string(ns::f()))", "1"},
+                {"a bare call, mid-call import by a callee", R"(int h() { return 1; } function bring() { import "nsh.jai"; } namespace ns { function f() -> string { string a = to_string(h()); bring(); return a + "," + to_string(h()); } } ns::f() + " " + ns::f())", "1,1 1,1"},
+                {"a nested namespace, mid-call", R"(int g = 1; function bring() { import "nsig.jai"; } namespace ns { namespace inner { function f() -> string { string a = to_string(g); bring(); return a + "," + to_string(g); } } } ns::inner::f() + " " + ns::inner::f())", "1,1 1,1"},
+                {"an import by a lambda, mid-call", R"(int g = 1; var bring = []() { import "nsg.jai"; }; namespace ns { function f() -> string { string a = to_string(g); bring(); return a + "," + to_string(g); } } ns::f() + " " + ns::f())", "1,1 1,1"},
+                {"a namespace class's method, mid-call", R"(int g = 1; function bring() { import "nsg.jai"; } namespace ns { class C { string m() { string a = to_string(g); bring(); return a + "," + to_string(g); } } } ns::C c; c.m() + " " + c.m())", "1,1 1,1"},
+                {"a coroutine made after the import", R"(int g = 1; namespace ns { coroutine int co() { yield g; } } auto h1 = ns::co(); string a = to_string(h1.next()); import "nsg.jai"; auto h2 = ns::co(); a + " " + to_string(h2.next()))", "1 1"},
+                {"a loop whose callee imports", R"(int g = 0; function bring() { import "nsg.jai"; } namespace ns { function f() -> string { string out = ""; for (int i = 0; i < 3; ++i) { out += to_string(g) + ","; if (i == 0) { bring(); } } return out; } } ns::f() + " " + ns::f())", "0,0,0, 0,0,0,"},
+                {"a loop that writes the name across the import", R"(int g = 0; function bring() { import "nsg.jai"; } namespace ns { function f() -> string { for (int i = 0; i < 2; ++i) { g = g + 1; if (i == 0) { bring(); } } return to_string(::g) + "," + to_string(ns::g); } } ns::f())", "2,7"},
+                {"a static include is the unit's own text", R"(int g = 1; namespace ns { function f() -> int { return g; } } string a = to_string(ns::f()); include "nsg.jai"; a + " " + to_string(ns::f()))", "1 7"},
+            }, [&](const auto& c) {
+                check_eq(std::get<2>(c), outcome(*files.engine(), std::get<1>(c)), std::get<0>(c));
+            });
+            const std::string early = outcome(*files.engine(), R"(int g = 1; namespace ns { function f() -> int { return g; } } string a = to_string(ns::f()); namespace ns { int g = 7; } a)");
+            check_true(early.find("Undefined variable 'g'") != std::string::npos && early.find("loaded after") == std::string::npos, "its own unit's member, called before the declaration runs: " + early);
+            const std::string imported = outcome(*files.engine(), R"(namespace ns { function f() -> string { import "nsg.jai"; return to_string(g); } } ns::f())");
+            check_true(imported.find(later) != std::string::npos, "a member only a later unit declares: " + imported);
+            auto eng = files.engine();
+            check_eq(std::string("1"), outcome(*eng, "int g = 1; namespace ns { function f() -> int { return g; } } to_string(ns::f())"));
+            check_eq(std::string("1"), outcome(*eng, "namespace ns { int g = 7; } to_string(ns::f())"), "a later execute's member");
+            check_eq(std::string("7"), outcome(*eng, "namespace ns { int f2() { return g; } } to_string(ns::f2())"), "code written after it reads it");
+        });
+
+        // A unit loaded again reads what was loaded since; the members another unit reads stay the live cells, through a new value and a
+        // new type its declaring unit's reload gives them
+        test("a_reload_rebinds_namespace_codes_bare_names_and_keeps_other_units_views_live", [&]() {
+            program_files files("lexical_reload");
+            const auto touch = [&](const std::string& a_file, const std::string& a_text) {
+                const auto path = files.dir / a_file;
+                const auto before = std::filesystem::exists(path) ? std::filesystem::last_write_time(path) : std::filesystem::file_time_type::clock::now();
+                files.write(a_file, a_text);
+                std::filesystem::last_write_time(path, before + std::chrono::seconds(4));
+            };
+            touch("uses.jai", "int g = 1; namespace ns { string f() { return to_string(g); } }");
+            touch("declares.jai", "namespace ns { int g = 7; }");
+            auto eng = files.engine();
+            check_eq(std::string("1"), outcome(*eng, "import \"uses.jai\"; import \"declares.jai\"; function reload(string p) -> bool { return import(p); } ns::f()"), "declared by a unit loaded after it");
+            touch("uses.jai", "int g = 1; namespace ns { string f() { return to_string(g); } }   ");
+            check_eq(std::string("true 7"), outcome(*eng, "`${reload(\"uses.jai\")} ${ns::f()}`"), "the reloaded unit reads it");
+            touch("declares.jai", "namespace ns { int g = 80; }");
+            check_eq(std::string("true 80"), outcome(*eng, "`${reload(\"declares.jai\")} ${ns::f()}`"), "the declaring unit's reload gives a new value");
+            touch("declares.jai", "namespace ns { string g = \"eighty\"; }");
+            check_eq(std::string("true eighty"), outcome(*eng, "`${reload(\"declares.jai\")} ${ns::f()}`"), "and a new type");
+        });
+
+        // A namespace class's methods and field initializers, and a coroutine suspended in a namespace function, keep the view their
+        // unit had: a member a later unit adds under the same name stays out of it
+        // A lambda a namespace's top-level declaration makes is namespace code its unit writes: it reads the unit's view, never a member a
+        // later unit adds under the name
+        test("a_lambda_a_namespace_variable_holds_reads_its_units_view", [&]() {
+            program_files files("lexical_lambda");
+            files.write("nsg.jai", "namespace ns { int g = 7; }");
+            check_eq(std::string("1 1"), outcome(*files.engine(), R"(int g = 1; namespace ns { auto get = []() { return g; }; } string a = to_string(ns::get()); import "nsg.jai"; a + " " + to_string(ns::get()))"));
+            check_eq(std::string("1 1"), outcome(*files.engine(), R"(int g = 1; namespace ns { auto get = [=]() { return g; }; } string a = to_string(ns::get()); import "nsg.jai"; a + " " + to_string(ns::get()))"), "a default capture");
+            check_eq(std::string("7"), outcome(*files.engine(), R"(int g = 1; namespace ns { auto get = []() { return g; }; } namespace ns { int g = 7; } to_string(ns::get()))"), "its own unit's member");
+        });
+
+        test("namespace_classes_and_suspended_coroutines_keep_their_units_view", [&]() {
+            program_files files("lexical_view");
+            files.write("nsg.jai", "namespace ns { int g = 7; }");
+            check_eq(std::string("1 1"), outcome(*files.engine(), R"(int g = 1; namespace ns { class C { int k = g; int m() { return g; } } } import "nsg.jai"; ns::C c; to_string(c.k) + " " + to_string(c.m()))"));
+            check_eq(std::string("7 7"), outcome(*files.engine(), R"(int g = 1; namespace ns { class C { int k = g; int m() { return g; } } } namespace ns { int g = 7; } ns::C c; to_string(c.k) + " " + to_string(c.m()))"), "its own unit's member");
+            check_eq(std::string("1 1 1"), outcome(*files.engine(), R"(int g = 1; namespace ns { coroutine int co() { yield g; yield g; yield g; } } auto h = ns::co(); string a = to_string(h.next()); import "nsg.jai"; string b = to_string(h.next()); a + " " + b + " " + to_string(h.next()))"));
         });
 
     }

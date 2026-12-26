@@ -3,23 +3,22 @@
 #ifndef __JAISCRIPT_DETAIL_STRING_JOIN_HPP__
 #define __JAISCRIPT_DETAIL_STRING_JOIN_HPP__
 
-// A string's `+` joins text, as std::string's does: a char beside a string joins as its character, and a number, bool or null
-// beside a string is an error with one text, at load where the checker knows both types and at run time otherwise. A template
-// string's own `+` (token::joins_text) makes its splice text instead. Shared by both backends and the untrusted templates.
+// A string's `+` joins text, as std::string's does: a char beside a string joins as its character, and a class value or handle whose
+// class declares to_string() joins as that text. Anything else beside a string is an error with one text, at load where the checker
+// knows both types and at run time otherwise. A template string's own `+` (token::joins_text) makes its splice text instead. Shared
+// by both backends and the untrusted templates.
 
 #include <jaiscript/core/value.hpp>
 #include <jaiscript/core/checked_result.hpp>
 #include <jaiscript/core/runtime_errors.hpp>
+#include <optional>
 
 namespace jai::detail {
 
-	inline bool string_beside_scalar(size_t li, size_t ri) noexcept {
-		const auto scalar = [](size_t k) {
-			return k == script_value::TYPEID_INT || k == script_value::TYPEID_FLOAT || k == script_value::TYPEID_BOOL ||
-			       k == script_value::TYPEID_NULL;
-		};
-		return (li == script_value::TYPEID_STRING && scalar(ri)) || (ri == script_value::TYPEID_STRING && scalar(li));
-	}
+	// "x" + v, v no string: the refusal, or nullopt when v joins (a char, a utf8_string, an object whose class declares to_string();
+	// one declared explicit is refused as C++'s std::string s = "x" + v is). A template string's own + asks for the display text and
+	// never comes here (class_registry.cpp)
+	std::optional<checked_result<script_value>> string_join_refused(const script_value& l, const script_value& r, engine* eng);
 
 	JAI_NOINLINE inline checked_result<script_value> string_plus_refused(size_t li, size_t ri) {
 		static constexpr const char* k_string_left[] = {

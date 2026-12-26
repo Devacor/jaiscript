@@ -150,6 +150,21 @@ public:
             check_eq(std::string("unterminated character literal"), std::string(first_error("var c = 'a").lexeme));
         });
 
+        test("a_run_of_comments_or_hashes_takes_no_native_stack", [this]() {
+            string_symbolizer symbolizer;
+            constexpr size_t run = 400000;
+            std::string comments, hashes;
+            for (size_t i = 0; i < run; ++i) { comments += i % 2 ? "//\n" : "/**/\n"; hashes += i % 2 ? "#//\n" : "#/**/\n"; }
+            const auto after_comments = lexer(comments + "a", &symbolizer, "test.jai").tokenize();
+            check_eq(size_t(2), after_comments.size());
+            check_eq(token_type::identifier, after_comments[0].type);
+            check_eq(run + 1, after_comments[0].location.line);
+            const auto after_hashes = lexer(hashes + "1", &symbolizer, "test.jai").tokenize();
+            check_eq(size_t(2), after_hashes.size());
+            check_eq(std::string("unexpected '#': it begins only #include, #import and a first-line #! shebang"), std::string(after_hashes[0].lexeme));
+            check_eq(size_t(1), after_hashes[0].location.line);
+        });
+
         // Lua's #xs is no length operator here: '#' begins only #include, #import and a first-line #! shebang
         test("hash_is_a_lex_error_outside_include_import_and_shebang", [this]() {
             string_symbolizer symbolizer;

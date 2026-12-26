@@ -248,7 +248,7 @@ function build_light() -> void {
 	for (int wy = 0; wy < MAP_H; ++wy) {
 		for (int wx = 0; wx < MAP_W; ++wx) {
 			if (G.tiles[idx(wx, wy)] != TILE_WALL || WALL_KIND[idx(wx, wy)] != 1) { continue; }
-			for (Step d : FOUR_DIRS) {
+			for (const Step& d : FOUR_DIRS) {
 				int fx = wx + d.dx;
 				int fy = wy + d.dy;
 				if (!is_walkable(fx, fy)) { continue; }
@@ -518,7 +518,7 @@ function refresh_labels() -> void {
 // the frames take the floor's colours: its wall tone dimmed, the labels in its glow
 function build_chrome() -> void {
 	CHROME_FLOOR = G.floor;
-	Theme theme = theme_of(G.floor);
+	const Theme& theme = theme_of(G.floor);
 	FRAME_RGB = mix_rgb(scale_rgb(theme.wall, 0.55), INK_BACK, 0.25);
 	LABEL_RGB = theme.glow;
 	FRAME_SGR = sgr_fg(FRAME_RGB);
@@ -541,7 +541,7 @@ function build_chrome() -> void {
 		frame_rect(pane.x, pane.y, pane.x + pane.w, pane.y + pane.h);
 		put_label(pane.x, pane.x + pane.w, pane.y - 1, pane_label(p));
 	}
-	for (auto box : BOXES) {
+	for (const auto& box : BOXES) {
 		for (int y = box.y; y < box.y + box.h; ++y) {
 			for (int x = box.x; x < box.x + box.w; ++x) { chrome_put(x, y, " ", 3, box.first_row + y - box.y); }
 		}
@@ -938,7 +938,7 @@ function draw_sprites() -> void {
 		order[j] = i;
 	}
 	for (int i : order) {
-		Sprite sp = SPRITES[i];
+		const Sprite& sp = SPRITES[i];
 		int hgt = iclamp(cast<int>(WALL_KPX * sp.height / sp.depth), 1, sp.cap);
 		int wdt = imax(1, cast<int>(hgt * ART_W[sp.art] * SPRITE_ASPECT / ART_H[sp.art]));
 		int bot = cast<int>(PH * 0.5 + WALL_KPX * (0.5 - sp.lift) / sp.depth);

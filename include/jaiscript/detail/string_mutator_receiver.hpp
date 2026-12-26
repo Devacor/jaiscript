@@ -10,24 +10,25 @@
 // the ref-lvalue kernel, exactly how `f(obj.field)` binds a `string&` parameter). Anything
 // else is a temporary (a mutator returns nothing, so a call result never names storage):
 // the builtin mutates the popped copy, and the copy-on-write gate in unchecked_as_string_ref keeps that write out of
-// every other holder. Identifier receivers never come here - each backend resolves them
-// to the variable cell on its own fast path.
+// every other holder. A variable is the backend's own to resolve to its cell; what a name
+// binds here is a C++ property's place, as `T& r = name` binds it.
 
 #include <jaiscript/detail/ref_lvalue.hpp>
+#include <jaiscript/detail/static_store.hpp>
 
 namespace jai::detail {
 
 	struct string_mutator_binding {
 		script_value pin;   // the reference pinning the storage (null = unbound)
+		script_value* cell = nullptr;   // or a static's or a namespace variable's own storage
 
 		explicit string_mutator_binding(engine* eng) : pin(std::monostate{}, eng) {}
 
 		// The storage behind the pin: reference chains resolve to their final referent (a
 		// PROPERTY scratch may itself hold a map-entry reference - `kv.second`)
 		script_value* pinned_storage() {
-			if (!pin.is_reference()) { return nullptr; }
-			script_value* p = &pin.deref();
-			while (p->is_reference()) { p = &p->deref(); }
+			script_value* p = pin.is_reference() ? &pin.deref() : cell;
+			while (p && p->is_reference()) { p = &p->deref(); }
 			return p;
 		}
 		// Scratch-backed pins (typed element, PROPERTY) write the mutated scratch back
@@ -49,8 +50,19 @@ namespace jai::detail {
 			b.pin = std::move(receiver);
 			return b;
 		}
+		if (receiver_expr->get_type() == node_type::member_expr && caller_env) {
+			const auto named = static_member_lvalue(*eng, static_cast<const member_expr*>(receiver_expr), *caller_env, *symbolizer, caller.access_context(caller_env));
+			if (named && *named) { b.cell = named->value(); }
+		}
+		if (receiver_expr->get_type() == node_type::identifier_expr) {
+			const auto* name = static_cast<const identifier_expr*>(receiver_expr);
+			std::optional<checked_result<void>> refused;
+			if (name->binding.global_qualified || ref_identifier_storage(name, caller, caller_env, eng, symbolizer, refused) || refused) { return b; }
+			auto place = bind_bare_cpp_property_ref(ref_this_storage(caller, caller_env, symbolizer), name->symbol_id, eng, symbolizer, region_accessors(caller_env, symbolizer));
+			if (place && *place) { b.pin = std::move(place->value()); }
+		}
 		if (is_member_final_ref_lvalue(receiver_expr)) {
-			auto resolved = resolve_ref_lvalue(receiver_expr, caller, caller_env, eng, symbolizer);
+			auto resolved = resolve_ref_lvalue(receiver_expr, caller, caller_env, eng, symbolizer, class_definition::k_user_getter);
 			if (resolved && resolved.value().is_reference()) { b.pin = std::move(resolved.value()); }
 		}
 		return b;   // a call result, a computed property, a non-lvalue verdict: the copy is a temporary
@@ -69,13 +81,9 @@ namespace jai::detail {
 	// tag: an identifier receiver's variable cell (ident_cell, resolved by the backend), a reference, field or property
 	// receiver's pinned storage. A call result is a temporary the reset leaves as it is.
 	inline script_value* handle_reset_storage(string_mutator_binding& b, script_value* ident_cell) {
-		if (ident_cell) { return &ident_cell->deref(); }
+		if (ident_cell && !ident_cell->is_reference()) { return ident_cell; }
+		if (ident_cell) { b.pin = *ident_cell; }   // the alias itself: a C++ property's takes the null through its setter at commit()
 		return b.pinned_storage();
-	}
-
-	inline bool is_resettable_handle(const script_value& v) noexcept {
-		if (v.raw_storage_index() == script_value::TYPEID_WEAK_PTR) { return true; }
-		return v.get_type_info() && v.get_type_info()->base_type == script_value_type::jai_shared_ptr_type;
 	}
 
 	// A call of reset() on this receiver value is the handle's: a weak_ptr, or a live object held through shared_ptr<T> whose
@@ -114,8 +122,8 @@ namespace jai::detail {
 
 	// p.reset(h), C++ p.reset(new T()): the receiver's storage takes h's handle (an empty one when h is null), and the object p held
 	// stays with its other owners; nothing writes through it and no operator= runs. h is a handle whose class the receiver admits
-	// as a shared_ptr<T> assignment does (an upcast, never a downcast or an unrelated class); a var holding a handle admits the
-	// class of the object it holds. The receiver keeps its own tag (a var stays rebindable). A receiver that names no storage
+	// as a shared_ptr<T> assignment does (its object is a T or a subclass, never an unrelated class); a var holding a handle admits
+	// the class of the object it holds. The receiver keeps its own tag (a var stays rebindable). A receiver that names no storage
 	// (a call result) is a temporary: nothing is stored
 	inline checked_result<void> reset_handle_to(script_value* storage, const script_value& receiver, const script_value& arg_in, engine* eng) {
 		const script_value& arg = arg_in.is_reference() ? arg_in.deref() : arg_in;
@@ -123,7 +131,7 @@ namespace jai::detail {
 			reset_handle_storage(storage, eng);
 			return {};
 		}
-		const type_info* arg_tag = arg.type_info_raw();
+		type_info* const arg_tag = arg.type_info_raw();
 		if (arg.raw_storage_index() != script_value::TYPEID_OBJECT || !arg_tag || arg_tag->base_type != script_value_type::jai_shared_ptr_type) {
 			return reset_argument_not_handle(arg, eng);
 		}
@@ -147,7 +155,7 @@ namespace jai::detail {
 		if (tag && !tag->dynamic_pointee) {
 			repointed.set_type_info(tag);
 		} else if (!arg_tag->dynamic_pointee && arg_tag->element_type()) {
-			repointed.set_type_info(engine_access::get_type_info_shared_ptr_dynamic(*eng, arg_tag->element_type().get()));
+			repointed.set_type_info(var_twin(arg_tag, *eng));
 		}
 		*storage = std::move(repointed);
 		return {};

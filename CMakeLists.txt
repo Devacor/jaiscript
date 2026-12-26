@@ -9,7 +9,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT CMAKE_BUILD_TYPE A
 endif()
 
 project(JaiScript
-    VERSION 0.6.0
+    VERSION 0.8.0
     DESCRIPTION "High-performance scripting language with C++ syntax for game engines"
     LANGUAGES CXX
 )
@@ -60,9 +60,17 @@ if(EMSCRIPTEN AND JAISCRIPT_WASM_THREADS)
     add_link_options(-pthread)
 endif()
 option(JAISCRIPT_ENABLE_LTO "Enable link-time optimization for GCC/Clang Release builds" OFF)
-option(JAISCRIPT_VM_COVERAGE "Diagnostic build: the vm counts every instruction where it runs and why (engine::vm_coverage_report, jaiscript --coverage)" OFF)
+option(JAISCRIPT_VM_COVERAGE "Diagnostic build: the vm counts every instruction its stack form runs, by function and source line (engine::vm_coverage_report, jaiscript --coverage)" OFF)
 if(JAISCRIPT_VM_COVERAGE)
     add_compile_definitions(JAISCRIPT_VM_COVERAGE)
+endif()
+option(JAISCRIPT_REG_DEPTH_CHECK "Diagnostic build: the stack VM checks the register translator's operand depth before each op a general-form body runs" OFF)
+if(JAISCRIPT_REG_DEPTH_CHECK)
+    add_compile_definitions(JAISCRIPT_REG_DEPTH_CHECK)
+endif()
+option(JAISCRIPT_STACK_MOVES "Testing build: the vm's value stack moves to a fresh block at every push and fill, the old block filled, so a pointer kept across script fails at once" OFF)
+if(JAISCRIPT_STACK_MOVES)
+    add_compile_definitions(JAISCRIPT_STACK_MOVES)
 endif()
 option(JAISCRIPT_VM_COVERAGE_TIMING "Diagnostic build over JAISCRIPT_VM_COVERAGE: each instruction's own clock and each script function's exclusive and inclusive time join the coverage report, with the parallel regions' phase timers" OFF)
 if(JAISCRIPT_VM_COVERAGE_TIMING)
@@ -71,18 +79,29 @@ if(JAISCRIPT_VM_COVERAGE_TIMING)
     endif()
     add_compile_definitions(JAISCRIPT_VM_COVERAGE_TIMING JAISCRIPT_VM_PROFILE)
 endif()
-option(JAISCRIPT_MISS_INJECTION "Testing build: the vm can force a cell block miss at every nth plain cell instruction (engine::cells_miss_every, --miss-every)" OFF)
+option(JAISCRIPT_VM_STATS "The vm counts its call path's rows (engine::cells_counters: plan entries, slot calls, plain exits, compound landings); the suite reads them" ${JAISCRIPT_BUILD_TESTS})
+if(JAISCRIPT_VM_STATS)
+    add_compile_definitions(JAISCRIPT_VM_STATS)
+endif()
+option(JAISCRIPT_MISS_INJECTION "Testing build: the vm can force a miss at every nth guarded fast row (engine::cells_miss_every, --miss-every)" OFF)
 if(JAISCRIPT_MISS_INJECTION)
     add_compile_definitions(JAISCRIPT_MISS_INJECTION)
 endif()
 
 # Optimization settings for different build configurations
+# A path that ends a function without its value is undefined behavior, never a warning (GCC also warns of a switch that names every enum value)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_compile_options(/we4715)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options(-Werror=return-type)
+endif()
+
 if(MSVC)
     # Visual Studio multi-configuration: Use generator expressions for per-config flags
     # These work with VS's Debug/Release/RelWithDebInfo dropdown
     add_compile_options(
         $<$<CONFIG:Release>:/O2>       # Maximum optimization for speed
-        $<$<CONFIG:Release>:/Ob2>      # Inline function expansion
+        $<$<CONFIG:Release>:/Ob3>      # Inline function expansion
         $<$<CONFIG:Release>:/Oi>       # Enable intrinsic functions
         $<$<CONFIG:Release>:/Ot>       # Favor fast code
     )
@@ -153,11 +172,11 @@ endif()
 # Examples (JaiScript-authored demo programs)
 option(JAISCRIPT_BUILD_EXAMPLES "Build JaiScript example programs" ${JAISCRIPT_IS_TOP_LEVEL})
 
-# --- jai_demoreel (examples/demoreel): demoscene tech-demo reel in JaiScript ---
+# --- jai_old_reel (examples/old_reel): a demoscene reel in JaiScript ---
 if(JAISCRIPT_BUILD_EXAMPLES)
-    add_subdirectory(examples/demoreel)
+    add_subdirectory(examples/old_reel)
 endif()
-# --- end jai_demoreel ---
+# --- end jai_old_reel ---
 
 # --- jai_crawler (examples/crawler): GRUBWELL, first-person dungeon crawler ---
 if(JAISCRIPT_BUILD_EXAMPLES)
@@ -197,6 +216,13 @@ if(JAISCRIPT_BUILD_LSP)
     add_subdirectory(tools/lsp)
 endif()
 # --- end jaiscript_lsp ---
+
+# --- jai_cliff (tools/cliff_fuzz): the cliff fuzzer's measuring host (thread cycles per run, a tracer's window marker, the census) ---
+option(JAISCRIPT_BUILD_CLIFF_FUZZ "Build jai_cliff, the measuring host of the performance-cliff fuzzer" ${JAISCRIPT_IS_TOP_LEVEL})
+if(JAISCRIPT_BUILD_CLIFF_FUZZ AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/cliff_fuzz")   # not in the released package
+    add_subdirectory(tools/cliff_fuzz)
+endif()
+# --- end jai_cliff ---
 
 # --- jaiscript_web (tools/jaiscript_web): the engine and the console builtins as WebAssembly, for the site's Play page and landing page ---
 if(EMSCRIPTEN)

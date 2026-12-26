@@ -1,19 +1,18 @@
 // CAKEWALK: a gator in a dark cave. Eat every cake to go deeper; a bat costs a heart.
 // Arrows or WASD walk, R digs a new cave, esc quits. Until a key is pressed the gator walks itself.
 // The game runs live: change a setting while it plays and the running game takes the new value.
-using math::ivec2;
+using math::ivec2, math::ivec3, math::vec3;
 
 // ---- settings that apply at once
-float FRAMES_PER_SECOND = 30.0;
 float GATOR_TILES_PER_SECOND = 7.5;
 float BAT_TILES_PER_SECOND = 3.75;
 int BAT_SMELL_RANGE = 10;                 // steps of walking within which a bat hunts the gator
 float TORCH_REACH = 8.0;                  // tiles
-array<int> ROCK_COLOR = [70, 80, 120];
-array<int> FLOOR_COLOR = [200, 130, 60];
-array<int> GATOR_COLOR = [70, 200, 90];
-array<int> CAKE_COLOR = [255, 150, 200];
-array<int> BAT_COLOR = [230, 120, 255];
+ivec3 ROCK_COLOR = ivec3(70, 80, 120);    // red, green and blue, 0 to 255
+ivec3 FLOOR_COLOR = ivec3(200, 130, 60);
+ivec3 GATOR_COLOR = ivec3(70, 200, 90);
+ivec3 CAKE_COLOR = ivec3(255, 150, 200);
+ivec3 BAT_COLOR = ivec3(230, 120, 255);
 
 // ---- settings that shape the next cave (R digs one now)
 int CAVE_WIDTH = 48;
@@ -148,7 +147,7 @@ class Painter {
 			string lastBackground = "";
 			for (int x = 0; x < a_cave.width; ++x) {
 				ivec2 at = ivec2(x, y);
-				float light = math::max(0.0, 1.0 - math::length(math::vec2(at - a_gator.position)) / TORCH_REACH);
+				float light = math::saturate(1.0 - math::distance(at, a_gator.position) / TORCH_REACH);
 				float checker = (x + y) % 2 == 0 ? 1.0 : 0.88;
 				string background = color(48, a_cave.isRock(at) ? ROCK_COLOR : FLOOR_COLOR, light * checker);
 				string tile = "  ";
@@ -173,9 +172,9 @@ class Painter {
 
 private:
 	// The escape code that sets the text color (layer 38) or the background (layer 48)
-	string color(int a_layer, array<int> a_rgb, float a_brightness) {
-		array<int> lit = array::map(a_rgb, channel => math::itrunc(channel * a_brightness));
-		return `${ESC}[${a_layer};2;${lit[0]};${lit[1]};${lit[2]}m`;
+	string color(int a_layer, ivec3 a_rgb, float a_brightness) {
+		ivec3 lit = ivec3(vec3(a_rgb) * a_brightness);
+		return `${ESC}[${a_layer};2;${lit.x};${lit.y};${lit.z}m`;
 	}
 }
 
@@ -184,8 +183,8 @@ class Game {
 
 	bool play() {
 		readKeys();
-		gatorSteps += GATOR_TILES_PER_SECOND / FRAMES_PER_SECOND;
-		batSteps += BAT_TILES_PER_SECOND / FRAMES_PER_SECOND;
+		gatorSteps += GATOR_TILES_PER_SECOND / 60.0;
+		batSteps += BAT_TILES_PER_SECOND / 60.0;
 		for (; gatorSteps >= 1.0; gatorSteps -= 1.0) {
 			moveGator();
 		}
@@ -204,7 +203,6 @@ class Game {
 			digCave();
 		}
 		print(painter.paint(cave, gator, bats) + statusLine() + ESC + "[K", skip_newline);
-		sleep(1.0 / FRAMES_PER_SECOND);
 		if (!running) {
 			print(`${ESC}[0m${ESC}[?25h\nThe gator reached cave ${level}.`);
 		}

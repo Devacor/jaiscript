@@ -6,6 +6,7 @@
 
 #include <jaiscript/detail/image_codec.hpp>
 #include "stdlib/image_fixtures.hpp"
+#include "stdlib/image_webp_fixtures.hpp"
 #include "stdlib/image_test_support.hpp"
 #include <chrono>
 #include <cstdint>
@@ -17,7 +18,7 @@
 namespace jai {
 namespace image_mutation {
 
-	inline constexpr const char* k_formats[] = {"png", "jpeg", "gif"};
+	inline constexpr const char* k_formats[] = {"png", "jpeg", "gif", "webp"};
 	// what a mutated header may claim before the decoder refuses it: a megapixel keeps a case's memory small
 	inline constexpr uint64_t k_case_max_pixels = uint64_t {1} << 20;
 	inline constexpr double k_case_seconds = 10.0;
@@ -37,6 +38,9 @@ namespace image_mutation {
 	inline std::vector<const image_fixtures::fixture*> fixtures_of(const char* a_format) {
 		std::vector<const image_fixtures::fixture*> result;
 		for (const image_fixtures::fixture& each : image_fixtures::k_fixtures) {
+			if (std::strcmp(each.format, a_format) == 0) { result.push_back(&each); }
+		}
+		for (const image_fixtures::fixture& each : image_fixtures::k_webp_fixtures) {
 			if (std::strcmp(each.format, a_format) == 0) { result.push_back(&each); }
 		}
 		return result;

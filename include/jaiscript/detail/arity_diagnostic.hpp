@@ -66,12 +66,12 @@ inline error_propagator arity_error(std::string_view callee, size_t expected, si
 // thread only, and a worker takes the index-free twin
 inline constexpr std::string_view auto_array_elements = "Array 'auto' requires homogeneous elements - type mismatch";
 inline constexpr std::string_view auto_array_elements_at = "Array 'auto' requires homogeneous elements - type mismatch at index {0}";
-inline constexpr std::string_view auto_array_classes = "Array 'auto' requires homogeneous class types - mismatch";
-inline constexpr std::string_view auto_array_classes_at = "Array 'auto' requires homogeneous class types - mismatch at index {0}";
+inline constexpr std::string_view auto_array_no_base = "Array 'auto' requires one class type - '{0}' and '{1}' share no base class";
+inline constexpr std::string_view auto_array_two_bases = "Array 'auto' requires one class type - '{0}' and '{1}' share more than one nearest base class";
 inline constexpr std::string_view auto_map_values = "Map 'auto' requires homogeneous values - type mismatch";
 inline constexpr std::string_view auto_map_values_at = "Map 'auto' requires homogeneous values - type mismatch at index {0}";
-inline constexpr std::string_view auto_map_classes = "Map 'auto' requires homogeneous class types - mismatch";
-inline constexpr std::string_view auto_map_classes_at = "Map 'auto' requires homogeneous class types - mismatch at index {0}";
+inline constexpr std::string_view auto_map_no_base = "Map 'auto' requires one class type - '{0}' and '{1}' share no base class";
+inline constexpr std::string_view auto_map_two_bases = "Map 'auto' requires one class type - '{0}' and '{1}' share more than one nearest base class";
 
 template <typename Symbolizer>
 inline error_propagator homogeneity_error(runtime_error_code code, std::string_view text, std::string_view text_at, size_t index,

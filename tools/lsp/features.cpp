@@ -570,7 +570,7 @@ std::vector<completion_item> workspace::completion(unit& u, text_pos pos) {
 				case jai::node_type::function_decl: detail = function_signature(*static_cast<const jai::function_decl*>(e.node), name, false).label; break;
 				case jai::node_type::variable_decl: detail = type_text(static_cast<const jai::variable_decl*>(e.node)->type.get()) + " " + name; break;
 				case jai::node_type::class_decl: detail = view.class_detail(static_cast<const jai::class_decl*>(e.node)); break;
-				case jai::node_type::enum_decl: detail = "enum " + name; break;
+				case jai::node_type::enum_decl: detail = (static_cast<const jai::enum_decl*>(e.node)->is_flags ? "enum_flags " : "enum ") + name; break;
 				case jai::node_type::namespace_decl: detail = "namespace " + name; break;
 				default: detail = name; break;
 			}

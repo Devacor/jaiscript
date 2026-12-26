@@ -12,6 +12,8 @@ function rgb(int r, int g, int b) -> math::color {
 	return math::color(r / 255.0, g / 255.0, b / 255.0);
 }
 
+function rgb(math::ivec3 c) -> math::color { return rgb(c.x, c.y, c.z); }
+
 function color_idx(math::color c) -> int {
 	return rgb_idx(math::itrunc(c.r * 255.0 + 0.5), math::itrunc(c.g * 255.0 + 0.5), math::itrunc(c.b * 255.0 + 0.5));
 }
@@ -210,15 +212,7 @@ function showcase_sprite_lut(string name, int band, int flash, int variant) -> a
 	math::color haze = mood.fog * ((1.0 - lum) * 0.8 * (1.0 - 0.15 * light_level(variant)));
 	array<int> lut = [0];
 	for (int c = 1; c < art.rgb.size(); ++c) {
-		int r = art.rgb[c][0];
-		int g = art.rgb[c][1];
-		int b = art.rgb[c][2];
-		if (flash == 1) {
-			r = imin(255, r + 170);
-			g = imin(255, g + 150);
-			b = imin(255, b + 140);
-		}
-		math::color color = rgb(r, g, b);
+		math::color color = rgb(flash == 1 ? math::min(art.rgb[c] + FLASH_RGB, 255) : art.rgb[c]);
 		string key = art.keys[c];
 		if (glowing || (key >= "A" && key <= "Z")) {
 			lut.push(color_idx(color));
@@ -259,10 +253,8 @@ int LIT_STEP = 6;
 
 function lit_idx(math::color c) -> int {
 	int half = LIT_STEP / 2;
-	int r = (math::itrunc(c.r * 255.0) + half) / LIT_STEP * LIT_STEP;
-	int g = (math::itrunc(c.g * 255.0) + half) / LIT_STEP * LIT_STEP;
-	int b = (math::itrunc(c.b * 255.0) + half) / LIT_STEP * LIT_STEP;
-	return rgb_idx(r, g, b);
+	math::ivec3 rgb = math::ivec3(math::itrunc(c.r * 255.0), math::itrunc(c.g * 255.0), math::itrunc(c.b * 255.0));
+	return rgb_idx((rgb + half) / LIT_STEP * LIT_STEP);
 }
 
 function light_color_of(Mood& mood, int variant) -> math::color {
@@ -272,7 +264,7 @@ function light_color_of(Mood& mood, int variant) -> math::color {
 }
 
 // [variant][side][shade][tone] palette indices for one surface, appended to out
-function push_lit_tones(array<int>& out, Mood& mood, array<math::color> albedo, math::color glow, int sides) -> void {
+function push_lit_tones(array<int>& out, Mood& mood, const array<math::color>& albedo, math::color glow, int sides) -> void {
 	math::color white = rgb(255, 255, 255);
 	math::color black = rgb(0, 0, 0);
 	for (int v = 0; v < LIGHT_VARIANTS; ++v) {

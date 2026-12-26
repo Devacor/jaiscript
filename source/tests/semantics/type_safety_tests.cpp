@@ -168,27 +168,21 @@ public:
         test("logical_operators_yield_bool", [this]() {
             check_typed_values({
                 {"5 && 10", script_value_type::jai_bool_type, true},
-                {"0 || \"hello\"", script_value_type::jai_bool_type, true},
+                {"0 || 3.5", script_value_type::jai_bool_type, true},
                 {"0 && 10", script_value_type::jai_bool_type, false},
                 {"true && 42", script_value_type::jai_bool_type, true},
                 {"false && 42", script_value_type::jai_bool_type, false},
-                {"auto arr = []; arr || \"default\"", script_value_type::jai_bool_type, true},
+                {"var p = null; p || 'c'", script_value_type::jai_bool_type, true},
             });
         });
 
-        test("conditions_take_zero_empty_and_null_as_false", [this]() {
+        test("conditions_take_zero_and_null_as_false", [this]() {
             check_values({
-                {"auto arr = []; auto result = 0; if (arr) { result = 1; } result", 0},
-                {"auto m = {\"a\": 1}; m.clear(); auto result = 0; if (m) { result = 1; } result", 0},
-                {"auto arr = [1, 2, 3]; auto result = 0; if (arr) { result = 1; } result", 1},
-                {"auto m = {\"a\": 1}; auto result = 0; if (m) { result = 1; } result", 1},
                 {"auto r = 99; if (0) { r = 1; } else { r = 0; } r", 0},
                 {"auto r = 99; if (42) { r = 1; } else { r = 0; } r", 1},
-                {"auto r = 99; var t = \"\"; if (t) { r = 1; } else { r = 0; } r", 0},
-                {"auto r = 99; var t = \"hello\"; if (t) { r = 1; } else { r = 0; } r", 1},
+                {"auto r = 99; if (0.0) { r = 1; } else { r = 0; } r", 0},
+                {"auto r = 99; var t = 0.5; if (t) { r = 1; } else { r = 0; } r", 1},
                 {"auto r = 99; if (null) { r = 1; } else { r = 0; } r", 0},
-                {"auto r = 99; auto arr = [1, 2, 3]; if (arr) { r = 1; } else { r = 0; } r", 1},
-                {"auto r = 99; auto m = {\"a\": 1}; if (m) { r = 1; } else { r = 0; } r", 1},
             });
         });
 
@@ -840,7 +834,7 @@ public:
         test("auto_array_rejects_mixed_types", [this]() {
             auto eng = make_engine();
 
-            // auto x = [1, "hello"] - mixed types, should fail
+            // auto x = [1, "hello"] - mixed types the checker knows: the load fails, naming the declaration
             bool caught = false;
             try {
                 eng->execute(R"(
@@ -849,9 +843,7 @@ public:
             } catch (const std::exception& e) {
                 caught = true;
                 std::string msg = e.what();
-                check_true(msg.find("homogeneous") != std::string::npos ||
-                           msg.find("Array declared with 'auto'") != std::string::npos,
-                    "Error should mention homogeneous requirement");
+                check_true(msg.find("cannot deduce one type for 'mixed' declared 'auto': its element 1 is 'string' where the elements before it are 'int'") != std::string::npos, msg);
             }
 
             check_true(caught, "auto [int, string] should fail");

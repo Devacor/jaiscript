@@ -748,11 +748,12 @@ namespace jai::detail::regex_engine {
 	struct byte_span { uint8_t lo, hi; };
 	using byte_sequence = std::vector<byte_span>;
 
-	inline size_t encode_bytes(uint32_t cp, uint8_t* out) {
+	inline size_t encode_bytes(uint32_t cp, uint8_t (&out)[4]) {
 		std::string s;
 		utf8::encode(cp, s);
-		for (size_t k = 0; k < s.size(); ++k) { out[k] = static_cast<uint8_t>(s[k]); }
-		return s.size();
+		const size_t result = std::min<size_t>(s.size(), 4);   // a code point's 4 bytes at most, which g++ cannot see through encode
+		for (size_t k = 0; k < result; ++k) { out[k] = static_cast<uint8_t>(s[k]); }
+		return result;
 	}
 
 	// Code point ranges (no surrogates, none below U+0080) as UTF-8 byte-range sequences, each of one encoded length

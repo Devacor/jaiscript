@@ -1,0 +1,12 @@
+local function run(n)
+	local m = {}
+	for i = 0, 1023 do
+		m[i * 7919 + 100000] = i
+	end
+	for i = 0, n - 1 do
+		m[(i & 1023) * 7919 + 100000] = i
+	end
+	return m[5 * 7919 + 100000]
+end
+
+print(run(10000000))

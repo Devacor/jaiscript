@@ -548,8 +548,14 @@ void print_usage(script_adapter& adapter) {
 		"  --warmup N      untimed smoke ticks before reboot (default 0)\n"
 		"  --time-slices A:B[,C:D...]  smoke: time only ticks [A, B) ...; every tick still runs and hashes\n"
 		"  --workers N     parallel workers (0 = serial loop; default engine; ports: serial)\n"
-		"  --miss-every N  jai: the vm misses at every Nth plain cell instruction (a build with JAISCRIPT_MISS_INJECTION)\n"
+		"  --spindown-us N jai: how long an idle pool worker spins for the next region (engine default 1000)\n"
+		"  --spinup-us N   jai: how long a worker parallel_spinup() wakes spins for a region (engine default 17000)\n"
+		"  --miss-every N  jai: the vm misses at every Nth guarded fast row (a build with JAISCRIPT_MISS_INJECTION)\n"
 		"  --coverage FILE jai: write the vm's execution-coverage census to FILE at exit (a build with JAISCRIPT_VM_COVERAGE)\n"
+		"  --disasm FILE   jai: write the listing of every chunk the vm compiles to FILE (cell loops, open loops, kept calls)\n"
+		"  --manifest FILE jai: write their manifests to FILE\n"
+		"  --profile       jai: profile the session's script: the profiler's tables on stderr at exit\n"
+		"  --profile=FILE  jai: write the profile as a speedscope document to FILE instead\n"
 		"  --dump-frame N  smoke: dump frame N per backend to gloom_frame_<backend>.txt\n"
 		"  --coverage-reset-tick N smoke: restart the VM's coverage counters at tick N (a coverage build)\n"
 		"  --bench N       run N frames autopilot with live rendering, report sim/draw split\n"
@@ -607,8 +613,14 @@ int run_gloom(int argc, char** argv, script_adapter& adapter) {
 			}
 		}
 		else if (a == "--workers") { opt.workers = std::stoll(next_arg("--workers")); }
+		else if (a == "--spindown-us") { opt.spindown_us = std::stoll(next_arg("--spindown-us")); }
+		else if (a == "--spinup-us") { opt.spinup_us = std::stoll(next_arg("--spinup-us")); }
 		else if (a == "--miss-every") { opt.miss_every = static_cast<uint32_t>(std::stoll(next_arg("--miss-every"))); }
 		else if (a == "--coverage") { opt.coverage = next_arg("--coverage"); }
+		else if (a == "--disasm") { opt.disasm = next_arg("--disasm"); }
+		else if (a == "--manifest") { opt.manifest = next_arg("--manifest"); }
+		else if (a == "--profile") { opt.profile = true; }
+		else if (a.rfind("--profile=", 0) == 0 && a.size() > 10) { opt.profile = true; opt.profile_file = a.substr(10); }
 		else if (a == "--dump-frame") { opt.dump_frame = std::stoll(next_arg("--dump-frame")); }
 		else if (a == "--bench") { opt.bench = std::stoll(next_arg("--bench")); }
 		else if (a == "--fps") { opt.target_fps = std::stod(next_arg("--fps")); }

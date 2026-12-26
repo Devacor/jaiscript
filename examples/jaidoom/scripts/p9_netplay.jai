@@ -105,6 +105,7 @@ function main() -> int {
 	hud_init();
 	SKILL_BIT = 2;
 	NP_SOLO_OK = true;                                // gate stages peers leaving; keep the session up
+	NP_LISTEN_ADDRESS = "127.0.0.1";
 
 	// ---- lobby: three fakes join, slots 1..3, roster + JOINED relays ----
 	check(np_lobby_host(28956, false, "E1M1", 2), "host lobby opens");
@@ -598,7 +599,7 @@ function main() -> int {
 	FH = new net_server();
 	FH.on_client_connect.connect("g", [](var cid) { FH_CID = cid + 0; });
 	FH.on_client_packet.connect("g", [](var cid, var b) { GA.push(b); });
-	check(FH.listen(28958), "fake host listens");
+	check(FH.listen(28958, NP_LISTEN_ADDRESS), "fake host listens");
 	check(np_lobby_join("127.0.0.1", 28958), "client session dials");
 	pump2(80);
 	check(log_count(GA, "HELLO") == 1, "client HELLOed on connect");

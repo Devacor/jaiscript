@@ -5,6 +5,8 @@
 
 import "gq_proto.jai";
 
+using math::ivec3;
+
 string ESC = "\x1b";
 string RESET = "\x1b[0m";
 string HALF = "\xe2\x96\x80";
@@ -19,23 +21,23 @@ bool terminal_says_truecolor() {
 		env_var("OS") == "Windows_NT";
 }
 
-string sgr_color(int layer, int r, int g, int b) {
-	if (HOST_TRUECOLOR) { return `${ESC}[${layer};2;${r};${g};${b}m`; }
-	return `${ESC}[${layer};5;${xterm256(r, g, b)}m`;
+string sgr_color(int layer, ivec3 color) {
+	if (HOST_TRUECOLOR) { return `${ESC}[${layer};2;${color.x};${color.y};${color.z}m`; }
+	return `${ESC}[${layer};5;${xterm256(color)}m`;
 }
 
 // xterm's 240 colors (16-255: the 6x6x6 cube, then the 24-step gray ramp) in OKLab, filled on first use
 array<float> XTERM_LAB;
 
 // the xterm color nearest in OKLab: plain RGB distance turns the swamp's olives gray and its browns red
-int xterm256(int r, int g, int b) {
+int xterm256(ivec3 color) {
 	if (XTERM_LAB.empty()) {
 		array<int> levels = [0, 95, 135, 175, 215, 255];
-		for (int c = 0; c < 216; ++c) { oklab_push(XTERM_LAB, levels[c / 36], levels[(c / 6) % 6], levels[c % 6]); }
-		for (int k = 0; k < 24; ++k) { oklab_push(XTERM_LAB, 8 + 10 * k, 8 + 10 * k, 8 + 10 * k); }
+		for (int c = 0; c < 216; ++c) { oklab_push(XTERM_LAB, ivec3(levels[c / 36], levels[(c / 6) % 6], levels[c % 6])); }
+		for (int k = 0; k < 24; ++k) { oklab_push(XTERM_LAB, ivec3(1, 1, 1) * (8 + 10 * k)); }
 	}
 	array<float> want = [];
-	oklab_push(want, r, g, b);
+	oklab_push(want, color);
 	int result = 0;
 	float best = 1.0e30;
 	for (int i = 0; i < 240; ++i) {
@@ -54,10 +56,10 @@ float srgb_linear(int v) {
 	return math::pow((c + 0.055) / 1.055, 2.4);
 }
 
-void oklab_push(array<float>& out, int r8, int g8, int b8) {
-	float r = srgb_linear(r8);
-	float g = srgb_linear(g8);
-	float b = srgb_linear(b8);
+void oklab_push(array<float>& out, ivec3 color) {
+	float r = srgb_linear(color.x);
+	float g = srgb_linear(color.y);
+	float b = srgb_linear(color.z);
 	float l = math::cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
 	float m = math::cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
 	float s = math::cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
@@ -78,7 +80,7 @@ string sgr_params(string sgr) {
 	while (i < p.size()) {
 		string part = p[i];
 		if ((part == "38" || part == "48") && i + 4 < p.size() && p[i + 1] == "2") {
-			part = `${part};5;${xterm256(p[i + 2].to_int(0), p[i + 3].to_int(0), p[i + 4].to_int(0))}`;
+			part = `${part};5;${xterm256(ivec3(p[i + 2].to_int(0), p[i + 3].to_int(0), p[i + 4].to_int(0)))}`;
 			i = i + 4;
 		}
 		result += result == "" ? part : ";" + part;
@@ -93,24 +95,23 @@ string sgr_params(string sgr) {
 map<int, int> PAL_KEY;
 array<string> PAL_FG;
 array<string> PAL_BG;
-array<int> PAL_R;
-array<int> PAL_G;
-array<int> PAL_B;
+array<ivec3> PAL_RGB;
 int NBASE;
 
+int rgb_of(ivec3 color) { return rgb(color.x, color.y, color.z); }
+
 int rgb(int r, int g, int b) {
-	r = iclamp(r, 0, 255);
-	g = iclamp(g, 0, 255);
-	b = iclamp(b, 0, 255);
+	r = math::clamp(r, 0, 255);
+	g = math::clamp(g, 0, 255);
+	b = math::clamp(b, 0, 255);
 	int key = r * 65536 + g * 256 + b;
 	if (PAL_KEY.has(key)) { return PAL_KEY[key]; }
 	int i = PAL_FG.size();
 	PAL_KEY[key] = i;
-	PAL_FG.push(sgr_color(38, r, g, b));
-	PAL_BG.push(sgr_color(48, r, g, b));
-	PAL_R.push(r);
-	PAL_G.push(g);
-	PAL_B.push(b);
+	ivec3 color = ivec3(r, g, b);
+	PAL_FG.push(sgr_color(38, color));
+	PAL_BG.push(sgr_color(48, color));
+	PAL_RGB.push(color);
 	return i;
 }
 
@@ -118,9 +119,7 @@ void pal_reset() {
 	PAL_KEY = {};
 	PAL_FG = [];
 	PAL_BG = [];
-	PAL_R = [];
-	PAL_G = [];
-	PAL_B = [];
+	PAL_RGB = [];
 	rgb(0, 0, 0);
 }
 
@@ -143,8 +142,8 @@ void pset(int x, int y, int c) {
 }
 
 void fill_px(int x0, int y0, int w, int h, int c) {
-	for (int y = imax(0, y0); y < imin(VH, y0 + h); ++y) {
-		for (int x = imax(0, x0); x < imin(VW, x0 + w); ++x) { PIX[y * VW + x] = c; }
+	for (int y = math::max(0, y0); y < math::min(VH, y0 + h); ++y) {
+		for (int x = math::max(0, x0); x < math::min(VW, x0 + w); ++x) { PIX[y * VW + x] = c; }
 	}
 }
 
@@ -152,25 +151,19 @@ void fill_px(int x0, int y0, int w, int h, int c) {
 int NLEV = 16;
 array<int> SHADE;
 array<int> GRAYSHADE;        // ghost vision: desaturated, cold
-int SHADE_TINT_R;
-int SHADE_TINT_G;
-int SHADE_TINT_B;
 
 // warm_pct scales the warm middle levels (torchlight, dawn, dusk), day_warm warms full light (outdoor daylight)
-void shade_build(int tr, int tg, int tb, bool ghost, int warm_pct, int day_warm) {
-	SHADE_TINT_R = tr;
-	SHADE_TINT_G = tg;
-	SHADE_TINT_B = tb;
+void shade_build(ivec3 tint, bool ghost, int warm_pct, int day_warm) {
 	SHADE = [];
 	int n = NBASE;
 	for (int lev = 0; lev < NLEV; ++lev) {
 		// shadows stay cool, the middle levels glow amber, peaking at level 11
-		int warm = lev == NLEV - 1 ? day_warm : iclamp(100 - iabs(lev - 11) * 22, 0, 100) * warm_pct / 100;
+		int warm = lev == NLEV - 1 ? day_warm : math::clamp(100 - math::abs(lev - 11) * 22, 0, 100) * warm_pct / 100;
 		if (ghost) { warm = 0; }
 		for (int c = 0; c < n; ++c) {
-			int r = PAL_R[c];
-			int g = PAL_G[c];
-			int b = PAL_B[c];
+			int r = PAL_RGB[c].x;
+			int g = PAL_RGB[c].y;
+			int b = PAL_RGB[c].z;
 			if (ghost) {
 				int lum = (r * 3 + g * 5 + b * 2) / 10;
 				r = lum * 3 / 4;
@@ -179,9 +172,9 @@ void shade_build(int tr, int tg, int tb, bool ghost, int warm_pct, int day_warm)
 			}
 			if (lev < NLEV - 1) {
 				// darker levels fade toward the tint (night blue, cave brown, lava red...)
-				r = (r * lev + tr * (NLEV - 1 - lev)) / (NLEV - 1);
-				g = (g * lev + tg * (NLEV - 1 - lev)) / (NLEV - 1);
-				b = (b * lev + tb * (NLEV - 1 - lev)) / (NLEV - 1);
+				r = (r * lev + tint.x * (NLEV - 1 - lev)) / (NLEV - 1);
+				g = (g * lev + tint.y * (NLEV - 1 - lev)) / (NLEV - 1);
+				b = (b * lev + tint.z * (NLEV - 1 - lev)) / (NLEV - 1);
 			}
 			if (warm > 0) {
 				r = r * (100 + warm * 10 / 100) / 100 + warm / 7;
@@ -190,9 +183,9 @@ void shade_build(int tr, int tg, int tb, bool ghost, int warm_pct, int day_warm)
 			}
 			if (lev < NLEV - 1 || warm > 0) {
 				// quantize a little so the palette stays small
-				r = iclamp(r, 0, 255) & 0xFC;
-				g = iclamp(g, 0, 255) & 0xFC;
-				b = iclamp(b, 0, 255) & 0xFC;
+				r = math::clamp(r, 0, 255) & 0xFC;
+				g = math::clamp(g, 0, 255) & 0xFC;
+				b = math::clamp(b, 0, 255) & 0xFC;
 			}
 			SHADE.push(lev == NLEV - 1 && !ghost && warm == 0 ? c : rgb(r, g, b));
 		}
@@ -200,7 +193,7 @@ void shade_build(int tr, int tg, int tb, bool ghost, int warm_pct, int day_warm)
 	// levels NLEV.. repeat the light under a passing cloud's shadow: darker and cooler
 	for (int i = 0; i < NLEV * n; ++i) {
 		int s = SHADE[i];
-		SHADE.push(ghost ? s : rgb(PAL_R[s] * 80 / 100, PAL_G[s] * 84 / 100, PAL_B[s] * 91 / 100 + 4));
+		SHADE.push(ghost ? s : rgb(PAL_RGB[s].x * 80 / 100, PAL_RGB[s].y * 84 / 100, PAL_RGB[s].z * 91 / 100 + 4));
 	}
 }
 
@@ -330,7 +323,7 @@ string pane_line(string sgr, string text, int width) {
 
 // a bar of `width` cells: filled part in one color, the rest a solid dark track
 string bar(int value, int maxv, int width, string fill_sgr, string empty_sgr) {
-	int n = maxv > 0 ? iclamp(value * width / maxv, 0, width) : 0;
+	int n = maxv > 0 ? math::clamp(value * width / maxv, 0, width) : 0;
 	if (value > 0 && n == 0) { n = 1; }
 	string full = string::repeat("\xe2\x96\x88", n);
 	string empty = string::repeat("\xe2\x96\x88", width - n);

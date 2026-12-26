@@ -4,6 +4,10 @@
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/dynamic_binder.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
+#include <jaiscript/testing/temporary_directory.hpp>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <variant>
 #include "../case_table.hpp"
 
@@ -42,6 +46,34 @@ public:
             check_eq(eng->execute("Counter::count").as<int>(), 5);   // bug: resets to 0
         });
 
+        // A reload whose added field's initializer fails for a live instance is rejected (docs/site/embedding/07-hot-reload.html
+        // "A reload that is rejected"): the execute raises the initializer's error, and the class, its instances, the migration
+        // counter and the report rows are as before; the next reload applies
+        test("a_rejected_reload_raises_from_execute_and_records_nothing", [&]() {
+            auto eng = make_engine();
+            eng->hot_reload_reporting(true);
+            eng->execute("function boom() -> int { throw \"boom\"; } class W { int a = 1; int m() { return 7; } } W w; w.a = 5;");
+            const size_t migrations = detail::engine_access::hot_reload_field_migrations(*eng);
+            std::string raised;
+            try { eng->execute("class W { int a = 1; int n = a + boom(); int m() { return 8; } }"); } catch (const std::exception& e) { raised = e.what(); }
+            check_true(raised.find("boom") != std::string::npos, "the execute raises the initializer's error: " + raised);
+            check_eq(eng->execute("w.m()").as<int>(), 7);
+            check_eq(eng->execute("W().m()").as<int>(), 7);
+            check_eq(eng->execute("w.a").as<int>(), 5);
+            check_throws([&]() { (void)eng->execute("w.n"); }, "the instance holds no field of the rejected class");
+            check_true(eng->hot_reload_reports().empty(), "a rejected reload reports no row");
+            check_eq(detail::engine_access::hot_reload_field_migrations(*eng), migrations);
+            std::string refused;
+            try { eng->execute("var text = \"str\"; class W { int a = 1; int n = text; int m() { return 8; } }"); } catch (const std::exception& e) { refused = e.what(); }
+            check_true(refused.find("Cannot assign string to field 'n' of W (declared int)") != std::string::npos, "a refused value raises the field store's text: " + refused);
+            check_eq(eng->execute("w.m()").as<int>(), 7);
+            check_true(eng->hot_reload_reports().empty(), "nor does a refused one");
+            eng->execute("class W { int a = 1; int n = a + 5; int m() { return 9; } }");
+            check_eq(eng->execute("w.n").as<int>(), 10);
+            check_eq(eng->execute("w.m()").as<int>(), 9);
+            check_true(!eng->hot_reload_reports().empty(), "the reload that applies reports its rows");
+        });
+
         // A static dropped from the new definition must no longer be accessible.
         test("removed_static_inaccessible_after_reload", [&]() {
             auto eng = make_engine();
@@ -67,12 +99,43 @@ public:
         });
 
         // A field a reload adds starts on each live object as its initializer makes it there, with 'this' bound, as construction does
+        // A rejected reload of a base leaves the classes below it as they were: the field it tried to add is no member of them, so a
+        // bare name in an inherited method still reads the program's variable, on objects made before and after
+        test("a_rejected_base_reload_leaves_the_classes_below_it_without_its_new_field", [&]() {
+            auto eng = make_engine();
+            eng->execute(R"(
+                int gn = 7;
+                int boom() { throw "boom"; }
+                class Base { int b = 2; int probe() { return gn; } }
+                class K : Base { int n = 1; }
+                class Deep : K { int d = 3; }
+                Base plain; K live; Deep deep;
+            )");
+            std::string refused;
+            try {
+                eng->execute("class Base { int b = 2; int gn = boom(); int probe() { return gn + 1000; } }");
+            } catch (const std::exception& e) {
+                refused = e.what();
+            }
+            check_true(refused.find("boom") != std::string::npos, "the reload is rejected: " + refused);
+            check_eq((int64_t)7, eng->execute("plain.probe()").as_int(), "a live Base");
+            check_eq((int64_t)7, eng->execute("live.probe()").as_int(), "a live K");
+            check_eq((int64_t)7, eng->execute("deep.probe()").as_int(), "a live Deep");
+            check_eq((int64_t)7, eng->execute("K fresh; fresh.probe()").as_int(), "a new K");
+            check_eq((int64_t)7, eng->execute("Deep fresh_deep; fresh_deep.probe()").as_int(), "a new Deep");
+            check_eq((int64_t)6, eng->execute("live.b + live.n + deep.d").as_int(), "the fields they hold");
+            eng->execute("class Base { int b = 2; int gn = 500; int probe() { return gn; } }");
+            check_eq((int64_t)500, eng->execute("live.probe()").as_int(), "a live K after a reload that stands");
+            check_eq((int64_t)500, eng->execute("deep.probe()").as_int(), "a live Deep after it");
+            check_eq((int64_t)500, eng->execute("K later; later.probe()").as_int(), "a new K after it");
+            check_eq((int64_t)7, eng->execute("gn").as_int(), "the program's variable");
+        });
+
         test("a_reloaded_initializer_that_calls_a_method_runs_on_each_live_object", [&]() {
             for (int variant = 0; variant < 2; ++variant) {
                 auto eng = make_engine();
                 if (variant == 1) {
                     eng->type_proofs(false);
-                    eng->ir_passes(false);
                 }
                 eng->execute(R"(
                     class W { int a = 1; int twice() { return a * 2; } }
@@ -87,9 +150,9 @@ public:
             }
         });
 
-        // RETYPE MIGRATION RULE: changing a field's declared type on reload CONVERTS the live value wherever the assignment
-        // conversion table allows (int -> string, float -> int truncation, int -> float widening), on derived instances too;
-        // a value with no conversion adopts the new initializer, and a same-type initializer change keeps the live value
+        // RETYPE MIGRATION RULE: changing a field's declared type on reload keeps the live value as cast<T> converts it (int -> string,
+        // float -> int truncating toward zero, int -> float widening), on derived instances too; a value with no such conversion adopts
+        // the new initializer, and a same-type initializer change keeps the live value
         test("a_reload_converts_a_retyped_fields_live_value_or_adopts_the_new_default", [this]() {
             struct retype_case { const char* code; const char* before; const char* reload; std::variant<int, double, std::string> expected; };
             const char* const derived = R"(
@@ -104,9 +167,18 @@ public:
                 {"b.f", R"( class Box { float f = 0.0; int i = 0; } auto b = Box(); b.f = 6.9; b.i = 3; )", "class Box { int f = 0; float i = 0.0; }", 6},
                 {"b.i", R"( class Box { float f = 0.0; int i = 0; } auto b = Box(); b.f = 6.9; b.i = 3; )", "class Box { int f = 0; float i = 0.0; }", 3.0},
                 {"b.s", R"( class Box { string s = ""; } auto b = Box(); b.s = "hello"; )", "class Box { int s = 5; }", 5},
+                {"b.n", R"( class Box { float n = 0.0; } auto b = Box(); b.n = -6.5; )", "class Box { int n = 0; }", -6},
+                {"b.a", R"( class Box { array<int> a = []; } auto b = Box(); b.a = [1, 2]; )", "class Box { string a = \"\"; }", std::string("[1, 2]")},
+                {"b.o", R"( class Item { int k = 1; } class Box { Item o = Item(); } auto b = Box(); )", "class Box { int o = 4; }", 4},
                 {"b.val", R"( class Box { int val = 0; } auto b = Box(); b.val = 42; )", "class Box { int val = 7; }", 42},
                 {"d.bv", derived, "class Base { string bv = \"\"; }", std::string("42")},
                 {"d.dv", derived, "class Base { string bv = \"\"; }", 99},
+                // a dropped field that a base declares goes on as the base's, whether or not the class has another field left
+                {"d.f.n", "class V { int n = 0; V(int a) { n = a; } } class B { V f = V(4); } class D : B { int f = 7; } auto d = D();", "class D : B { }", 4},
+                {"d.f", "class B { int f = 4; } class D : B { string f = \"z\"; } auto d = D();", "class D : B { int m() { return 1; } }", 4},
+                {"d.f[0]", "class B { array<int> f = [4]; } class D : B { int f = 7; } class E : D { int k = 2; } auto d = E();", "class D : B { }", 4},
+                {"d.f", "class B { int f = 4; } class D : B { string f = \"z\"; } auto d = D();", "class D : B { int z = 0; }", 4},
+                {"d.f", "class B { float f = 1.5; } class D : B { int f = 7; } auto d = D();", "class D : B { }", 7.0},
             };
             check_each(cases, [](const retype_case& c) {
                 auto eng = make_engine();
@@ -152,11 +224,107 @@ public:
             check_eq(std::string("62! 2"), eng->execute("`${p.hp} ${p.n}`").to_string());
         });
 
+        // A base's reload that changes its fields runs its hook on every live instance whose base part migrated, derived ones at every
+        // depth included; the hook is the base's own (a derived class's hook of the same name does not run: only the reloaded class's runs)
+        test("a_base_reload_runs_its_hook_on_derived_instances", [&]() {
+            auto eng = make_engine();
+            eng->execute(R"(
+                int calls = 0;
+                string ran = "";
+                class Base { int old_f = 10; string tag = "b"; }
+                class A : Base { int extra = 1; }
+                class B : A { int more = 2; }
+                class Own : Base { int own = 3; void hot_reload_migrate() { ran += "own;"; } }
+                Base b; b.old_f = 35;
+                A a; a.old_f = 40;
+                B c; c.old_f = 45;
+                Own o; o.old_f = 50;
+            )");
+            eng->execute(R"(
+                class Base { int new_f = 0; string tag = "b"; void hot_reload_migrate() { calls += 1; ran += tag + ";"; [[warn_mode]] new_f = this.old_f * 2; } }
+            )");
+            check_eq(std::string("calls=4 b=70 a=80 c=90 o=100 b;b;b;b; extra=1 more=2 own=3"),
+                eng->execute("`calls=${calls} b=${b.new_f} a=${a.new_f} c=${c.new_f} o=${o.new_f} ${ran} extra=${a.extra} more=${c.more} own=${o.own}`").to_string());
+            check_eq(std::string("no old_f"), eng->execute("string r = \"old_f kept\"; try { [[warn_mode]] var x = c.old_f; } catch (e) { r = \"no old_f\"; } r").to_string(),
+                "the removed field leaves the derived instance after the hook");
+        });
+
         // A changed base list migrates the inherited fields: the new base's fields start from their initializers, the old
         // base's leave, and the new chain's destructor runs at the object's death
-        test("a_changed_base_migrates_inherited_fields", [&]() {
+        // docs/site/embedding/07-hot-reload.html "The hot_reload_migrate hook": a field the reload drops is read by the code its migration
+        // runs; any other name the class does not declare is the module's mistake, whatever the reload does to the fields
+        test("a_reload_that_changes_the_fields_is_checked_like_any_other", [this]() {
+            const auto refused = [this](const std::string& a_members) {
+                auto eng = make_engine();
+                eng->execute("class A { int a = 2; int old = 5; static int seen = 9; int gone() { return 1; } }\nA x;");
+                try { eng->execute("class A { int a = 2; int b = 0; " + a_members + " }"); } catch (const std::exception& e) { return std::string(e.what()); }
+                return eng->execute("`${x}`;").to_string();
+            };
+            const auto refuses = [&](const std::string& a_members, const std::string& a_text) {
+                const std::string got = refused(a_members);
+                check(got.find(a_text) != std::string::npos, a_members + " -> " + got);
+            };
+            refuses("int get() { return typo; }", "use of undeclared identifier 'typo'");
+            refuses("int get() { return typo(3); }", "use of undeclared identifier 'typo'");
+            refuses("void set() { typo = 3; }", "use of undeclared identifier 'typo'");
+            refuses("int get() { return this.typo; }", "no member 'typo' in class 'A'");
+            refuses("int get() { return this.typo(); }", "no member 'typo' in class 'A'");
+            refuses("int get() { return old; }", "use of undeclared identifier 'old'");
+            refuses("int get() { return this.old; }", "no member 'old' in class 'A'");
+            refuses("int get() { return old; } void hot_reload_migrate() { b = old; }", "use of undeclared identifier 'old'");
+            refuses("void hot_reload_migrate() { b = typo; }", "use of undeclared identifier 'typo'");
+            refuses("void hot_reload_migrate() { b = gone(); }", "use of undeclared identifier 'gone'");
+
+            check_eq(std::string("A{a: 2, b: 5}"), refused("void hot_reload_migrate() { b = this.old; }"));
+            check_eq(std::string("A{a: 2, b: 5}"), refused("void hot_reload_migrate() { b = old; }"));
+            check_eq(std::string("A{a: 2, b: 9}"), refused("void hot_reload_migrate() { b = seen; }"));
+            check_eq(std::string("A{a: 2, b: 10}"), refused("int twice() { return half() * 2; } int half() { return old; } void hot_reload_migrate() { b = twice(); }"), "a method the hook calls");
+            check_eq(std::string("A{a: 2, b: 5}"), refused("void hot_reload_migrate() { auto read = [this]() { return this.old; }; b = read(); }"), "a lambda in the hook");
+            check_eq(std::string("A{a: 2, b: 0, c: 6}"), refused("int c = this.old + 1;"), "an added field's initializer");
+            check_eq(std::string("A{a: 2, b: 0, c: 6}"), refused("int c = old + 1;"));
+            check_eq(std::string("A{a: 2, b: 0, c: 5}"), refused("int c = kept(); int kept() { return old; }"), "a method an initializer calls");
+        });
+
+        // fuzz reload band seed 1602982: the hook's read of a dropped field was accepted with its reload, so a later reload of another module,
+        // which checks every loaded unit again, holds nothing against it
+        test("a_hook_that_read_a_dropped_field_rejects_no_later_reload", [this]() {
+            const std::filesystem::path dir = test_temp_directory();
+            const std::string shape = (dir / "hooked_shape.jai").generic_string();
+            const std::string other = (dir / "hooked_other.jai").generic_string();
+            const auto write = [](const std::string& a_path, const std::string& a_text) { std::ofstream(a_path, std::ios::binary | std::ios::trunc) << a_text; };
+            const std::string imports = "import(\"" + shape + "\"); import(\"" + other + "\");\n";
+            for (const std::string read : {"this.old", "old", "kept()"}) {
+                write(shape, "class A { int a = 2; int old = 5; }\n");
+                write(other, "int value() { return 1; }\n");
+                auto eng = make_engine();
+                eng->import_recheck_interval(0);
+                eng->execute(imports + "A x;");
+                write(shape, "class A { int a = 2; int b = 0; int kept() { return old; } void hot_reload_migrate() { b = kept() + " + read + "; } }\n");
+                eng->execute(imports);
+                write(other, "int value() { return 2; }\n// loaded again, a longer file\n");
+                eng->execute(imports);
+                check_eq(std::string("2 A{a: 2, b: 10}"), eng->execute("`${value()} ${x}`;").to_string(), read);
+                write(other, "int value() { return nope; }\n// a mistake of its own, a longer file still\n");
+                std::string refused;
+                try { eng->execute(imports); } catch (const std::exception& e) { refused = e.what(); }
+                check(refused.find("hooked_other.jai") != std::string::npos && refused.find("hooked_shape.jai") == std::string::npos, refused);
+            }
+
+            // the text whose reload was accepted runs again, as a host that runs it every frame does; a fresh engine holds no old shape
             auto eng = make_engine();
+            eng->execute("class A { int a = 2; int old = 5; } A x;");
+            const std::string reload = "class A { int a = 2; int b = 0; void hot_reload_migrate() { b = this.old; } }";
+            for (int frame = 0; frame < 3; ++frame) {
+                eng->execute(reload);
+                eng->execute("class Moves { int n" + std::to_string(frame) + " = 0; }");
+            }
+            check_eq(std::string("A{a: 2, b: 5}"), eng->execute("`${x}`;").to_string());
+            check_true(make_engine()->check(reload).has_errors());
+        });
+
+        test("a_changed_base_migrates_inherited_fields", [&]() {
             std::string log;
+            auto eng = make_engine();
             eng->add_function("note", [&log](std::string s) { log += s; });
             eng->execute(R"(
                 class B1 { int x = 1; int who() { return 1; } }
@@ -178,6 +346,75 @@ public:
             eng->execute("class B3 { int x = 1; } class D3 : B3 { int d = 0; } var k = D3(); k.x = 5;");
             eng->execute("class D3 : B3 { int d = 0; int e = 1; }");
             check_eq(std::string("5 1"), eng->execute("`${k.x} ${k.e}`").to_string(), "a derived class's own field change keeps its inherited values");
+        });
+
+        test("a_reload_swaps_a_class_with_its_base", [&]() {
+            const std::string swapped =
+                "class P { int k = 1; int who() { return 10 + k; } } class D : P { int z = 2; int who() override { return 20 + z; } } "
+                "P p; p.k = 5; D d; d.k = 6; d.z = 7; P slot = D(); array<P> held = [P(), D()]; shared_ptr<P> h = make_shared<D>(); "
+                "class H { P in = D(); } H box; int ask(H& b) { return b.in.who() + b.in.k; } int before = ask(box); @@"
+                "class D { int z = 2; int who() { return 20 + z; } } class P : D { int k = 1; int who() override { return 10 + k; } } @@";
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"print(p, d, slot, held, h, box);", "P{z: 2, k: 5}D{z: 7}D{z: 2}[P{z: 2, k: 1}, D{z: 2}]D{z: 2}H{in: D{z: 2}}"},
+                {"print(`${p.who()} ${d.who()} ${slot.who()} ${held[1].who()} ${h.who()} ${box.in.who()}`);", "15 27 22 22 22 22"},
+                {"print(dynamic_cast<shared_ptr<D>>(h) != null, dynamic_cast<shared_ptr<D>>(make_shared<P>()) != null, dynamic_cast<shared_ptr<P>>(make_shared<D>()) == null);", "truetruetrue"},
+                {"try { print(ask(box)); } catch (e) { print(e.message); } var v = d; try { print(v.k); } catch (e) { print(e.message); } D x = P(); print(x, p.z);",
+                 "D has no member 'k'\nD has no member 'k'\nP{z: 2, k: 1}2"},
+                {"held.push(P()); print(held); slot = P(); print(slot); D& r = p; r.z = 40; print(p, p.who());", "[P{z: 2, k: 1}, D{z: 2}, P{z: 2, k: 1}]\nP{z: 2, k: 1}\nP{z: 40, k: 5}15"},
+                {"var v = D(); try { P n = v; print(n); } catch (e) { print(e.message); } try { held.push(v); } catch (e) { print(e.message); }",
+                 "Cannot initialize 'n' (declared P) with D\nCannot push 'D' to array<P>"},
+                {"for (auto& e : held) { print(e.who()); } P copy = slot; print(copy); array<P> all = held; all[0] = P(); print(all);", "11\n22\nD{z: 2}\n[P{z: 2, k: 1}, D{z: 2}]"},
+                {"class P { int k = 1; int who() { return 10 + k; } } class D : P { int z = 2; int who() override { return 20 + z; } } @@ print(p, d, slot); print(ask(box));",
+                 "P{k: 5}D{k: 1, z: 7}D{k: 1, z: 2}\n23"},
+            }, swapped);
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"class A { int a = 1; int who() { return 100 + a; } } class B : A { int b = 2; int who() override { return 200 + b; } } class C : B { int c = 3; int who() override { return 300 + c; } } "
+                 "A a; B b; C c; a.a = 4; b.a = 5; b.b = 6; c.a = 7; c.b = 8; c.c = 9; A slot = C(); array<A> held = [A(), B(), C()]; @@"
+                 "class C { int c = 3; int who() { return 300 + c; } } class A : C { int a = 1; int who() override { return 100 + a; } } class B : A { int b = 2; int who() override { return 200 + b; } } @@"
+                 "print(a, b, c); print(`${a.who()} ${b.who()} ${c.who()} ${slot.who()}`); print(slot, held); print(A(), B(), C());",
+                 "A{c: 3, a: 4}B{c: 3, a: 5, b: 6}C{c: 9}\n104 206 309 303\nC{c: 3}[A{c: 3, a: 1}, B{c: 3, a: 1, b: 2}, C{c: 3}]\nA{c: 3, a: 1}B{c: 3, a: 1, b: 2}C{c: 3}"},
+            });
+        });
+
+        test("a_rejected_reload_leaves_the_bases_as_they_were", [&]() {
+            auto eng = make_engine();
+            const auto run = [&](const std::string& code) { return printed_output(*eng, code); };
+            const auto rejected = [&](const std::string& code) { const std::string got = run(code); check_true(got.rfind("ERROR ", 0) == 0 && got.find("boom") != std::string::npos, got); };
+            check_eq(std::string(), run("int boom() { throw \"boom\"; } class P { int k = 1; } class D : P { int z = 2; } D d; d.k = 6; d.z = 7; P p; P slot = D();"));
+            rejected("class D { int z = 2; int n = boom(); }");
+            check_eq(std::string("P{k: 1, m: 4}D{k: 6, m: 4, z: 7}"), run("class P { int k = 1; int m = 4; } print(p, d);"), "D still derives from P");
+            rejected("class D { int z = 2; } class P : D { int k = 1; int m = 4; int n = boom(); }");
+            check_eq(std::string("P{k: 1, m: 4}D{z: 7}D{z: 2}"), run("print(p, d, slot);"), "D's own reload stands, P has no base");
+            check_eq(std::string("P{k: 1, m: 4}D{z: 7, w: 8}"), run("class D { int z = 2; int w = 8; } print(p, d);"), "D's fields are no P's");
+            check_eq(std::string("P{k: 1}D{z: 7, w: 8}"), run("class P { int k = 1; } print(p, d);"), "nor P's any D's");
+            check_eq(std::string("P{z: 2, k: 1}D{z: 7}D{z: 2}"), run("class D { int z = 2; } class P : D { int k = 1; } print(p, d, slot);"));
+        });
+
+        test("a_class_whose_base_derives_from_it_is_refused", [&]() {
+            const std::string link = "): a class value is never null; make one link a 'shared_ptr<P>' (an array or a map of them starts empty)";
+            struct row { const char* reload; std::string path; bool at_load; };
+            for (const row& r : {row{"class P : D { int k = 1; }", "P : D -> D : P", true}, row{"class P : E { int k = 1; }", "P : E -> E : D -> D : P", true},
+                                 row{"class M : E { } class P : M { int k = 1; }", "P : M -> M : E -> E : D -> D : P", true},
+                                 row{"class P : D { int k = 1; } class D { int z = 2; }", "P : D -> D : P", false}}) {
+                auto eng = make_engine();
+                eng->execute("class P { int k = 1; } class D : P { int z = 2; } class E : D { } D d; P p;");
+                const std::string got = printed_output(*eng, r.reload);
+                check_true(got.find("class 'P' holds itself by value (" + r.path + link) != std::string::npos, std::string(r.reload) + ": " + got);
+                check_eq(r.at_load, got.find("static check failed") != std::string::npos, got);
+                check_eq(std::string("P{k: 1}D{k: 1, z: 2}P{k: 1}E{k: 1, z: 2}"), printed_output(*eng, "print(p, d, P(), E());"), "the classes stand");
+            }
+        });
+
+        test("a_class_declared_again_lists_once_with_its_base", [&]() {
+            auto eng = make_engine();
+            const auto cls = [&](const char* name) { return detail::engine_access::get_class_definition(eng.get(), name); };
+            for (int i = 0; i < 10; ++i) { eng->execute("class P { int k = 1; } class D : P { int z = 2; } class S : P { }"); }
+            check_eq(static_cast<size_t>(2), cls("P")->derived_classes().size());
+            check_eq(static_cast<size_t>(3), cls("P")->class_family().size());
+            eng->execute("class D { int z = 2; } class P : D { int k = 1; }");
+            check_eq(static_cast<size_t>(1), cls("P")->derived_classes().size(), "S");
+            check_eq(static_cast<size_t>(1), cls("D")->derived_classes().size(), "P");
+            check_eq(static_cast<size_t>(3), cls("P")->class_family().size(), "a slot of P may still hold a D");
         });
 
         // A hot_reload_migrate hook that constructs a new same-class instance must not hang
@@ -399,15 +636,14 @@ public:
         // Redefinition INSIDE a loop: the loop-body call site flips mid-loop.
         test("method_cache_reload_mid_loop", [&]() {
             auto eng = make_engine();
+            eng->add_function("reload", [raw = eng.get()](const std::string& a_text) { raw->execute(a_text); });
             auto result = eng->execute(R"(
                 class ML { int f() { return 1; } }
                 auto m = ML();
                 auto acc = 0;
                 for (auto i = 0; i < 4; i += 1) {
                     acc = acc * 10 + m.f();
-                    if (i == 1) {
-                        class ML { int f() { return 2; } }
-                    }
+                    if (i == 1) { reload("class ML { int f() { return 2; } }"); }
                 }
                 acc;
             )");
@@ -751,11 +987,10 @@ public:
             step(t, "p.b = 9; p.set(1); p.show() + \":\" + to_string(p.b)", "stores after the re-class");
         });
 
-        // ---- Static state under a retype (existing rules, pinned): the value survives
-        // verbatim (no initializer re-run, no conversion), the NEW declared type governs
-        // every later store, a dropped static disappears, a static NEW in the reload runs
-        // its initializer through the field table. ----
-        test("static_retype_on_reload_keeps_value_new_type_governs_stores", [this]() {
+        // ---- Static state under a retype: the value converts as a retyped field's does (docs/site/reference/host.html
+        // "Static members"), or the initializer runs where it has no conversion, and the NEW declared type governs every later
+        // store; a dropped static disappears, a static NEW in the reload runs its initializer through the field table. ----
+        test("static_retype_on_reload_converts_value_new_type_governs_stores", [this]() {
             auto eng = make_engine();
             jai::stdlib::register_all(eng);
             auto run = [&](const char* src) -> std::string {
@@ -764,14 +999,14 @@ public:
             };
             run("function L(var x) { return x; } class R { static int s = 0; } R::s = 7;");
             run("class R { static string s = \"init\"; }");
-            check_eq(std::string("7:int"), run("to_string(R::s) + \":\" + reflect::type_of(R::s)"), "value preserved verbatim, old type");
+            check_eq(std::string("7:string"), run("to_string(R::s) + \":\" + reflect::type_of(R::s)"), "the int's text");
             check_true(run("R::s = 9;").find("ERROR") == 0, "the new declared type governs stores: a string takes no int");
             check_eq(std::string("9:string"), run("R::s = \"9\"; R::s + \":\" + reflect::type_of(R::s)"), "the new declared type governs stores");
             run("class R { static int s = 0; }");
-            check_eq(std::string("9:string"), run("to_string(R::s) + \":\" + reflect::type_of(R::s)"), "reload back preserves the string verbatim");
+            check_eq(std::string("0:int"), run("to_string(R::s) + \":\" + reflect::type_of(R::s)"), "a string has no conversion back: the initializer");
             const std::string err = run("R::s = L(\"zz\");");
             check_true(err.find("Cannot assign string to static 's' of R (declared int)") != std::string::npos, "unconvertible store raises under the new type (got: " + err + ")");
-            check_eq(std::string("9:string"), run("to_string(R::s) + \":\" + reflect::type_of(R::s)"), "static untouched by the failed store");
+            check_eq(std::string("0:int"), run("to_string(R::s) + \":\" + reflect::type_of(R::s)"), "static untouched by the failed store");
             check_eq(std::string("4:int"), run("R::s = 4; to_string(R::s) + \":\" + reflect::type_of(R::s)"), "int governs again");
             run("class R { static int s = 0; }");
             check_eq(std::string("4"), run("to_string(R::s)"), "identical redefinition keeps the value");
@@ -780,6 +1015,21 @@ public:
             check_eq(std::string("4"), run("to_string(R::s)"), "the existing static kept its value");
             run("class R { static float g = 3; }");
             check_true(run("R::s").find("ERROR") == 0, "a dropped static is gone");
+        });
+
+        test("a_rejected_reload_gives_its_statics_their_old_values_back", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            eng->execute("int boom() { throw \"boom\"; } class R { static const int limit = 1; static int n = 7; static string s = \"q\"; static int kept = 3; } auto f = []() { return R::n; }; R::n = 8;");
+            const std::string shown = "`${R::limit} ${R::n} ${reflect::type_of(R::n)} ${R::s} ${reflect::type_of(R::s)} ${R::kept} ${f()}`";
+            const std::string before = eng->execute(shown).to_string();
+            check_eq(std::string("1 8 int q string 3 8"), before);
+            std::string raised;
+            try { eng->execute("class R { static const int limit = 2; static string n = \"none\"; static int s = 5; static int kept = 4; static int added = boom(); }"); } catch (const std::exception& e) { raised = e.what(); }
+            check_true(raised.find("boom") != std::string::npos, "the initializer's error: " + raised);
+            check_eq(before, eng->execute(shown).to_string());
+            eng->execute("class R { static const int limit = 2; static string n = \"none\"; static int s = 5; static int kept = 4; static int added = 6; }");
+            check_eq(std::string("2 8 string 5 int 3 8"), eng->execute(shown).to_string());
         });
 
         // A by-reference argument site remembers that its member is a plain script field of the receiver's class; a reload that
@@ -825,6 +1075,715 @@ public:
             )");
             check_eq(std::string("Reference to a removed field/Reference to a removed field/Reference to a removed field/"), run("f()"),
                 "a bound member the callee's re-class drops raises at every bind");
+        });
+
+        // A program variable or a field whose declared type a reload changes so that reading it may run user code: code compiled while it
+        // was an array of ints (its element read runs nothing, so pair's first argument was not taken ahead of the second) compiles again,
+        // and pair's arguments run left to right (docs/site/embedding/07-hot-reload.html, Code on the live call stack). The functions are
+        // a file's that imports the globals' module, so the checker reads its declarations
+        const std::string retyping_a = "class Y { int operator[](int i) { MOB_X[0] = 99; return 7; } } array<int> MOB_X = [1, 2, 3]; Y MOB_Y = Y();";
+        auto globals_module = [](const std::string& a_name) {
+            const std::filesystem::path path = jai::foundry::test_temp_directory() / a_name;
+            std::ofstream(path, std::ios::binary | std::ios::trunc) << "array<int> MOB_X = [1, 2, 3]; array<int> MOB_Y = [10, 20, 30];";
+            return path.generic_string();
+        };
+        test("a_reload_that_retypes_a_global_recompiles_the_code_that_relied_on_its_type", [&, retyping_a, globals_module]() {
+            auto eng = make_engine();
+            const std::string a = globals_module("retype_rule_globals.jai");
+            eng->execute_file_source("D:/virtual/retype_rule/user.jai",
+                "import \"" + a + "\"; int pair(int a, int b) { return a * 100 + b; } int probe() { return pair(MOB_X[0], MOB_Y[0]); }");
+            check_eq(static_cast<script_int>(110), eng->execute("probe()").as_int());
+            eng->execute_file_source(a, retyping_a);
+            check_eq(static_cast<script_int>(107), eng->execute("probe()").as_int(), "MOB_X[0] is taken before MOB_Y[0] writes it");
+        });
+
+        // The line between a running frame that only reads the retyped global and one whose code took an ordering decision on its old
+        // type: a frame that reads it lets the reload apply and finishes on its old body, reading what the global holds now
+        test("a_reload_that_retypes_a_global_a_running_function_only_reads_applies", [&, retyping_a, globals_module]() {
+            auto eng = make_engine();
+            const std::string a = globals_module("retype_rule_read_globals.jai");
+            std::string refused;
+            eng->add_function("reload_globals", [&]() {
+                try { eng->execute_file_source(a, retyping_a); } catch (const std::exception& e) { refused = e.what(); }
+            });
+            eng->execute_file_source("D:/virtual/retype_rule/read_user.jai",
+                "import \"" + a + "\"; int probe() { int before = MOB_Y[0]; reload_globals(); int after = MOB_Y[0]; return before * 100 + after; }");
+            check_eq(static_cast<script_int>(1007), eng->execute("probe()").as_int(), "refused: " + refused);
+            check_eq(std::string(), refused);
+            check_eq(static_cast<script_int>(99), eng->execute("MOB_X[0]").as_int(), "the new MOB_Y's operator[] ran");
+        });
+
+        // ...and a frame whose call took pair's first argument after the second because MOB_Y[0] ran nothing: the declaration raises and
+        // declares nothing, the reload's earlier statements stand; once no such frame is live the reload applies
+        test("a_reload_that_retypes_a_global_a_running_function_relied_on_is_refused", [&, retyping_a, globals_module]() {
+            auto eng = make_engine();
+            const std::string a = globals_module("retype_rule_live_globals.jai");
+            std::string refused;
+            eng->add_function("reload_globals", [&]() {
+                try { eng->execute_file_source(a, retyping_a); } catch (const std::exception& e) { refused = e.what(); }
+            });
+            eng->execute_file_source("D:/virtual/retype_rule/live_user.jai",
+                "import \"" + a + "\"; int pair(int a, int b) { return a * 100 + b; } int plain() { return pair(MOB_X[0], MOB_Y[0]); } "
+                "int probe() { int before = pair(MOB_X[0], MOB_Y[0]); reload_globals(); return before + pair(MOB_X[0], MOB_Y[0]); }");
+            check_eq(static_cast<script_int>(110), eng->execute("plain()").as_int());
+            check_eq(static_cast<script_int>(220), eng->execute("probe()").as_int(), "refused: " + refused);
+            check_true(refused.find("Cannot retype 'MOB_Y' from array<int> to Y while 'probe' runs") != std::string::npos, "refused: " + refused);
+            check_eq(static_cast<script_int>(10), eng->execute("MOB_Y[0]").as_int(), "the refused declaration declared nothing");
+            eng->execute_file_source(a, retyping_a);
+            check_eq(static_cast<script_int>(107), eng->execute("plain()").as_int(), "applied with no such frame live");
+        });
+
+        // A textual include runs under the includer's unit: its declaration of the includer's global with another type writes that
+        // global in place, and the includer's function compiled against the old type compiles again
+        test("a_textual_include_that_retypes_the_includers_global_recompiles_its_functions", [&]() {
+            auto eng = make_engine();
+            const std::filesystem::path inc = jai::foundry::test_temp_directory() / "retype_rule_include.jai";
+            std::ofstream(inc, std::ios::binary | std::ios::trunc) << "class Y { int operator[](int i) { GX[0] = 99; return 7; } } Y GY = Y();";
+            eng->execute_file_source("D:/virtual/retype_rule/includer.jai",
+                "array<int> GX = [1]; array<int> GY = [10]; int pair(int a, int b) { return a * 100 + b; } int probe() { return pair(GX[0], GY[0]); } "
+                "int first = probe(); include \"" + inc.generic_string() + "\"; int second = probe();");
+            check_eq(static_cast<script_int>(110), eng->execute("first").as_int());
+            check_eq(static_cast<script_int>(107), eng->execute("second").as_int(), "GX[0] is taken before GY[0] writes it");
+        });
+
+        // A class reload that retypes a field: a subclass's method the reload leaves as it was, compiled against the old type, compiles again
+        // (the first argument is an element that is an array, which the callee would otherwise copy only at the bind)
+        test("a_class_reload_that_retypes_a_field_recompiles_the_methods_that_relied_on_its_type", [&]() {
+            auto eng = make_engine();
+            eng->execute("class K { array<array<int>> xs = [[1]]; array<int> ys = [10]; } int pair(array<int> a, int b) { return a[0] * 100 + b; } "
+                         "class D : K { int probe() { return pair(xs[0], ys[0]); } } var the_k = D();");
+            check_eq(static_cast<script_int>(110), eng->execute("the_k.probe()").as_int());
+            eng->execute("class Y { int operator[](int i) { the_k.xs[0][0] = 99; return 7; } } class K { array<array<int>> xs = [[1]]; Y ys = Y(); }");
+            check_eq(static_cast<script_int>(107), eng->execute("the_k.probe()").as_int(), "xs[0] is taken before ys[0] writes it");
+        });
+
+        // A field a class drops while its base declares one of another type is retyped to the base's: what relied on the old type and is
+        // suspended refuses the reload, and once it has ended the reload applies
+        test("a_class_reload_that_uncovers_a_bases_field_of_another_type_retypes_it", [&]() {
+            auto eng = make_engine();
+            const std::string probe = "int probe() { return pair(XS[0], ys[0]); } coroutine int steps() { yield pair(XS[0], ys[0]); yield pair(XS[0], ys[0]); } }";
+            eng->execute("array<int> XS = [1]; class Y { int operator[](int i) { XS[0] = 99; return 7; } } int pair(int a, int b) { return a * 100 + b; } "
+                         "class K { Y ys = Y(); } class D : K { array<int> ys = [10]; " + probe + " D d; auto h = d.steps();");
+            check_eq(static_cast<script_int>(110), eng->execute("h.next()").as_int());
+            std::string refused;
+            try { eng->execute("class D : K { " + probe); } catch (const std::exception& e) { refused = e.what(); }
+            check_true(refused.find("Cannot retype 'D.ys' from array<int> to Y while 'steps' runs") != std::string::npos, "refused: " + refused);
+            check_eq(static_cast<script_int>(110), eng->execute("h.next()").as_int(), "the refused declaration changed nothing");
+            eng->execute("h = null;");
+            eng->execute("class D : K { " + probe);
+            check_eq(static_cast<script_int>(107), eng->execute("d.probe()").as_int(), "XS[0] is taken before ys[0] writes it");
+        });
+
+        // A file reloaded by code without a frame of its own (a coroutine's body, a field's initializer) defines its functions again as any reload does
+        test("a_reload_from_inside_a_coroutine_or_a_field_initializer_applies", [&]() {
+            struct row { const char* held; const char* run; };
+            for (const row& r : {row{"coroutine int steps() { yield again() + one(); yield one(); }", "auto h = steps(); h.next() * 100 + h.next()"},
+                                 row{"class K { static coroutine int steps() { yield again() + one(); yield one(); } }", "auto h = K::steps(); h.next() * 100 + h.next()"},
+                                 row{"class K { int a = again() + one(); int b = one(); }", "K k; k.a * 100 + k.b"}}) {
+                auto eng = make_engine();
+                const std::string file = "D:/virtual/inside_reload/module.jai";
+                eng->add_function("again", [&eng, &file, text = std::string(r.held)]() -> script_int {
+                    eng->execute_file_source(file, "int one() { return 2; } " + text);
+                    return 10;
+                });
+                eng->execute_file_source(file, "int one() { return 1; } " + std::string(r.held));
+                check_eq(static_cast<script_int>(1202), eng->execute(r.run).as_int(), r.run);
+            }
+        });
+
+        // While a base's constructor runs, the object has no place for a field the base lacks: a reload that moves fields waits for it, one that keeps them applies
+        test("a_class_that_moves_fields_is_not_declared_again_while_a_base_of_its_object_is_constructed", [&]() {
+            struct row { const char* held; const char* after; const char* refused; int first; int then; };
+            const std::string text = "' again while an object of 'D' is being constructed";
+            const char* const by_field = "class K { int a = again(); } class D : K { int b = 7; int c = 1; }";
+            const char* const by_body = "class K { int a = 0; K() { a = 4; again(); a += 6; } } class D : K { int b = 7; }";
+            const char* const second = "class U { int u = 1; } class K { int a = 0; K() { a = 4; again(); a += 6; } } class D : U, K { int b = 7; }";
+            for (const row& r : {row{by_field, "class K { int x = 1; int a = 5; } class D : K { int b = 8; int c = 1; }", "K", 1007, 508},
+                                 row{by_field, "class K { string a = \"5\"; }", "K", 1007, 0},
+                                 row{by_field, "class D : K { int b = 8; int c = 1; int e = 5; }", "D", 1007, 1008},
+                                 row{by_field, "class D : K { int b = 8; }", "D", 1007, 1008},
+                                 row{by_field, "class D : K { int b = 8; string c = \"x\"; }", "D", 1007, 1008},
+                                 row{by_field, "class D { int a = 5; int b = 8; int c = 1; }", "D", 1007, 508},
+                                 row{by_field, "var inner = D(); class K { int a = 5; int x = 1; }", "K", 1007, 507},
+                                 row{by_body, "class K { int a = 5; int x = 1; }", "K", 1007, 507},
+                                 row{second, "class K { int a = 5; int x = 1; }", "K", 1007, 507},
+                                 row{"class K { int z = 1; int a = again(); } class D : K { int b = 7; }", "class K { int a = 5; }", "K", 1007, 507},
+                                 row{"class L { int a = again(); } class K : L { int k = 2; } class D : K { int b = 7; }", "class K : L { int k = 3; int x = 1; }", "K", 1007, 1007},
+                                 row{"class K { int a = 0; K() { seen = this; a = again(); } } shared_ptr<K> seen; class D : K { int b = 7; }", "seen.a = 3; class K { int a = 5; int x = 1; }", "K", 1007, 507},
+                                 row{"class K { int a = again(); int b = 7; } class D : K { }", "class D : K { int c = 5; }", "D", 1007, 1007},
+                                 row{"class K { int a = again(); int b = 7; } class D : K { }", "class K { int x = 1; int a = 5; int b = 8; }", "", 1007, 508},   // no field of its own
+                                 row{by_field, "class K { int a = 5; }", "", 1007, 507},
+                                 row{by_field, "class D : K { int c = 1; int b = 7; static int q = 3; int m() { return q; } }", "", 1007, 1007},   // the order moves nothing
+                                 row{by_body, "class D : K { int b = 8; }", "", 1008, 1008},   // its own initializers had not begun
+                                 row{second, "class D : U, K { int b = 8; }", "", 1008, 1008},
+                                 row{second, "class K { int a = 5; }", "", 1007, 507}}) {
+                auto eng = make_engine();
+                std::string refused;
+                bool reloading = false;
+                eng->add_function("again", [&]() -> script_int {
+                    if (std::exchange(reloading, true)) { return 10; }
+                    try { eng->execute(r.after); } catch (const std::exception& e) { refused = e.what(); }
+                    reloading = false;
+                    return 10;
+                });
+                const std::string label = std::string(r.held) + " -> " + r.after;
+                eng->execute(std::string(r.held) + " int made() { auto d = make_shared<D>(); return int(d.a) * 100 + d.b; }");
+                check_eq(static_cast<script_int>(r.first), eng->execute("made()").as_int(), label + ": " + refused);
+                check_true(*r.refused ? refused.find("Cannot declare '" + std::string(r.refused) + text) != std::string::npos : refused.empty(), label + ": " + refused);
+                if (*r.refused) { check_eq(static_cast<script_int>(r.first), eng->execute("made()").as_int(), label + ": the class is as it was"); }
+                if (r.then == 0) { continue; }
+                eng->execute(r.after);
+                check_eq(static_cast<script_int>(r.then), eng->execute("made()").as_int(), label + ": once it is built");
+            }
+        });
+
+        // A level whose initializers have not begun when its class is declared again takes them as they are when it begins, its constructor's own list among them
+        test("a_level_not_begun_takes_the_initializers_of_its_class_declared_again", [&]() {
+            struct row { const char* held; const char* after; const char* run; const char* first; const char* then; };
+            const char* const plain = "class D : K { int b = 7; int c = one(); }";
+            const char* const over = "class D : K { int b = 7; int c = one(); } class E : D { int e = one(); int f = 3; }";
+            const char* const listed = "class D : K { int b = say(\"b\", 7); int c = say(\"c\", 1); int e = say(\"e\", 2); D(int k) : c(say(\"C\", k)), e(say(\"Q\", k)) { log += \"|\"; } }";
+            const char* const loop = "class D : K { int b = 7; int c = one(); int s = 0; D(int k) { for (int i = 0; i < 40; ++i) { s += i * b + k; } } }";
+            const char* const passed = "class D : J { int b = 7; int c = one(); D(int k) : J(tell(k)) {} }";
+            const char* const by_default = "class D : P { int b = 7; int c = one(); int g = 0; D(int k = tell(3)) { g = k; } }";
+            const char* const show = "D d; `${d.a} ${d.b} ${d.c}`";
+            const char* const show_e = "E d; `${d.a} ${d.b} ${d.c} ${d.e} ${d.f}`";
+            for (const row& r : {row{plain, "class D : K { int b = 8; int c = 100; }", show, "5 8 100", "5 8 100"},
+                                 row{plain, "class D : K { int b = 8; int c = 100; }", "auto d = make_shared<D>(); `${d.a} ${d.b} ${d.c}`", "5 8 100", "5 8 100"},
+                                 row{"class D : K { int b = one(); int c = 7; }", "class D : K { int b = 100; int c = 8; }", show, "5 100 8", "5 100 8"},
+                                 row{plain, "class D : K { int b = one() + 40; int c = b + 1; }", show, "5 41 42", "5 41 42"},
+                                 row{"class D : K { int b = 7; int c = 1; }", "class D : K { int b = 8; int c = 100; }", show, "5 8 100", "5 8 100"},
+                                 row{"class D : K { int b = 7; int c = 1; }", "class D : K { int b = one() + 1; int c = b + 1; }", show, "5 2 3", "5 2 3"},
+                                 row{plain, "class D : K { int b; int c; }", show, "5 0 0", "5 0 0"},
+                                 row{"class D : K { int b; int c = one(); }", "class D : K { int b = 8; int c; }", show, "5 8 0", "5 8 0"},
+                                 row{over, "class D : K { int b = 8; int c = 100; }", show_e, "5 8 100 1 3", "5 8 100 1 3"},
+                                 row{over, "class E : D { int e = 50; int f = one() + 50; }", show_e, "5 7 1 50 51", "5 7 1 50 51"},
+                                 row{over, "class D : K { int b = 8; int c = 100; } class E : D { int e = 50; int f = one() + 50; }", show_e, "5 8 100 50 51", "5 8 100 50 51"},
+                                 row{"class U { int u = one(); U() { log += \"U\"; } } class D : K, U { int b = 7; int c = one(); }", "class D : K, U { int b = 8; int c = 100; }",
+                                     "D d; `${d.a} ${d.u} ${d.b} ${d.c} ${log}`", "5 1 8 100 U", "5 1 8 100 U"},
+                                 row{"class U { int u = one(); } class D : U, K { int b = 7; int c = one(); }", "class D : U, K { int b = 8; int c = 100; }",
+                                     "D d; `${d.a} ${d.u} ${d.b} ${d.c}`", "5 1 8 100", "5 1 8 100"},
+                                 row{"class D : K { int b = 7; int c = one(); int s = 0; D(int k) { s = b + c + k; } }", "class D : K { int b = 8; int c = 100; int s = 0; D(int k) { s = -1; } }",
+                                     "D d(1000); `${d.a} ${d.b} ${d.c} ${d.s}`", "5 8 100 1108", "5 8 100 -1"},
+                                 row{listed, "class D : K { int b = say(\"B\", 8); int c = say(\"Z\", 100); int e = say(\"E\", 3); D(int k) : c(5) {} }",
+                                     "D d(9); `${d.a} ${d.b} ${d.c} ${d.e} ${log}`", "5 8 9 9 BCQ|", "5 8 5 3 BE"},
+                                 row{listed, "class D : K { int e = say(\"E\", 3); int c = say(\"Z\", 100); int b = say(\"B\", 8); D(int k) : c(5) {} }",
+                                     "D d(9); `${d.a} ${d.b} ${d.c} ${d.e} ${log}`", "5 8 9 9 QCB|", "5 8 5 3 EB"},
+                                 row{loop, "class D : K { int b = 8; int c = [=](int q) { return q * 2; }(b); int s = 1; D(int k) {} }",
+                                     "D d(1); `${d.a} ${d.b} ${d.c} ${d.s}`", "5 8 16 6281", "5 8 16 1"},
+                                 row{passed, "class D : J { int b = 8; int c = 100; D(int k) : J(1) {} }", "D d(33); `${d.a} ${d.b} ${d.c}`", "33 8 100", "1 8 100"},
+                                 row{passed, "class D : J, V { int b = 8; int c = 100; D(int k) : J(1) {} }", "D d(33); `${d.a} ${d.b} ${d.c} ${log}`", "33 8 100 V", "1 8 100 V"},
+                                 row{passed, "class D { int a = 4; int b = 8; int c = 100; D(int k) {} }", "D d(33); `${d.b} ${d.c}`", "8 100", "8 100"},
+                                 row{by_default, "class D : P { int b = 8; int c = 100; int g = 0; D(int k = 4) {} }", "D d; `${d.a} ${d.b} ${d.c} ${d.g}`", "2 8 100 3", "2 8 100 0"}}) {
+                auto eng = make_engine();
+                bool armed = true;
+                eng->add_function("again", [&]() { if (std::exchange(armed, false)) { eng->execute(std::string("[[warn_mode]];") + r.after); } });
+                eng->execute(std::string("[[warn_mode]]; string log = \"\"; int one() { return 1; } int say(string s, int v) { log += s; return v; } int tell(int v) { again(); return v; } "
+                                         "class K { int a = 0; K() { a = 5; again(); } } class J { int a = 0; J(int x) { a = x; } } class P { int a = 2; } class V { V() { log += \"V\"; } } ") + r.held);
+                const std::string made = std::string("(function() -> string { [[warn_mode]]; ") + std::string(r.run).insert(std::string(r.run).rfind("; `") + 2, "return ") + "; })()";
+                const std::string label = std::string(r.held) + " -> " + r.after;
+                check_eq(std::string(r.first), eng->execute(made).to_string(), label);
+                eng->execute("log = \"\";");
+                check_eq(std::string(r.then), eng->execute(made).to_string(), label + ": once it is built");
+            }
+        });
+
+        // The construction goes on with the initializers it began with, whatever class its own initializer's reload declares
+        test("a_construction_whose_initializer_reloads_its_class_ends_as_it_began", [&]() {
+            for (const char* again : {"class K { int b = 9; int a = 8; }", "class K { string z = \"z\"; int a = again(); int b = a + 1; }", "class K { int a = 8; int c = 7; int b = 9; }"}) {
+                auto eng = make_engine();
+                eng->add_function("again", [&eng, again, armed = std::make_shared<bool>(true)]() -> script_int {
+                    if (std::exchange(*armed, false)) { eng->execute(again); }
+                    return 10;
+                });
+                eng->execute("class K { int a = again(); int b = a + 1; } class D : K { int c = b + 1; }");
+                check_eq(static_cast<script_int>(1011), eng->execute("K k; k.a * 100 + k.b").as_int(), again);
+            }
+        });
+
+        test("a_refused_field_reload_names_what_the_field_becomes", [&]() {
+            struct row { const char* base; const char* q; const char* becomes; const char* after; };
+            for (const row& r : {row{"", "", "no field", "4"}, row{"", "var q = 5;", "var", "4"}, row{"", "int q = 5; int _get_q() { return 70; }", "int with a user accessor", "4"},
+                                 row{"int q = 20;", "", nullptr, "4"}, row{"var q = 20;", "", "var", "4"}, row{"", "float q = 5.0;", nullptr, "4.0"}}) {
+                auto eng = make_engine();
+                const std::string steps = "coroutine string steps() { for (int i = 0; i < 3; ++i) { try { s_ = `${q / 2}`; } catch (e) { s_ = `${e}`; } yield s_; } } }";
+                const std::string named = std::string(r.base) + "|" + r.q;
+                eng->execute("class B { " + std::string(r.base) + " } class C : B { string s_ = \"\"; int q = 8; " + steps + " C c; auto h = c.steps();");
+                check_eq(std::string("4"), eng->execute("h.next()").as_string(), named);
+                const std::string reload = "class C : B { string s_ = \"\"; " + std::string(r.q) + " " + (*r.q || *r.base ? steps : "}");
+                std::string refused;
+                try { eng->execute(reload); } catch (const std::exception& e) { refused = e.what(); }
+                const std::string text = r.becomes ? "Cannot retype 'C.q' from int to " + std::string(r.becomes) + " while 'steps' runs" : "";
+                check_true(text.empty() ? refused.empty() : refused.find(text) != std::string::npos, named + ": " + refused);
+                check_eq(std::string(r.after), eng->execute("h.next()").as_string(), named);
+            }
+        });
+
+        // An auto local deduced from a program variable or a field (an alias, an element of one) holds its type under the same rule: the
+        // code that trusted it compiles again after a retype, and a running frame that relied on it refuses the retype
+        test("a_reload_that_retypes_a_global_recompiles_the_code_an_auto_alias_of_it_relied_on", [&, retyping_a, globals_module]() {
+            auto eng = make_engine();
+            const std::string a = globals_module("retype_rule_alias_globals.jai");
+            eng->execute_file_source("D:/virtual/retype_rule/alias_user.jai",
+                "import \"" + a + "\"; int pair(int a, int b) { return a * 100 + b; } int probe() { auto& y = MOB_Y; return pair(MOB_X[0], y[0]); }");
+            check_eq(static_cast<script_int>(110), eng->execute("probe()").as_int());
+            eng->execute_file_source(a, retyping_a);
+            check_eq(static_cast<script_int>(107), eng->execute("probe()").as_int(), "MOB_X[0] is taken before y[0] writes it");
+        });
+        // A global another function binds a reference to lives in a cell box; code reading it by name holds its fact the same, under the
+        // same rule
+        test("a_reload_that_retypes_a_boxed_global_recompiles_the_code_that_read_it_by_name", [&, retyping_a, globals_module]() {
+            auto eng = make_engine();
+            const std::string a = globals_module("retype_rule_boxed_globals.jai");
+            eng->execute_file_source("D:/virtual/retype_rule/boxed_user.jai",
+                "import \"" + a + "\"; int pair(int a, int b) { return a * 100 + b; } int alias_it() { auto& y = MOB_Y; return y.size(); } "
+                "int probe() { return pair(MOB_X[0], MOB_Y[0]); }");
+            check_eq(static_cast<script_int>(3), eng->execute("alias_it()").as_int());
+            check_eq(static_cast<script_int>(110), eng->execute("probe()").as_int());
+            eng->execute_file_source(a, retyping_a);
+            check_eq(static_cast<script_int>(107), eng->execute("probe()").as_int(), "MOB_X[0] is taken before MOB_Y[0] writes it");
+        });
+        test("a_reload_that_retypes_a_global_recompiles_the_code_an_auto_element_of_it_relied_on", [&]() {
+            auto eng = make_engine();
+            const std::filesystem::path a = jai::foundry::test_temp_directory() / "retype_rule_element_globals.jai";
+            std::ofstream(a, std::ios::binary | std::ios::trunc) << "array<int> MOB_X = [1, 2, 3]; array<array<int>> MOB_R = [[10, 20]];";
+            eng->execute_file_source("D:/virtual/retype_rule/element_user.jai",
+                "import \"" + a.generic_string() + "\"; int pair(int a, int b) { return a * 100 + b; } "
+                "int probe() { auto& row = MOB_R[0]; return pair(MOB_X[0], row[0]); }");
+            check_eq(static_cast<script_int>(110), eng->execute("probe()").as_int());
+            eng->execute_file_source(a.generic_string(),
+                "class Y { int operator[](int i) { MOB_X[0] = 99; return 7; } } array<int> MOB_X = [1, 2, 3]; array<Y> MOB_R = [Y()];");
+            check_eq(static_cast<script_int>(107), eng->execute("probe()").as_int(), "MOB_X[0] is taken before row[0] writes it");
+        });
+        test("a_reload_that_retypes_a_global_a_running_function_relied_on_through_an_auto_alias_is_refused", [&, retyping_a, globals_module]() {
+            auto eng = make_engine();
+            const std::string a = globals_module("retype_rule_alias_live_globals.jai");
+            std::string refused;
+            eng->add_function("reload_globals", [&]() {
+                try { eng->execute_file_source(a, retyping_a); } catch (const std::exception& e) { refused = e.what(); }
+            });
+            eng->execute_file_source("D:/virtual/retype_rule/alias_live_user.jai",
+                "import \"" + a + "\"; int pair(int a, int b) { return a * 100 + b; } "
+                "int probe() { auto& y = MOB_Y; int before = pair(MOB_X[0], y[0]); reload_globals(); return before + pair(MOB_X[0], y[0]); }");
+            check_eq(static_cast<script_int>(220), eng->execute("probe()").as_int(), "refused: " + refused);
+            check_true(refused.find("Cannot retype 'MOB_Y' from array<int> to Y while 'probe' runs") != std::string::npos, "refused: " + refused);
+        });
+        test("a_class_reload_that_retypes_a_field_recompiles_the_methods_an_auto_alias_of_it_relied_on", [&]() {
+            auto eng = make_engine();
+            eng->execute("class K { array<array<int>> xs = [[1]]; array<int> ys = [10]; } int pair(array<int> a, int b) { return a[0] * 100 + b; } "
+                         "class D : K { int probe() { auto& y = ys; return pair(xs[0], y[0]); } } var the_k = D();");
+            check_eq(static_cast<script_int>(110), eng->execute("the_k.probe()").as_int());
+            eng->execute("class Y { int operator[](int i) { the_k.xs[0][0] = 99; return 7; } } class K { array<array<int>> xs = [[1]]; Y ys = Y(); }");
+            check_eq(static_cast<script_int>(107), eng->execute("the_k.probe()").as_int(), "xs[0] is taken before y[0] writes it");
+        });
+
+        // The host running a file an import loaded runs that module's unit: its declarations replace the module's (a const that is
+        // no longer const takes stores, a function's new body is what its callers reach), and the import it was loaded by sees it
+        // current (docs/site/embedding/07-hot-reload.html, the reload a host's run of a file is)
+        const auto write_module = [](const std::filesystem::path& a_path, const std::string& a_text) {
+            std::ofstream(a_path, std::ios::binary | std::ios::trunc) << a_text;
+            std::filesystem::last_write_time(a_path, std::filesystem::last_write_time(a_path) + std::chrono::seconds(2));
+        };
+        // A module rewritten at the same length within the file system's tick of the load that read it keeps its stamp: the engine tells
+        // the versions apart by their bytes (the tick is pinned by setting each version's time back to the first one's)
+        test("a_same_length_rewrite_in_the_tick_of_its_load_is_imported_again", [&]() {
+            auto eng = make_engine();
+            eng->import_recheck_interval(0);
+            const std::filesystem::path m = jai::foundry::test_temp_directory() / "racy_stamp_module.jai";
+            const auto write = [&](int version) { std::ofstream(m, std::ios::binary | std::ios::trunc) << "int racy_version() { return " << version << "; }\n"; };
+            const std::string import_line = "import \"" + m.generic_string() + "\";";
+            write(1);
+            const auto tick = std::filesystem::last_write_time(m);
+            eng->execute(import_line);
+            std::string seen;
+            for (int version = 2; version <= 9; ++version) {   // one digit: every version has the same length
+                write(version);
+                std::filesystem::last_write_time(m, tick);
+                eng->execute(import_line);
+                seen += std::to_string(eng->execute("racy_version()").as_int());
+            }
+            check_eq(std::string("23456789"), seen);
+        });
+
+        test("execute_file_of_an_imported_path_replaces_the_modules_declarations", [&, write_module]() {
+            auto eng = make_engine();
+            eng->import_recheck_interval(0);
+            const std::filesystem::path m = jai::foundry::test_temp_directory() / "execfile_unit_module.jai";
+            write_module(m, "const int K = 3; int twice() { return K * 2; }");
+            const std::filesystem::path u = jai::foundry::test_temp_directory() / "execfile_unit_user.jai";
+            write_module(u, "import \"" + m.generic_string() + "\"; int use() { return twice(); }");
+            eng->execute_file(u.generic_string());
+            check_eq(static_cast<script_int>(6), eng->execute("use()").as_int());
+            write_module(m, "int K = 3; int twice() { return K * 3; }");
+            eng->execute_file(m.generic_string());
+            check_eq(static_cast<script_int>(9), eng->execute("use()").as_int(), "the importer's next call takes the new body");
+            std::string stored;
+            try { eng->execute("K = 7;"); stored = std::to_string(eng->execute("K").as_int()); } catch (const std::exception& e) { stored = e.what(); }
+            check_eq(std::string("7"), stored, "K is no longer const");
+            check_eq(static_cast<script_int>(21), eng->execute("use()").as_int());
+        });
+
+        // ...and the import record is the module's: an import after the host's run re-runs nothing until the file changes again
+        test("an_import_after_execute_file_of_its_path_runs_nothing_new", [&, write_module]() {
+            auto eng = make_engine();
+            eng->import_recheck_interval(0);
+            int runs = 0;
+            eng->add_function("module_ran", [&]() { ++runs; });
+            const std::filesystem::path m = jai::foundry::test_temp_directory() / "execfile_unit_counted.jai";
+            write_module(m, "module_ran(); int VALUE = 1;");
+            eng->execute("import \"" + m.generic_string() + "\";");
+            check_eq(1, runs);
+            write_module(m, "module_ran(); int VALUE = 2;");
+            eng->execute_file(m.generic_string());
+            check_eq(2, runs);
+            eng->execute("import \"" + m.generic_string() + "\";");
+            check_eq(2, runs, "the import finds the module as the host's run left it");
+            check_eq(static_cast<script_int>(2), eng->execute("VALUE").as_int());
+        });
+
+        // A store the checker could not resolve (under [[warn_mode]], a name a computed import declares later) reads the name's const mark
+        // where it runs: a const another unit declared refuses it as one the program declares does, in a function compiled after the
+        // import and in the top level compiled before it; once the module declares the name plain again, the same stores take
+        test("a_store_no_check_resolved_reads_the_const_mark_of_the_name_it_finds", [&, write_module]() {
+            auto eng = make_engine();
+            eng->import_recheck_interval(0);
+            const std::filesystem::path m = jai::foundry::test_temp_directory() / "unresolved_const_module.jai";
+            write_module(m, "const int K = 3;");
+            eng->execute("[[warn_mode]];\nstring path = \"" + m.generic_string() + "\";\nstring log = \"\";\n"
+                         "void run(int n) { for (int i = 0; i < n; ++i) { try { K = i; log += `k${K}`; } catch (e) { log += \"c\"; } } }\n"
+                         "import(path);\nrun(3);\nstring top = \"\";\ntry { K = 9; top = `${K}`; } catch (e) { top = `${e}`; }");
+            check_eq(std::string("ccc"), eng->execute("log").as<std::string>(), "a function compiled after the import");
+            check_eq(std::string("Cannot assign to 'K': it is read-only"), eng->execute("top").as<std::string>(), "the top level compiled before it");
+            check_eq(static_cast<script_int>(3), eng->execute("K").as_int());
+            write_module(m, "int K = 3;");
+            eng->execute("import(path);");
+            eng->execute("log = \"\"; run(2);");
+            check_eq(std::string("k0k1"), eng->execute("log").as<std::string>(), "the module's re-run declared K plain");
+        });
+
+        // A module's re-run that changes whether its variable is const judges the loaded units' writes again: a function compiled while it
+        // was plain refuses the store once it is const, a graft of a writing function in a loop that runs across the re-run included, and
+        // takes it again once a later re-run declares it plain. The user reads the module through a literal import, so the names resolve,
+        // under [[warn_mode]], so the re-run's check of the loaded units reports its writes and applies
+        test("a_rerun_that_makes_a_variable_const_or_plain_judges_the_loaded_writes_again", [&, write_module]() {
+            auto eng = make_engine();
+            eng->import_recheck_interval(0);
+            const std::filesystem::path m = jai::foundry::test_temp_directory() / "const_flip_module.jai";
+            write_module(m, "int K = 1;");
+            eng->add_function("flip_k", [&](const std::string& a_text) {
+                write_module(m, a_text);
+                try { eng->execute_file(m.generic_string()); return std::string(); } catch (const std::exception& e) { return std::string(e.what()); }
+            });
+            eng->execute_file_source("D:/virtual/const_flip/user.jai",
+                "[[warn_mode]];\nimport \"" + m.generic_string() + "\";\n"
+                "string w(int v) { try { K = v; return `${K}`; } catch (e) { return \"c\"; } }\n"
+                "int bump() { try { ++K; return K; } catch (e) { return -1; } }\n"
+                "void put(int v) { K = v; }\n"
+                "string loop3() { string log = \"\"; for (int i = 0; i < 3; ++i) { try { put(i); log += \"s\"; } catch (e) { log += \"c\"; } if (i == 0) { log += flip_k(\"const int K = 1;\"); } } return log; }");
+            check_eq(std::string("2"), eng->execute("w(2)").as<std::string>());
+            check_eq(static_cast<script_int>(3), eng->execute("bump()").as_int());
+            check_eq(std::string("scc"), eng->execute("loop3()").as<std::string>(), "the graft refuses once K is const");
+            check_eq(std::string("c"), eng->execute("w(3)").as<std::string>());
+            check_eq(static_cast<script_int>(-1), eng->execute("bump()").as_int());
+            check_eq(static_cast<script_int>(1), eng->execute("K").as_int());
+            check_eq(std::string(), eng->execute("flip_k(\"int K = 1;\")").as<std::string>());
+            check_eq(std::string("4"), eng->execute("w(4)").as<std::string>(), "plain again");
+        });
+
+        // ...and is refused while code that runs holds such a write judged under the old answer (a function's frame, a program's top level):
+        // the declaration declares nothing, every verdict stays as it was, and the re-run applies once no such code runs
+        test("a_rerun_that_changes_constness_while_running_code_writes_the_name_is_refused", [&, write_module]() {
+            auto flipping = [&](const std::filesystem::path& a_module, std::string& a_refused) {
+                auto eng = make_engine();
+                eng->import_recheck_interval(0);
+                write_module(a_module, "int K = 1;");
+                eng->add_function("flip_k", [&a_refused, &eng = *eng, a_module, write_module]() {
+                    write_module(a_module, "const int K = 5;");
+                    try { eng.execute_file(a_module.generic_string()); } catch (const std::exception& e) { a_refused = e.what(); }
+                });
+                return eng;
+            };
+            std::string refused;
+            const std::filesystem::path m = jai::foundry::test_temp_directory() / "const_flip_refused_module.jai";
+            auto eng = flipping(m, refused);
+            eng->execute_file_source("D:/virtual/const_flip/live_user.jai",
+                "[[warn_mode]];\nimport \"" + m.generic_string() + "\";\nstring probe() { K = 2; flip_k(); K = 3; return `${K}`; }");
+            check_eq(std::string("3"), eng->execute("probe()").as<std::string>(), "the frame's stores take as before");
+            check_true(refused.find("Cannot change whether 'K' is const while 'probe' runs") != std::string::npos, "refused: " + refused);
+            refused.clear();
+            eng->execute("flip_k();");
+            check_eq(std::string(), refused, "applied once no such code runs");
+            check_eq(static_cast<script_int>(5), eng->execute("K").as_int());
+            std::string stored;
+            try { eng->execute("probe();"); } catch (const std::exception& e) { stored = e.what(); }
+            check_true(stored.find("Cannot assign to 'K': it is read-only") != std::string::npos, stored);
+
+            std::string top_refused;
+            const std::filesystem::path m2 = jai::foundry::test_temp_directory() / "const_flip_refused_top_module.jai";
+            auto top = flipping(m2, top_refused);
+            top->execute("[[warn_mode]];\nimport \"" + m2.generic_string() + "\";\nK = 7;\nflip_k();\nK = 8;");
+            check_true(top_refused.find("Cannot change whether 'K' is const while '<script>' runs") != std::string::npos, "refused: " + top_refused);
+            check_eq(static_cast<script_int>(8), top->execute("K").as_int(), "the refused declaration declared nothing");
+        });
+
+        // A body that only uses a name through a var, as the const guard judges, compiles again when a re-run makes the name const: with a
+        // writing operator declared from the start, and with the only writer arriving after the change
+        test("a_use_through_a_var_compiled_before_its_name_became_const_is_judged", [&, write_module]() {
+            const std::string plain = "class P { int n = 0; float operator*(float k) { return k; } }\n";
+            const std::string writing = "class P { int n = 0; float operator*(float k) { n += 1; return k; } }\n";
+            const std::string user = "[[warn_mode]];\nimport \"{0}\";\nstring g() { try { return `${K * 2.0}`; } catch (e) { return `${e}`; } }";
+            for (int writer_first = 0; writer_first < 2; ++writer_first) {
+                auto eng = make_engine();
+                eng->import_recheck_interval(0);
+                const std::filesystem::path m = jai::foundry::test_temp_directory() / ("const_use_later_module" + std::to_string(writer_first) + ".jai");
+                write_module(m, (writer_first ? writing : plain) + "var K = P();");
+                std::string text = user;
+                text.replace(text.find("{0}"), 3, m.generic_string());
+                eng->execute_file_source("D:/virtual/const_use_later/user" + std::to_string(writer_first) + ".jai", text);
+                check_eq(std::string("2.0"), eng->execute("g()").as<std::string>(), "plain");
+                write_module(m, (writer_first ? writing : plain) + "const var K = P();");
+                eng->execute_file(m.generic_string());
+                if (!writer_first) {
+                    check_eq(std::string("2.0"), eng->execute("g()").as<std::string>(), "const with a reading operator");
+                    write_module(m, writing + "const var K = P();");
+                    eng->execute_file(m.generic_string());
+                }
+                const std::string judged = eng->execute("g()").as<std::string>();
+                check_true(judged.find("Cannot call 'operator*' on 'K'") != std::string::npos, std::to_string(writer_first) + " judged: " + judged);
+                check_eq(static_cast<script_int>(0), eng->execute("K.n").as_int(), "the const was never written");
+            }
+        });
+
+        // A body that writes a name compiles again in place when a re-run makes the name const, and its use of the name through a var is
+        // judged from then on: with a writing operator declared from the start, and with the only writer arriving after the change (the
+        // body compiled again while no class could write, so the chunk its holders keep guards the use)
+        test("a_use_through_a_var_in_a_body_compiled_again_for_a_const_change_is_judged", [&, write_module]() {
+            const std::string plain = "class P { int n = 0; float operator*(float k) { return k; } }\n";
+            const std::string writing = "class P { int n = 0; float operator*(float k) { n += 1; return k; } }\n";
+            const std::string user = "[[warn_mode]];\nimport \"{0}\";\nbool w = false;\nstring g() { if (w) { K = P(); } try { return `${K * 2.0}`; } catch (e) { return `${e}`; } }";
+            for (int writer_first = 0; writer_first < 2; ++writer_first) {
+                auto eng = make_engine();
+                eng->import_recheck_interval(0);
+                const std::filesystem::path m = jai::foundry::test_temp_directory() / ("const_later_var_module" + std::to_string(writer_first) + ".jai");
+                write_module(m, (writer_first ? writing : plain) + "var K = P();");
+                std::string text = user;
+                text.replace(text.find("{0}"), 3, m.generic_string());
+                eng->execute_file_source("D:/virtual/const_later/var_user" + std::to_string(writer_first) + ".jai", text);
+                check_eq(std::string("2.0"), eng->execute("g()").as<std::string>(), "plain");
+                write_module(m, (writer_first ? writing : plain) + "const var K = P();");
+                eng->execute_file(m.generic_string());
+                if (!writer_first) {
+                    check_eq(std::string("2.0"), eng->execute("g()").as<std::string>(), "const with a reading operator");
+                    write_module(m, writing + "const var K = P();");
+                    eng->execute_file(m.generic_string());
+                }
+                const std::string judged = eng->execute("g()").as<std::string>();
+                check_true(judged.find("Cannot call 'operator*' on 'K'") != std::string::npos, std::to_string(writer_first) + " judged: " + judged);
+                check_eq(static_cast<script_int>(0), eng->execute("K.n").as_int(), "the const was never written");
+            }
+        });
+
+        // A refused change of const-ness takes back the judgment of every use through a var as well: a function whose writing operator on
+        // the const reached through a var is judged when it runs keeps that judgment after a re-run that would make the name plain is refused
+        test("a_refused_change_to_plain_leaves_a_use_through_a_var_judged", [&, write_module]() {
+            auto eng = make_engine();
+            eng->import_recheck_interval(0);
+            const std::string writer = "class W { int n = 0; float operator*(float k) { n += 1; return k; } }\n";
+            const std::filesystem::path m = jai::foundry::test_temp_directory() / "const_flip_var_module.jai";
+            write_module(m, writer + "const var K = W();");
+            std::string refused;
+            eng->add_function("unflip_k", [&]() {
+                write_module(m, writer + "var K = W();");
+                try { eng->execute_file(m.generic_string()); } catch (const std::exception& e) { refused = e.what(); }
+            });
+            eng->execute_file_source("D:/virtual/const_flip/var_user.jai",
+                "[[warn_mode]];\nimport \"" + m.generic_string() + "\";\n"
+                "string g() { try { return `${K * 2.0}`; } catch (e) { return `${e}`; } }\n"
+                "string probe() { unflip_k(); if (K.n < 0) { float a = K * 1.0; } return \"ran\"; }");
+            const std::string judged = eng->execute("g()").as<std::string>();
+            check_true(judged.find("Cannot call 'operator*' on 'K'") != std::string::npos, "judged before: " + judged);
+            check_eq(std::string("ran"), eng->execute("probe()").as<std::string>());
+            check_true(refused.find("Cannot change whether 'K' is const while 'probe' runs") != std::string::npos, "refused: " + refused);
+            const std::string after = eng->execute("g()").as<std::string>();
+            check_true(after.find("Cannot call 'operator*' on 'K'") != std::string::npos, "judged after the refusal: " + after);
+            check_eq(static_cast<script_int>(0), eng->execute("K.n").as_int(), "the const was never written");
+        });
+
+        // A reload its check rejects applies nothing, the verdicts of the loaded units' writes included: a function that stores to the
+        // module's variable keeps storing after an edit that would have made the variable const fails the check
+        test("a_rejected_reload_leaves_the_loaded_writes_judged_as_they_were", [&, write_module]() {
+            auto eng = make_engine();
+            eng->import_recheck_interval(0);
+            const std::filesystem::path m = jai::foundry::test_temp_directory() / "const_flip_rejected_module.jai";
+            write_module(m, "int K = 1;");
+            eng->execute_file_source("D:/virtual/const_flip/strict_user.jai",
+                "import \"" + m.generic_string() + "\";\nstring w(int v) { try { K = v; return `${K}`; } catch (e) { return \"c\"; } }");
+            check_eq(std::string("2"), eng->execute("w(2)").as<std::string>());
+            write_module(m, "const int K = 1;");
+            std::string rejected;
+            try { eng->execute_file(m.generic_string()); } catch (const std::exception& e) { rejected = e.what(); }
+            check_true(rejected.find("cannot assign to const 'K'") != std::string::npos, "rejected: " + rejected);
+            check_eq(std::string("3"), eng->execute("w(3)").as<std::string>());
+        });
+
+        // A module's re-run that fails as it runs leaves the program's check tables as they were: a declaration the failure kept from running
+        // (a const after the throw) is nothing a later unit's check reads, so the variable stays assignable, as it is
+        test("a_rerun_that_fails_as_it_runs_leaves_no_declaration_it_did_not_run", [&, write_module]() {
+            auto eng = make_engine();
+            eng->import_recheck_interval(0);
+            const std::filesystem::path m = jai::foundry::test_temp_directory() / "failed_rerun_module.jai";
+            write_module(m, "int K = 1;");
+            const std::string load = "import \"" + m.generic_string() + "\";";
+            eng->execute(load);
+            write_module(m, "throw \"stop\";\nconst int K = 2;");
+            std::string failed;
+            try { eng->execute(load); } catch (const std::exception& e) { failed = e.what(); }
+            check_true(failed.find("stop") != std::string::npos, "failed: " + failed);
+            std::string stored;
+            try { eng->execute("K = 5;"); stored = std::to_string(eng->execute("K").as_int()); } catch (const std::exception& e) { stored = e.what(); }
+            check_eq(std::string("5"), stored);
+        });
+
+        // A re-run of the same unit whose declaration without an initializer changes the variable's type keeps the value as cast<T>
+        // converts it (a number widened or truncated toward zero, any value to its text); a value with no such conversion takes the type's
+        // default. Every route that runs the unit again keeps it: the host's run of the file and an import that finds the file changed
+        test("a_rerun_that_retypes_a_variable_without_an_initializer_keeps_its_value_by_the_cast_rule", [&, write_module]() {
+            const std::string first = "class Crate { int n = 1; } int G = 6; float H = 6.5; float N = -6.5; int S = 42; array<int> A = [1, 2]; Crate C = Crate();";
+            const std::string retyped = "class Crate { int n = 1; } float G; int H; int N; string S; string A; int C;";
+            const std::string read = "`${G} ${reflect::type_of(G)} | ${H} ${reflect::type_of(H)} | ${N} | ${S} ${reflect::type_of(S)} | ${A} | ${C}`";
+            const std::string expected = "6.0 float | 6 int | -6 | 42 string | " + std::string("[1, 2]") + " | 0";
+            {
+                auto eng = make_engine();
+                jai::stdlib::register_all(*eng);
+                const std::string path = (jai::foundry::test_temp_directory() / "rerun_retype_host.jai").generic_string();
+                eng->execute_file_source(path, first);
+                eng->execute_file_source(path, retyped);
+                check_eq(expected, eng->execute(read).as<std::string>(), "the host's run of the file again");
+                eng->execute_file_source(path, "float G; int H; int N; string S; string A; int C;");
+                check_eq(expected, eng->execute(read).as<std::string>(), "a re-run that keeps each type keeps each value");
+            }
+            {
+                auto eng = make_engine();
+                jai::stdlib::register_all(*eng);
+                eng->import_recheck_interval(0);
+                const std::filesystem::path m = jai::foundry::test_temp_directory() / "rerun_retype_import.jai";
+                write_module(m, first);
+                eng->execute("void load_state() { import \"" + m.generic_string() + "\"; }\nload_state();");
+                write_module(m, retyped);
+                eng->execute("load_state();");
+                check_eq(expected, eng->execute(read).as<std::string>(), "an import that finds the file changed");
+            }
+        });
+
+        // Another unit's declaration of the name is a new variable (docs/site/guide/10-modules.html, Program-scope redeclarations): one
+        // without an initializer starts at its type's default, and the code of the unit that declared the name first keeps reading its own
+        test("another_units_declaration_without_an_initializer_is_a_new_variable_at_its_types_default", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(*eng);
+            eng->execute("int P = 6; string own_p() { return `${P} ${reflect::type_of(P)}`; }");
+            eng->execute("float P;");
+            check_eq(std::string("6 int"), eng->execute("own_p()").as<std::string>(), "the first unit's code reads its own cell");
+            check_eq(std::string("0.0 float"), eng->execute("`${P} ${reflect::type_of(P)}`").as<std::string>(), "a later unit reads the newest");
+        });
+
+        // The same text executed again is its unit run again: its declarations are the newest binding once more, so a variable another
+        // unit declared since reads the re-run's value (a const too: the re-run declares it again)
+        test("the_same_text_executed_again_is_the_newest_binding_of_its_names", [this]() {
+            auto eng = make_engine();
+            eng->execute("const int K = 1; int J = 1;");
+            eng->execute("const int K = 2; int J = 2;");
+            check_eq(std::string("2 2"), eng->execute("`${K} ${J}`").as<std::string>());
+            eng->execute("const int K = 1; int J = 1;");
+            check_eq(std::string("1 1"), eng->execute("`${K} ${J}`").as<std::string>(), "the first text's cells are the binding again");
+            eng->execute("int L;");
+            eng->execute("L = 5;");
+            eng->execute("int L = 9;");
+            eng->execute("int L;");
+            check_eq(static_cast<script_int>(5), eng->execute("L").as_int(), "a re-run with no initializer keeps its own value and is the binding again");
+        });
+
+        // An object holds exactly the fields its class declares (guide 07-classes): a name a reload took away is refused at every store, at the site's
+        // first one and at those its cache serves, while the hook still reads and writes the field
+        test("a_field_a_reload_drops_takes_no_store", [this]() {
+            const std::string program = R"(
+                [[warn_mode]];
+                class P { int x = 1; int k = 5; array<int> a = [3]; }
+                class Q : P { void whole() { this.k = 9; } }
+                void named(var& v) { v = 5; }
+                P old; Q der; shared_ptr<P> h = make_shared<P>(); array<P> ps = [P()]; map<string, P> m; m["k"] = P();
+                string three(function<void()> f) { string r = ""; for (int i = 0; i < 3; ++i) { try { f(); r += "ok;"; } catch (e) { r += to_string(e) + ";"; } } return r; }
+                string local() { return three([]() { P o; o.k = 7; }); }
+                string live() { return three([]() { old.k = 7; }); }
+                string derived() { return three([]() { der.k = 7; }); }
+                string whole() { return three([]() { der.whole(); }); }
+                string handle() { return three([]() { h.k = 7; }); }
+                string element() { return three([]() { ps[0].k = 7; }); }
+                string entry() { return three([]() { m["k"].k = 7; }); }
+                string text() { return three([]() { old.k = "s"; }); }
+                string list() { return three([]() { old.a = [1, 2]; }); }
+                string untyped() { return three([]() { var o = P(); o.k = 7; }); }
+                string compound() { return three([]() { old.k += 1; }); }
+                string ref() { return three([]() { var& r = old.k; r = 3; }); }
+                string argument() { return three([]() { named(old.k); }); }
+                string mirror() { return three([]() { reflect::set(old, "k", 7); }); }
+                string mid(int n) { int took = 0; int refused = 0; P o; for (int i = 0; i < n; ++i) { try { o.k = i; took += 1; } catch (e) { refused += 1; } } return `${took} ${refused}`; }
+            )";
+            const auto thrice = [](const std::string& text) { return text + ";" + text + ";" + text + ";"; };
+            const std::string p = thrice("Cannot assign to 'k': P has no such member"), q = thrice("Cannot assign to 'k': Q has no such member"), none = thrice("P has no member 'k'");
+            const std::vector<std::pair<std::string, std::string>> doors = {
+                {"local", p}, {"live", p}, {"derived", q}, {"whole", q}, {"handle", p}, {"element", p}, {"entry", p}, {"text", p}, {"untyped", p},
+                {"list", thrice("Cannot assign to 'a': P has no such member")}, {"compound", none}, {"ref", none}, {"argument", none},
+                {"mirror", thrice("reflect::set: 'P' has no member 'k'")}};
+            for (const bool warm : {false, true}) {
+                auto eng = make_engine();
+                stdlib::register_all(*eng);
+                eng->execute(program);
+                if (warm) {
+                    for (const auto& [name, refusal] : doors) { if (name != "text") { check_eq(std::string("ok;ok;ok;"), eng->execute(name + "();").to_string(), name + " before the reload"); } }
+                    check_eq(std::string("300 0"), eng->execute("mid(300);").to_string());
+                }
+                eng->execute("[[warn_mode]]; class P { int x = 1; }");
+                for (const auto& [name, refusal] : doors) { check_eq(refusal, eng->execute(name + "();").to_string(), name + (warm ? " at a site that stored" : " at a new site")); }
+                check_eq(std::string("0 300"), eng->execute("mid(300);").to_string(), "a loop of stores");
+                eng->execute("[[warn_mode]]; class P { int x = 1; int k = 8; }");
+                check_eq(std::string("8 8"), eng->execute("`${old.k} ${der.k}`;").to_string(), "the field comes back at its initializer");
+                check_eq(std::string("ok;ok;ok;"), eng->execute("live();").to_string(), "and takes stores");
+                check_eq(std::string("7"), eng->execute("old.k;").to_string());
+                std::string raised;
+                try { eng->execute("[[warn_mode]]; class P { int x = 1; static int s = [1, 2][5]; }"); } catch (const std::exception& e) { raised = e.what(); }
+                check_true(!raised.empty(), "a reload that raises");
+                check_eq(std::string("ok;ok;ok;"), eng->execute("live();").to_string(), "a rejected reload drops nothing");
+            }
+        });
+
+        test("a_hook_reads_and_writes_the_field_its_reload_drops", [this]() {
+            auto eng = make_engine();
+            eng->execute("[[warn_mode]]; string log = \"\"; class P { int x = 1; array<int> a = [3, 4]; } class Q : P { int y = 5; } P old; Q der; old.a = [5, 6];");
+            eng->execute("[[warn_mode]]; class P { int x = 1; void hot_reload_migrate() { x = a[0] + this.a[1]; a = [7]; this.a.push(8); this.a[0] = 9; log += `${x} ${this.a};`; } }");
+            check_eq(std::string("11 [9, 8];7 [9, 8];"), eng->execute("log;").to_string());
+            check_eq(std::string("11 7"), eng->execute("`${old.x} ${der.x}`;").to_string());
+            std::string raised;
+            try { eng->execute("[[warn_mode]]; old.a = [1];"); } catch (const std::exception& e) { raised = e.what(); }
+            check_true(raised.find("Cannot assign to 'a': P has no such member") != std::string::npos, raised);
+        });
+
+        // the slot a dropped field leaves holds nothing, so the class is judged by the fields it has, as a program loaded with it is
+        test("a_dropped_field_says_nothing_about_its_class", [this]() {
+            for (const bool dropped : {false, true}) {
+                auto eng = make_engine();
+                eng->execute(std::string("[[warn_mode]]; string log = \"\"; class Other { int y = 1; Other() {} Other(const Other& o) { y = o.y; } } class P { int x = 1; ") +
+                             (dropped ? "array<int> a; " : "") + "P() {} ~P() { log += \"~P \"; } }\n"
+                             "P give(P p) { return p; } string run() { log = \"\"; { P q = give(P()); log += \"| \"; } return log; }");
+                if (dropped) { eng->execute("[[warn_mode]]; class P { int x = 1; P() {} ~P() { log += \"~P \"; } }"); }
+                check_eq(std::string("| ~P "), eng->execute("run();").to_string(), "a parameter's return moves");
+            }
+            for (const bool dropped : {false, true}) {
+                auto eng = make_engine();
+                eng->execute(std::string("[[warn_mode]]; int counted = 0; class Loud { int z = 1; ~Loud() { counted += 1; } } class P { int x = 1; ") + (dropped ? "array<int> a; " : "") +
+                             "} string run() { array<P> ps = [P(), P(), P()]; parallel_for (P& p : ps) { P q = p; q.x += 1; p.x = q.x; } return `${ps[0].x} ${ps[2].x} ${counted}`; }");
+                if (dropped) { eng->execute("[[warn_mode]]; class P { int x = 1; }"); }
+                check_eq(std::string("2 2 0"), eng->execute("run();").to_string(), "a parallel body copies the object");
+            }
         });
     }
 };

@@ -28,11 +28,15 @@
 
 namespace jai {
 
+    namespace sandbox_detail { struct sandbox_frame; }
+
     // Forward declaration
     class environment;
     class engine;
+    class execution_backend;
     class class_instance;
     class class_definition;
+    class expression;
     
     // Forward declaration for conversion registry helper
     namespace conversions {
@@ -55,11 +59,14 @@ namespace jai {
         // (value.cpp): "Cannot convert string to int"
         [[noreturn]] void throw_conversion_error(const script_value& value, const char* target);
         error_propagator conversion_error(const script_value& value, const char* target, runtime_error_code code = runtime_error_code::type_mismatch);
+        error_propagator bound_arity_error(engine* eng, size_t expected, size_t got);   // "Function expects 2 arguments, got 1"
+        // An array for a std::pair or std::tuple whose length is not the tuple's: "Cannot convert an array of 3 elements to a tuple of 2 elements"
+        [[noreturn]] void throw_tuple_length_error(size_t a_got, size_t a_want);
     }
 
     // shared_ptr extraction (engine.cpp): locks an extended object's weakly held owner
     // (null once the object died); an owning native object is returned as is.
-    namespace detail { class object_ref; struct object_borrow_record; }
+    namespace detail { class object_ref; struct object_borrow_record; class block_pool_set; struct parallel_method_pin_table; }
     std::shared_ptr<void> engine_lock_instance_cpp_object(engine* eng, const detail::object_ref& instance_data);
     
 	namespace detail {
@@ -67,9 +74,21 @@ namespace jai {
 		// A method lane's bound object argument (conversion_registry.cpp): the object as `target`, else null; the handle a
 		// shared_ptr parameter takes (empty for null), false when the ordinary call's extraction would refuse it
 		void* lane_object_pointer(const script_value& value, const std::type_info& target);
+		// what a direct lane's reference argument names where reading it runs no getter and cannot raise, else null
+		const script_value* lane_referent(const script_value& reference) noexcept;
 		bool lane_object_handle(const script_value& value, const std::type_info& target, std::shared_ptr<void>& out);
+		// A by-value parameter's or store's object no name, slot or handle reaches (a call's result, a construction), as `target`:
+		// it moves, as C++ moves a prvalue (null: anything else, which is copied)
+		void* movable_argument_object(const script_value& value, const std::type_info& target);
+		[[noreturn]] void refuse_argument_copy(const script_value& value);
+		[[noreturn]] void refuse_cpp_object_copy(std::string_view type_name);
+		// a C++ operator or conversion bound non-const: some class can now run a writing one (engine::const_writers_possible_)
+		void note_host_writer(engine& eng, std::string_view method);
+		// a C++ operator that stores back through the T& it takes its right operand by (operand_place.hpp)
+		void note_host_operand_writer(engine& eng, std::string_view name);
 		// a handle into an object a host method returned by reference keeps the receiver's object alive
 		void anchor_to_receiver(script_value& result, const script_value& receiver);
+		object_ref receiver_pin(const script_value& receiver);   // what a view of the receiver's member holds to keep it alive
 	}
 
     // Forward declaration for friend access
@@ -97,6 +116,9 @@ namespace jai {
     // a map a C++ binding treats as a script map: a std::map, or script_map itself
     template <typename T>
     inline constexpr bool is_script_map_like_v = is_specialization_v<T, std::map> || std::is_same_v<T, script_map>;
+    // a std::pair or std::tuple: a C++ binding hands it across as an array<var> of its elements in order
+    template <typename T>
+    inline constexpr bool is_host_tuple_v = is_specialization_v<T, std::tuple> || is_specialization_v<T, std::pair>;
 
     // Convert a double to script_int (int64) with DEFINED behavior for NaN, +/-inf,
     // and out-of-range values. A plain static_cast of those to a 64-bit integer is
@@ -114,8 +136,11 @@ namespace detail {
     // Out of line (schema_binding.cpp) so a binding TU does not instantiate the class and instance machinery
     std::shared_ptr<class_definition> make_class_definition(std::string_view name, uint64_t type_id, engine* eng);
     strong_ptr<class_instance> make_native_instance(class_definition& def, std::string_view name, std::shared_ptr<void> object, engine* eng);
-    // A C++ object the call just made (a constructor's, a copy's): on a parallel chunk the chunk owns it (class_instance::region_tag)
+    // A C++ object the call just made (a constructor's, a copy's): on a parallel chunk the chunk owns it (class_instance::region_tag,
+    // host_holder::region_tag)
     void note_region_made(const script_value& value, engine* eng);
+    // A C++ member object a property read bound by reference: on a parallel chunk it is the chunk's when its owner is
+    void note_region_part(const script_value& part, const script_value& owner, engine* eng);
 
     // The counts of a strong_ptr<class_instance> where class_instance is incomplete: its control block sits a fixed distance
     // before it (class_runtime.hpp checks the distance against cb_storage_offset); the last release dies out of line (value.cpp)
@@ -256,7 +281,7 @@ namespace detail {
         // One step of that list: a value into its placeholder, a map entry into its copied map, an object slot onto its
         // copied array, or the end of an instance's copy (its C++ object, after its fields)
         struct deep_copy_item {
-            enum class step : uint8_t { value, entry, slot, finish, finish_overflow, watched_end };
+            enum class step : uint8_t { value, entry, slot, finish, watched_end };
             step what;
             const void* source;
             void* dest;
@@ -267,10 +292,11 @@ namespace detail {
         // an untyped array and a map, which count once around their elements), and whether a closure or a coroutine bound to
         // a class instance was met under one. The outermost watched copy that met one binds, inside the copy, every callable
         // that was bound to an instance inside the original. A typed buffer and an instance whose class cannot hold a
-        // callable never read or write either
+        // callable never read or write either. view: a detach that is a parallel worker's view (script_value::parallel_detached_copy)
         struct deep_copy_work : std::vector<deep_copy_item> {
             uint32_t watched = 0;
-            uint32_t met_bound_callable = 0;   // a flag, sized so the two are one word a copy clears beside its list
+            uint32_t met_bound_callable = 0;   // flags
+            worker_view* view = nullptr;
         };
     }
 
@@ -289,6 +315,8 @@ namespace detail {
         friend struct std::pair;
         template<typename... Types>
         friend class std::tuple;
+        friend class engine;
+        friend struct sandbox_detail::sandbox_frame;
         
     private:
         // Private default constructor - ONLY for std::map operator[] compatibility
@@ -354,7 +382,7 @@ namespace detail {
         // storage's relocating move already lands the source at TYPEID_NULL (which also
         // clears any cpp_bound box — the binding lives in the storage), so no second
         // nulling assignment runs here
-        script_value(script_value&& other) noexcept
+        JAI_FORCEINLINE script_value(script_value&& other) noexcept
             : storage_(std::move(other.storage_), storage::whole_word{}) {}
 
         script_value& operator=(script_value&& other) noexcept {
@@ -368,6 +396,7 @@ namespace detail {
         
         // Explicit deep copy method
         script_value clone() const;
+        script_value worker_node(detail::worker_view& a_view, engine* a_engine, bool a_lent = false) const;
 #ifdef JAISCRIPT_VM_COVERAGE
         script_value clone_uncounted() const;   // the copy census's clone() is a counting wrapper (detail/copy_census.hpp)
 #endif
@@ -425,17 +454,20 @@ namespace detail {
         // Value-semantic content only (null/int/float/string/char/bool + arrays/maps of
         // the same); throws jai::runtime_error naming the offending type otherwise.
         // collected_types (optional) receives every node's type_info for the region's
-        // pre-warm pass; collected_nodes (optional) receives the address of every heavy
-        // node the copy MINTED (string/array/map payloads) so the region can later
-        // recognize results that alias a worker-provisioned value.
-        script_value parallel_detached_copy(engine* eng, std::vector<type_info*>* collected_types = nullptr,
-                                            std::vector<const void*>* collected_nodes = nullptr) const;
+        // pre-warm pass.
+        // a_view: the copy is a worker's view of a captured value, which the serial loop never copies. It holds instances of value
+        // classes as well, their members' copies with no copy constructor run, reads the elements of arrays of numbers, math
+        // vectors and inline objects where the program keeps them, copies one of any other class only once the worker gets to it
+        // (worker_node), and has none of the arrays the region's lanes write
+        script_value parallel_detached_copy(engine* eng, std::vector<type_info*>* collected_types = nullptr, detail::worker_view* a_view = nullptr) const;
         // One level of the detach, its nested values inline up to detail::k_inline_copy_depth and on a work list below, as
         // clone_level
-        script_value parallel_detached_level(engine* eng, std::vector<type_info*>* collected_types, std::vector<const void*>* collected_nodes,
+        script_value parallel_detached_level(engine* eng, std::vector<type_info*>* collected_types,
                                              detail::deep_copy_work& work, unsigned depth) const;
-        void parallel_detached_subtree_into(engine* eng, script_value& dest, std::vector<type_info*>* collected_types,
-                                            std::vector<const void*>* collected_nodes) const;
+        void parallel_detached_subtree_into(engine* eng, script_value& dest, std::vector<type_info*>* collected_types, detail::worker_view* a_view) const;
+        void parallel_detached_into(script_value& dest, engine* eng, std::vector<type_info*>* collected_types, detail::deep_copy_work& work, unsigned depth) const;
+        static script_value parallel_detached_object(const object_holder* a_held, const type_info_ptr& a_tag, engine* eng, std::vector<type_info*>* collected_types,
+                                                     detail::deep_copy_work& work, unsigned depth);
         // A parallel worker's view of a captured C++ class instance (the barrier makes one per worker): a new instance and
         // holders of its own over the same C++ object, so no count a worker moves is another thread's
         script_value parallel_host_view() const;
@@ -451,10 +483,7 @@ namespace detail {
         // region. Borrows are region-internal: the store kernel (clone_for_assignment)
         // and the region's result path materialize them via the silent deep clone, so no
         // borrow survives the join. `source` must be a (deref'd) array or map.
-        // A sliced borrow (an array only) hands out its elements' own handles: the region proved every element exclusive and
-        // reads each one from a single worker (parallel_reduce's input, read chunk by chunk)
-        static script_value make_parallel_borrow(const script_value& source, engine* eng, bool sliced = false);
-        bool is_sliced_parallel_borrow() const noexcept;
+        static script_value make_parallel_borrow(const script_value& source, engine* eng);
         // Viewed container accessors (nullptr when the borrow is of the other kind).
         // Arrays hand back the NODE (its address is the identity; callers dispatch on its kind).
         const script_array* parallel_borrow_array() const noexcept;
@@ -467,6 +496,8 @@ namespace detail {
     public:
         // Engine-aware factory methods (preferred - ALWAYS use these)
         static script_value make_array(type_info_ptr element_type, engine* eng);
+        // `room` elements reserved up front (0: no buffer until the first push, as an empty literal holds)
+        static script_value make_array(type_info_ptr element_type, engine* eng, size_t room);
         static script_value make_map(type_info_ptr keyType, type_info_ptr valueType, engine* eng);
         static script_value make_object(std::string_view type_name, detail::object_ref data, engine* eng);
         // Optimized version with cached type_id
@@ -479,6 +510,8 @@ namespace detail {
         static script_value make_cpp_reference(std::string_view type_name, uint64_t type_id, void* object,
                                                std::weak_ptr<void> owner, engine* eng);
     public:
+        // the stamp of a reference to container[index], a holder's or a place's
+        static type_info* element_reference_type(const script_array& container, size_t index, engine& eng);
         // Reallocation-safe reference to a vector element (range-for auto&, arr[i] lvalue):
         // holds the owning container + index so deref/assign-through recompute the element
         // address each time and bounds-check it (see reference_holder::container).
@@ -488,6 +521,9 @@ namespace detail {
         // "Reference to a removed array element", as the reference minted in range would (the VM's cell flush of an alias)
         static script_value make_removed_element_reference(const strong_ptr<script_array>& container, size_t index,
                                                            engine* eng, type_info_ptr element_type);
+        // What a worker's copy of a captured value holds where the value holds an array the region's lanes write: every read of it raises
+        static script_value make_withheld_reference(type_info_ptr type, engine* eng, const void* a_key = nullptr);
+        bool withheld() const noexcept;
         // Instance-pinned reference to a class field: deref/assign-through re-resolve the
         // field node by id (never a cached address), so hot reload cannot dangle it.
         static script_value make_field_reference(strong_ptr<class_instance> owner, uint64_t field_id,
@@ -508,6 +544,11 @@ namespace detail {
         static void bind_view(const script_value& reference) noexcept;
         // The reference a U& binding makes of a handle lvalue: it names the handle's object (value.cpp)
         static script_value make_object_view(const script_value& handle, engine* eng);
+        // For a loop variable, whose next pass takes the reference the last one had where nothing kept it: a view named over another handle's object.
+        // False: a new one is made
+        static bool repoint_object_view(script_value& view, const script_value& handle, engine* eng);
+        static bool repoint_object_view(script_value& view, const strong_ptr<object_holder>& object, const type_info* handle_tag, engine* eng);
+        static bool repoint_object_view(script_value& view, const script_array& handles, size_t index, engine* eng);
         // The live element and map-entry references into a container (value.cpp's view list): what the container let go of
         // they name no more. An element change: its kind, its index or range, and an in-place filter's keep marks.
         struct element_view_change {
@@ -524,24 +565,24 @@ namespace detail {
         // cell keeps the value alive for as long as any handle exists (escape-legal semantics).
         // `boxed` must not itself be a reference (callers deref first).
         static script_value make_cell_reference(script_value&& boxed, engine* eng);
-        // Cells a lambda shares by reference close a cycle through the closures they hold (cell -> function -> capture
-        // environment -> cell). A frame that shares cells gathers its cell references before its locals die, and after
-        // they die release_cell_cycles clears the cells only that cycle still holds: refcount arithmetic over those cells
-        // and the closures they reach, never a heap scan. A cell an escaped closure keeps is checked again later (a weak
-        // list swept as it grows) and at engine teardown (release_deferred_cell_cycles).
-        static void gather_shared_cells(const script_value* values, size_t count, std::vector<script_value>& out);
+        // The cells lambdas share by reference. A local captured so dies at its slot's turn, as any local does: nothing holds its cell by
+        // then when the closures that captured it were declared after it. A cell still held is decided by counting the handles its scope
+        // accounts for (cell_graph): one only the scope's own values reach, a recursive closure's say, ends there; one reached from
+        // outside, or from an object whose destructor may yet call the closure, lives on with that holder, and one in a cycle is looked
+        // at again as its frame ends, as the list grows and at the engine's teardown.
+        struct scope_slot { uint32_t slot; bool reference; };   // reference: declared as one, its cell is another variable's
         static bool is_shared_cell(const script_value& value) noexcept;   // a cell something besides `value` holds too
+        // `slot` of a frame's `slots` takes its turn, its cell shared; `scope`: its scope's slots below it
+        static void end_shared_slot(script_value* slots, size_t slot, const std::vector<scope_slot>& scope, engine* eng);
+        static size_t listed_cells(engine* eng) noexcept;
+        static void recheck_cells(size_t first, engine* eng);   // the ones listed since listed_cells said `first`
         static size_t reference_holders(const script_value& value) noexcept;   // the handles on a reference's holder, 0 for a value
-        static void release_cell_cycles(std::vector<script_value>& cells, engine* eng);
-        static bool release_plain_cells(std::vector<script_value>& cells, engine* eng);
         static void release_deferred_cell_cycles(engine* eng);
         // Map-entry reference: pins the owning map (strong) and re-resolves find(key) on
         // every deref/assign-through - an erased entry errors instead of dangling, and a
         // reference into a temporary map keeps the map alive. entry: the key's value as the site found it (null when absent).
         static script_value make_map_entry_reference(const strong_ptr<script_map>& map_storage, const script_value& key,
                                                      const script_value* entry, engine* eng, type_info_ptr value_type);
-        // the memory charge a map-entry reference's mint takes: a site that elides the mint charges it in its place
-        static size_t map_entry_reference_charge() noexcept;
         // CPP-MEMBER reference (a binder member-pointer property the cpp_bound box can decode):
         // the referent IS the C++ member at `address`; object_pin keeps the object alive,
         // `receiver` is the handle the property was bound on.
@@ -574,7 +615,8 @@ namespace detail {
         // Factory method for C++ bound values
         // NOTE: Implementation is in value_impl.hpp (include after engine.hpp)
         template<typename T>
-        static script_value make_cpp_bound(T* target, engine* eng);
+        static script_value make_cpp_bound(T* target, engine* eng, const class_definition* known = nullptr);   // known: T's class, where the caller has it
+        static script_value make_bound_object(const class_definition& cd, void* object, engine* eng);   // a T& result: the live object, not owned
         // The engine tag a bound box of that semantic index carries (int/float/bool/string)
         static type_info_ptr cpp_bound_type_info(engine* eng, uint8_t semantic_index);
         
@@ -582,7 +624,7 @@ namespace detail {
         type_info_ptr get_type_info() const { return stamp(); }
         // Borrowed view of the stamp for hot guards: no handle copy. Valid while this value is
         // (type_info objects are engine-owned and outlive every value of that engine)
-        type_info* type_info_raw() const noexcept { return stamp(); }
+        JAI_FORCEINLINE type_info* type_info_raw() const noexcept { return stamp(); }
 
         // Get interned type ID for error messages (falls back to enum value if type_info not set)
         uint64_t type_id() const {
@@ -607,7 +649,7 @@ namespace detail {
                 case 8: return script_value_type::jai_object_type;      // Object
                 case 9: return script_value_type::jai_function_type;    // Function
                 case 10: return script_value_type::jai_reference_type;  // Reference
-                case 11: return script_value_type::jai_shared_ptr_type; // shared_ptr
+                case 11: return script_value_type::jai_profile_section_type;   // profile::section
                 case 12: return script_value_type::jai_weak_ptr_type;   // weak_ptr
                 case 13: return script_value_type::jai_invalid_type;    // invalid_tag
                 case 14: {                                              // cpp_bound box: report the semantic type (the old shadow index)
@@ -651,7 +693,7 @@ namespace detail {
         // Ultra-fast raw storage index - no pointer chasing, single integer read
         // Use this in hot paths like is_truthy() to avoid type_info_ pointer dereference
         // PURE index read: bound primitives report TYPEID_CPP_BOUND (14), never their semantic type
-        inline size_t raw_storage_index() const noexcept { return storage_.index(); }
+        JAI_FORCEINLINE size_t raw_storage_index() const noexcept { return storage_.index(); }
 
         // Dropping this value can destroy other values or run code (the last handle to a node that owns some): the
         // release stack's test (detail/release_machine.hpp); a leaf (string, math vector, scalar buffer) never does
@@ -710,7 +752,7 @@ namespace detail {
         // strings do), and the node's character caches clear: the write is about to move characters
         inline script_utf8& unchecked_as_utf8_ref() {
             auto& node = *storage_.get_if<TYPEID_UTF8_STRING>();
-            if (!node.unique()) [[unlikely]] { node = make_strong<script_utf8>(node->bytes); }
+            if (!node.unique()) [[unlikely]] { node = fresh_utf8_box(node->bytes); }
             node->changed();
             return *node;
         }
@@ -753,7 +795,7 @@ namespace detail {
             return idx == TYPEID_OBJECT;
         }
         bool is_function() const { return deref().raw_storage_index() == TYPEID_FUNCTION; }
-        bool is_reference() const { return raw_storage_index() == TYPEID_REFERENCE; }  // Don't deref for this check!
+        JAI_FORCEINLINE bool is_reference() const { return raw_storage_index() == TYPEID_REFERENCE; }  // Don't deref for this check!
         // No deref (matches the old member test): a reference TO a bound global answers false
         bool is_cpp_bound() const {
             const size_t idx = raw_storage_index();
@@ -845,6 +887,11 @@ namespace detail {
     public:
 
         bool is_weak_ptr() const { return deref().raw_storage_index() == TYPEID_WEAK_PTR; }
+        bool is_profile_section() const { return deref().raw_storage_index() == TYPEID_PROFILE_SECTION; }
+        // profile::section (caller proved the index): its node, null for the inert section
+        detail::profile_section_record* unchecked_profile_section() const noexcept { return storage_.section_node(); }
+        // A section value over its node (null: the inert section), stamped with the engine's profile::section type (value.cpp)
+        static script_value make_profile_section(strong_ptr<detail::profile_section_record> node, engine* eng);
 
         // Type marker helpers - check if value has shared_ptr<T> or weak_ptr<T> type info
         bool is_shared_ptr_type() const {
@@ -860,7 +907,7 @@ namespace detail {
         inline script_int as_int() const {
             auto result = checked_as_int();
             if (!result) [[unlikely]] {
-                throw_numeric_error(result.message(), result.symbol_id(), result.symbol_id2());
+                throw_checked_error(deref().payload_engine(), result.message(), result.symbol_id(), result.symbol_id2());
             }
             return result.value();
         }
@@ -868,7 +915,7 @@ namespace detail {
         inline script_float as_float() const {
             auto result = checked_as_float();
             if (!result) [[unlikely]] {
-                throw_numeric_error(result.message(), result.symbol_id(), result.symbol_id2());
+                throw_checked_error(deref().payload_engine(), result.message(), result.symbol_id(), result.symbol_id2());
             }
             return result.value();
         }
@@ -876,7 +923,7 @@ namespace detail {
         inline const script_string& as_string() const {
             auto result = checked_as_string();
             if (!result) [[unlikely]] {
-                throw_numeric_error(result.message(), result.symbol_id(), result.symbol_id2());
+                throw_checked_error(deref().payload_engine(), result.message(), result.symbol_id(), result.symbol_id2());
             }
             return *result.value();
         }
@@ -884,7 +931,7 @@ namespace detail {
         inline script_bool as_bool() const {
             auto result = checked_as_bool();
             if (!result) [[unlikely]] {
-                throw_numeric_error(result.message(), result.symbol_id(), result.symbol_id2());
+                throw_checked_error(deref().payload_engine(), result.message(), result.symbol_id(), result.symbol_id2());
             }
             return result.value();
         }
@@ -892,7 +939,7 @@ namespace detail {
         inline script_char as_char() const {
             auto result = checked_as_char();
             if (!result) [[unlikely]] {
-                throw_numeric_error(result.message(), result.symbol_id(), result.symbol_id2());
+                throw_checked_error(deref().payload_engine(), result.message(), result.symbol_id(), result.symbol_id2());
             }
             return result.value();
         }
@@ -904,7 +951,7 @@ namespace detail {
         // Uses std::get_if which returns a pointer without throwing (faster than std::get)
         // ============================================================================
 
-        inline script_bool unchecked_as_bool() const noexcept {
+        JAI_FORCEINLINE script_bool unchecked_as_bool() const noexcept {
             if (auto* b = storage_.get_if<TYPEID_CPP_BOUND>()) [[unlikely]] {
                 return *static_cast<const bool*>((*b)->ptr);
             }
@@ -938,6 +985,7 @@ namespace detail {
         // the payload of a value whose raw storage index is known to be INT / FLOAT (a chunk constant a typed instruction was emitted for): no bound decode
         JAI_FORCEINLINE script_int unchecked_int_payload() const noexcept { return storage_.get<script_int>(); }
         JAI_FORCEINLINE script_float unchecked_float_payload() const noexcept { return storage_.get<script_float>(); }
+        JAI_FORCEINLINE script_bool unchecked_bool_payload() const noexcept { return storage_.get<script_bool>(); }
 
         // Mutable accessor for in-place modification (avoids make_value() overhead in loops)
         // Caller MUST be dominated by a raw-index gate: no bound decode is possible through a script_int&
@@ -960,11 +1008,12 @@ namespace detail {
             return *storage_.get_if<TYPEID_FLOAT>();
         }
 
-        inline const script_string& unchecked_as_string() const noexcept {
+        JAI_FORCEINLINE const script_string& unchecked_as_string() const noexcept {
             if (auto* b = storage_.get_if<TYPEID_CPP_BOUND>()) [[unlikely]] {
                 // string bindings are only ever created over std::string/script_string - exact type
                 return *static_cast<const script_string*>((*b)->ptr);
             }
+            assert(storage_.index() == TYPEID_STRING && "unchecked_as_string on a value that holds no string: gate on the raw index (or is_string()) first");
             return **storage_.get_if<TYPEID_STRING>();
         }
         // The string HANDLE (raw storage index STRING only): typed string buffers store this
@@ -972,7 +1021,7 @@ namespace detail {
             return *storage_.get_if<TYPEID_STRING>();
         }
         // The object HANDLE (raw storage index OBJECT only): class-typed buffers store this
-        inline const strong_ptr<object_holder>& unchecked_object_handle() const noexcept {
+        JAI_FORCEINLINE const strong_ptr<object_holder>& unchecked_object_handle() const noexcept {
             return *storage_.get_if<TYPEID_OBJECT>();
         }
 
@@ -993,9 +1042,9 @@ namespace detail {
             return *node;
         }
         script_string& unshare_string_node(engine* a_engine);   // value.cpp: the fresh node, charged to a_engine's memory cap
-        void unshare_vec_node();
+        void unshare_vec_node(engine* eng = nullptr);   // eng: whose pool the fresh node is from
 
-        inline script_char unchecked_as_char() const noexcept {
+        JAI_FORCEINLINE script_char unchecked_as_char() const noexcept {
             if (auto* b = storage_.get_if<TYPEID_CPP_BOUND>()) [[unlikely]] {
                 return *static_cast<const script_char*>((*b)->ptr);
             }
@@ -1044,17 +1093,17 @@ namespace detail {
         }
 
         // Unchecked mutable array NODE handle - caller must verify is_array() first
-		inline const strong_ptr<script_array>& unchecked_get_array_storage() const noexcept {
+		JAI_FORCEINLINE const strong_ptr<script_array>& unchecked_get_array_storage() const noexcept {
 			return *storage_.get_if<TYPEID_ARRAY>();
 		}
 
-        inline strong_ptr<script_array>& unchecked_get_array_storage() noexcept {
+        JAI_FORCEINLINE strong_ptr<script_array>& unchecked_get_array_storage() noexcept {
             return *storage_.get_if<TYPEID_ARRAY>();
         }
 
         // Unchecked const array NODE pointer - the array's identity (node-alias keys,
         // borrow tags). Caller must verify is_array() first.
-        inline const script_array* unchecked_array_node() const noexcept {
+        JAI_FORCEINLINE const script_array* unchecked_array_node() const noexcept {
             return storage_.get_if<TYPEID_ARRAY>()->get();
         }
 
@@ -1063,12 +1112,12 @@ namespace detail {
         inline const script_function_node& unchecked_function_node() const noexcept {
             return **storage_.get_if<TYPEID_FUNCTION>();
         }
-        inline const script_function& unchecked_as_function() const noexcept {
+        JAI_FORCEINLINE const script_function& unchecked_as_function() const noexcept {
             return **storage_.get_if<TYPEID_FUNCTION>();
         }
 
         // Unchecked map accessor - caller must verify is_map() first
-        inline const script_map& unchecked_as_map() const noexcept {
+        JAI_FORCEINLINE const script_map& unchecked_as_map() const noexcept {
             return **storage_.get_if<TYPEID_MAP>();
         }
 
@@ -1084,6 +1133,18 @@ namespace detail {
         // Unchecked mutable string storage accessor - caller must verify raw string storage first
         inline strong_ptr<script_string>& unchecked_get_string_storage() noexcept {
             return *storage_.get_if<TYPEID_STRING>();
+        }
+        inline strong_ptr<script_utf8>& unchecked_get_utf8_storage() noexcept {
+            return *storage_.get_if<TYPEID_UTF8_STRING>();
+        }
+        inline const strong_ptr<script_utf8>& unchecked_get_utf8_storage() const noexcept {
+            return *storage_.get_if<TYPEID_UTF8_STRING>();
+        }
+        inline const strong_ptr<object_holder>& unchecked_get_object_holder() const noexcept {
+            return *storage_.get_if<TYPEID_OBJECT>();
+        }
+        inline const strong_ptr<script_vec_node>& unchecked_get_vec_storage() const noexcept {
+            return storage_.vec_node();
         }
 
         inline const std::vector<script_value>& as_array() const {
@@ -1714,10 +1775,7 @@ namespace detail {
 
                 // Built-in vector handling
                 if (type() != script_value_type::jai_array_type) {
-                    return checked_result<T>(
-                        make_error_code(runtime_error_code::not_an_array),
-                        "Cannot convert non-array to vector"
-                    );
+                    return detail::conversion_error(deref(), "array", runtime_error_code::not_an_array);
                 }
 
                 using element_type = typename T::value_type;
@@ -1770,10 +1828,7 @@ namespace detail {
 
                 // Built-in map handling
                 if (type() != script_value_type::jai_map_type) {
-                    return checked_result<T>(
-                        make_error_code(runtime_error_code::not_a_map),
-                        "Cannot convert non-map to std::map"
-                    );
+                    return detail::conversion_error(deref(), "map", runtime_error_code::not_a_map);
                 }
 
                 using key_type = typename T::key_type;
@@ -2000,6 +2055,21 @@ namespace detail {
             }
             return deref_slow();
         }
+        // deref(), except that a declared array<T>& or map<K, V>& reference whose container is UNTYPED (array<var>, a var's array or
+        // map: elements with no type of their own) hands back the reference itself, so an element path takes it to its checked form
+        // (detail/element_access.hpp); the decision sits in the dereference's own untyped fork, so a typed container pays nothing
+        JAI_FORCEINLINE const script_value& deref_elements() const {
+            if (storage_.index() != TYPEID_REFERENCE) [[likely]] {
+                return *this;
+            }
+            return deref_elements_slow();
+        }
+        JAI_FORCEINLINE script_value& deref_elements() {
+            if (storage_.index() != TYPEID_REFERENCE) [[likely]] {
+                return *this;
+            }
+            return const_cast<script_value&>(std::as_const(*this).deref_elements_slow());
+        }
         // Assignment through reference - assigns to target if this is a reference
         void assign_through(const script_value& value);
         void assign_through(script_value&& value);
@@ -2007,6 +2077,7 @@ namespace detail {
         const script_value& deref_slow() const;
         script_value& deref_slow();
         const script_value& deref_target() const;   // what the holder names, before a declared reference's type is held to it
+        const script_value& deref_elements_slow() const;
         template<typename V>
         void assign_through_reference(V&& value);
     public:
@@ -2027,7 +2098,12 @@ namespace detail {
             return {storage_.get_if<TYPEID_CHAR>(), 1};
         }
         // the map-key hash: equal for keys operator<=> calls equivalent (core/script_map.hpp)
-        uint64_t map_key_hash() const noexcept;
+        uint64_t map_key_hash(script_map* a_entered = nullptr) const noexcept;
+        // What tells a key of a heavy kind apart: the object it holds, or the program's object where it holds a worker's copy of one. a_entered: the
+        // map the key goes into (script_map::holds_worker_keys)
+        const void* key_identity(script_map* a_entered = nullptr) const noexcept;
+        // A key that holds a worker's copy holds the program's object instead (script_map::return_worker_keys)
+        void hold_program_object();
         static uint64_t map_string_key_hash(std::string_view text) noexcept;
         bool operator!=(const script_value& other) const { return !(*this == other); }
         
@@ -2039,6 +2115,10 @@ namespace detail {
         JAI_FORCEINLINE bool stamped_as(const type_info* stamp) const noexcept {
             return storage_.tag() == reinterpret_cast<uintptr_t>(stamp);
         }
+        // the header word holds the kind and the stamp, so a kind under exactly one stamp is one compare against kind_stamp_word's word
+        static uint64_t kind_stamp_word(size_t index, const type_info* stamp) noexcept { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stamp)) | index; }
+        JAI_FORCEINLINE uint64_t header_word() const noexcept { return storage_.header(); }
+        static constexpr uint8_t header_kind(uint64_t word) noexcept { return static_cast<uint8_t>(word); }
         // The engine a heap payload belongs to (a container, object, reference or bound box records the engine that made it);
         // scalars, strings and math values name none: code that mints from them takes its engine from context
         engine* payload_engine() const noexcept;
@@ -2077,7 +2157,9 @@ namespace detail {
         // What an object value points at: a class instance itself (class_instance derives this, at
         // offset 0, so the value's handle is the instance's own), or a host_holder over a bound C++ object
         struct host_holder;
-        struct object_holder {
+        // aligned to 8 like class_instance, so every holder's control block keeps its storage at one offset (a 32-bit x86
+        // uint64_t aligns to 4)
+        struct alignas(8) object_holder {
         public:
             // an instance names its type by id alone; a host holder keeps the name, since a C++ type may have no id
             std::string_view type_name() const noexcept {
@@ -2096,9 +2178,9 @@ namespace detail {
             }
             engine* owner() const noexcept { return owner_; }
             void set_owner(engine* eng) noexcept { owner_ = eng; }
-            bool is_instance() const noexcept { return kind_ == k_instance; }
-            class_instance* instance() const noexcept { return is_instance() ? unchecked_instance() : nullptr; }   // null for a C++ object
-            class_instance* unchecked_instance() const noexcept {   // is_instance() holds
+            JAI_FORCEINLINE bool is_instance() const noexcept { return kind_ == k_instance; }
+            JAI_FORCEINLINE class_instance* instance() const noexcept { return is_instance() ? unchecked_instance() : nullptr; }   // null for a C++ object
+            JAI_FORCEINLINE class_instance* unchecked_instance() const noexcept {   // is_instance() holds
                 return reinterpret_cast<class_instance*>(const_cast<object_holder*>(this));
             }
             template <class I = class_instance>
@@ -2146,9 +2228,11 @@ namespace detail {
         // A bound C++ object's holder: the object (owned, or bound by address), and the non-owning forms' anchors
         struct host_holder : object_holder {
             host_holder() = default;
+            JAI_NOINLINE static void end(host_holder* holder, detail::control_block_base* cb) noexcept;   // the last strong handle's release
             std::string_view type_name_;   // the type's name: the engine's interned text or a literal (never an owned string)
             std::shared_ptr<void> data;
             bool is_coroutine_handle = false;
+            uint32_t region_tag = 0;   // the parallel region whose chunk made it (detail::note_region_made), as an instance's
             void* bound_ptr = nullptr;
             // The non-owning forms' anchors, boxed so an owning object pays one pointer. weak_data: an extended object's
             // native object, reachable weakly so shared_ptr extraction can still hand out
@@ -2209,6 +2293,7 @@ namespace detail {
             // assignment copy-assigns into the object
             void* referent = nullptr;
             const class_definition* referent_class = nullptr;
+            const detail::parallel_method_pin_table* worker_pins = nullptr;   // PROPERTY in a parallel body: the accessors its region pinned
         };
         struct reference_holder {
             type_info_ptr container_element_type = nullptr;  // For subscript/field refs: the element/field type constraint
@@ -2220,16 +2305,20 @@ namespace detail {
             std::unique_ptr<detail::argument_capture_storage> argument_source;
             bool has_cell = false;      // inline storage holds the OWNED value
             bool has_map_key = false;   // inline storage holds the map KEY (container_map set)
+            bool key_view = false;      // the owned cell holds a map's key a structured binding names: const (detail/const_rules.hpp)
+            bool const_view = false;    // an auto& over a const's path, as a lambda that captured it finds it (detail::const_name_marked)
             // An element or map-entry reference is a view: linked in its container's list (view_head) while it lives, so
             // the container that removes what it names, or empties itself, marks it gone
+            bool entry_made = false;    // the map entry was made for the store this reference is the target of: a store that fails takes it out again
             bool view_linked = false;   // bound (bind_view): counted in its containers and in its container's list
+            bool range_cursor = false;  // a parallel chunk's, over the array every worker's chunk is of: no worker counts in that array
             uint8_t view_state = view_live;
             static constexpr uint8_t view_live = 0;
             static constexpr uint8_t view_removed = 1;
-            static constexpr uint8_t view_moved = 2;   // an insert or erase at or below its index: the element it named is elsewhere
+            static constexpr uint8_t view_withheld = 2;   // make_withheld_reference's
             // the text a touch of a gone element view raises (built only on the failing path)
             const char* element_gone_text() const noexcept {
-                return view_state == view_moved ? "Reference to a moved array element" : "Reference to a removed array element";
+                return view_state == view_withheld ? "Read of an array the parallel loop writes (a body reads only its own element of it)" : "Reference to a removed array element";
             }
             reference_holder* view_prev = nullptr;
             reference_holder* view_next = nullptr;
@@ -2246,8 +2335,8 @@ namespace detail {
             mutable uint64_t map_memo_gen = 0;
             mutable const void* map_memo_entry = nullptr;
             script_value* map_entry_value() const;   // value.cpp: the entry's live value, null when the key is gone
-            script_value* cell() noexcept { return reinterpret_cast<script_value*>(cell_storage); }
-            const script_value* cell() const noexcept { return reinterpret_cast<const script_value*>(cell_storage); }
+            JAI_FORCEINLINE script_value* cell() noexcept { return reinterpret_cast<script_value*>(cell_storage); }
+            JAI_FORCEINLINE const script_value* cell() const noexcept { return reinterpret_cast<const script_value*>(cell_storage); }
 
             reference_holder() = default;
             reference_holder(const reference_holder&) = delete;
@@ -2300,7 +2389,7 @@ namespace detail {
             uint64_t field_id = UINT64_MAX;
             // the field's slot as the owner's class assigned it (a slot never moves within a class; a re-class changes the class, a
             // reload bumps its field-shape epoch): field_cell() reads the slot while both match, else finds the field by id and
-            // remembers its slot (never from a parallel worker)
+            // remembers its slot
             mutable const class_definition* field_class = nullptr;
             mutable uint64_t field_class_epoch = 0;
             mutable uint32_t field_slot = UINT32_MAX;
@@ -2309,10 +2398,14 @@ namespace detail {
             // not): counted in its live_elem_refs like a direct element reference.
             strong_ptr<script_array> elem_root;
             // A field reference into an element's object (arr[i].f, a value path from the element): the array that holds the element
-            // and its index there. The reference is a view in that array's list, so an insert, a remove or a removal marks it
+            // and its index there. The reference is a view in that array's list, so inserts and removals keep its index on the element
+            // and removing the element marks it gone
             strong_ptr<script_array> elem_parent;
             size_t elem_parent_index = SIZE_MAX;
             size_t view_index() const noexcept { return container ? container_index : elem_parent_index; }
+            void set_view_index(size_t next) noexcept {
+                if (container) { container_index = next; } else { elem_parent_index = next; }
+            }
             // The cell of the local a chain starts from (local[0], local.h): a reference keeps alive the local it starts from
             strong_ptr<reference_holder> root_cell;
             // OBJECT mode (`U& r = p` over a handle p, a U& parameter given one): the reference names the handle's object, never
@@ -2361,6 +2454,101 @@ namespace detail {
             engine* owner = nullptr;   // the engine that minted this reference (after the hot fields): materializing and storing run against it
         };
 
+    public:
+        // A reference parameter's place: what a reference value's payload points at, bit 0 set, in place of a
+        // holder while the reference stays in the frames above the call that bound it. Either the caller's own window slot (local), or a
+        // field of an instance the caller's slot holds for the whole call, found as a field reference finds it (class, epoch, slot, id)
+        struct reference_place {
+            script_value* local = nullptr;
+            class_instance* instance = nullptr;
+            type_info* field_declared = nullptr;   // a minted holder's container_element_type
+            // Counted inline array-element place (mutually exclusive with local and instance): holds +1 strong_count on elem_array
+            // from creation and, once elem_bound is true, +1 live_elem_refs and elem_places; minting transfers the first two into elem_minted.
+            script_array* elem_array = nullptr;
+            // The value a map keeps for an entry, in place of an array's element: counted on the map as an element's place is on its array, elem_declared the
+            // map's value type. Unbound it stands for the key, as a holder does: the map turns it to one before any entry leaves (script_map::entry_places)
+            script_map* entry_map = nullptr;
+            const script_value* entry = nullptr;
+            strong_ptr<reference_holder> elem_minted;
+            bool elem_bound = false;
+            bool elem_minted_tracked = false;          // true iff elem_pos is on places_.minted_elem_stack
+            bool live = false;                         // the tripwire's: its stack position still holds the call that made it
+            uint32_t field_slot = UINT32_MAX;
+            // the backend whose stack the place stands on (a parallel worker's its own) and its engine, written as it makes the record's page
+            execution_backend* home = nullptr;
+            engine* owner = nullptr;
+            const class_definition* field_class = nullptr;
+            uint64_t field_class_epoch = 0;
+            uint64_t field_id = UINT64_MAX;
+            script_value* elem_cells = nullptr;        // direct pointer to inline_element(elem_index) when inline & declared type matches
+            const class_definition* elem_cd = nullptr; // cached inline_class() for fast r_field_get_ic
+            size_t elem_index = 0;
+            size_t elem_pos = 0;
+            uint32_t elem_stride = 0;                  // cached inline_stride()
+            uint32_t elem_version = 0;                 // snapshot of elem_array->elem_version when elem_cells was computed
+            type_info* elem_declared = nullptr;        // array's element_type (for make_element_reference / ref_declare_over)
+            // The object of a handle a U& was given, in place of an element (elem_array null, elem_declared its class): its value, uncounted, and what tells its end.
+            // A field's: what tells the end of an instance no frame holds for the call (a field reached through a program's variable or through members)
+            jai::weaker_ptr<object_holder> object_weak;
+            alignas(8) unsigned char object_cell[16];
+            // the variable such a field was reached from, whose cell a mint pins (pin_root_cell): boxed already, or the local another place names
+            strong_ptr<reference_holder> root_cell;
+            const reference_place* root_place = nullptr;
+            const void* elem_decl_code = nullptr;      // chunk* whose op_decl_ref_value passed admission checks
+            uint32_t elem_decl_node = UINT32_MAX;      // decl_ins.a that passed admission checks
+            JAI_FORCEINLINE bool is_element() const noexcept { return !local && !instance; }
+            JAI_FORCEINLINE bool names_object() const noexcept { return object_weak.owner_identity() != nullptr; }
+            // the object's value; null: another place, or the object is gone
+            JAI_FORCEINLINE const script_value* object() const noexcept { return instance || object_weak.expired() ? nullptr : reinterpret_cast<const script_value*>(object_cell); }
+            // it counts on something, which it gives back before it names anything else
+            JAI_FORCEINLINE bool counts() const noexcept { return elem_array || entry || elem_minted || names_object(); }
+            JAI_FORCEINLINE bool object_gone() const noexcept { return names_object() && object_weak.expired(); }
+            // the array or the map it is bound into has an owner besides the references into it
+            JAI_FORCEINLINE bool elem_owned() const noexcept { return elem_bound && (elem_array ? detail::cb_from_object(elem_array)->get_strong_count() > elem_array->live_elem_refs : entry_ends_nothing()); }
+            // it ends nothing as it goes: what it counts on has an owner besides this place and the references into it
+            JAI_FORCEINLINE bool ends_nothing() const noexcept {
+                return !elem_minted && (elem_array ? detail::cb_from_object(elem_array)->get_strong_count() > elem_array->live_elem_refs + !elem_bound : !entry || entry_ends_nothing());
+            }
+            bool entry_ends_nothing() const noexcept;   // value.cpp: the map's half of both
+        };
+        // The holder an element's or an entry's place stands for, which takes its count on the array or the map: a view of it where the place was bound
+        static strong_ptr<reference_holder> elem_place_holder(reference_place& record) noexcept;
+        // Mint a live element place record in place into record.elem_minted, transferring strong_count and live_elem_refs
+        static void mint_element_place_record(reference_place& record) noexcept;
+        // The same for a place over a handle's object: the view of it bind_view leaves
+        static void mint_object_place_record(reference_place& record) noexcept;
+        // A place over record, stamped as the reference today's binding leaves
+        static script_value make_place(reference_place* record, type_info* stamped) noexcept {
+            script_value v;
+            v.storage_.land_trivial(static_cast<uint8_t>(TYPEID_REFERENCE), static_cast<int64_t>(reinterpret_cast<uintptr_t>(record) | 1), reinterpret_cast<uintptr_t>(stamped));
+            return v;
+        }
+        // a reference whose payload is a place: only the readers invariants.md 3a lists ask
+        JAI_FORCEINLINE bool holds_place() const noexcept { return raw_storage_index() == TYPEID_REFERENCE && storage_.holds_place(); }
+        JAI_FORCEINLINE reference_place* place_record() const noexcept { return storage_.place(); }   // precondition: holds_place()
+        // The place's bits again, the stamp included, over a value that owns nothing: the one copy that mints nothing (a place passed on
+        // to a callee above its frame)
+        static void pass_place_on(script_value& to, const script_value& from) noexcept { to.storage_.relocate_from(from.storage_); }
+        // what a place names now, before its declared type is held to it; null: its field is gone, or its array keeps no value for the element (value.cpp)
+        const script_value* place_referent() const;
+        // The array and the index of the element a reference names, by a place or by a holder, no holder made to find it. nullptr: it names no element
+        JAI_FORCEINLINE const script_array* named_element(size_t& index) const noexcept {
+            const reference_place* const place = storage_.holds_place() ? storage_.place() : nullptr;
+            if (place && place->elem_array) {
+                index = place->elem_index;
+                return place->elem_array;
+            }
+            const reference_holder* const holder = place ? place->elem_minted.get() : get_reference_holder();
+            if (!holder || holder->has_cell || holder->has_map_key || !holder->container) { return nullptr; }
+            index = holder->container_index;
+            return holder->container.get();
+        }
+        // the holder today's binding makes, in place of the place (value.cpp); every holder access and every copy runs it first
+        void mint_place() const noexcept { mint_place_storage(const_cast<storage&>(storage_)); }
+    private:
+        class storage;
+        static void mint_place_storage(storage& place) noexcept;
+
         // Per-engine block pools for reference_holder and object_holder mints (value.cpp, state behind the engine's
         // pool slots): a mint is a pop + placement new instead of a heap allocation. While a parallel region's workers
         // run, acquire takes plain make_strong blocks that never touch the pool.
@@ -2369,6 +2557,9 @@ namespace detail {
         // An instance's handle as an object value's storage: the same object, the same count
         static strong_ptr<object_holder> instance_storage(strong_ptr<class_instance> instance) noexcept;
         struct cell_cycle_registry;
+        struct cell_graph;
+        static bool holds_cell(const script_value& value) noexcept;
+        static void release_cell_cycles(std::vector<script_value> cells, engine* eng);
         
         
         // Tag type for invalid values
@@ -2377,18 +2568,16 @@ namespace detail {
         // Parallel captured-read borrow payload (variant alternative 15): ONE tagged raw
         // pointer to an engine-owned container that a parallel region proved read-only.
         // Trivially copyable ON PURPOSE - copying a borrow must never touch a refcount
-        // (see make_parallel_borrow). Low bit = kind (0 array, 1 map), the next = sliced, the third = a shared object's
+        // (see make_parallel_borrow). Low bit = kind (0 array, 1 map), the next = a shared object's
         // instance; the borrowed types are alignas(8) (value.cpp checks it), so the bits are free on 32-bit hosts too.
         // Inside a region no worker touches a shared instance's count: every read through an object borrow yields a borrow
         // or a worker-local copy, never the instance's handle.
         struct parallel_borrow_tag {
             uintptr_t bits = 0;
             static constexpr uintptr_t k_map_bit = 1;
-            static constexpr uintptr_t k_sliced_bit = 2;
             static constexpr uintptr_t k_object_bit = 4;
-            const void* pointer() const noexcept { return reinterpret_cast<const void*>(bits & ~(k_map_bit | k_sliced_bit | k_object_bit)); }
+            const void* pointer() const noexcept { return reinterpret_cast<const void*>(bits & ~(k_map_bit | k_object_bit)); }
             bool is_map_kind() const noexcept { return (bits & k_map_bit) != 0; }
-            bool is_sliced() const noexcept { return (bits & k_sliced_bit) != 0; }
             bool is_object_kind() const noexcept { return (bits & k_object_bit) != 0; }
         };
 
@@ -2406,7 +2595,7 @@ namespace detail {
             jai_object = 8,
             jai_function = 9,
             jai_reference = 10,
-            jai_shared_ptr = 11,
+            jai_profile_section = 11,
             jai_weak_ptr = 12,
             jai_invalid = 13,
             jai_cpp_bound = 14,
@@ -2428,7 +2617,9 @@ namespace detail {
         static constexpr size_t TYPEID_OBJECT = 8;
         static constexpr size_t TYPEID_FUNCTION = 9;
         static constexpr size_t TYPEID_REFERENCE = 10;
-        // 11 is reserved (a retired alternative), so the indices after it keep their numbers
+        // profile::section: a handle to its node (detail::profile_section_record), or none for the inert section. It takes the index a
+        // retired alternative left, inside the range every switch over the index already spans
+        static constexpr size_t TYPEID_PROFILE_SECTION = 11;
         static constexpr size_t TYPEID_WEAK_PTR = 12;
         static constexpr size_t TYPEID_INVALID = 13;
         static constexpr size_t TYPEID_CPP_BOUND = 14;
@@ -2444,10 +2635,16 @@ namespace detail {
         static constexpr size_t TYPEID_VEC4 = 21;
         static constexpr size_t TYPEID_COLOR = 22;   // math::color: the same node, r g b a
         static constexpr bool is_math_index(size_t idx) noexcept { return idx >= TYPEID_VEC2 && idx <= TYPEID_COLOR; }
+        static constexpr uint32_t k_math_storages = 0x3Fu << TYPEID_VEC2;   // is_math_index as a mask
         static constexpr uint8_t vec_index_of(uint8_t count, uint8_t integral, uint8_t color) noexcept {
             if (color) { return static_cast<uint8_t>(TYPEID_COLOR); }
             if (integral) { return static_cast<uint8_t>(count == 2 ? TYPEID_IVEC2 : TYPEID_IVEC3); }
             return static_cast<uint8_t>(count == 2 ? TYPEID_VEC2 : count == 3 ? TYPEID_VEC3 : TYPEID_VEC4);
+        }
+        // The storage a math type's values have; 0 for every other type
+        static constexpr uint8_t math_index_of(script_value_type type) noexcept {
+            const script_array::kind_t kind = script_array::vec_kind_of(type);
+            return kind == script_array::kind_t::hetero ? uint8_t{0} : static_cast<uint8_t>(script_array::vec_storage_index(kind));
         }
 
         // The cpp_bound box encoding of a C++ type - make_cpp_bound and the binder's
@@ -2505,11 +2702,14 @@ namespace detail {
             storage(strong_ptr<script_vec_node> v) noexcept : hdr_(vec_index_of(v->count, v->integral, v->color)) { new (&p_.vn) strong_ptr<script_vec_node>(std::move(v)); }
             JAI_FORCEINLINE strong_ptr<script_vec_node>& vec_node() noexcept { return p_.vn; }
             JAI_FORCEINLINE const strong_ptr<script_vec_node>& vec_node() const noexcept { return p_.vn; }
+            storage(strong_ptr<detail::profile_section_record> v) noexcept : hdr_(TYPEID_PROFILE_SECTION) { new (&p_.ps) strong_ptr<detail::profile_section_record>(std::move(v)); }
+            JAI_FORCEINLINE detail::profile_section_record* section_node() const noexcept { return p_.ps.get(); }
 
             JAI_FORCEINLINE storage(const storage& o) noexcept : hdr_(o.hdr_) {
                 if ((k_trivial_mask >> idx_()) & 1u) { std::memcpy(static_cast<void*>(&p_), &o.p_, sizeof(p_)); }   // scalars: one test, no call
                 else { copy_handle(o); }
             }
+            void copy_minted_place(const storage& o) noexcept;   // value.cpp: mints o's place, then copies its holder
             JAI_NOINLINE void copy_handle(const storage& o) noexcept {
                 switch (idx_()) {
                     case TYPEID_STRING: new (&p_.s) strong_ptr<script_string>(o.p_.s); break;
@@ -2517,11 +2717,15 @@ namespace detail {
                     case TYPEID_MAP: new (&p_.m) strong_ptr<script_map>(o.p_.m); break;
                     case TYPEID_OBJECT: new (&p_.o) strong_ptr<object_holder>(o.p_.o); break;
                     case TYPEID_FUNCTION: new (&p_.fn) strong_ptr<script_function_node>(o.p_.fn); break;
-                    case TYPEID_REFERENCE: new (&p_.r) strong_ptr<reference_holder>(o.p_.r); break;
+                    case TYPEID_REFERENCE:
+                        if (o.holds_place()) [[unlikely]] { return copy_minted_place(o); }   // a tail call: every other kind's copy stays a leaf
+                        new (&p_.r) strong_ptr<reference_holder>(o.p_.r);
+                        break;
                     case TYPEID_WEAK_PTR: new (&p_.w) jai::weaker_ptr<object_holder>(o.p_.w); break;
                     case TYPEID_CPP_BOUND: new (&p_.cb) strong_ptr<cpp_bound_holder>(o.p_.cb); break;
                     case TYPEID_UTF8_STRING: new (&p_.u) strong_ptr<script_utf8>(o.p_.u); break;
                     case TYPEID_VEC2: case TYPEID_IVEC2: case TYPEID_VEC3: case TYPEID_IVEC3: case TYPEID_VEC4: case TYPEID_COLOR: new (&p_.vn) strong_ptr<script_vec_node>(o.p_.vn); break;
+                    case TYPEID_PROFILE_SECTION: new (&p_.ps) strong_ptr<detail::profile_section_record>(o.p_.ps); break;
                     default: std::memcpy(static_cast<void*>(&p_), &o.p_, sizeof(p_)); break;   // trivial payloads
                 }
             }
@@ -2605,8 +2809,78 @@ namespace detail {
             }
 
             JAI_FORCEINLINE size_t index() const noexcept { return idx_(); }
+            JAI_FORCEINLINE uint64_t header() const noexcept { return hdr_; }
             JAI_FORCEINLINE uintptr_t tag() const noexcept { return static_cast<uintptr_t>(hdr_ & ~uint64_t{0xFF}); }
             JAI_FORCEINLINE void set_tag(uintptr_t bits) noexcept { hdr_ = (hdr_ & uint64_t{0xFF}) | static_cast<uint64_t>(bits); }
+            // a trivial alternative written whole over a trivial one: nothing is released
+            JAI_FORCEINLINE void land_trivial(uint8_t index, int64_t bits, uintptr_t tag_bits) noexcept {
+                hdr_ = static_cast<uint64_t>(tag_bits) | index;
+                std::memcpy(static_cast<void*>(&p_), &bits, sizeof bits);
+            }
+            JAI_FORCEINLINE void land_word(int64_t bits, uint64_t header_word) noexcept {
+                hdr_ = header_word;
+                std::memcpy(static_cast<void*>(&p_), &bits, sizeof bits);
+            }
+            // both words moved over storage that owns nothing; the source is dead afterwards, so nothing is counted or released
+            static JAI_FORCEINLINE constexpr bool trivial_index(size_t i) noexcept { return ((k_trivial_mask >> i) & 1u) != 0; }
+            JAI_FORCEINLINE void relocate_from(const storage& o) noexcept {
+                hdr_ = o.hdr_;
+                std::memcpy(static_cast<void*>(&p_), static_cast<const void*>(&o.p_), sizeof(p_));
+            }
+            // a strong object handle (index TYPEID_OBJECT): a copy with its count taken inline, the count, and the handle given up
+            // where another holder keeps the object (the count stays above zero), which leaves a zero word
+            struct object_copy {};
+            JAI_FORCEINLINE void copy_shared_object_from(const storage& o) noexcept {
+                relocate_from(o);
+                o.p_.o.retain();
+            }
+            JAI_FORCEINLINE void share_text(const strong_ptr<script_string>& text, uint64_t header) noexcept { new (&p_.s) strong_ptr<script_string>(text); hdr_ = header; }
+            JAI_FORCEINLINE storage(const storage& o, object_copy) noexcept : hdr_(o.hdr_) { new (&p_.o) strong_ptr<object_holder>(o.p_.o); }
+            JAI_FORCEINLINE size_t object_count() const noexcept { return p_.o.use_count(); }
+            JAI_FORCEINLINE void drop_shared_object() noexcept {
+                strong_ptr<object_holder> dying(std::move(p_.o));
+                hdr_ = 0;
+            }
+            JAI_FORCEINLINE size_t array_count() const noexcept { return p_.a.use_count(); }
+            // A counted handle given up in line, which leaves a zero word, where another owner keeps what it names: a count, and no release to
+            // call. false: not such a handle, untouched (an array that references alone would hold has its elements to end, partial_release)
+            JAI_FORCEINLINE bool drop_if_shared() noexcept {
+                constexpr uint32_t only_counted = 1u << TYPEID_OBJECT | 1u << TYPEID_STRING | 1u << TYPEID_FUNCTION | k_math_storages;   // unchecked_copy_over_trivial's kinds, read as one
+                if ((only_counted >> idx_()) & 1u) {
+                    if (p_.o.use_count() < 2) { return false; }
+                    p_.o.drop_shared();
+                } else if (idx_() == TYPEID_ARRAY) {
+                    const size_t owners = p_.a.use_count();
+                    if (owners < 2 || owners - 1 == p_.a->live_elem_refs) { return false; }
+                    p_.a.drop_shared();
+                } else if (idx_() == TYPEID_MAP) {
+                    const size_t owners = p_.m.use_count();
+                    if (owners < 2 || owners - 1 == entry_references(p_.m.get())) { return false; }
+                    p_.m.drop_shared();
+                } else {
+                    return false;
+                }
+                hdr_ = 0;
+                return true;
+            }
+            // drop_if_shared would give this handle up: nothing is touched
+            JAI_FORCEINLINE bool droppable() const noexcept {
+                constexpr uint32_t only_counted = 1u << TYPEID_OBJECT | 1u << TYPEID_STRING | 1u << TYPEID_FUNCTION | k_math_storages;
+                if ((only_counted >> idx_()) & 1u) { return p_.o.use_count() >= 2; }
+                if (idx_() == TYPEID_MAP) {
+                    const size_t owners = p_.m.use_count();
+                    return owners >= 2 && owners - 1 != entry_references(p_.m.get());
+                }
+                if (idx_() != TYPEID_ARRAY) { return false; }
+                const size_t owners = p_.a.use_count();
+                return owners >= 2 && owners - 1 != p_.a->live_elem_refs;
+            }
+            static size_t entry_references(const script_map* map) noexcept;   // script_map.hpp
+            // o's two words moved over such a handle: the new payload in place first, the old count given up last (assign_whole's order)
+            JAI_FORCEINLINE void relocate_over_shared_object(const storage& o) noexcept {
+                strong_ptr<object_holder> replaced(std::move(p_.o));
+                relocate_from(o);
+            }
 
             // Index -> alternative TYPE map (must mirror alt()'s payload dispatch).
             // Explicit return types below instead of deduced auto: script_value's
@@ -2617,7 +2891,7 @@ namespace detail {
                 std::monostate, script_int, script_float, strong_ptr<script_string>,
                 script_char, script_bool, strong_ptr<script_array>, strong_ptr<script_map>,
                 strong_ptr<object_holder>, strong_ptr<script_function_node>, strong_ptr<reference_holder>,
-                std::monostate, jai::weaker_ptr<object_holder>, invalid_tag,
+                strong_ptr<detail::profile_section_record>, jai::weaker_ptr<object_holder>, invalid_tag,
                 strong_ptr<cpp_bound_holder>, parallel_borrow_tag, strong_ptr<script_utf8>,
                 strong_ptr<script_vec_node>, strong_ptr<script_vec_node>, strong_ptr<script_vec_node>, strong_ptr<script_vec_node>,
                 strong_ptr<script_vec_node>, strong_ptr<script_vec_node>>>;
@@ -2641,6 +2915,9 @@ namespace detail {
             template <typename T> JAI_FORCEINLINE const T& get() const noexcept { assert(idx_() == index_of<T>()); return alt<index_of<T>()>(); }
             // the payload word as raw bits (an int, a float's bits, a handle's pointer), whatever the index
             JAI_FORCEINLINE int64_t payload_bits() const noexcept { int64_t b; std::memcpy(&b, &p_, sizeof b); return b; }
+            // index TYPEID_REFERENCE only: the payload is a reference_place (bit 0), never a holder
+            JAI_FORCEINLINE bool holds_place() const noexcept { return (payload_bits() & 1) != 0; }
+            JAI_FORCEINLINE reference_place* place() const noexcept { return reinterpret_cast<reference_place*>(static_cast<uintptr_t>(payload_bits()) & ~uintptr_t{1}); }
             JAI_FORCEINLINE void set_payload_bits(int64_t b) noexcept { std::memcpy(static_cast<void*>(&p_), &b, sizeof b); }
 
         private:
@@ -2662,6 +2939,7 @@ namespace detail {
                 parallel_borrow_tag pb;              // tagged raw pointer, trivially copyable
                 strong_ptr<script_utf8> u;
                 strong_ptr<script_vec_node> vn;
+                strong_ptr<detail::profile_section_record> ps;
             };
 
             static constexpr uint32_t k_trivial_mask =
@@ -2677,11 +2955,12 @@ namespace detail {
                     case TYPEID_MAP: p_.m.~strong_ptr(); break;
                     case TYPEID_OBJECT: p_.o.~strong_ptr(); break;
                     case TYPEID_FUNCTION: p_.fn.~strong_ptr(); break;
-                    case TYPEID_REFERENCE: p_.r.~strong_ptr(); break;
+                    case TYPEID_REFERENCE: if (!holds_place()) { p_.r.~strong_ptr(); } break;
                     case TYPEID_WEAK_PTR: p_.w.~weaker_ptr(); break;
                     case TYPEID_CPP_BOUND: p_.cb.~strong_ptr(); break;
                     case TYPEID_UTF8_STRING: p_.u.~strong_ptr(); break;
                     case TYPEID_VEC2: case TYPEID_IVEC2: case TYPEID_VEC3: case TYPEID_IVEC3: case TYPEID_VEC4: case TYPEID_COLOR: p_.vn.~strong_ptr(); break;
+                    case TYPEID_PROFILE_SECTION: p_.ps.~strong_ptr(); break;
                     default: break;
                 }
             }
@@ -2707,6 +2986,7 @@ namespace detail {
                 else if constexpr (I == TYPEID_CPP_BOUND) { return p_.cb; }
                 else if constexpr (I == TYPEID_UTF8_STRING) { return p_.u; }
                 else if constexpr (I >= TYPEID_VEC2 && I <= TYPEID_COLOR) { return p_.vn; }
+                else if constexpr (I == TYPEID_PROFILE_SECTION) { return p_.ps; }
                 else { return p_.pb; }
             }
             template <size_t I> JAI_FORCEINLINE const auto& alt() const noexcept {
@@ -2728,6 +3008,7 @@ namespace detail {
                 else if constexpr (std::is_same_v<T, invalid_tag>) { return TYPEID_INVALID; }
                 else if constexpr (std::is_same_v<T, strong_ptr<cpp_bound_holder>>) { return TYPEID_CPP_BOUND; }
                 else if constexpr (std::is_same_v<T, strong_ptr<script_utf8>>) { return TYPEID_UTF8_STRING; }
+                else if constexpr (std::is_same_v<T, strong_ptr<detail::profile_section_record>>) { return TYPEID_PROFILE_SECTION; }
                 else { static_assert(std::is_same_v<T, parallel_borrow_tag>, "not a storage alternative"); return TYPEID_PARALLEL_BORROW; }
             }
 
@@ -2759,6 +3040,63 @@ namespace detail {
         // the payload word's raw bits: a trivial payload's int, float bits or 0/1 bool (the vm's cells hold exactly these words)
         JAI_FORCEINLINE int64_t unchecked_payload_bits() const noexcept { return storage_.payload_bits(); }
         JAI_FORCEINLINE void unchecked_set_payload_bits(int64_t b) noexcept { storage_.set_payload_bits(b); }
+        // an int, float, bool or char written whole (index, stamp, payload bits) over a value the caller has PROVEN holds a null or one
+        // of those: what assigning script_value(v, eng) under that stamp leaves, with nothing to release
+        JAI_FORCEINLINE void unchecked_land_trivial(size_t index, int64_t bits, const type_info* stamped) noexcept {
+            storage_.land_trivial(static_cast<uint8_t>(index), bits, reinterpret_cast<uintptr_t>(stamped));
+        }
+        JAI_FORCEINLINE void unchecked_land_word(int64_t bits, uint64_t header_word) noexcept {
+            storage_.land_word(bits, header_word);
+        }
+        // a payload nothing counts or releases (null, an int, float, char or bool)
+        JAI_FORCEINLINE bool trivially_copies() const noexcept { return storage::trivial_index(raw_storage_index()); }
+        // o's two words over this value's, both trivially_copies(): the copy assignment with nothing to count or release
+        JAI_FORCEINLINE void assign_trivial(const script_value& o) noexcept { storage_.relocate_from(o.storage_); }
+        // Inline dispatch kernels (vm_backend::run_dispatch_loop<false>). The whole value moved onto raw memory or over a
+        // value that owns nothing: the source is dead storage afterwards (its owner drops it without destroying it), nothing is counted
+        JAI_FORCEINLINE static void unchecked_relocate(script_value* to, const script_value* from) noexcept { to->storage_.relocate_from(from->storage_); }
+        // A strong object handle, the caller having PROVEN TYPEID_OBJECT: a copy built with its count taken (new (raw) script_value(v,
+        // shared_object_copy{})), the count itself, and the handle given up where the count stays above zero, so no destructor runs
+        // and the value is left a null with no stamp, as a moved-from value is
+        struct shared_object_copy {};
+        JAI_FORCEINLINE script_value(const script_value& other, shared_object_copy) noexcept : storage_(other.storage_, storage::object_copy{}) {}
+        JAI_FORCEINLINE static void unchecked_copy_shared_object(script_value* to, const script_value& from) noexcept { to->storage_.copy_shared_object_from(from.storage_); }
+        // from over a value that owns nothing: its two words, and one more count where they are a handle's (each of these kinds' control
+        // block stands the same distance before its object: value.cpp checks)
+        JAI_FORCEINLINE static void unchecked_copy_over_trivial(script_value* to, const script_value& from) noexcept {
+#ifndef JAISCRIPT_VM_COVERAGE
+            constexpr uint32_t counted = 1u << TYPEID_STRING | 1u << TYPEID_ARRAY | 1u << TYPEID_MAP | 1u << TYPEID_OBJECT | 1u << TYPEID_FUNCTION | k_math_storages;
+            const size_t kind = from.raw_storage_index();
+            if (storage::trivial_index(kind)) { to->storage_.relocate_from(from.storage_); return; }
+            if ((counted >> kind) & 1u) [[likely]] { to->storage_.copy_shared_object_from(from.storage_); return; }
+#endif
+            *to = from;
+        }
+        // The kinds unchecked_copy_over_trivial copies in line: a scalar's two words, a handle's with one more count
+        JAI_FORCEINLINE static bool unchecked_shares_in_line(size_t kind) noexcept {
+            constexpr uint32_t counted = 1u << TYPEID_STRING | 1u << TYPEID_ARRAY | 1u << TYPEID_MAP | 1u << TYPEID_OBJECT | 1u << TYPEID_FUNCTION | k_math_storages;
+            return storage::trivial_index(kind) || ((counted >> kind) & 1u);
+        }
+        // from, of one of them, over a value that owns nothing
+        JAI_FORCEINLINE static void unchecked_share_over_trivial(script_value* to, const script_value& from) noexcept {
+            assert(unchecked_shares_in_line(from.raw_storage_index()));
+            if (storage::trivial_index(from.raw_storage_index())) { to->storage_.relocate_from(from.storage_); } else { to->storage_.copy_shared_object_from(from.storage_); }
+        }
+        // A text's box over a value that owns nothing, under `header`, a string's
+        JAI_FORCEINLINE void unchecked_land_text(const strong_ptr<script_string>& text, uint64_t header) noexcept { storage_.share_text(text, header); }
+        // A literal's text, whose template names no engine's type, over a value that owns nothing: the text shared, under `header`
+        JAI_FORCEINLINE void unchecked_land_shared_text(const script_value& literal, uint64_t header) noexcept {
+            storage_.copy_shared_object_from(literal.storage_);
+            storage_.set_tag(static_cast<uintptr_t>(header & ~uint64_t{0xFF}));
+        }
+        JAI_FORCEINLINE size_t unchecked_object_count() const noexcept { return storage_.object_count(); }
+        JAI_FORCEINLINE void unchecked_drop_shared_object() noexcept { storage_.drop_shared_object(); }
+        JAI_FORCEINLINE bool unchecked_drop_if_shared() noexcept { return storage_.drop_if_shared(); }
+        JAI_FORCEINLINE bool unchecked_droppable() const noexcept { return storage_.droppable(); }
+        JAI_FORCEINLINE size_t unchecked_array_count() const noexcept { return storage_.array_count(); }
+        JAI_FORCEINLINE size_t unchecked_function_count() const noexcept { return storage_.get_if<TYPEID_FUNCTION>()->use_count(); }
+        // unchecked_relocate over a value holding such a handle: the new value in place first, the old count given up last
+        JAI_FORCEINLINE static void unchecked_relocate_over_shared_object(script_value* to, const script_value* from) noexcept { to->storage_.relocate_over_shared_object(from->storage_); }
 
         // A vec (caller proved the index): its node, its kind, its components read out, and one component written in place
         // (binary32 bits for vec kinds, int32 for ivec kinds; a node shared with another value is unshared first, so a copy
@@ -2766,16 +3104,32 @@ namespace detail {
         const script_vec_node& unchecked_vec_node() const noexcept { return *storage_.vec_node(); }
         script_value_type unchecked_vec_kind() const noexcept { return current_type(); }
         bool unchecked_vec_node_shared() const noexcept { return !storage_.vec_node().unique(); }
-        void unchecked_set_vec_word(size_t i, uint32_t bits) {
+        void unchecked_set_vec_word(size_t i, uint32_t bits) { std::memcpy(unchecked_own_vec_word(i), &bits, sizeof bits); }
+        uint8_t* unchecked_own_vec_word(size_t i) {
             strong_ptr<script_vec_node>& node = storage_.vec_node();
             if (!node.unique()) [[unlikely]] { unshare_vec_node(); }
-            node->words[i] = bits;
+            return reinterpret_cast<uint8_t*>(node->words + i);
+        }
+        // every component at once, from the words of a value of its kind
+        void unchecked_set_vec_words(const uint32_t* words, engine* eng) {
+            strong_ptr<script_vec_node>& node = storage_.vec_node();
+            if (!node.unique()) [[unlikely]] { unshare_vec_node(eng); }
+            std::memcpy(node->words, words, sizeof node->words);
         }
         bool is_math() const { return is_math_index(deref().raw_storage_index()); }
         // A vec's truthiness (caller proved the index): not all zero, the numeric rule (NaN is nonzero, as for floats)
         bool math_truthy() const noexcept;   // value.cpp, out of line: the truthiness switches stay small
-        // A fresh node from the engine's pool (a plain allocation without an engine or inside a parallel region)
+        // A fresh node from the asking thread's pool (detail::block_pool_set; a plain block without an engine)
         static strong_ptr<script_vec_node> acquire_vec_node(engine* eng);
+        // A string value's box, from the same
+        static strong_ptr<script_string> acquire_string_box(engine* eng, script_string&& text);
+        static bool string_box_pooled(const strong_ptr<script_string>& box) noexcept;   // whether the box returns to a pool
+        static strong_ptr<script_utf8> fresh_utf8_box(std::string bytes);   // a utf8_string node engine::memory_cap can count
+        // A set of block pools as one (value.cpp owns their types): each takes the calling thread as its owner, and what each holds, a
+        // row a pool in detail::engine_pool's order (detail::engine_pool_census)
+        template<typename Visit> static void each_block_pool(detail::block_pool_set& pools, Visit&& visit);
+        static void own_block_pools(detail::block_pool_set& pools) noexcept;
+        static void count_block_pools(detail::block_pool_set& pools, size_t* parked, size_t* foreign) noexcept;
         
         // Extract object_holder for class_instance operations
         // Returns nullptr if not actually storing an object (uses current_type, not defined_type)
@@ -2807,7 +3161,7 @@ namespace detail {
 			return holder ? holder->get() : nullptr;
 		}
 
-        // Set object holder directly (used when restoring from weak_ptr.lock())
+        // Set object holder directly (used when restoring from weak_ptr.lock() or sandbox rollback)
         void set_object_holder(strong_ptr<object_holder> holder) {
             storage_ = holder;
         }
@@ -2849,16 +3203,21 @@ namespace detail {
         // current_type(): a reference's type_info may name a different base_type
         JAI_FORCEINLINE reference_holder* get_reference_holder() {
             if (raw_storage_index() == TYPEID_REFERENCE) {
-                return storage_.get<strong_ptr<reference_holder>>().get();
+                return held_reference().get();
             }
             return nullptr;
         }
 
         JAI_FORCEINLINE const reference_holder* get_reference_holder() const {
             if (raw_storage_index() == TYPEID_REFERENCE) {
-                return storage_.get<strong_ptr<reference_holder>>().get();
+                return held_reference().get();
             }
             return nullptr;
+        }
+        // The holder of a value whose raw index is REFERENCE: a place mints it first, so no reader of a holder meets a place
+        JAI_FORCEINLINE strong_ptr<reference_holder>& held_reference() const noexcept {
+            if (storage_.holds_place()) [[unlikely]] { mint_place(); }
+            return const_cast<storage&>(storage_).get<strong_ptr<reference_holder>>();
         }
 
         // A STRING-ELEMENT holder's pin as a reference value (value.cpp)
@@ -2871,6 +3230,10 @@ namespace detail {
         // mutators must commit_scratch() after writing.
         reference_holder* scratch_ref_holder() noexcept {
             if (raw_storage_index() != TYPEID_REFERENCE) { return nullptr; }
+            if (storage_.holds_place()) {
+                if (!storage_.place()->is_element() || place_referent()) { return nullptr; }
+                mint_place();
+            }
             auto& holder = *storage_.get_if<TYPEID_REFERENCE>();
             return holder && holder->scratch_backed() ? holder.get() : nullptr;
         }
@@ -2879,6 +3242,7 @@ namespace detail {
         // only): a dying frame slot may move it out (detail/return_conv.hpp). Null for a
         // cell anyone else shares and for every other holder mode.
         script_value* unique_cell_payload() noexcept {
+            if (storage_.holds_place()) { return nullptr; }   // the caller's slot holds the value
             auto& holder = *storage_.get_if<TYPEID_REFERENCE>();
             return holder && holder.unique() && holder->has_cell && !holder->container &&
                    !holder->container_map && !holder->owner_instance && !holder->property ? holder->cell() : nullptr;
@@ -2890,47 +3254,43 @@ namespace detail {
         // instead of minting a holder per iteration (the scratch view refreshes on the next
         // touch: view_current misses on a different slot). Null when anyone else shares the
         // holder - a retained alias keeps its element - and for every other mode.
-        reference_holder* element_cursor_holder() noexcept {
-            if (raw_storage_index() != TYPEID_REFERENCE) { return nullptr; }
+        JAI_FORCEINLINE reference_holder* element_cursor_holder() noexcept {
+            if (raw_storage_index() != TYPEID_REFERENCE || storage_.holds_place()) { return nullptr; }
             auto& holder = *storage_.get_if<TYPEID_REFERENCE>();
             return holder && holder.unique() && holder->container && !holder->has_map_key && !holder->has_cell &&
                    !holder->owner_instance && !holder->property ? holder.get() : nullptr;
         }
+        // The one rule of an element alias's binding (a by-reference loop's next element, a `T& x = a[i]` declaration): the view this
+        // slot holds moves to `index` when nothing else shares it and it names `node` under `constraint`; false leaves the slot as it
+        // was, and the binding mints
+        JAI_FORCEINLINE bool repoint_element_cursor(const script_array* node, const type_info* constraint, size_t index) noexcept {
+            reference_holder* cursor = element_cursor_holder();
+            if (!cursor || cursor->container.get() != node || cursor->container_element_type.get() != constraint) { return false; }
+            cursor->repoint_element(index);
+            return true;
+        }
         // The MAP-ENTRY holder this handle alone owns: a structured range-for re-aims it at the next entry instead of minting a
         // holder per iteration. Null when anyone else shares the holder and for every other mode.
         reference_holder* map_entry_cursor_holder() noexcept {
-            if (raw_storage_index() != TYPEID_REFERENCE) { return nullptr; }
+            reference_holder* const holder = sole_reference_holder();
+            return holder && holder->has_map_key ? holder : nullptr;
+        }
+        reference_holder* sole_reference_holder() noexcept {
+            if (raw_storage_index() != TYPEID_REFERENCE || storage_.holds_place()) { return nullptr; }
             auto& holder = *storage_.get_if<TYPEID_REFERENCE>();
-            return holder && holder.unique() && holder->has_map_key ? holder.get() : nullptr;
+            return holder && holder.unique() ? holder.get() : nullptr;
         }
 
         // The parallel_for chunk cursor: an ELEMENT-mode reference the worker's chunk loop
         // shares with the body call, re-pointed at the next slot after each element. Unlike
         // element_cursor_holder this ignores sharing - the wrapper and the body hold copies
         // by design; an admitted body cannot retain one past its iteration.
-        bool element_cursor_advance() noexcept { return element_cursor_advance(0, 1); }
-        // The chunk's step: blocks of `block` consecutive elements, every stride_blocks-th block
-        // belonging to this cursor (block 0 = the contiguous chunk)
-        bool element_cursor_advance(size_t block, size_t stride_blocks) noexcept {
-            if (raw_storage_index() != TYPEID_REFERENCE) { return false; }
-            auto& holder = *storage_.get_if<TYPEID_REFERENCE>();
-            if (!holder || !holder->container || holder->has_map_key) { return false; }
-            size_t next = holder->container_index + 1;
-            if (block && stride_blocks > 1 && next % block == 0) { next += (stride_blocks - 1) * block; }
-            holder->container_index = next;
-            return true;
-        }
         bool element_cursor_set(size_t index) noexcept {
-            if (raw_storage_index() != TYPEID_REFERENCE) { return false; }
+            if (raw_storage_index() != TYPEID_REFERENCE || storage_.holds_place()) { return false; }
             auto& holder = *storage_.get_if<TYPEID_REFERENCE>();
             if (!holder || !holder->container || holder->has_map_key) { return false; }
             holder->container_index = index;
             return true;
-        }
-        size_t element_cursor_index() const noexcept {
-            if (raw_storage_index() != TYPEID_REFERENCE) { return SIZE_MAX; }
-            auto& holder = *storage_.get_if<TYPEID_REFERENCE>();
-            return holder && holder->container ? holder->container_index : SIZE_MAX;
         }
 
         // Safe weak_ptr access
@@ -2981,7 +3341,7 @@ namespace detail {
         // Set type info for special cases (like weak_ptr creation)
         JAI_FORCEINLINE void set_type_info(type_info_ptr type) {
             if (!type || storage_.tag() != reinterpret_cast<uintptr_t>(type.get())) {   // an unchanged stamp writes nothing
-                if (type && type->is_enum) [[unlikely]] { type = type->enum_value_type; }   // an enum slot's declared type stamps its value type
+                if (type && type->is_enum && !type->dynamic_slot) [[unlikely]] { type = type->enum_value_type; }   // an enum slot's declared type stamps its value type; a var keeps its twin
                 set_stamp(type);
             }
             if (raw_storage_index() == TYPEID_ARRAY) [[unlikely]] { demote_after_stamp(type); }
@@ -3006,6 +3366,12 @@ namespace detail {
         }
         
     private:
+        static script_value from_object_holder(strong_ptr<object_holder> holder, type_info_ptr stamp) {
+            script_value v(std::monostate{}, nullptr);
+            v.storage_ = std::move(holder);
+            v.set_stamp(stamp.get());
+            return v;
+        }
         // Friends only for essential access patterns
         friend class interpreter;  // For coroutine handle creation (object_holder access)
         friend class environment;  // dies_at_teardown follows a reference without reading through it
@@ -3060,6 +3426,9 @@ namespace detail {
             script_value lvalue;       // original evaluated reference/source for T&
             script_value shared;       // evaluated handle identity for shared_ptr<T>, even if the source is rebound
             bool minted = false;       // lvalue is the reference the argument's evaluation bound (detail::early_bound_reference)
+            bool taken = false;        // every candidate binds the position by reference: lvalue is what the call takes (detail::taken_reference)
+            const expression* operand = nullptr;   // an operator's right operand as written (detail::hold_operand): lvalue is null for a temporary
+            bool lent = false;         // the operator's call takes the operand's value out, and what it leaves goes back (detail::operator_call_with)
         };
     }
 
@@ -3122,13 +3491,13 @@ namespace detail {
     private:
         friend class engine;
         held_value(script_value value, engine* holder, bool callback);
-        void check_alive() const { if (outlived_) [[unlikely]] { throw_outlived(); } }
-        void rebind(engine* holder, bool outlived);
-        [[noreturn]] JAI_NOINLINE static void throw_outlived();
+        void check_alive() const { if (outlived_) [[unlikely]] { throw_outlived(outlived_); } }
+        void rebind(engine* holder, uint8_t outlived);
+        [[noreturn]] JAI_NOINLINE static void throw_outlived(uint8_t reason = 1);
         engine* engine_ = nullptr;
         held_value* previous_ = nullptr;   // the engine's registry of held values: an intrusive list under its lock
         held_value* next_ = nullptr;
-        bool outlived_ = false;
+        uint8_t outlived_ = 0;             // 0 = alive, 1 = engine destroyed, 2 = snapshot rolled back
         bool callback_ = false;            // which of the engine's two lists holds it, fixed when it is made
     };
 
@@ -3141,6 +3510,26 @@ namespace detail {
     struct obj_slot {
         strong_ptr<script_value::object_holder> handle;
         type_info_ptr tag;
+    };
+    // What a region's views of captured values ask of an array: whether its lanes write it, in whose place a view holds a reference
+    // that raises (make_withheld_reference), and whether it is of a class whose arrays are copied whole; and of a map's key, whether an
+    // element they write holds it too
+    struct detail::captured_arrays {
+        std::vector<const script_array*> written;
+        std::vector<const class_definition*> whole;
+        bool all_whole = false;                                              // the lanes put copies of keys into elements any of them may read,
+        std::vector<const void*> swapped;                                    // into these maps, sorted
+        std::vector<std::pair<const void*, const class_definition*>> keys;   // those the captured maps find by identity, each with an object's class
+        std::vector<const void*> written_keys;                               // sorted
+        bool writes_key(const void* a_key) const noexcept { return writes(static_cast<const script_array*>(a_key)) || std::binary_search(written_keys.begin(), written_keys.end(), a_key); }
+        bool writes(const script_array* a_array) const noexcept { return std::find(written.begin(), written.end(), a_array) != written.end(); }
+        bool copies_whole(const class_definition* a_class) const noexcept { return all_whole || std::find(whole.begin(), whole.end(), a_class) != whole.end(); }
+    };
+    // What a parallel worker's views of captured values are made with: its own nodes over arrays of the program's, which the join returns
+    struct detail::worker_view {
+        std::vector<script_value> own_nodes;
+        const captured_arrays* arrays = nullptr;
+        size_t objects_copied = 0;   // elements of arrays of objects: of a lent node those a read got to, counted at its return, of another all
     };
 
     inline void script_array::construct_lane() noexcept {
@@ -3162,6 +3551,18 @@ namespace detail {
         inline void drop_elements_from(Buffer& buffer, size_t n) noexcept {
             while (buffer.size() > n) { buffer.pop_back(); }
         }
+        // ... where others stay, each has left the buffer before it dies: its destructor may change the array
+        template <class Buffer>
+        inline void cut_elements(Buffer& buffer, size_t n) noexcept {
+            for (size_t leaving = buffer.size() > n ? buffer.size() - n : 0; leaving != 0 && buffer.size() > n; --leaving) {
+                const auto dying = std::move(buffer.back());
+                buffer.pop_back();
+            }
+        }
+        // What a call took out of an array, or held beside it, dies first to last, each out of the buffer before it does
+        inline void release_first_to_last(std::vector<script_value>& gone) noexcept {
+            for (script_value& held : gone) { const script_value dying = std::move(held); }
+        }
         // ... and a cleared buffer is detached before they die, so a destructor sees the array already empty; the capacity
         // comes back unless a destructor refilled it
         template <class Buffer>
@@ -3173,7 +3574,10 @@ namespace detail {
         }
     }
     inline void script_array::destroy_lane() noexcept {
-        switch (lane_of(kind_)) {
+        assert(!borrowed_ && "a borrowed lane is returned (return_elements), never freed");
+        const lane_t held = lane();
+        if (kind_ == kind_t::obj && class_record_) [[unlikely]] { record_release(); }   // the elements leave (an inline view, a boxed survivor) before they die
+        switch (held) {
             case lane_t::values: detail::drop_elements_from(values_, 0); values_.~vector(); break;
             case lane_t::ints: ints_.~vector(); break;
             case lane_t::floats: floats_.~vector(); break;
@@ -3184,26 +3588,48 @@ namespace detail {
     }
     // an empty lane of kind k replaces the current one; a kind on the same lane keeps the buffer
     inline void script_array::switch_lane(kind_t k) noexcept {
-        if (lane_of(k) == lane_of(kind_)) { kind_ = k; return; }
+        if (borrowed_) [[unlikely]] { return_elements(); }
+        if (lane_of(k) == lane_of(kind_) && !inline_) { kind_ = k; return; }
         destroy_lane();
         kind_ = k;
         construct_lane();
     }
+    JAI_FORCEINLINE void script_array::count_elem_ref() noexcept {
+        detail::cb_from_object(this)->note_lane();
+        ++live_elem_refs;
+    }
+    JAI_FORCEINLINE void script_array::drop_elem_ref() noexcept {
+        detail::cb_from_object(this)->note_lane();
+        if (live_elem_refs) { --live_elem_refs; }
+    }
     inline script_array::script_array() : values_() {}
     inline script_array::script_array(kind_t k) : kind_(k) { construct_lane(); }
+    inline script_value* script_array::inline_element(size_t i) noexcept { return values_.data() + i * inl_stride_; }
+    inline const script_value* script_array::inline_element(size_t i) const noexcept { return values_.data() + i * inl_stride_; }
 
     // references stay on the node they were made into: a copy or a move starts with none
     inline script_array::script_array(const script_array& other) : kind_(other.kind_), owner(other.owner) {
+        if (other.inline_) [[unlikely]] {
+            new (&values_) std::vector<script_value>(other.values_);
+            record_copy(other);
+            return;
+        }
         switch (lane_of(kind_)) {
             case lane_t::values: new (&values_) std::vector<script_value>(other.values_); break;
             case lane_t::ints: new (&ints_) std::vector<script_int>(other.ints_); break;
             case lane_t::floats: new (&floats_) std::vector<script_float>(other.floats_); break;
             case lane_t::bytes: new (&bytes_) std::vector<uint8_t>(other.bytes_); break;
             case lane_t::strs: new (&strs_) std::vector<strong_ptr<script_string>>(other.strs_); break;
-            case lane_t::objs: new (&objs_) std::vector<obj_slot>(other.objs_); break;
+            case lane_t::objs: new (&objs_) std::vector<obj_slot>(other.objs()); break;
         }
+        if (kind_ == kind_t::obj && other.class_record_) [[unlikely]] { record_copy(other); }
     }
     inline script_array::script_array(script_array&& other) noexcept : kind_(other.kind_), owner(other.owner) {
+        if (other.inline_) [[unlikely]] {
+            new (&values_) std::vector<script_value>(std::move(other.values_));
+            record_take(other);
+            return;
+        }
         switch (lane_of(kind_)) {
             case lane_t::values: new (&values_) std::vector<script_value>(std::move(other.values_)); break;
             case lane_t::ints: new (&ints_) std::vector<script_int>(std::move(other.ints_)); break;
@@ -3212,6 +3638,7 @@ namespace detail {
             case lane_t::strs: new (&strs_) std::vector<strong_ptr<script_string>>(std::move(other.strs_)); break;
             case lane_t::objs: new (&objs_) std::vector<obj_slot>(std::move(other.objs_)); break;
         }
+        if (kind_ == kind_t::obj && other.class_record_) [[unlikely]] { record_take(other); }
     }
     inline script_array& script_array::operator=(const script_array& other) {
         if (this != &other) {
@@ -3223,9 +3650,15 @@ namespace detail {
     inline script_array& script_array::operator=(script_array&& other) noexcept {
         if (this != &other) {
             if (live_elem_refs) [[unlikely]] { release_element_views(); }
+            if (borrowed_) [[unlikely]] { return_elements(); }
             destroy_lane();
             kind_ = other.kind_;
             owner = other.owner;
+            if (other.inline_) [[unlikely]] {
+                new (&values_) std::vector<script_value>(std::move(other.values_));
+                record_take(other);
+                return *this;
+            }
             switch (lane_of(kind_)) {
                 case lane_t::values: new (&values_) std::vector<script_value>(std::move(other.values_)); break;
                 case lane_t::ints: new (&ints_) std::vector<script_int>(std::move(other.ints_)); break;
@@ -3234,6 +3667,7 @@ namespace detail {
                 case lane_t::strs: new (&strs_) std::vector<strong_ptr<script_string>>(std::move(other.strs_)); break;
                 case lane_t::objs: new (&objs_) std::vector<obj_slot>(std::move(other.objs_)); break;
             }
+            if (kind_ == kind_t::obj && other.class_record_) [[unlikely]] { record_take(other); }
         }
         return *this;
     }
@@ -3259,7 +3693,7 @@ namespace detail {
             case kind_t::i8:
             case kind_t::c8: return bytes_.size();
             case kind_t::str: return strs_.size();
-            case kind_t::obj: return objs_.size();
+            case kind_t::obj: return inline_ ? class_record_->count : objs_.size();
             case kind_t::v2:
             case kind_t::iv2: return bytes_.size() / 8;
             case kind_t::v3:
@@ -3269,8 +3703,23 @@ namespace detail {
             default: return values_.size();
         }
     }
+    // for the bounds tests met once an element; inlined into every caller, these lanes cost callers that never meet them their layout
+    JAI_FORCEINLINE size_t script_array::size_inline() const noexcept {
+        if (kind_ == kind_t::i64) { return ints_.size(); }
+        if (kind_ == kind_t::f64) { return floats_.size(); }
+        if (kind_ == kind_t::obj) { return inline_ ? class_record_->count : objs_.size(); }
+        if (kind_ == kind_t::str) { return strs_.size(); }
+        if (kind_ == kind_t::hetero) { return values_.size(); }
+        return size();
+    }
     inline void script_array::clear() noexcept {
         if (live_elem_refs) [[unlikely]] { release_element_views(); }
+        if (borrowed_) [[unlikely]] { return return_elements(); }
+        if (inline_) [[unlikely]] {
+            if (!inline_watched_) { inline_truncate(0); return; }
+            demote_inline();
+        }
+        if (kind_ == kind_t::obj && class_record_) [[unlikely]] { boxed_elements_leave(0, objs_.size()); }
         switch (lane_of(kind_)) {
             case lane_t::values: detail::clear_elements(values_); break;
             case lane_t::ints: ints_.clear(); break;
@@ -3280,7 +3729,13 @@ namespace detail {
             case lane_t::objs: detail::clear_elements(objs_); break;
         }
     }
+    inline void script_array::replace_values(std::vector<script_value>&& a_values) {
+        if (borrowed_) [[unlikely]] { return_elements(); }
+        a_values.swap(values());   // what leaves dies once the array holds the rest: when a move assignment ends the old elements is the library's choice
+        detail::release_first_to_last(a_values);
+    }
     inline void script_array::reserve(size_t n) {
+        if (borrowed_) [[unlikely]] { own_elements(); }
         switch (kind_) {
             case kind_t::i64: ints_.reserve(n); break;
             case kind_t::f64: floats_.reserve(n); break;
@@ -3289,7 +3744,10 @@ namespace detail {
             case kind_t::i8:
             case kind_t::c8: bytes_.reserve(n); break;
             case kind_t::str: strs_.reserve(n); break;
-            case kind_t::obj: objs_.reserve(n); break;
+            case kind_t::obj:
+                if (inline_) [[unlikely]] { inline_grow(n); break; }
+                objs_.reserve(n);
+                break;
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba:
                 bytes_.reserve(n * vec_stride(kind_) * 4);
                 break;
@@ -3298,6 +3756,7 @@ namespace detail {
     }
 	inline bool script_array::append_same_kind(const script_array& a_source) {
 		if (kind_ != a_source.kind_ || kind_ == kind_t::hetero || kind_ == kind_t::obj) { return false; }
+		if (borrowed_) [[unlikely]] { own_elements(); }
 		auto append = [](auto& a_target, const auto& a_input) {
 			const size_t count = a_input.size();
 			if (&a_target == &a_input) {
@@ -3317,15 +3776,30 @@ namespace detail {
 
 	inline void script_array::retain_range(size_t a_start, size_t a_end) {
 		if (live_elem_refs) [[unlikely]] { release_element_views(); }
-		// the dropped elements die last to first: the tail, then the head
+		if (inline_ && inline_watched_) [[unlikely]] { demote_inline(); }
+		if (inline_) [[unlikely]] {
+			std::vector<uint8_t> kept(class_record_->count, 0);
+			for (size_t i = a_start; i < a_end && i < kept.size(); ++i) { kept[i] = 1; }
+			inline_retain(kept);
+			return;
+		}
+		if (kind_ == kind_t::obj && class_record_) [[unlikely]] {
+			std::vector<uint8_t> kept(objs_.size(), 0);
+			for (size_t i = a_start; i < a_end && i < kept.size(); ++i) { kept[i] = 1; }
+			boxed_elements_leave(0, 0, &kept);
+		}
+		// the dropped elements die last to first, the tail, then the head, once they have left the array: a destructor may change it
 		auto retain = [&](auto& a_buffer, size_t a_stride = 1) {
 			using buffer_t = std::remove_reference_t<decltype(a_buffer)>;
-			detail::drop_elements_from(a_buffer, a_end * a_stride);
+			const auto first = a_buffer.begin(), start = first + a_start * a_stride, end = first + a_end * a_stride;
 			if constexpr (detail::elements_observe_death<buffer_t>) {
-				buffer_t head(std::make_move_iterator(a_buffer.begin()), std::make_move_iterator(a_buffer.begin() + a_start));
+				buffer_t dropped(std::make_move_iterator(first), std::make_move_iterator(start));
+				dropped.insert(dropped.end(), std::make_move_iterator(end), std::make_move_iterator(a_buffer.end()));
+				a_buffer.erase(end, a_buffer.end());
 				a_buffer.erase(a_buffer.begin(), a_buffer.begin() + a_start);
-				detail::drop_elements_from(head, 0);
+				detail::drop_elements_from(dropped, 0);
 			} else {
+				a_buffer.erase(end, a_buffer.end());
 				a_buffer.erase(a_buffer.begin(), a_buffer.begin() + a_start * a_stride);
 			}
 		};
@@ -3338,9 +3812,12 @@ namespace detail {
 			default: retain(bytes_, is_vec_kind(kind_) ? vec_stride(kind_) * 4 : 1); break;
 		}
 	}
-	inline void script_array::retain_selected(const std::vector<uint8_t>& a_selected) {
+	inline void script_array::retain_selected(const std::vector<uint8_t>& a_selected, bool a_dropped_first_to_last) {
 		if (live_elem_refs) [[unlikely]] { release_element_views(); }
-		// the dropped elements die last to first, once the kept ones have closed ranks
+		if (inline_ && inline_watched_) [[unlikely]] { demote_inline(); }
+		if (inline_) [[unlikely]] { inline_retain(a_selected); return; }
+		if (kind_ == kind_t::obj && class_record_) [[unlikely]] { boxed_elements_leave(0, 0, &a_selected); }
+		// the dropped elements die last to first (first to last: remove_if's), once the kept ones have closed ranks
 		auto retain = [&](auto& a_buffer, size_t a_stride = 1) {
 			using buffer_t = std::remove_reference_t<decltype(a_buffer)>;
 			buffer_t dropped;
@@ -3360,6 +3837,9 @@ namespace detail {
 				for (size_t i = count; i < a_buffer.size(); ++i) { dropped.push_back(std::move(a_buffer[i])); }
 			}
 			a_buffer.erase(a_buffer.begin() + out * a_stride, a_buffer.end());
+			if constexpr (detail::elements_observe_death<buffer_t>) {
+				if (a_dropped_first_to_last) { for (auto& element : dropped) { auto dying = std::move(element); } }
+			}
 			detail::drop_elements_from(dropped, 0);
 		};
 		switch (kind_) {
@@ -3374,6 +3854,11 @@ namespace detail {
 
     inline void script_array::assign_buffer(const script_array& other) {
         if (live_elem_refs) [[unlikely]] { release_element_views(); }
+        if (other.inline_) [[unlikely]] {
+            if (this != &other) { inline_copy_from(other); }
+            return;
+        }
+        if (kind_ == kind_t::obj && other.kind_ == kind_t::obj && class_record_) [[unlikely]] { boxed_elements_leave(0, objs_.size()); }
         switch_lane(other.kind_);
         switch (other.kind_) {
             case kind_t::i64: ints_ = other.ints_; break;
@@ -3384,15 +3869,17 @@ namespace detail {
             case kind_t::c8:
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba: bytes_ = other.bytes_; break;
             case kind_t::str: strs_ = other.strs_; break;   // handles share objects, like boxed copies
-            case kind_t::obj: objs_ = other.objs_; break;   // handle copies; clone() deep-copies per slot (value.cpp)
+            case kind_t::obj: objs_ = other.objs(); break;   // handle copies; clone() deep-copies per slot (value.cpp)
             default: values_ = other.values_; break;
         }
         kind_ = other.kind_;
+        if (kind_ == kind_t::obj && !class_record_ && other.class_record_) [[unlikely]] { record_copy(other); }
     }
 
     inline bool script_array::view_current(size_t i, const script_value& view) const noexcept {
         switch (kind_) {
             case kind_t::obj:
+                if (inline_) [[unlikely]] { return inline_view_current(i, view); }
                 return view.raw_storage_index() == script_value::TYPEID_OBJECT &&
                        view.unchecked_object_handle().get() == objs_[i].handle.get() &&
                        view.type_info_raw() == objs_[i].tag.get();
@@ -3401,6 +3888,23 @@ namespace detail {
                        view.unchecked_string_handle().get() == strs_[i].get();
             default: return false;
         }
+    }
+
+    inline size_t script_array::index_of_object(size_t i, const script_value& a_object) const noexcept {
+        const auto* const held = a_object.unchecked_object_handle().get();
+        const auto holds = [&](size_t at) {
+            if (kind_ == kind_t::obj) { return !inline_ && objs_[at].handle.get() == held; }
+            return values_[at].raw_storage_index() == script_value::TYPEID_OBJECT && values_[at].unchecked_object_handle().get() == held;
+        };
+        const size_t n = size();
+        if (i < n && holds(i)) { return i; }
+        for (i = 0; i < n && !holds(i); ++i) {}
+        return i;
+    }
+
+    JAI_FORCEINLINE const obj_slot& script_array::object_slot(size_t i) const {
+        if (!objs_[i].handle && borrowed_) [[unlikely]] { lend_object(i); }
+        return objs_[i];
     }
 
     inline script_value script_array::get(size_t i, engine* eng) const {
@@ -3412,7 +3916,12 @@ namespace detail {
             case kind_t::u8: return script_value(static_cast<script_int>(bytes_[i]), eng);
             case kind_t::i8: return script_value(static_cast<script_int>(static_cast<int8_t>(bytes_[i])), eng);
             case kind_t::str: return script_value(strs_[i], eng);
-            case kind_t::obj: return script_value(objs_[i].handle, objs_[i].tag, eng);
+            case kind_t::obj:
+                if (inline_) [[unlikely]] { return inline_view(i, eng); }
+                {
+                    const obj_slot& slot = object_slot(i);
+                    return script_value(slot.handle, slot.tag, eng);
+                }
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba: {
                 uint32_t words[4];
                 vec_words(i, words);
@@ -3449,7 +3958,14 @@ namespace detail {
             case kind_t::obj:
                 assert(v.raw_storage_index() == script_value::TYPEID_OBJECT && "object slot store: caller converts first");
                 if (live_elem_refs) [[unlikely]] { release_element_views(); }
-                objs_[i] = obj_slot{v.unchecked_object_handle(), v.get_type_info()};   // pre-converted: exactly an object
+                if (inline_) [[unlikely]] {
+                    if (!inline_watched_ && inline_replace(i, v)) { break; }
+                    demote_inline();
+                }
+                if (class_record_ && objs_[i].handle.get() != v.unchecked_object_handle().get()) [[unlikely]] { boxed_elements_leave(i, i + 1); }
+                {
+                    const obj_slot old = std::exchange(objs_[i], obj_slot{v.unchecked_object_handle(), v.get_type_info()});   // pre-converted: exactly an object
+                }   // the old one's destructor may change the array: it dies behind the store
                 break;
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba:
                 assert(v.raw_storage_index() == vec_storage_index(kind_) && "vector slot store: caller converts first");
@@ -3465,36 +3981,80 @@ namespace detail {
         switch (kind_) {
             case kind_t::i64:
                 assert(pre_converted.raw_storage_index() == script_value::TYPEID_INT && "int slot push: caller converts first");
-                ints_.push_back(pre_converted.unchecked_as_int());
+                script_array::append_to(ints_, pre_converted.unchecked_as_int());
                 break;
             case kind_t::f64:
-                floats_.push_back(pre_converted.raw_storage_index() == script_value::TYPEID_INT
+                script_array::append_to(floats_, pre_converted.raw_storage_index() == script_value::TYPEID_INT
                     ? static_cast<script_float>(pre_converted.unchecked_as_int()) : pre_converted.unchecked_as_float());
                 break;
             case kind_t::b8:
-                bytes_.push_back(pre_converted.unchecked_as_bool() ? 1 : 0);
+                script_array::append_to(bytes_, pre_converted.unchecked_as_bool() ? 1 : 0);
                 break;
             case kind_t::c8:
-                bytes_.push_back(static_cast<uint8_t>(pre_converted.unchecked_as_char()));
+                script_array::append_to(bytes_, static_cast<uint8_t>(pre_converted.unchecked_as_char()));
                 break;
             case kind_t::u8:
             case kind_t::i8:
-                bytes_.push_back(static_cast<uint8_t>(pre_converted.unchecked_as_int()));
+                script_array::append_to(bytes_, static_cast<uint8_t>(pre_converted.unchecked_as_int()));
                 break;
             case kind_t::str:
-                strs_.push_back(pre_converted.unchecked_string_handle());
+                script_array::append_to(strs_, pre_converted.unchecked_string_handle());
                 break;
             case kind_t::obj:
                 assert(pre_converted.raw_storage_index() == script_value::TYPEID_OBJECT && "object slot push: caller converts first");
-                objs_.push_back(obj_slot{pre_converted.unchecked_object_handle(), pre_converted.get_type_info()});
+                if (inline_) [[unlikely]] {
+                    if (!inline_watched_ && inline_append(pre_converted)) { break; }
+                    demote_inline();
+                }
+                script_array::append_to(objs_, obj_slot{pre_converted.unchecked_object_handle(), pre_converted.get_type_info()});
                 break;
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba:
                 assert(pre_converted.raw_storage_index() == vec_storage_index(kind_) && "vector slot push: caller converts first");
                 push_vec_words(pre_converted.unchecked_vec_node().words);
                 break;
             default:
-                values_.push_back(std::move(pre_converted));
+                script_array::append_to(values_, std::move(pre_converted));
                 break;
+        }
+    }
+
+    inline void script_array::rotate_last_to(size_t a_index) noexcept {
+        assert(!inline_ && a_index < size());
+        switch (kind_) {
+            case kind_t::hetero: std::rotate(values_.begin() + static_cast<std::ptrdiff_t>(a_index), values_.end() - 1, values_.end()); break;
+            case kind_t::i64: std::rotate(ints_.begin() + static_cast<std::ptrdiff_t>(a_index), ints_.end() - 1, ints_.end()); break;
+            case kind_t::f64: std::rotate(floats_.begin() + static_cast<std::ptrdiff_t>(a_index), floats_.end() - 1, floats_.end()); break;
+            case kind_t::str: std::rotate(strs_.begin() + static_cast<std::ptrdiff_t>(a_index), strs_.end() - 1, strs_.end()); break;
+            case kind_t::obj: std::rotate(objs_.begin() + static_cast<std::ptrdiff_t>(a_index), objs_.end() - 1, objs_.end()); break;
+            default: {
+                const std::ptrdiff_t width = is_vec_kind(kind_) ? static_cast<std::ptrdiff_t>(vec_stride(kind_) * 4) : 1;
+                std::rotate(bytes_.begin() + static_cast<std::ptrdiff_t>(a_index) * width, bytes_.end() - width, bytes_.end());
+                break;
+            }
+        }
+    }
+
+    inline void script_array::push_copies(size_t a_count, const script_value& a_pre_converted) {
+        if (borrowed_) [[unlikely]] { own_elements(); }
+        switch (kind_) {
+            case kind_t::i64: ints_.insert(ints_.end(), a_count, a_pre_converted.unchecked_as_int()); break;
+            case kind_t::f64:
+                floats_.insert(floats_.end(), a_count, a_pre_converted.raw_storage_index() == script_value::TYPEID_INT
+                    ? static_cast<script_float>(a_pre_converted.unchecked_as_int()) : a_pre_converted.unchecked_as_float());
+                break;
+            case kind_t::b8: bytes_.insert(bytes_.end(), a_count, static_cast<uint8_t>(a_pre_converted.unchecked_as_bool() ? 1 : 0)); break;
+            case kind_t::c8: bytes_.insert(bytes_.end(), a_count, static_cast<uint8_t>(a_pre_converted.unchecked_as_char())); break;
+            case kind_t::u8:
+            case kind_t::i8: bytes_.insert(bytes_.end(), a_count, static_cast<uint8_t>(a_pre_converted.unchecked_as_int())); break;
+            case kind_t::str: strs_.insert(strs_.end(), a_count, a_pre_converted.unchecked_string_handle()); break;
+            case kind_t::obj:
+                assert(a_pre_converted.raw_storage_index() == script_value::TYPEID_OBJECT && "object slot push: caller converts first");
+                objs_.insert(objs_.end(), a_count, obj_slot{a_pre_converted.unchecked_object_handle(), a_pre_converted.get_type_info()});
+                break;
+            case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba:
+                for (size_t i = 0; i < a_count; ++i) { push_vec_words(a_pre_converted.unchecked_vec_node().words); }
+                break;
+            default: values_.insert(values_.end(), a_count, a_pre_converted); break;
         }
     }
 
@@ -3507,7 +4067,7 @@ namespace detail {
             case kind_t::i8:
             case kind_t::c8: return bytes_.capacity();
             case kind_t::str: return strs_.capacity();
-            case kind_t::obj: return objs_.capacity();
+            case kind_t::obj: return inline_ ? values_.capacity() / inl_stride_ : objs_.capacity();
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba:
                 return bytes_.capacity() / (vec_stride(kind_) * 4);
             default: return values_.capacity();
@@ -3524,13 +4084,21 @@ namespace detail {
             case kind_t::i8:
             case kind_t::c8: if (n < bytes_.size()) { bytes_.resize(n); } break;
             case kind_t::str: if (n < strs_.size()) { strs_.erase(strs_.begin() + static_cast<std::ptrdiff_t>(n), strs_.end()); } break;
-            case kind_t::obj: detail::drop_elements_from(objs_, n); break;
+            case kind_t::obj:
+                if (inline_ && inline_watched_ && n < class_record_->count) [[unlikely]] { demote_inline(); }
+                if (inline_) [[unlikely]] {
+                    if (n < class_record_->count) { inline_truncate(n); }
+                    break;
+                }
+                if (class_record_ && n < objs_.size()) [[unlikely]] { boxed_elements_leave(n, objs_.size()); }
+                detail::cut_elements(objs_, n);
+                break;
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba: {
                 const size_t n_bytes = n * vec_stride(kind_) * 4;
                 if (n_bytes < bytes_.size()) { bytes_.resize(n_bytes); }
                 break;
             }
-            default: detail::drop_elements_from(values_, n); break;
+            default: detail::cut_elements(values_, n); break;
         }
     }
 
@@ -3544,7 +4112,12 @@ namespace detail {
             case kind_t::i8:
             case kind_t::c8: bytes_.pop_back(); break;
             case kind_t::str: strs_.pop_back(); break;
-            case kind_t::obj: objs_.pop_back(); break;
+            case kind_t::obj:
+                if (inline_ && inline_watched_) [[unlikely]] { demote_inline(); }
+                if (inline_) [[unlikely]] { inline_truncate(class_record_->count - 1); break; }
+                if (class_record_) [[unlikely]] { boxed_elements_leave(objs_.size() - 1, objs_.size()); }
+                objs_.pop_back();
+                break;
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba:
                 bytes_.resize(bytes_.size() - vec_stride(kind_) * 4);
                 break;
@@ -3562,13 +4135,25 @@ namespace detail {
             case kind_t::i8:
             case kind_t::c8: bytes_.erase(bytes_.begin() + i); break;
             case kind_t::str: strs_.erase(strs_.begin() + i); break;
-            case kind_t::obj: objs_.erase(objs_.begin() + i); break;
+            case kind_t::obj:
+                if (inline_ && inline_watched_) [[unlikely]] { demote_inline(); }
+                if (inline_) [[unlikely]] { inline_erase(i); break; }
+                if (class_record_) [[unlikely]] { boxed_elements_leave(i, i + 1); }
+                {
+                    const obj_slot dying = std::move(objs_[i]);   // out of the array before it dies: its destructor may change the array
+                    objs_.erase(objs_.begin() + i);
+                }
+                break;
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba: {
                 const size_t w = vec_stride(kind_) * 4;
                 bytes_.erase(bytes_.begin() + static_cast<std::ptrdiff_t>(i * w), bytes_.begin() + static_cast<std::ptrdiff_t>((i + 1) * w));
                 break;
             }
-            default: values_.erase(values_.begin() + i); break;
+            default: {
+                const script_value dying = std::move(values_[i]);
+                values_.erase(values_.begin() + i);
+                break;
+            }
         }
     }
 
@@ -3581,7 +4166,16 @@ namespace detail {
             case kind_t::i8:
             case kind_t::c8: std::reverse(bytes_.begin(), bytes_.end()); break;
             case kind_t::str: std::reverse(strs_.begin(), strs_.end()); break;
-            case kind_t::obj: std::reverse(objs_.begin(), objs_.end()); break;
+            case kind_t::obj:
+                if (inline_ && inline_watched_) [[unlikely]] { demote_inline(); }
+                if (inline_) [[unlikely]] {
+                    std::vector<size_t> order(class_record_->count);
+                    for (size_t k = 0; k < order.size(); ++k) { order[k] = order.size() - 1 - k; }
+                    inline_permute(order);
+                    break;
+                }
+                std::reverse(objs_.begin(), objs_.end());
+                break;
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba: {
                 const size_t n = size();
                 uint32_t a[4], b[4];
@@ -3607,7 +4201,11 @@ namespace detail {
             case kind_t::i8:
             case kind_t::c8: std::swap(bytes_[i], bytes_[j]); break;
             case kind_t::str: std::swap(strs_[i], strs_[j]); break;
-            case kind_t::obj: std::swap(objs_[i], objs_[j]); break;
+            case kind_t::obj:
+                if (inline_ && inline_watched_) [[unlikely]] { demote_inline(); }
+                if (inline_) [[unlikely]] { inline_swap(i, j); break; }
+                std::swap(objs_[i], objs_[j]);
+                break;
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba: {
                 uint32_t a[4], b[4];
                 vec_words(i, a);
@@ -3630,7 +4228,13 @@ namespace detail {
             case kind_t::u8: for (uint8_t b : bytes_) { f(script_value(static_cast<script_int>(b), eng)); } break;
             case kind_t::i8: for (uint8_t b : bytes_) { f(script_value(static_cast<script_int>(static_cast<int8_t>(b)), eng)); } break;
             case kind_t::str: for (const auto& h : strs_) { f(script_value(h, eng)); } break;
-            case kind_t::obj: for (const auto& s : objs_) { f(script_value(s.handle, s.tag, eng)); } break;
+            case kind_t::obj:
+                if (inline_) [[unlikely]] {
+                    for (size_t i = 0; i < class_record_->count; ++i) { f(inline_view(i, eng)); }
+                    break;
+                }
+                for (const auto& s : objs()) { f(script_value(s.handle, s.tag, eng)); }
+                break;
             case kind_t::v2: case kind_t::iv2: case kind_t::v3: case kind_t::iv3: case kind_t::v4: case kind_t::rgba: {
                 const size_t n = size();
                 for (size_t i = 0; i < n; ++i) { f(get(i, eng)); }
@@ -3650,6 +4254,9 @@ namespace detail {
 
     inline void script_array::demote_to_hetero(engine* eng) {
         if (live_elem_refs) [[unlikely]] { release_element_views(); }
+        if (borrowed_) [[unlikely]] { own_elements(); }
+        if (inline_) [[unlikely]] { demote_inline(); }
+        if (kind_ == kind_t::obj && class_record_) [[unlikely]] { boxed_elements_release(); }
         if (kind_ == kind_t::hetero) { return; }
         std::vector<script_value> boxed;
         switch (kind_) {
@@ -3723,7 +4330,7 @@ namespace detail {
             }
             case TYPEID_MAP: return storage_.get<TYPEID_MAP>().unique();
             case TYPEID_FUNCTION: return storage_.get<TYPEID_FUNCTION>().unique();
-            case TYPEID_REFERENCE: return storage_.get<TYPEID_REFERENCE>().unique();
+            case TYPEID_REFERENCE: return !storage_.holds_place() && storage_.get<TYPEID_REFERENCE>().unique();   // a place's release runs nothing
             default: return false;
         }
     }

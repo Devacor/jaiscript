@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Parallel Loops &mdash; JaiScript Guide</title>
+<title>Parallel Loops — JaiScript Guide</title>
 <meta name="description" content="parallel_for, parallel_transform and parallel_reduce: what a parallel body may and may not do, the zip form, captured reads, index writes, constructing objects, C++ calls, and reductions that are bit-identical at every worker count.">
 <meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="JaiScript docs">
-<meta property="og:title" content="Parallel Loops &mdash; JaiScript Guide">
+<meta property="og:title" content="Parallel Loops — JaiScript Guide">
 <meta property="og:description" content="parallel_for, parallel_transform and parallel_reduce: what a parallel body may and may not do, the zip form, captured reads, index writes, constructing objects, C++ calls, and reductions that are bit-identical at every worker count.">
 <meta property="og:image" content="https://jaiscript.com/assets/og-card.png">
 <meta property="og:image:width" content="1200">
@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html" class="active" aria-current="page">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html" class="active" aria-current="page">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -41,7 +41,7 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Guide<span class="sidebar-current">Parallel Loops</span></summary><ol class="chapter-list"><li><a href="../guide/01-hello.html">Hello &amp; Basics</a></li><li><a href="../guide/02-type-ladder.html">The Type Ladder: typed, auto, var</a></li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a></li><li><a href="../guide/04-operators.html">Operators &amp; Arithmetic</a></li><li><a href="../guide/05-control-flow.html">Control Flow</a></li><li><a href="../guide/06-functions.html">Functions &amp; Lambdas</a></li><li><a href="../guide/07-classes.html">Classes</a></li><li><a href="../guide/08-coroutines.html">Coroutines</a></li><li><a href="../guide/09-containers-strings.html">Containers &amp; Strings</a></li><li><a href="../guide/10-modules.html">Modules: include vs import</a></li><li><a href="../guide/11-kitchen-sink.html">Enums, Namespaces, Destructuring &amp; Friends</a></li><li><a href="../guide/12-reflection.html">Reflection: reflect::</a></li><li><a href="../guide/13-strict-checking.html">Types That Fail Early: strict checking</a></li><li><a href="../guide/14-time.html">Time: Clocks, Stopwatches &amp; Dates</a></li><li><a href="../guide/15-math.html">Math: Vectors &amp; Colors</a></li><li class="current"><a href="../guide/16-parallel.html" aria-current="page">Parallel Loops</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../guide/17-web.html">The web:: Library</a></li><li><a href="../guide/18-random.html">Random Numbers &amp; Crypto</a></li><li><a href="../guide/19-templates.html">HTML Templates</a></li><li><a href="../guide/20-terminal-games.html">A Terminal Game in One File</a></li><li><a href="../guide/21-generics.html">Generics</a></li></ol></details></aside>
+<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Guide<span class="sidebar-current">Parallel Loops</span></summary><ol class="chapter-list"><li><a href="../guide/01-hello.html">Hello &amp; Basics</a></li><li><a href="../guide/02-type-ladder.html">The Type Ladder: typed, auto, var</a></li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a></li><li><a href="../guide/04-operators.html">Operators &amp; Arithmetic</a></li><li><a href="../guide/05-control-flow.html">Control Flow</a></li><li><a href="../guide/06-functions.html">Functions &amp; Lambdas</a></li><li><a href="../guide/07-classes.html">Classes</a></li><li><a href="../guide/08-coroutines.html">Coroutines</a></li><li><a href="../guide/09-containers-strings.html">Containers &amp; Strings</a></li><li><a href="../guide/10-modules.html">Modules: include vs import</a></li><li><a href="../guide/11-kitchen-sink.html">Enums, Namespaces, Destructuring &amp; Friends</a></li><li><a href="../guide/12-reflection.html">Reflection: reflect::</a></li><li><a href="../guide/13-strict-checking.html">Types That Fail Early: strict checking</a></li><li><a href="../guide/14-time.html">Time: Clocks, Stopwatches &amp; Dates</a></li><li><a href="../guide/15-math.html">Math: Vectors &amp; Colors</a></li><li class="current"><a href="../guide/16-parallel.html" aria-current="page">Parallel Loops</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../guide/17-web.html">The web:: Library</a></li><li><a href="../guide/18-random.html">Random Numbers &amp; Crypto</a></li><li><a href="../guide/19-templates.html">HTML Templates</a></li><li><a href="../guide/20-terminal-games.html">A Terminal Game in One File</a></li><li><a href="../guide/21-generics.html">Generics</a></li><li><a href="../guide/22-profiling.html">Profiling a Script</a></li></ol></details></aside>
 <script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
 var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
 <main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span><a href="index.html">Guide</a><span class="sep" aria-hidden="true">/</span>16</nav>
@@ -49,8 +49,8 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <p><code>parallel_for</code>, <code>parallel_transform</code> and <code>parallel_reduce</code> run a loop over an array on every core. The engine checks the body when the statement is reached, before any element runs. A body it cannot prove safe is refused with a catchable error that names the construct. It is never run serially in silence.</p>
 <h2 id="the-model">The model<a class="hlink" href="#the-model" aria-label="link">&#8203;</a></h2>
 <ol>
-<li><strong>An iteration owns its element.</strong> The loop variables are the elements: <code>auto&amp;</code> changes one in place, a by-value variable is the body&#x27;s copy. Every element is a value, or a handle to an object no other element names.</li>
-<li><strong>Everything outside the loop is captured and read-only.</strong> The body reads enclosing state as it was when the statement was reached. A write to it is refused.</li>
+<li><strong>An iteration owns its element.</strong> The loop variables are the elements: <code>auto&amp;</code> changes one in place, a by-value variable is the body&#x27;s copy, made as a serial range-for makes it (a class&#x27;s copy constructor runs). Over a const array <code>auto&amp;</code> is const and <code>int&amp;</code> is refused, as in a range-for. Every element is a value, or a handle to an object no other element names.</li>
+<li><strong>Everything outside the loop is captured and read-only.</strong> The body reads enclosing state as it was when the statement was reached. A write to it is refused, and so is a read of another iteration&#x27;s element of an array the loop writes.</li>
 <li><strong>Results leave through writes that cannot collide:</strong> the element, the same position of a zipped array, <code>out[i]</code> where <code>i</code> is a loop variable and every element carries a different index, the array <code>parallel_transform</code> returns, or a <code>parallel_reduce</code> accumulator.</li>
 <li><strong>The rules follow the calls.</strong> They cover the functions the body calls, the methods it runs and the constructors and destructors of the objects it makes. An object the body makes belongs to its iteration.</li>
 <li><strong>The worker count never changes the result.</strong> <code>thread_count()</code> reports it: the count the host set, else the machine&#x27;s performance cores, at most one fewer than its hardware threads.</li>
@@ -60,7 +60,7 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <li>A captured <code>random</code> gives the same numbers at every worker count, but not the numbers a serial loop would draw (<a href="#random-numbers">Random numbers</a>).</li>
 <li><code>crypto::</code> calls, and a <code>random</code> the body makes without a seed, differ on every run, as they do anywhere.</li>
 <li><code>parallel_reduce</code> folds by chunk. The result is bit-identical at every worker count, but a float fold is grouped differently from a left-to-right loop, and a non-identity <code>init</code> is counted once per chunk (<a href="#reductions">Reductions</a>).</li>
-<li>After an error, index writes hold up to the failing element, as in the serial loop, but an element changed in place past it may or may not have been written.</li>
+<li>After an error, everything before the failing element is written, as in the serial loop, but an element or an <code>out[i]</code> past it may or may not have been.</li>
 </ul>
 <p>A read that would depend on scheduling, such as <code>time::engine_elapsed()</code>, is refused.</p>
 <h2 id="parallel-for"><code>parallel_for</code> and <code>parallel_transform</code><a class="hlink" href="#parallel-for" aria-label="link">&#8203;</a></h2>
@@ -73,7 +73,7 @@ int inc(int v) { return v + 1; }
 print(to_json(parallel_transform(nums, inc)));         // a new array; nums is not touched</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">[1,4,9,16,25,36,49,64]
 [2,5,10,17,26,37,50,65]</code></pre></div>
-<p>An element may be an instance of a class whose fields hold values. Math vectors are values (<a href="15-math.html#values-and-references">Math</a>): an array of them, a class holding them and a captured one all qualify.</p>
+<p>An element may be an instance of a class whose fields hold values: primitives, strings and <code>utf8_string</code>s, enums, value containers and other such classes. Math vectors are values (<a href="15-math.html#values-and-references">Math</a>): an array of them, a class holding them and a captured one all qualify.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">using math::vec2;
 class Particle { vec2 pos; vec2 vel = vec2(0.0, 2.0); }
 vec2 gravity = vec2(0.0, -0.5);
@@ -128,7 +128,8 @@ for (auto&amp; s : samples) { print(`${s.pos:.1f} ${s.moving}`); }</code></pre><
 <h2 id="parallel-transform"><code>parallel_transform</code> is that zip<a class="hlink" href="#parallel-transform" aria-label="link">&#8203;</a></h2>
 <p><code>parallel_transform(xs, fn)</code> is <code>parallel_for (auto&amp; x, auto&amp; o : xs, out) { o = fn(x); }</code> over a fresh <code>out</code> of <code>xs.size()</code> slots.</p>
 <ul>
-<li><code>fn</code> is a script function or lambda that takes its element by value. One that only reads its parameter costs no call and no copy per element. One that changes its parameter changes a private copy, so the source array is never touched.</li>
+<li><code>fn</code> is a script function or lambda that takes its element by value. The parameter is its own copy: whatever <code>fn</code> does to it, or to an object it holds, the source array is never touched.</li>
+<li>The copy is skipped where no code could tell. A function that reads its parameter's numbers, bools, chars and strings, at any depth (<code>p.hull.armor</code>, <code>p.tags[0]</code>, <code>p.name.size()</code>), and asks an array or map of them for a count or a search (<code>size</code>, <code>contains</code>, <code>index_of</code>), costs no call and no copy per element. Everything else is the copy a call makes: a method, an operator or a conversion of the element or of an object it holds, whatever the method is named; an object, a math vector or a container taken as a value, looped over or passed on; a part given to a reference; a parameter whose class has a copy constructor or a destructor; an untyped parameter. A by-value loop variable of <code>parallel_for</code> follows the same rule.</li>
 <li>Any result type works, objects included. The returned array holds copies that alias nothing.</li>
 <li>An optional third argument, <code>weight_fn</code>, balances the chunks by effort per element. It takes one parameter by value and returns a finite, non-negative number.</li>
 </ul>
@@ -150,7 +151,7 @@ print(to_json(parallel_transform(texts, digits, cost)));</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">[1.0,11.0,21.0,31.0] moved 31.0 source 30.0
 [1,2,4]</code></pre></div>
 <h2 id="control-flow">Control flow in the body<a class="hlink" href="#control-flow" aria-label="link">&#8203;</a></h2>
-<p><code>continue</code>, and a <code>return</code> at the body&#x27;s top level, move to the next element. A loop-level <code>break</code> is a parse error, since iterations are independent. Inside a nested loop or <code>switch</code>, <code>break</code> and <code>continue</code> keep their usual meaning, and <code>try</code>/<code>catch</code> works. An element that throws fails the whole call with the first error in iteration order.</p>
+<p><code>continue</code>, and a <code>return</code> at the body&#x27;s top level, move to the next element. A loop-level <code>break</code> is a parse error, since iterations are independent. Inside a nested loop or <code>switch</code>, <code>break</code> and <code>continue</code> keep their usual meaning, and <code>try</code>/<code>catch</code> works. An element that throws fails the whole call with the first error in iteration order. Outside the loop it arrives as an error that carries the thrown value&#x27;s text, so catch it with <code>catch (e)</code> and not by the value&#x27;s type.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">var words = ["keep", "", "skip", "keep", "", "keep"];
 array&lt;int&gt; kept = [0, 0, 0, 0, 0, 0];
 parallel_for (auto&amp; w, auto&amp; k : words, kept) {
@@ -169,7 +170,7 @@ print(to_json(kept));</code></pre></div>
 </ol>
 <div class="callout warn"><p><strong><code>init</code> must be <code>combine</code>&#x27;s identity</strong> (0 for a sum, 1 for a product, an empty container for a merge). Every chunk starts from it, so any other value is counted once per chunk: the last line of the sample sums 100 ones from 100.0 and prints 800.0, not 200.0.</p></div>
 <ul>
-<li><code>step</code> is a script function or lambda of two parameters and follows the body rules. It takes its element by value. The input may hold class instances, each its own object.</li>
+<li><code>step</code> is a script function or lambda of two parameters and follows the body rules. It takes its element by value, and <code>out[x] = v</code> writes an enclosing array where the elements are distinct indexes. The input may hold class instances, each its own object.</li>
 <li>A scalar accumulator suits the by-value form <code>T step(T acc, x)</code>. A container or object accumulator is taken by reference (<code>void step(T&amp; acc, x)</code>, or <code>-&gt; T&amp;</code> returning <code>acc</code>) and folds in place with no copy in or out.</li>
 <li><code>combine</code> is ordinary code of two parameters. It runs on the calling thread after the chunks join, so it may print or write enclosing state.</li>
 </ul>
@@ -178,33 +179,60 @@ float add(float a, float b) { return a + b; }
 print(`total ${parallel_reduce(prices, 0.0, add, add):.2f}`);
 
 class Span { float lo = 1000000.0; float hi = -1000000.0; }
-void widen(Span&amp; r, float x) { if (x &lt; r.lo) { r.lo = x; } if (x &gt; r.hi) { r.hi = x; } }   // folds in place
-Span join(Span a, Span b) { if (b.lo &lt; a.lo) { a.lo = b.lo; } if (b.hi &gt; a.hi) { a.hi = b.hi; } return a; }
+void widen(Span&amp; r, float x) { r.lo = math::min(r.lo, x); r.hi = math::max(r.hi, x); }   // folds in place
+Span join(Span a, Span b) { return Span{math::min(a.lo, b.lo), math::max(a.hi, b.hi)}; }
 Span r = parallel_reduce(prices, Span(), widen, join);
 float big = parallel_reduce(prices, 0.0, [](float a, float x) { return x &gt; 5.0 ? a + x : a; }, add);
 print(`span ${r.lo:.2f}..${r.hi:.2f} big ${big:.2f}`);
 
 array&lt;float&gt; ones = [];
 for (int i = 0; i &lt; 100; i++) { ones.push(1.0); }
-print(parallel_reduce(ones, 0.0, add, add), " ", parallel_reduce(ones, 100.0, add, add));   // 100.0 counted once per chunk</code></pre></div>
+print(parallel_reduce(ones, 0.0, add, add), " ",
+      parallel_reduce(ones, 100.0, add, add));   // 100.0 counted once per chunk</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">total 36.25
 span 3.00..12.00 big 28.75
 100.0 800.0</code></pre></div>
 <h2 id="captured-reads">Captured reads<a class="hlink" href="#captured-reads" aria-label="link">&#8203;</a></h2>
-<p>The body reads enclosing scalars, strings, math vectors, arrays and maps, and runs the read-only builtins on them. Every worker sees their content as of the statement. A class's static and a namespace's variable are program state as a global is: <code>C::s</code>, <code>ns::C::s</code>, <code>ns::v</code>, and <code>s</code> bare in a method of <code>C</code> the body runs, read the same way, and a write to one is refused.</p>
+<p>The body reads enclosing scalars, strings, math vectors, arrays and maps, and runs the read-only builtins on them. Every worker sees their content as of the statement. A bare name is what it is in the serial loop, and a function the body calls reads the names of its own scope. Program state (a global, a class&#x27;s static <code>C::s</code>, a namespace&#x27;s variable <code>ns::v</code>) reads the same way, and a write to it is refused. A function&#x27;s <a href="06-functions.html#static-locals">static local</a> is program state that its declaration writes, so a body, or a function it calls, that declares one refuses the statement (<code>body writes enclosing state 'n'</code>).</p>
 <ul>
-<li>A container of primitives or strings that the body only subscripts, or asks <code>size()</code>, <code>length()</code> or <code>empty()</code>, is read in place with no copy. Anything else captured is copied once per worker, and the copies count toward the <a href="../embedding/05-safety-rails.html">memory cap</a>.</li>
+<li>A container of primitives or strings that the body only subscripts, or asks <code>size()</code>, <code>length()</code> or <code>empty()</code>, is read in place with no copy, and so is one inside a captured object. A worker copies an object of a captured array the first time it reads it, never the whole array. Anything else captured, such as an array of arrays, is copied once per worker. The copies count toward the <a href="../embedding/05-safety-rails.html">memory cap</a>.</li>
 <li>A function or method the body calls takes enclosing state through a <code>const T&amp;</code> parameter as a captured read. A plain <code>T&amp;</code> parameter could write it and is refused; when the function never writes through it, the error names the <code>const T&amp;</code> to declare.</li>
 <li>The lambda given to <code>parallel_transform</code> or <code>parallel_reduce</code> reads its captures the same way.</li>
 </ul>
+<h3 id="read-or-written">Read or written, never both<a class="hlink" href="#read-or-written" aria-label="link">&#8203;</a></h3>
+<p>An array the loop writes, walked by <code>T&amp;</code> or written as <code>out[i]</code>, is read at the iteration&#x27;s own element alone. Reading another element, or anything one holds, is refused, because another worker may be writing it. An array the loop does not write is read at any index, the one it walks by value or by <code>const T&amp;</code> included.</p>
+<p>The statement compares the arrays themselves, not their names: a second name (<code>f(xs, xs)</code>), a reference made before the loop (<code>float&amp; r = xs[3]</code>) and what the functions, methods and operators the body runs read all count. To read old values while writing new ones, write into a second array and assign it back after the loop.</p>
+<p>A container or an object that holds the array is still read: <code>yard.gravity</code> beside a loop that walks <code>yard.trees</code>, <code>rows[0]</code> beside one that walks <code>rows[1]</code>. A body that reaches <code>yard.trees</code> there, or copies <code>yard</code> whole, raises. Where a loop walks two arrays and writes either, neither may be a part of the other&#x27;s elements.</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">array&lt;float&gt; now = [4.0, 8.0, 0.0, 8.0];
+array&lt;float&gt; next = [0.0, 0.0, 0.0, 0.0];
+parallel_for (const float&amp; v, float&amp; n, int i : now, next, [0, 1, 2, 3]) {
+    n = i &gt; 0 ? (now[i - 1] + v) / 2.0 : v;        // now is only read: any index
+}
+print(to_json(next));
+float first() { return now[0]; }
+try { parallel_for (float&amp; v : now) { v = v - now[0]; } } catch (e) { print(e); }
+try { parallel_for (int i = 0; i &lt; 4; i++) { now[i] = now[i] - first(); } } catch (e) { print(e); }
+const float&amp; low = now[2];
+try { parallel_for (float&amp; v : now) { v = v - low; } } catch (e) { print(e); }
+array&lt;array&lt;float&gt;&gt; rows = [now, next];
+parallel_for (float&amp; v : rows[1]) { v = v + rows[0][0]; }      // another row
+print(to_json(rows[1]));
+try { parallel_for (float&amp; v : rows[1]) { v = v + rows[1][0]; } } catch (e) { print(e); }</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">[4.0,6.0,4.0,4.0]
+parallel_for: array &#x27;now&#x27; is walked by &#x27;v&#x27;, which may write it, and read at 8:47 (a body reads only its own element of an array it writes: walk it by const T&amp; where it writes none)
+parallel_for: array &#x27;now&#x27; is written at 9:46 and read at 7:24 (a body touches only the slot it writes, now[i])
+parallel_for: element 2 holds what &#x27;low&#x27; names at 11:47 (an element&#x27;s lane may write it)
+[8.0,10.0,8.0,8.0]
+Read of an array the parallel loop writes (a body reads only its own element of it)</code></pre></div>
 <h3 id="enclosing-writes">Writes to enclosing state<a class="hlink" href="#enclosing-writes" aria-label="link">&#8203;</a></h3>
-<p>Every write to captured state is refused: assignment, compound assignment, <code>++</code>/<code>--</code>, a mutating or unrecognized method (<code>g.push(...)</code>), a non-const reference that aliases it (<code>var&amp; r = g</code>), an argument to a non-const reference parameter (directly or as an arm of <code>c ? a : b</code>), and <code>for (auto&amp; v : g)</code>. A <code>const T&amp;</code> declaration or a <code>const auto&amp;</code> loop reads it.</p>
+<p>Every write to captured state is refused: an assignment, <code>++</code>/<code>--</code>, a mutating method (<code>g.push(...)</code>), a non-const reference to it (<code>var&amp; r = g</code>, <code>for (auto&amp; v : g)</code>) and an argument to a non-const reference parameter, an operator&#x27;s or a constructor&#x27;s included. A <code>const T&amp;</code> declaration or a <code>const auto&amp;</code> loop reads it.</p>
+<p>A part of captured state is that state by whatever path the body names it: a field, an element, what <code>back()</code> or <code>get()</code> hands back, an arm of <code>c ? a : b</code>, the result of a script function, method or operator that returns a <code>T&amp;</code> to it. The same paths over the element, or over an object the body made, are the body&#x27;s own to write: <code>strip.at(x).r = 1.0</code>. What a C++ method returns by reference is written by no body.</p>
 <h3 id="index-writes">Index writes<a class="hlink" href="#index-writes" aria-label="link">&#8203;</a></h3>
-<p>The one exception is <code>out[i] = v</code> (and <code>op=</code>, <code>++</code>, <code>--</code>) into an enclosing array:</p>
+<p>The one exception is <code>out[i] = v</code> (and <code>op=</code>, <code>++</code>, <code>--</code>) into an enclosing array. It writes the array itself, as a zipped one is written, and copies none of it:</p>
 <ul>
 <li><code>i</code> is a loop variable the body never writes, directly or through a <code>T&amp;</code> parameter.</li>
 <li>Every element carries a different index, which the statement checks when it is reached. An index past the array raises the serial loop&#x27;s error.</li>
-<li>The body touches <code>out</code> only as <code>out[i]</code>. Reading another slot would race the writes.</li>
+<li>The body, and all it calls, touches <code>out</code> only as <code>out[i]</code>, by any name (<a href="#read-or-written">Read or written, never both</a>).</li>
 </ul>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">array&lt;int&gt; heights = [3, 9, 4, 7, 1, 8];
 int peak(const array&lt;int&gt;&amp; h, int i) {          // const T&amp;: a captured read, no copy
@@ -229,33 +257,48 @@ parallel_for: elements 0 and 1 write 'peaks' at the same index 3</code></pre></d
 <h3 id="captured-objects">Captured objects<a class="hlink" href="#captured-objects" aria-label="link">&#8203;</a></h3>
 <p>A captured object is read through its fields and methods and written by no iteration.</p>
 <div class="tablewrap"><table><thead><tr><th>Captured</th><th>What the body may do</th></tr></thead><tbody>
-<tr><td>A value-class instance (fields of primitives, strings, containers of them and nested value-class instances), or a <code>shared_ptr</code> to one</td><td>Read its fields; call a script method that writes no part of the object, which the statement checks before any element runs. Each worker reads its own copy.</td></tr>
+<tr><td>A value-class instance (fields of primitives, strings, containers of them and nested value-class instances), or a <code>shared_ptr</code> to one</td><td>Read its fields; call a script method, or run an operator, a conversion or its text (<code>sun + d</code>, <code>&quot;at &quot; + sun</code>), when what runs writes no part of the object. The statement checks that before any element runs. Workers read copies made without running a copy constructor; a copy the body itself makes (<code>Sun dusk = sun;</code>, a by-value argument, a <code>push</code>) runs it.</td></tr>
 <tr><td>An array or map of value-class instances</td><td>The same, per entry: <code>ITEMS[i].cost</code>, <code>for (auto it : ITEMS)</code>, <code>ITEMS[i].price()</code>.</td></tr>
 <tr><td>A C++ class&#x27;s instance</td><td>Every worker reaches the one C++ object, so its binding decides: const methods run unless the host registered them serial (<a href="#cpp-calls">C++ calls</a>).</td></tr>
-<tr><td>A handle</td><td>Used through its members and methods only.</td></tr>
+<tr><td>A handle</td><td>Used through its members and methods, passed to a <code>const T&amp;</code> parameter of its class, and compared with <code>null</code> (<code>if (h != null)</code>).</td></tr>
+<tr><td>The object the loop stands in</td><td>In a method, <code>this</code> is a captured object: <code>this.size</code>, <code>height(i)</code> and <code>sun.on(this)</code> read it. A field by its bare name (<code>size</code>) is captured alone, whatever else the object holds.</td></tr>
+<tr><td>A key found <a href="09-containers-strings.html#key-types">by its identity</a></td><td>What the serial loop does: a map finds the captured array, map or object.</td></tr>
 <tr><td>Refused</td><td>An object holding a handle, a function, a <code>var</code> field or a C++ object; one whose class runs a destructor; a script class over a C++ class; a <code>weak_ptr</code>; a <code>shared_ptr</code>, <code>weak_ptr</code> or C++ object inside a captured container; a range whose elements reach a captured object.</td></tr>
 </tbody></table></div>
-<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Vec3 {
-    float x = 0.0; float y = 0.0; float z = 0.0;
-    Vec3(float a, float b, float c) { x = a; y = b; z = c; }
-    float dot(Vec3 o) { return x * o.x + y * o.y + z * o.z; }   // writes nothing of its object
-    void scale(float k) { x *= k; y *= k; z *= k; }
+<p>The objects a captured value holds when the statement begins decide what may be called on it: a method is refused as soon as one of them answers it with a method that writes its object, an override included. An empty array or a null handle holds none, so a body that runs on an array runs on it empty too. A builtin that writes its container (<code>ITEMS.push(x)</code>) is refused at any size.</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Sun {
+    math::vec3 direction = math::vec3(0, 1, 0);
+    float strength = 1.0;
+    float on(math::vec3 normal) { return math::dot(direction, normal) * strength; }   // writes nothing of its object
+    void dim(float k) { strength *= k; }
 }
-Vec3 sun = Vec3(0.0, 1.0, 0.0);
+Sun sun;
 array&lt;float&gt; light = [0.0, 0.0, 0.0, 0.0];
-parallel_for (int i = 0; i &lt; 4; i++) { light[i] = sun.dot(Vec3(i * 1.0, i * 0.5, 0.0)); }
+parallel_for (int i = 0; i &lt; 4; i++) { light[i] = sun.on(math::vec3(i, i * 0.5, 0)); }
 print(to_json(light));
-try { parallel_for (int i = 0; i &lt; 4; i++) { sun.scale(2.0); } } catch (e) { print(e); }
-try { parallel_for (int i = 0; i &lt; 4; i++) { sun.x = 1.0; } } catch (e) { print(e); }</code></pre></div>
+try { parallel_for (int i = 0; i &lt; 4; i++) { sun.dim(0.5); } } catch (e) { print(e); }
+try { parallel_for (int i = 0; i &lt; 4; i++) { sun.strength = 2.0; } } catch (e) { print(e); }</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">[0.0,0.5,1.0,1.5]
-parallel_for: method 'scale' of 'Vec3' writes its object, and captured 'sun' is read-only (write a local copy, or the element) at 11:50
+parallel_for: method 'dim' of 'Sun' writes its object, and captured 'sun' is read-only (write a local copy, or the element) at 11:50
 parallel_for: member store reaches captured state 'sun' (captured reads are read-only) at 12:50</code></pre></div>
+<p>A loop in a method reads the rest of its object while it writes one of its arrays by the index:</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Field {
+    float slope = 0.5;
+    array&lt;float&gt; heights = [0.0, 0.0, 0.0, 0.0];
+    float height(int i) { return i * slope; }
+    void raise() { parallel_for (int i = 0; i &lt; 4; i++) { heights[i] = height(i); } }
+}
+Field field;
+field.raise();
+print(field.heights);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">[0.0, 0.5, 1.0, 1.5]</code></pre></div>
 <h2 id="script-calls">Calling functions<a class="hlink" href="#script-calls" aria-label="link">&#8203;</a></h2>
-<p>A body calls named script functions (recursion included), the builtin container and string methods on its own values, and host functions the host did not register serial. The target of a call must be known when the statement is reached:</p>
+<p>A body calls named script functions (recursion included), the builtin container and string methods on its own values, and host functions the host did not register serial (in a <a href="../embedding/02-dynamic-binder.html#strict-parallel">strict engine</a>, those it registered parallel). The target of a call must be known when the statement is reached:</p>
 <ul>
-<li>A global name that holds a function or a lambda is called directly.</li>
+<li>A global name that holds a function or a lambda is called directly, and an overloaded function as anywhere else. The body rules cover every overload that takes as many arguments as the call passes.</li>
 <li>A call through a local of the enclosing function, a local of the body or a parameter is refused.</li>
 <li>A function read as a value, to store it or to pass it, is refused. A body writes no lambda of its own.</li>
+<li>A builtin takes no callback: <code>xs.sort(f)</code>, <code>map</code> and <code>filter</code> are refused in either form. <code>xs.sort()</code> and <code>array::sort(xs)</code> order class instances by their <code>operator&lt;</code>, which follows the body rules.</li>
 </ul>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">int twice(int v) { return v * 2; }
 var bump = [](int v) { return v + 1; };      // a global that holds a lambda
@@ -271,50 +314,65 @@ void local_target() {
 local_target();
 try { parallel_for (auto&amp; x : xs) { x = apply(twice, x); } } catch (e) { print(e); }
 try { parallel_for (auto&amp; x : xs) { var keep = twice; } } catch (e) { print(e); }
-try { parallel_for (auto&amp; x : xs) { print(x); } } catch (e) { print(e); }</code></pre></div>
+try { parallel_for (auto&amp; x : xs) { import_recheck_interval(1.0); } } catch (e) { print(e); }</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">[3,5,7,9]
 parallel_for: call target 'pick' is not a function known at admission time at 10:45
 parallel_for: call target 'f' is not statically resolvable in a parallel body at 7:34
 parallel_for: captured name 'twice' is a function value (only direct calls to statically-known functions are allowed in a parallel body)
-parallel_for: host function 'print' is marked jai::serial and cannot be called in a parallel body at 15:37</code></pre></div>
+parallel_for: host function 'import_recheck_interval' is marked jai::serial and cannot be called in a parallel body at 15:37</code></pre></div>
 <h3 id="cpp-calls">C++ calls<a class="hlink" href="#cpp-calls" aria-label="link">&#8203;</a></h3>
-<p>Bound C++ functions, static methods and methods run on the worker unless the host registered them with the <code>jai::serial</code> option (<a href="../embedding/02-dynamic-binder.html#parallel-calls">the binder</a>).</p>
+<p>Bound C++ functions, static methods and methods run on the worker unless the host registered them with the <code>jai::serial</code> option (<a href="../embedding/02-dynamic-binder.html#parallel-calls">the binder</a>). A host may instead make the engine with <code>jai::strict_parallel</code>: its parallel bodies call only the bindings marked <code>jai::parallel</code>, constructors included, and refuse the others where they refuse a serial one (<a href="../embedding/02-dynamic-binder.html#strict-parallel">only what is marked</a>).</p>
 <ul>
 <li>A serial function or static method refuses the statement before any element runs. A serial method is refused when it is called, since its receiver&#x27;s class is known only then. A mark on a non-const overload covers the method&#x27;s non-const overloads, so a const getter of the same name stays parallel; a mark on a const overload covers every one.</li>
-<li>A non-const C++ method, or a store to a C++ property, runs only on an object the body owns: its element, a <code>parallel_reduce</code> accumulator, or an object it made. On any other object only const methods run.</li>
-<li>The library&#x27;s builtins follow the same rule. The <a href="#what-a-body-may-do">table</a> lists the serial ones; <code>print</code> is among them.</li>
+<li>A non-const C++ method, or a store to a C++ property, runs only on an object the body owns: its element, a <code>parallel_reduce</code> accumulator, an object it made or copied, a C++ member of one of these that a property binds by reference (<code>e.inner.bump()</code>), or one a C++ call handed it by value. On any other object only const methods run.</li>
+<li>An object a C++ function or method returns by reference or as a <code>shared_ptr</code> is one the host still holds, so only its const methods run on it. A copy of it (<code>auto t = config();</code>) is the body&#x27;s own.</li>
+<li>A non-const <code>T&amp;</code> parameter of a C++ function, method, constructor or operator writes what the body owns, as in the serial loop. Enclosing state given to one <a href="../reference/errors.html#err-parallel-host-reference-argument">is refused</a>; a <code>const T&amp;</code> or by-value parameter reads it.</li>
+<li>The library&#x27;s builtins follow the same rule. The <a href="#what-a-body-may-do">table</a> lists the serial ones.</li>
 </ul>
+<h3 id="printing">Printing<a class="hlink" href="#printing" aria-label="link">&#8203;</a></h3>
+<p><code>print</code> in a body, or in a function it calls, writes into its element. The lines appear when the loop joins, in iteration order, so the output is the serial loop&#x27;s on every backend and at every worker count. When an element fails, the lines of the elements before it and its own lines before the error appear, and no later element&#x27;s lines do.</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">array&lt;int&gt; xs = [1, 2, 3, 4, 5];
+parallel_for (int x : xs) { print("item ", x, " squared ", x * x); }
+print("joined");
+try {
+    parallel_for (int x : xs) {
+        print("checking ", x);
+        if (x == 3) { throw "3 is out of stock"; }
+    }
+} catch (e) { print(e); }</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">item 1 squared 1
+item 2 squared 4
+item 3 squared 9
+item 4 squared 16
+item 5 squared 25
+joined
+checking 1
+checking 2
+checking 3
+3 is out of stock</code></pre></div>
 <h2 id="constructing-objects">Constructing objects<a class="hlink" href="#constructing-objects" aria-label="link">&#8203;</a></h2>
-<p>A body constructs script classes in every spelling: <code>Hit(r, d)</code>, <code>Hit h(r, d);</code>, <code>Hit h;</code>, <code>new Hit(r, d)</code>, and the converting constructor a typed slot runs (<code>Box b = x;</code>, an argument, a return, a store). The new object belongs to the worker that made it, so its constructor writes its fields freely. Everything else the construction runs follows the body rules, and the statement checks it before any element runs:</p>
-<ul>
-<li>every constructor the call&#x27;s argument count admits</li>
-<li>the base constructors its initializer list names (an unnamed base is default-constructed)</li>
-<li>each level&#x27;s field initializers</li>
-<li>the destructor of every class whose instance can die in the body: an object the body makes, an element it replaces, and whatever their fields hold.</li>
-</ul>
-<p>An error from this code names where it sits: a constructor, a field initializer or a destructor.</p>
+<p>A body constructs script classes in every spelling: <code>Hit(r, d)</code>, <code>Hit h;</code>, <code>new Hit(r, d)</code>, the converting constructor a typed slot runs (<code>Box b = x;</code>), and the default constructor <code>resize(n)</code> runs for the new elements of an array the body types (<code>array&lt;Hit&gt; hits; hits.resize(n);</code>). The new object belongs to the worker that made it, so its constructor writes its fields freely. Everything else the construction runs follows the body rules, and the statement checks it before any element runs: every constructor the call&#x27;s argument count admits, the base constructors, the field initializers, and the destructor of every class whose instance can die in the body. An error from this code names where it sits.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">string PREFIX = "hit-";
-class Vec { float x = 0.0; float y = 0.0; Vec() {} Vec(float a, float b) { x = a; y = b; } }
 class Hit {
     int ray = -1;
-    Vec at;
+    math::vec2 at;
     string tag = PREFIX;
     Hit() {}
-    Hit(int r, float d) { ray = r; at = Vec(d, d * 2.0); tag = tag + to_string(r); }
+    Hit(int r, float d) { ray = r; at = math::vec2(d, d * 2.0); tag = tag + to_string(r); }
 }
 array&lt;Hit&gt; hits = [Hit(), Hit(), Hit(), Hit()];
 parallel_for (int r = 0; r &lt; 4; r++) { hits[r] = Hit(r, r * 0.5); }
 print("{} {} {}", hits[3].tag, hits[3].at.y, hits[0].ray);</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">hit-3 3.0 0</code></pre></div>
 <h3 id="cpp-classes-and-hybrids">C++ classes and hybrids<a class="hlink" href="#cpp-classes-and-hybrids" aria-label="link">&#8203;</a></h3>
-<p>A class the host binds, and a script class over one, construct in a body too: the host&#x27;s constructor and destructor are taken to be safe on any thread. A host class whose constructor or destructor touches shared state (a registry, a cache, a service) is bound with a constructor marked <code>jai::serial</code> (<a href="../embedding/02-dynamic-binder.html#serial-only-constructors">the binder</a>), and a body that constructs it, or a script class over it, is refused before any element runs. An object of such a class that dies on a worker anyway is released on the calling thread when the workers are done, in element order.</p>
+<p>A class the host binds, and a script class over one, construct in a body too: the host&#x27;s constructor and destructor are taken to be safe on any thread. A host class whose constructor or destructor touches shared state (a registry, a cache, a service) is bound with a constructor marked <code>jai::serial</code> (<a href="../embedding/02-dynamic-binder.html#serial-only-constructors">the binder</a>), and a body that constructs it, or a script class over it, is refused before any element runs; one that copies it raises at the copy. An object of such a class that dies on a worker anyway is released on the calling thread when the workers are done, in element order.</p>
 <h2 id="random-numbers">Random numbers<a class="hlink" href="#random-numbers" aria-label="link">&#8203;</a></h2>
 <div class="tablewrap"><table><thead><tr><th>The generator is</th><th>What a draw gives</th></tr></thead><tbody>
 <tr><td>Captured from outside the loop</td><td>The statement takes one draw from it to seed a stream per element (per chunk for <code>parallel_reduce</code>). A stream depends only on that draw and the element&#x27;s index: the same numbers at every worker count, not the numbers a serial loop would draw. After the loop the generator has moved one draw. Reseeding it in the body is refused.</td></tr>
 <tr><td>Owned by the element (an <code>array&lt;random&gt;</code> zipped beside the data, or a field of the element&#x27;s class)</td><td>Its own sequence, as anywhere. Two elements holding one generator are refused.</td></tr>
 <tr><td>Made in the body</td><td>Its own sequence: reproducible when the body seeds it, different on every run when it does not.</td></tr>
 </tbody></table></div>
-<p><code>crypto::</code> runs in a body too, apart from <code>crypto::sha256_file</code>, and is never reproducible. <a href="18-random.html#in-parallel-loops">Random Numbers &amp; Crypto</a> has the generator&#x27;s side of these rules.</p>
+<p><code>crypto::</code> runs in a body too, and is never reproducible. <a href="18-random.html#in-parallel-loops">Random Numbers &amp; Crypto</a> has the generator&#x27;s side of these rules.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">random loot(5);
 array&lt;int&gt; drops = [0, 0, 0, 0, 0, 0, 0, 0];
 parallel_for (auto&amp; d : drops) { d = loot.next_int(1, 100); }   // captured: one stream per element
@@ -335,6 +393,13 @@ parallel_for: random::seed cannot be called on captured 'loot' in a parallel bod
 <p>An array of <code>shared_ptr&lt;T&gt;</code> or <code>weak_ptr&lt;T&gt;</code> elements runs when no object appears at two elements of the range and its zipped arrays, which the statement checks when it is reached. Its class must still be a flat value class. Another holder of the object elsewhere in the program is fine, since nothing else runs during the loop.</p>
 <h2 id="choosing-a-shape">Choosing a shape<a class="hlink" href="#choosing-a-shape" aria-label="link">&#8203;</a></h2>
 <p>Use captured reads for shared inputs, a zipped output array or <code>out[i]</code> for per-element results, and <code>parallel_reduce</code> for a total. Where the output shape is not known up front, elements shaped <code>[input..., tag]</code> come back from <code>parallel_transform</code> as <code>[tag, outputs...]</code>, collected from the result in iteration order.</p>
+<h2 id="waking-the-workers">Waking the workers<a class="hlink" href="#waking-the-workers" aria-label="link">&#8203;</a></h2>
+<p>Between regions the pool&#x27;s workers spin for a while and then sleep, and a region that finds them asleep waits for
+the system to wake them. <code>parallel_spinup()</code> wakes the sleeping ones and keeps every worker awake for a window
+(17&nbsp;ms unless the host sets another), so all the regions in it find them awake: call it at the start of each frame. A
+later call extends the window; with one thread or inside a parallel body the call does nothing. It never changes what a
+program computes. How long workers spin after a region and how long the window lasts are the host&#x27;s settings
+(<a href="../embedding/17-host-api.html#parallel-worker-count">Parallel worker count</a>).</p>
 <h2 id="what-a-body-may-do">What a parallel body may do<a class="hlink" href="#what-a-body-may-do" aria-label="link">&#8203;</a></h2>
 <p>One row per construct. The reference lists every refusal text with its cause (<a href="../reference/errors.html#errors-parallel-bodies">Parallel bodies</a>); the last column links each row to its texts there.</p>
 <ul>
@@ -343,40 +408,41 @@ parallel_for: random::seed cannot be called on captured 'loot' in a parallel bod
 <li>Most texts end with the position of the construct, <code>at LINE:COL</code>.</li>
 </ul>
 <div class="tablewrap"><table><thead><tr><th>In a body</th><th>Rule</th><th>Refused with</th></tr></thead><tbody>
-<tr><td>Elements</td><td>A primitive, a string, a math vector, a value container, an instance of a flat value class (typed fields holding values, vectors included, no handles), or a handle to an object no other element names. A bound C++ value such as a <code>random</code> counts when no other element holds the same object. A reference to a member of the element or of a local (<code>auto&amp; p = b.pos;</code>), and a by-reference loop over a map they hold (<code>for (auto&amp; [k, v] : b.m)</code>), write it as the serial loop does.</td><td><a href="../reference/errors.html#err-parallel-element-not-value-semantic">not value-semantic</a></td></tr>
+<tr><td>Elements</td><td>A primitive, a string or <code>utf8_string</code>, a math vector, a value container, an instance of a flat value class (typed fields holding values, enums and vectors included, no handles), or a handle to an object no other element names. A bound C++ value such as a <code>random</code> counts when no other element holds the same object. A map key <a href="09-containers-strings.html#key-types">found by its identity</a> may stand in the maps of several elements, unless <a href="../reference/errors.html#err-parallel-elements-share-map-key">no worker can copy it</a>. A reference to a member of the element or of a local (<code>auto&amp; p = b.pos;</code>), and a by-reference loop over a map they hold (<code>for (auto&amp; [k, v] : b.m)</code>), write it as the serial loop does.</td><td><a href="../reference/errors.html#err-parallel-element-not-value-semantic">not value-semantic</a></td></tr>
 <tr><td>Handle elements</td><td>No object at two elements of the range and its zipped arrays (<a href="#handles-as-elements">Handles as elements</a>).</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
 <tr><td>The range and zipped arrays</td><td>The range is an array. Every zipped array is a separate array of the range's length.</td><td><a href="../reference/errors.html#err-parallel-range-not-array">range not an array</a>, <a href="../reference/errors.html#err-parallel-zipped-not-array">zipped not an array</a>, <a href="../reference/errors.html#err-parallel-zipped-length">zipped length</a>, <a href="../reference/errors.html#err-parallel-zipped-is-range">zipped range</a></td></tr>
 <tr><td>Counted loops</td><td>One <code>int</code> variable the body never writes, compared with a bound, stepped toward it by a fixed amount (<a href="#counted-loops">Counted loops</a>).</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
 <tr><td>Index writes</td><td><code>out[i]</code> into an enclosing array, <code>i</code> an unwritten loop variable, a different index per element, <code>out</code> touched no other way (<a href="#index-writes">Index writes</a>).</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
 <tr><td>Reductions</td><td><code>step</code> and <code>combine</code> are script functions or lambdas of two parameters; <code>step</code> follows the body rules and takes its element by value; each input element is its own object (<a href="#reductions">Reductions</a>).</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
 <tr><td><code>parallel_transform</code>'s functions</td><td><code>fn</code> takes its element by value; <code>weight_fn</code> takes one parameter by value and returns a finite, non-negative number (<a href="#parallel-transform">above</a>).</td><td><a href="../reference/errors.html#err-parallel-transform-fn-not-script">fn not a script function</a>, <a href="../reference/errors.html#err-parallel-transform-fn-by-reference">fn by reference</a>, <a href="../reference/errors.html#err-parallel-weight-parameter">weight parameter</a>, <a href="../reference/errors.html#err-parallel-weight-not-finite">weight not finite</a></td></tr>
-<tr><td>Captured reads</td><td>Allowed (<a href="#captured-reads">Captured reads</a>). A captured vector's components read by name (<code>gravity.y</code>, <code>table[1].x</code>). The read-only builtins run: <code>size</code>, <code>empty</code>, <code>front</code>, <code>back</code>, <code>index_of</code>, <code>has</code>, <code>contains</code>, <code>first</code>, <code>last</code>, <code>length</code>, <code>slice</code>, <code>join</code>, <code>keys</code>, <code>values</code>, <code>get</code>, <code>to_array</code>, <code>at</code>, <code>substr</code> and the <code>find</code> family. A subscript read of the range's own array would race the element writes, and so would a <code>const T&amp;</code> of it or of an index-written array.</td><td><a href="../reference/errors.html#err-parallel-method-may-mutate">mutating method</a>, <a href="../reference/errors.html#err-parallel-captured-range-read">read of the range</a></td></tr>
-<tr><td>Writes to enclosing state</td><td>Refused in every shape but the index write (<a href="#enclosing-writes">Writes to enclosing state</a>). A member or element of enclosing state is that state, and so is a default a call leaves to bind to a reference parameter.</td><td><a href="../reference/errors.html#err-parallel-body-writes-enclosing-state">enclosing write</a>, <a href="../reference/errors.html#err-parallel-iterate-captured-by-reference">by-reference loop</a></td></tr>
-<tr><td>Captured objects</td><td>Read only; no element may reach one (<a href="#captured-objects">Captured objects</a>). Every other object an iteration writes is its element or one it made. <code>this</code> exists only inside a method the body runs.</td><td><a href="../reference/errors.html#err-parallel-method-may-mutate">mutating method</a>, <a href="../reference/errors.html#err-parallel-captured-weak-ptr">captured <code>weak_ptr</code></a></td></tr>
-<tr><td>Constructing script classes</td><td>Allowed in every spelling; all the code a construction can run follows the body rules (<a href="#constructing-objects">Constructing objects</a>). A conversion the statement could not see is refused when it runs, never run unchecked.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
+<tr><td>Captured reads</td><td>Allowed (<a href="#captured-reads">Captured reads</a>). A captured vector's components read by name (<code>gravity.y</code>, <code>table[1].x</code>). Every builtin the <a href="../reference/api.html">API reference</a> marks observe or copy runs (<code>contains</code>, <code>join</code>, <code>keys</code>, <code>substr</code>); one that changes its receiver in place (<code>push</code>, <code>sort</code>, <code>slice</code>, <code>reverse</code>) is a write.</td><td><a href="../reference/errors.html#err-parallel-method-may-mutate">mutating method</a>, <a href="../reference/errors.html#err-parallel-captured-range-read">read of the range</a></td></tr>
+<tr><td>Writes to enclosing state</td><td>Refused in every shape but the index write (<a href="#enclosing-writes">Writes to enclosing state</a>).</td><td><a href="../reference/errors.html#err-parallel-body-writes-enclosing-state">enclosing write</a>, <a href="../reference/errors.html#err-parallel-iterate-captured-by-reference">by-reference loop</a></td></tr>
+<tr><td>Captured objects</td><td>Read only; no element may reach one (<a href="#captured-objects">Captured objects</a>). Every other object an iteration writes is its element or one it made.</td><td><a href="../reference/errors.html#err-parallel-method-may-mutate">mutating method</a>, <a href="../reference/errors.html#err-parallel-captured-weak-ptr">captured <code>weak_ptr</code></a></td></tr>
+<tr><td>Constructing script classes</td><td>Allowed in every spelling; all the code a construction can run follows the body rules (<a href="#constructing-objects">Constructing objects</a>). A conversion the statement could not see is refused when it runs, never run unchecked.</td><td><a href="../reference/errors.html#err-parallel-not-a-constructed-type">not a constructed type</a>, <a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
 <tr><td>Constructing C++ classes</td><td>Allowed, a script class over one included, unless the host bound a constructor of it with <code>jai::serial</code> (<a href="#cpp-classes-and-hybrids">C++ classes and hybrids</a>).</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
-<tr><td>Script class methods</td><td>A method runs when it is the only overload of its name on the element's class or the base it inherits it from, the class has no private members and the method body follows the body rules. Inside it a sibling method is called as <code>this.name()</code> or by its bare name; a C++ base method keeps the <code>this.</code> spelling. A method of an object reached through a field is not admitted.</td><td><a href="../reference/errors.html#err-parallel-class-non-public-members">private members</a>, <a href="../reference/errors.html#err-parallel-bare-base-method-call">bare base call</a></td></tr>
-<tr><td>Operators</td><td>A class's operators run on the worker: arithmetic, comparison and <code>&lt;=&gt;</code> (reversed forms included), unary <code>-</code> <code>+</code> <code>~</code>, compound assignment, <code>[]</code>, <code>operator=</code>, and the conversions into a typed slot (<code>to_string</code>, <code>to_bool</code>, <code>to_int</code>, <code>to_float</code>, <code>to_char</code>). A script operator's overloads and what they construct follow the body rules; one that breaks a rule is refused when it runs. A C++ operator follows the host-call rules, so <code>+=</code> and the other non-const ones run only on an object the body owns.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
-<tr><td>Enums and class statics</td><td><code>E::v</code> reads an enum value and <code>C::s</code> a static, constant or not, as a captured read, in the body or a method it runs.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
-<tr><td>Accessors, class changes</td><td>A user getter or setter, and an assignment that changes an object's class, are refused when they run.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
-<tr><td>Script function calls</td><td>A direct call to a named function (recursion included) or to a global that holds a function or lambda, and the builtin container and string methods on the body's own values. Refused: a call through a local or a parameter, and a function read as a value (<a href="#script-calls">Calling functions</a>).</td><td><a href="../reference/errors.html#err-parallel-call-target-unknown">enclosing local</a>, <a href="../reference/errors.html#err-parallel-call-target-not-resolvable">parameter or body local</a>, <a href="../reference/errors.html#err-parallel-captured-function-value">function value</a></td></tr>
-<tr><td>Host calls</td><td>Parallel unless registered serial; non-const methods and property stores only on an object the body owns (<a href="#cpp-calls">C++ calls</a>). The library's serial builtins: <code>print</code>, <code>sleep</code>, <code>extend</code>, a nested <code>parallel_transform</code> or <code>parallel_reduce</code>, the archives (<code>to_json</code>, <code>from_json</code>, <code>to_binary</code>, <code>from_binary</code>), the file and folder lookups (<code>resolve_path</code>, <code>file::data</code>, <code>app_data_dir</code>, <code>app_cache_dir</code>, <code>import_recheck_interval</code>), the namespace forms that call back into script (<code>array::map</code>, <code>array::filter</code>, <code>array::sort</code>, <code>map::filter</code>), <code>crypto::sha256_file</code>, HTML template rendering, and every <code>reflect::</code> entry but <code>reflect::type_of</code> and <code>reflect::is_registered_type</code>, and every <code>time::</code> and <code>spider::</code> entry. A namespaced host function follows the same rule (<code>string::repeat</code> runs). A static method of a script class is refused.</td><td><a href="../reference/errors.html#err-parallel-serial-function">serial function</a>, <a href="../reference/errors.html#err-parallel-static-member-call">script static method</a></td></tr>
-<tr><td>Objects from host calls</td><td>An object a host call returns that the program already holds (a C++ object's wrapper or script layer) is shared. The body reads its fields, each read a copy; an object a field holds is shared too, and its C++ class's const methods run. A store into it and a script method on it are refused when they run. <code>==</code>, a conversion into a typed slot, a condition and its text read the worker's own copy, on which its class's operators and conversions run and which never runs a destructor. Kept in the element, in <code>out[i]</code> or in the result, it is the object itself after the loop.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
+<tr><td>Script class methods</td><td>A method runs on an object the iteration owns (the element, an instance the element holds, a copy, an object the body made) when it is the only overload of its name on the object's class and its body follows the body rules. One that breaks a rule refuses the statement where the receiver is declared of the loop's element class or of a class the body constructs; any other, a call on a <code>var</code> included, is refused when it is called. Inside a method a sibling is called as <code>this.name()</code> or by its bare name, a script base class&#x27;s method as <code>super::name()</code>, and a C++ base method as <code>this.name()</code>.</td><td><a href="07-classes.html#access-control">private members</a>, <a href="../reference/errors.html#err-parallel-bare-base-method-call">bare base call</a>, <a href="../reference/errors.html#err-parallel-method-refused">refused at the call</a></td></tr>
+<tr><td>Operators</td><td>A class's operators, its conversions into a typed slot (<code>to_string</code>, <code>to_int</code> and the rest) and its <code>hash()</code> run on the worker, also where a builtin reaches them: a sort, a <code>contains</code>, a map's keys, the text of an instance. A script operator follows the body rules, and one that breaks a rule is refused when it runs; one that writes a captured object refuses the statement (<a href="#captured-objects">Captured objects</a>). A C++ operator follows the host-call rules, so <code>+=</code> and the other non-const ones run only on an object the body owns.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
+<tr><td>Enums and class statics</td><td><code>E::v</code> reads an enum value and <code>C::s</code> a static, constant or not, as a captured read. A range-for over <code>E</code> walks its values as it does outside a body.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
+<tr><td>Accessors, class changes</td><td>A user getter or setter (<code>c.x</code> of a class that declares <code>_get_x</code>, beside a field <code>x</code> too) and an assignment that changes an object's class are refused when they run. Call the accessor by its own name, as the method it is: <code>c._get_x()</code>.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
+<tr><td>Script function calls</td><td>A direct call to a named function (<code>f(x)</code>, <code>ns::f(x)</code>, a static method <code>C::f(x)</code>), overloads and recursion included, or to a global that holds a function or lambda (<a href="#script-calls">Calling functions</a>). Refused: a call through a local or a parameter, a function read as a value, a method of the captured object called by such a lambda, and two functions called by one bare name in the code the body calls.</td><td><a href="../reference/errors.html#err-parallel-call-target-unknown">enclosing local</a>, <a href="../reference/errors.html#err-parallel-call-target-not-resolvable">parameter or body local</a>, <a href="../reference/errors.html#err-parallel-captured-function-value">function value</a>, <a href="../reference/errors.html#err-parallel-enclosing-method-call">a lambda&#x27;s own method</a>, <a href="../reference/errors.html#err-parallel-two-functions-of-a-name">two functions of a name</a></td></tr>
+<tr><td>Host calls</td><td>Parallel unless registered serial; non-const methods and property stores only on an object the body owns (<a href="#cpp-calls">C++ calls</a>). The library's serial builtins: <code>sleep</code>, <code>extend</code>, a nested <code>parallel_transform</code> or <code>parallel_reduce</code>, the archives (<code>to_json</code>, <code>from_json</code>, <code>to_binary</code>, <code>from_binary</code>, a response&#x27;s <code>json()</code>), <code>import_recheck_interval</code>, HTML template rendering, the <code>reflect::</code> entries that call, construct, write or list live objects (<code>reflect::get</code>, <code>reflect::set</code>, <code>reflect::invoke</code>, <code>reflect::bind</code>, <code>reflect::call</code>, <code>reflect::construct</code>, <code>reflect::construct_shared</code>, <code>reflect::instances</code>), the network calls (<code>spider::catch</code>, <code>spider::get</code>, <code>spider::post</code>, <code>spider::sling</code>) and the clock reads (the <code>time::</code> row). The rest run, among them <code>file::data</code>, <code>crypto::sha256_file</code>, <code>spider::response</code>, the <code>reflect::</code> entries that read a class&#x27;s shape (<code>reflect::fields</code>, <code>reflect::has_field</code>), and <code>debug::stack</code> and <code>debug::locals</code>, which answer from the body&#x27;s own frames (<a href="05-control-flow.html#debug-stack-locals">Where am I</a>).</td><td><a href="../reference/errors.html#err-parallel-serial-function">serial function</a></td></tr>
+<tr><td>Objects from host calls</td><td>An object a host call returns that the program already holds (a C++ object's wrapper or script layer) is shared. The body reads its fields, but none that holds an array the loop writes, and runs its C++ class's const methods. A store into it, a write into a container it holds and a script method on it are refused when they run; a copy in a local (<code>auto list = p.list;</code>) is the body's own. Its operators, conversions and text run on the worker's own copy. Kept in the element, in <code>out[i]</code> or in the result, it is the object itself after the loop.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
 <tr><td>Signals</td><td><code>connect</code> and <code>disconnect</code> on a <code>signal</code> are serial methods. A C++ call that fires a signal runs its receivers on the worker that made the call, so a host marks such a method <code>serial_method</code> when its receivers reach shared state (<a href="../embedding/10-signals-properties.html">Signals</a>).</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
 <tr><td>Lambdas</td><td>A body writes no lambda. <code>fn</code>, <code>step</code> and <code>combine</code> may be lambdas.</td><td><a href="../reference/errors.html#err-parallel-lambda">lambda</a></td></tr>
 <tr><td><code>yield</code></td><td>A body neither yields nor calls a coroutine method.</td><td><a href="../reference/errors.html#err-parallel-yield">yield</a>, <a href="../reference/errors.html#err-parallel-coroutine-method">coroutine method</a></td></tr>
-<tr><td><code>time::</code></td><td>The clock is engine-owned, and a read would depend on scheduling (<a href="14-time.html#time-and-parallel-loops">Time and parallel loops</a>).</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
+<tr><td>Printing</td><td><code>print</code> writes into its element; the lines appear at the join in iteration order, up to the failing element&#x27;s (<a href="#printing">Printing</a>).</td><td>the element&#x27;s own error</td></tr>
+<tr><td><code>time::</code></td><td>Calendar dates run. A clock read (<code>time::engine_elapsed</code>, <code>time::unix_ms</code>, <code>time::utc_now</code> and the others, a stopwatch&#x27;s methods) is serial (<a href="14-time.html#time-and-parallel-loops">Time and parallel loops</a>).</td><td><a href="../reference/errors.html#err-parallel-serial-function">serial function</a></td></tr>
 <tr><td>Random numbers</td><td>Draws are allowed; reseeding a captured <code>random</code> is not (<a href="#random-numbers">Random numbers</a>).</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
 <tr><td>Nested parallelism</td><td>A body, and every function it calls, runs no parallel loop of its own.</td><td><a href="../reference/errors.html#errors-parallel-bodies">reference</a></td></tr>
 <tr><td>Declarations and modules</td><td>A body declares no function, class, namespace or enum, and includes or imports nothing.</td><td><a href="../reference/errors.html#err-parallel-declaration">declaration</a>, <a href="../reference/errors.html#err-parallel-include-import">include/import</a></td></tr>
 <tr><td>Control flow</td><td><code>continue</code> and a top-level <code>return</code> move to the next element; a loop-level <code>break</code> is a parse error (<a href="#control-flow">Control flow</a>).</td><td><a href="../reference/errors.html#err-parallel-break">loop-level break</a></td></tr>
 <tr><td>Reference casts</td><td><code>cast&lt;T&amp;&gt;</code> would bind a reference the proof cannot follow.</td><td><a href="../reference/errors.html#err-parallel-reference-cast">reference cast</a></td></tr>
-<tr><td>Errors and limits</td><td>The first error in iteration order fails the call. The execution budget and the memory cap hold inside a body (<a href="../embedding/05-safety-rails.html">Safety Rails</a>): a budget overrun is terminal as anywhere, and copies made for the workers count toward the memory cap.</td><td>the element's own error</td></tr>
+<tr><td>Errors and limits</td><td>The first error in iteration order fails the call, with the text it has outside a body. Later elements may have run by then, so an array the body writes may hold some of their values. The execution budget and the memory cap hold inside a body (<a href="../embedding/05-safety-rails.html">Safety Rails</a>): a budget overrun is terminal as anywhere, and copies made for the workers count toward the memory cap.</td><td>the element's own error</td></tr>
 </tbody></table></div><nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../guide/15-math.html"><span>&larr; previous</span>Math: Vectors &amp; Colors</a><a class="next" rel="next" href="../guide/17-web.html"><span>next &rarr;</span>The web:: Library</a></nav></article>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

@@ -76,7 +76,9 @@ namespace jai {
         uint64_t proof_epoch_ = UINT64_MAX;   // UINT64_MAX = nodes carry no proofs
         bool autos_typed_ = false;   // the first proof pass types the auto slots
         uint32_t unit_ = 0;   // shadowing unit, numbered at the first execute
-        std::shared_ptr<void> lowering_;   // detail::aggregate_lowering_state (engine::aggregate_lowering)
+        bool names_files_ = false;   // its import or include lines name files, read at the first execute: its runs pool it as a gather pools its text
+        std::shared_ptr<void> lowering_;   // detail::aggregate_lowering_state (engine::aggregate_lowering), its loaded unit's once it ran
+        std::shared_ptr<void> loaded_unit_;   // the engine's record of the unit its runs are: a later reload judges and stamps it as a text's
         declaration_ptr reload_hook_;      // the source's hot_reload_migrate, kept off the program and saved with it; a bite runs no hook
     };
 

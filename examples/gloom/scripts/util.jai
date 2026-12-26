@@ -5,12 +5,6 @@
 
 float TICK = 1.0 / 30.0; // fixed sim timestep; --smoke feeds exactly this dt
 
-function iabs(int v) -> int { return v < 0 ? -v : v; }
-function imax(int a, int b) -> int { return a > b ? a : b; }
-function imin(int a, int b) -> int { return a < b ? a : b; }
-function iclamp(int v, int lo, int hi) -> int { return v < lo ? lo : (v > hi ? hi : v); }
-function fclamp(float v, float lo, float hi) -> float { return v < lo ? lo : (v > hi ? hi : v); }
-
 // FNV-1a, 32-bit lane inside an int64 (checked-overflow build: mask every round)
 function mix32(int h, int v) -> int {
 	int x = h ^ (v & 0xFFFFFFFF);
@@ -29,51 +23,54 @@ map<int, int> PAL_KEYS = {}; // r<<16|g<<8|b -> index
 array<string> PAL_FG = [];      // foreground escape per index
 array<string> PAL_BG = [];      // background escape per index
 array<int> PAL_LUM = [];     // 2r+3g+b per index
-array<int> PAL_RGB = [];     // r<<16|g<<8|b per index
+array<math::ivec3> PAL_RGB = [];  // red, green and blue per index
 array<string> PAL_ASCII = [];   // --ascii: background, foreground and density character per index
 array<string> PAL_ASCII_CHAR = [];  // --ascii: the density character alone
 
-function rgb_idx(int r, int g, int b) -> int {
-	r = iclamp(r, 0, 255);
-	g = iclamp(g, 0, 255);
-	b = iclamp(b, 0, 255);
-	int key = r * 65536 + g * 256 + b;
+function rgb_idx(int r, int g, int b) -> int { return rgb_idx(math::ivec3(r, g, b)); }
+
+function rgb_idx(math::ivec3 rgb) -> int {
+	rgb = math::clamp(rgb, 0, 255);
+	int key = math::dot(rgb, math::ivec3(65536, 256, 1));
 	if (PAL_KEYS.has(key)) { return PAL_KEYS[key]; }
 	int idx = PAL_FG.size();
 	PAL_KEYS[key] = idx;
-	PAL_FG.push(sgr_color(38, r, g, b));
-	PAL_BG.push(sgr_color(48, r, g, b));
-	PAL_LUM.push(r * 2 + g * 3 + b);
-	PAL_RGB.push(key);
+	int lum = math::dot(rgb, math::ivec3(2, 3, 1));
+	PAL_FG.push(sgr_color(38, rgb));
+	PAL_BG.push(sgr_color(48, rgb));
+	PAL_LUM.push(lum);
+	PAL_RGB.push(rgb);
 	if (host_ascii) {
 		string density = " .:-=+*#%@";
-		string ch = density.substr((r * 2 + g * 3 + b) * 10 / 1536, 1);
-		PAL_ASCII.push(sgr_color(48, r * 2 / 5, g * 2 / 5, b * 2 / 5) + sgr_color(38, r, g, b) + ch);
+		string ch = density.substr(lum * 10 / 1536, 1);
+		PAL_ASCII.push(sgr_color(48, rgb * 2 / 5) + sgr_color(38, rgb) + ch);
 		PAL_ASCII_CHAR.push(ch);
 	}
 	return idx;
 }
 
-function sgr_color(int layer, int r, int g, int b) -> string {
-	if (host_truecolor) { return `${esc}[${layer};2;${r};${g};${b}m`; }
-	return `${esc}[${layer};5;${xterm256(r, g, b)}m`;
+// in 64 bits, as the language ports compute it: a vec3's 32-bit product lands a step lower now and then
+function dimmed(math::ivec3 rgb, float lum) -> math::ivec3 {
+	return math::ivec3(math::itrunc(rgb.x * lum), math::itrunc(rgb.y * lum), math::itrunc(rgb.z * lum));
+}
+
+// a color as the art and the floors' themes list it: [r, g, b]
+function rgb_of(const array<int>& listed) -> math::ivec3 { return math::ivec3(listed[0], listed[1], listed[2]); }
+
+function sgr_color(int layer, math::ivec3 rgb) -> string {
+	if (host_truecolor) { return `${esc}[${layer};2;${rgb.x};${rgb.y};${rgb.z}m`; }
+	return `${esc}[${layer};5;${xterm256(rgb)}m`;
 }
 
 // the nearest of the 6x6x6 color cube and the 24-step gray ramp
-function xterm256(int r, int g, int b) -> int {
+function xterm256(math::ivec3 rgb) -> int {
 	array<int> levels = [0, 95, 135, 175, 215, 255];
-	int cr = cube_step(r);
-	int cg = cube_step(g);
-	int cb = cube_step(b);
-	int dr = r - levels[cr];
-	int dg = g - levels[cg];
-	int db = b - levels[cb];
-	int cube_error = dr * dr + dg * dg + db * db;
-	int step = iclamp(((r + g + b) / 3 - 3) / 10, 0, 23);
+	math::ivec3 cube = math::ivec3(cube_step(rgb.x), cube_step(rgb.y), cube_step(rgb.z));
+	math::ivec3 cube_rgb = math::ivec3(levels[cube.x], levels[cube.y], levels[cube.z]);
+	int step = math::clamp(((rgb.x + rgb.y + rgb.z) / 3 - 3) / 10, 0, 23);
 	int gray = 8 + step * 10;
-	int gray_error = (r - gray) * (r - gray) + (g - gray) * (g - gray) + (b - gray) * (b - gray);
-	if (gray_error < cube_error) { return 232 + step; }
-	return 16 + 36 * cr + 6 * cg + cb;
+	if (math::length_squared(rgb - gray) < math::distance_squared(rgb, cube_rgb)) { return 232 + step; }
+	return 16 + math::dot(cube, math::ivec3(36, 6, 1));
 }
 
 function cube_step(int v) -> int {
@@ -100,8 +97,3 @@ function ang_diff(float a, float b) -> float {
 	return d;
 }
 
-function dist2(float ax, float ay, float bx, float by) -> float {
-	float dx = ax - bx;
-	float dy = ay - by;
-	return dx * dx + dy * dy;
-}

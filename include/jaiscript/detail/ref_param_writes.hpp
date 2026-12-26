@@ -15,18 +15,24 @@
 // at p; a method call on a p-rooted receiver unless p is an array, map or string and the
 // method is a reading builtin (size, keys, ...) or hands the elements to a callback that writes
 // none (for_each, find, reduce, ...); passing a p-rooted lvalue to a script
-// function's reference parameter that writes (transitively), to a handle parameter, to a
+// function's reference parameter that writes (transitively) or as such an operator's right operand, to a handle parameter, to a
 // constructor, or to a callee the kernel cannot see (a function value, a host function, a
 // user method) - the printing and conversion builtins, the math:: and string:: functions
 // and the container builtins take copies; returning it by reference; the same inside the
-// lambdas the body creates. Recursion assumes read-only until a write is found.
+// lambdas the body creates. Recursion assumes read-only until a write is found. A bare callee
+// is the function a call of it reaches: the namespace the body is written in first.
 
 #include <jaiscript/detail/ast.hpp>
 #include <jaiscript/detail/builtin_api_arities.hpp>
+#include <jaiscript/detail/lvalue_shape.hpp>
+#include <jaiscript/detail/native_stack.hpp>
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace jai { class engine; }
 
 namespace jai::detail {
 
@@ -34,9 +40,31 @@ namespace jai::detail {
 		const std::vector<parameter>* params = nullptr;
 		const statement* body = nullptr;
 		std::string_view name;
-		bool returns_reference = false;
+		const type_info* returns = nullptr;   // the declared return type
 		bool coroutine = false;
+		std::string space;   // the namespace its bare names resolve in first (C++ [basic.lookup.unqual]); empty: the program scope
+		const std::vector<constructor_initializer>* initializers = nullptr;   // a constructor's list
+		bool is_static = false;   // a static method: its body names no receiver
 	};
+
+	// Where the last :: of a qualified name stands, npos with none: one in a type argument (put<math::vec2>) qualifies the argument
+	inline size_t qualifier_end(std::string_view name) {
+		int depth = 0;
+		for (size_t i = name.size(); i-- > 1;) {
+			if (name[i] == '>') { ++depth; }
+			else if (name[i] == '<') { --depth; }
+			else if (depth == 0 && name[i] == ':' && name[i - 1] == ':') { return i - 1; }
+		}
+		return std::string_view::npos;
+	}
+
+	inline ref_write_callee callee_of(const function_decl& f, std::string_view space = {}) {
+		return { &f.parameters, f.body.get(), f.name, f.return_type.get(), f.is_coroutine, std::string(space), &f.initializers, f.is_static };
+	}
+
+	inline ref_write_callee callee_of(const lambda_expr& l, std::string_view space = {}) {
+		return { &l.parameters, l.body.get(), "<lambda>", l.return_type.get(), false, std::string(space) };
+	}
 
 	struct ref_param_write {
 		bool writes = false;
@@ -46,7 +74,22 @@ namespace jai::detail {
 
 	// true = the name is a script function the kernel can read (out holds its overloads);
 	// false = not visible (the callee-unknown rule applies)
-	using ref_write_resolver = std::function<bool(const identifier_expr&, std::vector<ref_write_callee>&)>;
+	struct ref_write_resolver : std::function<bool(const identifier_expr&, std::string_view space, std::vector<ref_write_callee>&)> {
+		using function::function;
+		std::function<bool(const expression&)> operand;   // true = the operation hands its right operand to an operator that writes through its T& (operand_place.hpp)
+	};
+
+	// A callee name that is a declared script function of the nearest enclosing namespace that declares it, else of the global
+	// environment (the backends' resolution for the kernel; the checker falls back to it). Of an overload set: false, with its members
+	// read: takes a lambda a variable of the program's or a namespace's holds too, and notes each such variable it asked
+	bool resolve_global_ref_write_callee(engine& eng, const identifier_expr& id, std::string_view space, std::vector<ref_write_callee>& out, function_reads* read = nullptr);
+	// The script code a function value runs, null for one that runs none
+	std::shared_ptr<const void> function_code(const script_value& v);
+
+	// The namespace a function's body is written in (block_stmt::space): where its bare callees resolve first
+	inline std::string_view body_space(const statement* body) {
+		return body && body->get_type() == node_type::block_stmt ? static_cast<const block_stmt*>(body)->space : std::string_view();
+	}
 
 	// A builtin method that reads its receiver whatever its arguments (size, find on a string, keys, ...): the catalog's effect
 	inline bool ref_write_reading_method(std::string_view name) {
@@ -66,7 +109,23 @@ namespace jai::detail {
 		return effect && effect->effect == BuiltinReceiverEffect::element_callback;
 	}
 
+	// The namespace's forms of that, which take the container before the callback: the name where a call names one, else empty
+	inline std::string_view namespace_element_callback(const call_expr* c) {
+		const auto* m = c->callee && c->callee->get_type() == node_type::member_expr ? static_cast<const member_expr*>(c->callee.get()) : nullptr;
+		if (!m || !m->is_static || c->arguments.empty() || m->object->get_type() != node_type::identifier_expr) { return {}; }
+		const std::string_view space = static_cast<const identifier_expr*>(m->object.get())->name;
+		if (space == "array") { return m->member == "map" ? "array::map" : m->member == "filter" ? "array::filter" : std::string_view(); }
+		return space == "map" && m->member == "filter" ? "map::filter" : std::string_view();
+	}
+	inline const expression* element_callback_of(const call_expr* c, std::string_view name) {
+		const size_t position = name.find("::") == std::string_view::npos ? 0 : 1;
+		return c && position < c->arguments.size() ? c->arguments[position].get() : nullptr;
+	}
+
 	inline bool ref_write_builtin_method(std::string_view name) { return findBuiltinEffect(name) != nullptr; }
+
+	// A math value's method that writes neither it nor an argument, which it takes by value: the catalog's effect
+	inline bool ref_write_math_reads(const type_info* receiver, std::string_view name) { return receiver && is_math_type(receiver->base_type) && mathMethodReads(name); }
 
 	// The core builtins that take their arguments as copies (printing, conversion, identity)
 	inline bool ref_write_copying_builtin(std::string_view name) {
@@ -77,7 +136,7 @@ namespace jai::detail {
 
 	inline bool ref_write_copying_entry(std::string_view space, std::string_view member) { return space == "reflect" && member == "type_of"; }
 
-	enum class callback_write : uint8_t { reads, writes, unseen };
+	enum class callback_write : uint8_t { reads, may, writes, unseen };
 	inline callback_write element_callback_writes(const call_expr* c, std::string_view name, const ref_write_resolver& resolver);
 	inline bool builtin_call_reads(const call_expr* c, std::string_view name, const ref_write_resolver& resolver);
 
@@ -100,17 +159,21 @@ namespace jai::detail {
 
 	private:
 		ref_write_resolver resolver_;
+		native_stack_mark stack_;
 		std::vector<std::pair<const statement*, size_t>> in_progress_;
 
 		struct walk {
 			ref_write_analysis& owner;
 			const ref_write_callee& fn;
+			std::string_view space;   // where its bare callees resolve first: the resolver's answer, else the namespace its body is written in
 			const type_info* param_type;
 			std::vector<std::string_view> roots;
 			std::vector<std::string_view> locals;
 			ref_param_write found;
 
-			walk(ref_write_analysis& o, const ref_write_callee& f, const parameter& p) : owner(o), fn(f), param_type(p.type.get()) {
+			walk(ref_write_analysis& o, const ref_write_callee& f, const parameter& p)
+				: owner(o), fn(f), space(!f.space.empty() ? std::string_view(f.space) : body_space(f.body)),
+				  param_type(p.type.get()) {
 				roots.push_back(p.name);
 				for (const auto& q : *f.params) { locals.push_back(q.name); }
 			}
@@ -155,15 +218,12 @@ namespace jai::detail {
 			}
 			bool rooted(const expression* e) const {
 				while (e && e->get_type() == node_type::cast_expr) { e = static_cast<const cast_expr*>(e)->operand.get(); }
-				if (e && e->get_type() == node_type::ternary_expr) {   // a conditional of lvalues writes whichever arm it picks
-					auto* t = static_cast<const ternary_expr*>(e);
-					return rooted(t->then_expression.get()) || rooted(t->else_expression.get());
-				}
+				if (const expression_arms arms = arms_of(e)) { return rooted(arms.first) || rooted(arms.second); }   // writes whichever arm it picks
 				if (e && e->get_type() == node_type::assignment_expr && static_cast<const assignment_expr*>(e)->yields_reference) {
 					return rooted(static_cast<const assignment_expr*>(e)->target.get());
 				}
 				const identifier_expr* r = chain_root(e);
-				return r && !r->global_qualified && is_root(r->name);
+				return r && !r->binding.global_qualified && is_root(r->name);
 			}
 
 			// the root's declared type is one whose methods are the builtin library's (a reading name reads)
@@ -191,8 +251,8 @@ namespace jai::detail {
 				if (callee->get_type() == node_type::identifier_expr) {
 					auto* id = static_cast<const identifier_expr*>(callee);
 					std::vector<ref_write_callee> overloads;
-					if (!id->global_qualified && is_local(id->name)) { write_at(arg); return; }
-					if (owner.resolver_ && owner.resolver_(*id, overloads)) {
+					if (!id->binding.global_qualified && is_local(id->name)) { write_at(arg); return; }
+					if (owner.resolver_ && owner.resolver_(*id, space, overloads)) {
 						for (const auto& o : overloads) {
 							if (!o.params || i >= o.params->size()) { continue; }
 							const parameter& p = (*o.params)[i];
@@ -216,20 +276,31 @@ namespace jai::detail {
 					if (m->is_static && m->object && m->object->get_type() == node_type::identifier_expr) {
 						const std::string_view ns = static_cast<const identifier_expr*>(m->object.get())->name;
 						if (ns == "math" || ns == "string" || ref_write_copying_entry(ns, m->member)) { return; }   // the pure namespaces take copies
+						if (ns == "array" || ns == "map") {   // and these make one, of what a callback may write first
+							const std::string_view handing = i == 0 ? namespace_element_callback(c) : std::string_view();
+							if (!handing.empty() && element_callback_writes(c, handing, owner.resolver_) != callback_write::reads) { write_at(arg); }
+							return;
+						}
 					}
 					// a container builtin stores a copy of its argument (a user method of the same name on a class receiver is
 					// the one shape this cannot tell apart)
-					if (!m->is_static && ref_write_builtin_method(m->member)) { return; }
+					if (!m->is_static && (ref_write_builtin_method(m->member) || (ref_write_math_reads(param_type, m->member) && rooted(m->object.get())))) { return; }
 				}
 				write_at(arg);
 			}
 
+			void operand_passed(const expression* operation, const expression* operand) {
+				if (owner.resolver_.operand && rooted(operand) && owner.resolver_.operand(*operation)) { write_at(operand); }
+			}
+
 			void expr(const expression* e) {
 				if (!e || found.writes) { return; }
+				owner.stack_.guard(e->location);
 				switch (e->get_type()) {
 					case node_type::assignment_expr: {
 						auto* a = static_cast<const assignment_expr*>(e);
 						if (rooted(a->target.get())) { write_at(a); return; }
+						operand_passed(a, a->value.get());
 						expr(a->target.get());
 						expr(a->value.get());
 						return;
@@ -247,7 +318,7 @@ namespace jai::detail {
 						auto* c = static_cast<const call_expr*>(e);
 						if (c->callee && c->callee->get_type() == node_type::member_expr) {
 							auto* m = static_cast<const member_expr*>(c->callee.get());
-							if (!m->is_static && rooted(m->object.get()) && !(library_receiver() && builtin_reads_receiver(c, m->member))) {
+							if (!m->is_static && rooted(m->object.get()) && !ref_write_math_reads(param_type, m->member) && !(library_receiver() && builtin_reads_receiver(c, m->member))) {
 								write_at(c);
 								return;
 							}
@@ -261,6 +332,7 @@ namespace jai::detail {
 					}
 					case node_type::binary_expr: {
 						auto* b = static_cast<const binary_expr*>(e);
+						operand_passed(b, b->right.get());
 						expr(b->left.get());
 						expr(b->right.get());
 						return;
@@ -287,8 +359,14 @@ namespace jai::detail {
 						return;
 					case node_type::lambda_expr: {
 						auto* l = static_cast<const lambda_expr*>(e);
+						for (const auto& cap : l->captures) { expr(cap.initializer.get()); }
+						const std::vector<std::string_view> around = roots;
+						std::erase_if(roots, [l](std::string_view root) {
+							return l->copies(root) || std::any_of(l->parameters.begin(), l->parameters.end(), [root](const parameter& p) { return p.name == root; });
+						});
 						for (const auto& p : l->parameters) { locals.push_back(p.name); }
 						stmt(l->body.get());
+						roots = around;
 						return;
 					}
 					case node_type::cast_expr: expr(static_cast<const cast_expr*>(e)->operand.get()); return;
@@ -308,6 +386,7 @@ namespace jai::detail {
 
 			void stmt(const statement* s) {
 				if (!s || found.writes) { return; }
+				owner.stack_.guard(s->location);
 				switch (s->get_type()) {
 					case node_type::expression_stmt: expr(static_cast<const expression_stmt*>(s)->expression.get()); return;
 					case node_type::expression_decl: expr(static_cast<const expression_decl*>(s)->expression.get()); return;
@@ -359,7 +438,7 @@ namespace jai::detail {
 					}
 					case node_type::return_stmt: {
 						auto* r = static_cast<const return_stmt*>(s);
-						if ((r->binds_reference || fn.returns_reference) && rooted(r->value.get())) { write_at(r); return; }
+						if (r->binds_reference && rooted(r->value.get())) { write_at(r); return; }
 						expr(r->value.get());
 						return;
 					}
@@ -400,26 +479,28 @@ namespace jai::detail {
 		};
 	};
 
-	// reduce binds the element as its callback's second parameter (the accumulator is the first), every other one as the first. A
-	// lambda or a named script function is read; any other callable is unseen. A literal argument is no callable (a string's find).
+	// reduce binds the element as its callback's second parameter (the accumulator is the first), and so does map::filter (the key is), every
+	// other one as the first. A lambda or a named script function is read; any other callable is unseen. A literal argument is no callable
+	// (a string's find).
+	inline size_t element_position(std::string_view name) { return name == "reduce" || name == "map::filter" ? 1 : 0; }
+	inline bool callback_writes_element(const ref_write_callee& callee, std::string_view name, const ref_write_resolver& resolver) {
+		const size_t position = element_position(name);
+		if (!callee.params || position >= callee.params->size()) { return false; }
+		const parameter& element = (*callee.params)[position];
+		return element.is_reference && !element.is_const && ref_write_analysis(resolver).analyze(callee, position).writes;
+	}
 	inline callback_write element_callback_writes(const call_expr* c, std::string_view name, const ref_write_resolver& resolver) {
-		const size_t position = name == "reduce" ? 1 : 0;
-		const expression* callback = c && !c->arguments.empty() ? c->arguments[0].get() : nullptr;
+		const expression* callback = element_callback_of(c, name);
 		if (!callback || callback->get_type() == node_type::literal_expr) { return callback_write::reads; }
-		const auto writes_element = [&](const ref_write_callee& callee) {
-			if (!callee.params || position >= callee.params->size()) { return false; }
-			const parameter& element = (*callee.params)[position];
-			return element.is_reference && !element.is_const && ref_write_analysis(resolver).analyze(callee, position).writes;
-		};
 		if (callback->get_type() == node_type::lambda_expr) {
 			const auto* l = static_cast<const lambda_expr*>(callback);
-			return writes_element(ref_write_callee{&l->parameters, l->body.get(), {}, false, false}) ? callback_write::writes : callback_write::reads;
+			return callback_writes_element(ref_write_callee{&l->parameters, l->body.get(), {}}, name, resolver) ? callback_write::writes : callback_write::reads;
 		}
 		if (callback->get_type() != node_type::identifier_expr) { return callback_write::unseen; }
 		std::vector<ref_write_callee> overloads;
-		if (!resolver || !resolver(*static_cast<const identifier_expr*>(callback), overloads)) { return callback_write::unseen; }
+		if (!resolver || !resolver(*static_cast<const identifier_expr*>(callback), {}, overloads)) { return callback_write::unseen; }
 		for (const auto& o : overloads) {
-			if (writes_element(o)) { return callback_write::writes; }
+			if (callback_writes_element(o, name, resolver)) { return callback_write::writes; }
 		}
 		return callback_write::reads;
 	}

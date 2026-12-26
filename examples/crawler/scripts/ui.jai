@@ -201,7 +201,7 @@ function shown_message(int i) -> string {
 // ------------------------------------------------------------ the frame ---
 // the bar over the canvas: the game, the floor's name, the depth and the turn
 function title_bar(int width) -> string {
-	Theme theme = theme_of(G.floor);
+	const Theme& theme = theme_of(G.floor);
 	Line l;
 	l.text = sgr_bg(INK_BACK);
 	l.put(INK_TITLE, " GRUBWELL ");
@@ -223,16 +223,16 @@ function title_bar(int width) -> string {
 }
 
 // no newline after the last row, so a frame as tall as the console never scrolls it
-function frame_join(array<string> lines) -> string { return lines.join(`${EOL}\n`) + EOL + ESC + "[J"; }
+function frame_join(const array<string>& lines) -> string { return lines.join(`${EOL}\n`) + EOL + ESC + "[J"; }
 
-function present(array<string> lines) -> void { draw(frame_join(lines)); }
+function present(const array<string>& lines) -> void { draw(frame_join(lines)); }
 
 // The multi-view carries everything in its boxes; the forward view alone has the panel beside
 // it and the newest log lines under it.
 int PANEL_W = 20;
 int SINGLE_LOG_LINES = 5;
 
-function frame_lines(array<string> view_lines) -> array<string> {
+function frame_lines(const array<string>& view_lines) -> array<string> {
 	if (VIEW_LAYOUT != LAYOUT_SINGLE) {
 		array<string> lines = [title_bar(CANVAS_W)];
 		for (auto row : view_lines) { lines.push(row); }
@@ -413,8 +413,8 @@ class MapMark { string glyph; int ink; }
 
 function map_marks() -> map<int, MapMark> {
 	map<int, MapMark> marks;
-	for (auto it : G.ground) { marks[idx(it.x, it.y)] = MapMark{it.glyph, it.ink}; }
-	for (auto m : G.monsters) {
+	for (const auto& it : G.ground) { marks[idx(it.x, it.y)] = MapMark{it.glyph, it.ink}; }
+	for (const auto& m : G.monsters) {
 		if (!m.alive) { continue; }
 		marks[idx(m.x, m.y)] = m.disguised ? MapMark{"?", INK_COIN} : MapMark{m.glyph, m.ink};
 	}
@@ -424,7 +424,7 @@ function map_marks() -> map<int, MapMark> {
 // w x h cells of the map from tile (x0, y0); off the map is blank
 function map_window(int x0, int y0, int w, int h) -> array<Line> {
 	map<int, MapMark> marks = map_marks();
-	Theme theme = theme_of(G.floor);
+	const Theme& theme = theme_of(G.floor);
 	int wall_lit = mix_rgb(theme.wall, 0xFFFFFF, 0.15);
 	int wall_seen = mix_rgb(theme.wall, INK_PANEL, 0.68);
 	int floor_lit = mix_rgb(theme.floor, 0xFFFFFF, 0.2);
@@ -472,11 +472,11 @@ function map_page(int w, int h) -> array<string> {
 
 // pane-sized rows on the panel background, each exactly w cells
 // A page's block of lines is centred both ways; the map runs from the corner.
-function page_rows(array<Line> lines, int w, int h, bool centered_block) -> array<string> {
+function page_rows(const array<Line>& lines, int w, int h, bool centered_block) -> array<string> {
 	string bg = sgr_bg(INK_PANEL) + TEXT_FG;
 	int top = centered_block ? imax(0, (h - lines.size()) / 2) : 0;
 	int widest = 0;
-	for (auto l : lines) { widest = imax(widest, l.cells); }
+	for (const auto& l : lines) { widest = imax(widest, l.cells); }
 	int left = centered_block ? imax(0, (w - widest) / 2) : 0;
 	array<string> rows;
 	for (int r = 0; r < h; ++r) {
@@ -513,7 +513,7 @@ function map_box(int w, int h) -> array<Line> {
 }
 
 // a tile's colour on the pixel map: you, then what you can see on it, then the stone
-function map_pixel_rgb(int x, int y, map<int, MapMark>& marks, Theme theme) -> int {
+function map_pixel_rgb(int x, int y, map<int, MapMark>& marks, const Theme& theme) -> int {
 	if (!in_bounds(x, y)) { return INK_PANEL; }
 	int i = idx(x, y);
 	if (x == G.player.x && y == G.player.y) { return INK_TITLE; }
@@ -530,7 +530,7 @@ function map_pixel_rgb(int x, int y, map<int, MapMark>& marks, Theme theme) -> i
 
 function map_pixels(int x0, int y0, int w, int h) -> array<Line> {
 	map<int, MapMark> marks = map_marks();
-	Theme theme = theme_of(G.floor);
+	const Theme& theme = theme_of(G.floor);
 	array<Line> rows;
 	for (int r = 0; r < h; ++r) {
 		Line row;
@@ -550,7 +550,7 @@ function map_pixels(int x0, int y0, int w, int h) -> array<Line> {
 	return rows;
 }
 
-function centered(Line l, int w) -> Line {
+function centered(const Line& l, int w) -> Line {
 	Line out;
 	out.gap((w - l.cells) / 2);
 	out.text += l.text;
@@ -581,7 +581,7 @@ function compass_box(int w, int h) -> array<Line> {
 	block.push(line_of(INK_DIM, `floor ${G.floor}/10`));
 	array<Line> out;
 	for (int k = 0; k < (h - block.size()) / 2; ++k) { out.push(Line()); }
-	for (auto l : block) { out.push(centered(l, w)); }
+	for (const auto& l : block) { out.push(centered(l, w)); }
 	return out;
 }
 
@@ -600,7 +600,7 @@ function compass_arm(int face) -> Line {
 }
 
 // label and value pairs on one line: the labels faint, the values bright
-function stat_line(array<string> labels, array<int> values, int w) -> Line {
+function stat_line(const array<string>& labels, const array<int>& values, int w) -> Line {
 	Line l;
 	int column = w / labels.size();
 	for (int i = 0; i < labels.size(); ++i) {
@@ -625,7 +625,7 @@ function meter_line(string label, int cur, int cap, int ink, int w) -> Line {
 	return l;
 }
 
-function gear_line(string slot, var item, int w) -> Line {
+function gear_line(string slot, const var& item, int w) -> Line {
 	Line l;
 	l.put(INK_FAINT, slot);
 	l.gap(4 - slot.size());
@@ -643,7 +643,7 @@ function gear_line(string slot, var item, int w) -> Line {
 
 function effects_line(int w) -> Line {
 	Line l;
-	for (auto fx : G.player.effects) {
+	for (const auto& fx : G.player.effects) {
 		string chip = `${fx.kind} ${fx.turns}`;
 		if (l.cells + chip.size() + 2 > w) { break; }
 		if (l.cells > 0) { l.glyphs(INK_FAINT, G_DOT, 1); l.gap(1); }
@@ -654,7 +654,7 @@ function effects_line(int w) -> Line {
 }
 
 function hero_box(int w, int h) -> array<Line> {
-	Player p = G.player;
+	const Player& p = G.player;
 	Profession calling = profession_of(p.profession_id);
 	Species species = species_of(p.species_id);
 	array<Line> out;
@@ -718,7 +718,7 @@ function where_label(int x, int y) -> string {
 class Sighting { string glyph; string name; string note; int ink; int x; int y; }
 
 // nearest first: the glyph and name in their ink, a note, and where on the right
-function sighting_rows(array<Sighting> seen, int w, int h, string none) -> array<Line> {
+function sighting_rows(const array<Sighting>& seen, int w, int h, string none) -> array<Line> {
 	array<int> order;
 	array<int> dist;
 	for (int i = 0; i < seen.size(); ++i) {
@@ -737,7 +737,7 @@ function sighting_rows(array<Sighting> seen, int w, int h, string none) -> array
 	array<Line> out;
 	if (order.size() == 0) { out.push(line_of(INK_FAINT, none)); }
 	for (int k = 0; k < order.size() && k < h; ++k) {
-		Sighting s = seen[order[k]];
+		const Sighting& s = seen[order[k]];
 		string where = where_label(s.x, s.y);
 		Line l;
 		l.put(s.ink, `${s.glyph} `);
@@ -754,7 +754,7 @@ function sighting_rows(array<Sighting> seen, int w, int h, string none) -> array
 
 function sight_box(int w, int h) -> array<Line> {
 	array<Sighting> seen;
-	for (auto m : G.monsters) {
+	for (const auto& m : G.monsters) {
 		if (!m.alive || m.disguised || !is_visible(m.x, m.y)) { continue; }
 		seen.push(Sighting{m.glyph, m.name, m.hp < m.max_hp ? health_word(m.hp, m.max_hp) : "", m.ink, m.x, m.y});
 	}
@@ -764,10 +764,10 @@ function sight_box(int w, int h) -> array<Line> {
 // a mimic is loot until it very much is not
 function loot_box(int w, int h) -> array<Line> {
 	array<Sighting> seen;
-	for (auto it : G.ground) {
+	for (const auto& it : G.ground) {
 		if (is_visible(it.x, it.y)) { seen.push(Sighting{it.glyph, item_label(it), "", it.ink, it.x, it.y}); }
 	}
-	for (auto m : G.monsters) {
+	for (const auto& m : G.monsters) {
 		if (m.alive && m.disguised && is_visible(m.x, m.y)) { seen.push(Sighting{"?", "a chest", "", INK_COIN, m.x, m.y}); }
 	}
 	return sighting_rows(seen, w, h, "no loot in sight");
@@ -787,7 +787,7 @@ function box_lines(int id, int w, int h) -> array<Line> {
 function fill_boxes() -> void {
 	if (LAYOUT_KEY != layout_key()) { build_layout(); }
 	string bg = sgr_bg(INK_PANEL) + TEXT_FG;
-	for (auto box : BOXES) {
+	for (const auto& box : BOXES) {
 		bool text = box.id != BOX_MAP;
 		int w = text ? box.w - 2 : box.w;
 		array<Line> lines = box_lines(box.id, w, box.h);
@@ -802,7 +802,7 @@ function fill_boxes() -> void {
 
 // --------------------------------------------- the forward view alone's panel ---
 function build_panel(int w, int h) -> array<Line> {
-	Player p = G.player;
+	const Player& p = G.player;
 	array<Line> out;
 	out.push(line_of(INK_BRIGHT, p.name));
 	out.push(line_of(INK_DIM, `${species_of(p.species_id).name} lv ${p.level}`));
@@ -817,7 +817,7 @@ function build_panel(int w, int h) -> array<Line> {
 	purse.put(INK_DIM, " gold");
 	out.push(purse);
 	out.push(Line());
-	for (auto l : compass_box(w, 9)) {
+	for (const auto& l : compass_box(w, 9)) {
 		if (out.size() < h - 4) { out.push(l); }
 	}
 	while (out.size() < h - 3) { out.push(Line()); }
@@ -829,7 +829,7 @@ function build_panel(int w, int h) -> array<Line> {
 
 // ------------------------------------------------------ the forward pane's pages ---
 // A page replaces the forward view with text until a key; the rest of the cockpit stays live.
-function show_page(string label, array<Line> lines) -> void {
+function show_page(string label, const array<Line>& lines) -> void {
 	if (LAYOUT_KEY != layout_key()) { build_layout(); }
 	OVERLAY_ON = true;
 	OVERLAY_LABEL = label;
@@ -856,12 +856,12 @@ function key_row(string keys, string what, int key_width) -> Line {
 }
 
 // two key columns side by side when the pane is wide enough
-function key_columns(array<Line> left, array<Line> right, int w) -> array<Line> {
+function key_columns(const array<Line>& left, const array<Line>& right, int w) -> array<Line> {
 	array<Line> out;
 	int half = w / 2;
 	if (half < 30) {
-		for (auto l : left) { out.push(l); }
-		for (auto l : right) { out.push(l); }
+		for (const auto& l : left) { out.push(l); }
+		for (const auto& l : right) { out.push(l); }
 		return out;
 	}
 	for (int i = 0; i < imax(left.size(), right.size()); ++i) {
@@ -906,7 +906,7 @@ function help_screen() -> void {
 }
 
 function character_screen() -> void {
-	Player p = G.player;
+	const Player& p = G.player;
 	Species species = species_of(p.species_id);
 	Profession calling = profession_of(p.profession_id);
 	int w = PANES[0].w - 4;
@@ -944,7 +944,7 @@ string PACK_LETTERS = "abcdefghijklmnopqrstuv";
 // true when using, equipping or dropping spent a turn
 function inventory_screen() -> bool {
 	while (true) {
-		Player p = G.player;
+		const Player& p = G.player;
 		int w = PANES[0].w;
 		array<Line> lines;
 		Line top;
@@ -973,7 +973,7 @@ function inventory_screen() -> bool {
 			}
 			items = key_columns(left, right, w);
 		}
-		for (auto l : items) { lines.push(l); }
+		for (const auto& l : items) { lines.push(l); }
 		show_page("PACK", lines);
 		string key = read_key();
 		if (key == "esc" || key == "i" || key == "Q") { return false; }

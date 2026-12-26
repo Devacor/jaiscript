@@ -14,6 +14,7 @@
 #include <jaiscript/core/runtime_errors.hpp>
 #include <jaiscript/detail/numeric_conversion.hpp>
 #include <jaiscript/detail/float_text.hpp>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -346,7 +347,11 @@ namespace jai::detail::math {
 			default: return "Cannot store a non-numeric value in a math::ivec3 component";
 		}
 	}
-	inline constexpr std::string_view temporary_member_text = "Cannot assign to a member of a temporary";
+	inline const char* float_component_store_text(vk k) noexcept {
+		return k == vk::jai_ivec2_type ? "Cannot store a float in a math::ivec2 component: cast<int>(x) truncates toward zero"
+		                               : "Cannot store a float in a math::ivec3 component: cast<int>(x) truncates toward zero";
+	}
+	inline constexpr std::string_view temporary_member_text = "Cannot assign to a member of a temporary: store the value in a variable first";
 	// Writes component c of the vec held in `target` (live storage) from `value` (dereferenced, bound decoded): an int, a
 	// float or a bool narrows by the kind's rule; returns the stored component as the scalar a read yields
 	// The value a component of kind k holds after a store of `value` (its word in `bits`): the store's narrowing, shared by
@@ -357,6 +362,7 @@ namespace jai::detail::math {
 			return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), component_store_text(k));
 		}
 		if (integral(k)) {
+			if (!s.is_int) { return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), float_component_store_text(k)); }
 			auto v = scalar_i32(s);
 			if (!v) { return v.error_value(); }
 			bits = static_cast<uint32_t>(v.value());
@@ -365,6 +371,24 @@ namespace jai::detail::math {
 		const float f = scalar_f32(s);
 		std::memcpy(&bits, &f, 4);
 		return script_value(static_cast<script_float>(f), eng);
+	}
+	// A component's word as the payload of the number a read yields, a float's (binary32 widened) or an int's
+	JAI_FORCEINLINE int64_t component_bits(uint32_t word, bool whole) noexcept {
+		if (whole) { return static_cast<int32_t>(word); }
+		float held;
+		std::memcpy(&held, &word, sizeof held);
+		return std::bit_cast<int64_t>(static_cast<script_float>(held));
+	}
+	// narrow_component of an int or a float, where nothing raises: false for any other kind, a float into an int32 component and an int out of int32
+	JAI_FORCEINLINE bool component_word(bool whole, size_t kind, int64_t bits, uint32_t& word) noexcept {
+		if (kind != sv::TYPEID_INT && (kind != sv::TYPEID_FLOAT || whole)) { return false; }
+		if (whole) {
+			word = static_cast<uint32_t>(static_cast<int32_t>(bits));
+			return bits == static_cast<int32_t>(bits);
+		}
+		const float narrowed = kind == sv::TYPEID_INT ? to_f32(static_cast<script_int>(bits)) : to_f32(std::bit_cast<script_float>(bits));
+		std::memcpy(&word, &narrowed, sizeof word);
+		return true;
 	}
 	JAI_MATH_COLD inline checked_result<script_value> store_component(script_value& target, int c, const script_value& value, engine* eng) {
 		uint32_t bits = 0;
@@ -434,10 +458,11 @@ namespace jai::detail::math {
 	// scalar outside int32 follows the integer policy) and compute each component exactly in int64 - two int32 operands
 	// cannot overflow it - narrowing the result to int32 under the policy. An ivec's zero divisor raises the scalar
 	// kernels' texts; a vec's is IEEE. `%` is the ivec kinds' only.
-	JAI_MATH_COLD inline checked_result<script_value> binary(bop op, const script_value& l, const script_value& r, engine* eng) {
+	// components: the result's words (k_max_dims of them, zeroed), and its kind
+	inline checked_result<vk> components(bop op, const script_value& l, const script_value& r, uint32_t* words) {
 		const bool lm = is_kind(l.raw_storage_index()), rm = is_kind(r.raw_storage_index());
 		const vk k = lm ? l.unchecked_vec_kind() : r.unchecked_vec_kind();
-		auto invalid = [&] { return checked_result<script_value>(make_error_code(runtime_error_code::type_mismatch), invalid_operands_text(op)); };
+		auto invalid = [&] { return checked_result<vk>(make_error_code(runtime_error_code::type_mismatch), invalid_operands_text(op)); };
 		if (lm && rm && r.unchecked_vec_kind() != k) { return invalid(); }
 		const size_t n = dims(k);
 		scalar s;
@@ -445,8 +470,6 @@ namespace jai::detail::math {
 			s = read_scalar(lm ? r : l);
 			if (!s.ok) { return invalid(); }
 		}
-		float f[k_max_dims] = {0, 0, 0, 0};
-		int32_t out[k_max_dims] = {0, 0, 0, 0};
 		if (integral(k)) {
 			int32_t si = 0;
 			if (!(lm && rm)) {
@@ -458,23 +481,24 @@ namespace jai::detail::math {
 			for (size_t c = 0; c < n; ++c) {
 				auto v = int_component(op, lm ? i32_at(l, c) : si, rm ? i32_at(r, c) : si);
 				if (!v) { return v.error_value(); }
-				out[c] = v.value();
+				words[c] = static_cast<uint32_t>(v.value());
 			}
-			return make(k, f, out, eng);
+			return k;
 		}
 		if (op == bop::mod) { return invalid(); }
 		const float sf = (lm && rm) ? 0.0f : scalar_f32(s);
 		for (size_t c = 0; c < n; ++c) {
 			const float a = lm ? f32_at(l, c) : sf;
 			const float b = rm ? f32_at(r, c) : sf;
-			switch (op) {
-				case bop::add: f[c] = a + b; break;
-				case bop::sub: f[c] = a - b; break;
-				case bop::mul: f[c] = a * b; break;
-				default: f[c] = a / b; break;
-			}
+			words[c] = std::bit_cast<uint32_t>(op == bop::add ? a + b : op == bop::sub ? a - b : op == bop::mul ? a * b : a / b);
 		}
-		return make(k, f, out, eng);
+		return k;
+	}
+	JAI_MATH_COLD inline checked_result<script_value> binary(bop op, const script_value& l, const script_value& r, engine* eng) {
+		uint32_t words[k_max_dims] = {0, 0, 0, 0};
+		const auto k = components(op, l, r, words);
+		if (!k) { return k.error_value(); }
+		return script_value::make_vec(k.value(), words, eng);
 	}
 
 	JAI_MATH_COLD inline checked_result<script_value> negate(const script_value& v, engine* eng) {

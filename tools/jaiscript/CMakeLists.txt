@@ -26,6 +26,9 @@ endif()
 
 if(MSVC)
     target_compile_options(jaiscript_runner PRIVATE /W3)
+    # Most programs send nothing, draw no secure bytes, read no held key and play no sound: these load at the first call into them
+    target_link_libraries(jaiscript_runner PRIVATE delayimp)
+    target_link_options(jaiscript_runner PRIVATE /DELAYLOAD:winhttp.dll /DELAYLOAD:ws2_32.dll /DELAYLOAD:bcrypt.dll /DELAYLOAD:user32.dll /DELAYLOAD:winmm.dll)
 endif()
 
 option(JAISCRIPT_RUNNER_PADDING_CONTROL "Build a cold-help placement control for the standalone runner" OFF)
@@ -34,7 +37,7 @@ if(JAISCRIPT_RUNNER_PADDING_CONTROL)
 	set_target_properties(jaiscript_runner_padding PROPERTIES OUTPUT_NAME jaiscript_padding)
 	get_target_property(runner_libraries jaiscript_runner LINK_LIBRARIES)
 	target_link_libraries(jaiscript_runner_padding PRIVATE ${runner_libraries})
-	foreach(property IN ITEMS INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS MSVC_RUNTIME_LIBRARY)
+	foreach(property IN ITEMS INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS MSVC_RUNTIME_LIBRARY)
 		get_target_property(value jaiscript_runner ${property})
 		if(value)
 			set_property(TARGET jaiscript_runner_padding PROPERTY ${property} "${value}")

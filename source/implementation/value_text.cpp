@@ -25,7 +25,6 @@ namespace value_text_walk {
 	// text as a literal of its quote: \n \r \t \\ and the quote escaped, other control bytes as \xNN; a string's bytes
 	// past 0x7f stay as they are (UTF-8 text reads as text), a char's become \xNN (one byte is no text)
 	void append_quoted(std::string& out, std::string_view text, char quote) {
-		out.reserve(out.size() + text.size() + 2);
 		out += quote;
 		size_t run = 0;
 		for (size_t i = 0; i < text.size(); ++i) {
@@ -61,7 +60,13 @@ namespace value_text_walk {
 	// A scalar's text, quoted inside a container
 	void append_scalar(std::string& out, const script_value& v, bool nested) {
 		switch (v.raw_storage_index()) {
-			case script_value::TYPEID_INT: append_int(out, v.unchecked_as_int()); return;
+			case script_value::TYPEID_INT:
+				if (const type_info* shown = shown_enum(v)) [[unlikely]] {
+					if (const std::string* name = enum_shown_name(*shown, v)) { out += *name; } else { append_enum_value_text(out, *shown, v); }
+				} else {
+					append_int(out, v.unchecked_as_int());
+				}
+				return;
 			case script_value::TYPEID_STRING:
 				if (nested) { append_quoted(out, v.unchecked_as_string(), '"'); } else { out += v.unchecked_as_string(); }
 				return;
@@ -97,13 +102,12 @@ namespace value_text_walk {
 		bool value_next = false;                 // map: the key is written, its value comes next
 		script_map::const_iterator next;
 		const std::vector<uint64_t>* class_fields = nullptr;
-		std::vector<uint64_t> own_fields;        // an instance with fields added at run time: its whole list
 		const void* identity = nullptr;          // fields: the instance on the path
 
 		explicit frame(engine* eng) : held(std::monostate{}, eng) {}
 
 		const script_value& source() const { return in_place ? *in_place : held; }
-		const std::vector<uint64_t>& fields() const { return class_fields ? *class_fields : own_fields; }
+		const std::vector<uint64_t>& fields() const { return *class_fields; }
 	};
 
 	class walker {
@@ -257,20 +261,13 @@ namespace value_text_walk {
 			}
 			out_ += name;
 			const std::vector<uint64_t>* declared = def ? &declared_fields(def) : nullptr;
-			std::vector<uint64_t> own;
-			if (!declared || instance->has_user_overflow_fields()) {
-				if (declared) { own = *declared; }
-				append_runtime_fields(*instance, own);
-				declared = nullptr;
-			}
-			if (declared ? declared->empty() : own.empty()) {
+			if (!declared || declared->empty()) {   // a classless instance holds no field
 				out_ += "{}";
 				return {};
 			}
 			out_ += '{';
 			frame& f = open(frame_shape::fields, *object, temp);
 			f.class_fields = declared;
-			f.own_fields = std::move(own);
 			f.identity = instance;
 			path_.insert(instance);
 			return {};
@@ -291,7 +288,6 @@ namespace value_text_walk {
 			}
 			if (def && def->is_cpp_class()) { return out; }
 			std::vector<uint64_t> ids = def ? declared_fields(def) : std::vector<uint64_t>{};
-			if (!def || instance->has_user_overflow_fields()) { append_runtime_fields(*instance, ids); }
 			string_symbolizer* names = symbolizer_of(*instance);
 			for (const uint64_t id : ids) {
 				if (const script_value* field = instance->find_script_field_value(id); field && names) {
@@ -330,19 +326,6 @@ namespace value_text_walk {
 				work.pop_back();
 			}
 			return ids;
-		}
-
-		// Fields added at run time follow the declared ones, by name
-		void append_runtime_fields(const class_instance& instance, std::vector<uint64_t>& ids) {
-			std::unordered_set<uint64_t> seen(ids.begin(), ids.end());
-			std::vector<uint64_t> added;
-			instance.for_each_field([&](uint64_t id, const script_value&) {
-				if (seen.insert(id).second) { added.push_back(id); }
-			});
-			if (string_symbolizer* names = symbolizer_of(instance)) {
-				std::sort(added.begin(), added.end(), [names](uint64_t a, uint64_t b) { return names->get_string(a) < names->get_string(b); });
-			}
-			ids.insert(ids.end(), added.begin(), added.end());
 		}
 
 		string_symbolizer* symbolizer_of(const class_instance& instance) const {
@@ -449,16 +432,21 @@ std::vector<std::pair<std::string, script_value>> shown_fields(const script_valu
 	return walk.fields_of(shown_object(v));
 }
 
+JAI_NOINLINE std::optional<error_propagator> map_key_refusal(string_symbolizer* sym, const type_info* map_tag, const script_value& key) {
+	const script_value& k = key.deref();
+	if (!map_tag || map_tag->base_type != script_value_type::jai_map_type) { return std::nullopt; }
+	const type_info_ptr key_type = map_tag->key_type();
+	if (!key_type || key_type->base_type == script_value_type::jai_any_type || !map_key_off_kind(k, *key_type)) { return std::nullopt; }
+	if (!map_key_admits(k, *key_type, k.payload_engine())) {
+		return element_type_error(sym, runtime_error_code::map_key_type_mismatch, "Cannot use '{0}' as a key of type '{1}'", k, key_type);
+	}
+	if (auto in_kind = map_key_in_type(k, *key_type, k.payload_engine()); !in_kind) { return in_kind.error_value(); }
+	return std::nullopt;
+}
+
 JAI_NOINLINE error_propagator map_key_missing_error(string_symbolizer* sym, const type_info* map_tag, const script_value& key) {
 	const script_value& k = key.deref();
-	if (map_tag && map_tag->base_type == script_value_type::jai_map_type) {
-		if (type_info_ptr key_type = map_tag->key_type(); key_type && key_type->base_type != script_value_type::jai_any_type && k.type() != map_key_kind(*key_type)) {
-			if (!map_key_kind_admits(k.type(), map_key_kind(*key_type))) {
-				return element_type_error(sym, runtime_error_code::map_key_type_mismatch, "Cannot use '{0}' as a key of type '{1}'", k, key_type);
-			}
-			if (auto in_kind = map_key_in_kind(k, map_key_kind(*key_type), k.payload_engine()); !in_kind) { return in_kind.error_value(); }
-		}
-	}
+	if (auto refused = map_key_refusal(sym, map_tag, k)) { return *refused; }
 	const auto code = make_error_code(runtime_error_code::map_key_not_found);
 	const own_text_hook no_hook{};
 	value_text_walk::walker walk(no_hook, SIZE_MAX, k.payload_engine());
@@ -469,6 +457,29 @@ JAI_NOINLINE error_propagator map_key_missing_error(string_symbolizer* sym, cons
 		return error_propagator{code, map_key_not_found_slotless, 0, 0};
 	}
 	return error_propagator{code, map_key_not_found_text, sym->intern(text.value()), 0};
+}
+
+JAI_NOINLINE void append_enum_value_text(std::string& out, const type_info& type, const script_value& v) {
+	const int64_t number = v.unchecked_as_int();
+	if (!type.enum_flags) {
+		if (const std::string* name = type.enum_name_of(number)) { out += *name; } else { value_text_walk::append_int(out, number); }
+		return;
+	}
+	if ((number & ~type.enum_mask) != 0) { value_text_walk::append_int(out, number); return; }
+	if (number == 0) { out += "{}"; return; }
+	bool first = true;
+	for (size_t i = 0; i < type.enum_numbers.size(); ++i) {
+		if ((number & type.enum_numbers[i]) == 0) { continue; }
+		if (!first) { out += '|'; }
+		out += type.enum_names[i];
+		first = false;
+	}
+}
+
+JAI_NOINLINE std::string enum_value_text(const type_info& type, const script_value& v) {
+	std::string result;
+	append_enum_value_text(result, type, v);
+	return result;
 }
 
 } // namespace jai::detail

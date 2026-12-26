@@ -1,0 +1,243 @@
+-- market: traders buy and sell goods keyed by name. Items and traders live in
+-- string-keyed tables; prices follow supply and demand, and a ranked report is
+-- built as text every few ticks.
+
+local TICKS <const> = 1000
+local REPORT_EVERY <const> = 10
+local TRADERS <const> = 40
+local HASH_MOD <const> = 1000000007
+
+local MATERIALS = { "iron", "oak", "silk", "salt", "amber", "copper", "wool", "glass" }
+local GOODS = { "sword", "bow", "rope", "lamp", "boots", "cloak", "chest" }
+local SYLLABLES = { "ka", "ro", "mi", "ta", "len", "dor", "vi", "su", "an", "el" }
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+  return setmetatable({ state = seed }, Rng)
+end
+
+function Rng:next()
+  self.state = (self.state * 1103515245 + 12345) % 2147483648
+  return self.state
+end
+
+function Rng:below(n)
+  return (self:next() // 65536) % n
+end
+
+local function hash_text(s, seed)
+  local result = seed
+  for i = 1, #s do
+    result = (result * 131 + s:byte(i)) % HASH_MOD
+  end
+  return result
+end
+
+local function make_name(rng)
+  local parts = 2 + rng:below(2)
+  local result = ""
+  for _ = 1, parts do
+    result = result .. SYLLABLES[rng:below(#SYLLABLES) + 1]
+  end
+  return result:sub(1, 1):upper() .. result:sub(2)
+end
+
+local function sorted_keys(t)
+  local keys = {}
+  for k in pairs(t) do
+    keys[#keys + 1] = k
+  end
+  table.sort(keys)
+  return keys
+end
+
+local function count_keys(t)
+  local n = 0
+  for _ in pairs(t) do
+    n = n + 1
+  end
+  return n
+end
+
+local Market = {}
+Market.__index = Market
+
+function Market.new()
+  local self = setmetatable({}, Market)
+  self.items = {}
+  self.traders = {}
+  self.item_names = {}
+  self.rng = Rng.new(31337)
+  self.journal = {}
+  self.journal_hash = 0
+  self.journal_lines = 0
+  return self
+end
+
+function Market:setup()
+  local rng = self.rng
+  for _, m in ipairs(MATERIALS) do
+    for _, g in ipairs(GOODS) do
+      local item = { name = m .. " " .. g, demand = 0, traded = 0 }
+      item.base_price = 5 + rng:below(60)
+      item.price = item.base_price
+      item.supply = 5 + rng:below(20)
+      self.items[item.name] = item
+      self.item_names[#self.item_names + 1] = item.name
+    end
+  end
+  for i = 0, TRADERS - 1 do
+    local t = { stock = {}, trades = 0, spent = 0, earned = 0, worth = 0 }
+    t.name = make_name(rng)
+    if self.traders[t.name] then
+      t.name = t.name .. i
+    end
+    t.gold = 500 + rng:below(1000)
+    for _ = 1, 3 do
+      local pick = self.item_names[rng:below(#self.item_names) + 1]
+      t.stock[pick] = (t.stock[pick] or 0) + 1 + rng:below(5)
+    end
+    self.traders[t.name] = t
+  end
+  self.trader_order = sorted_keys(self.traders)
+  self.item_order = sorted_keys(self.items)
+end
+
+function Market:trade(t)
+  local rng = self.rng
+  t.gold = t.gold + 4 + rng:below(8)
+  local want = self.item_names[rng:below(#self.item_names) + 1]
+  local item = self.items[want]
+  item.demand = item.demand + 1
+  local afford = t.gold // item.price
+  local qty = math.min(afford, item.supply, 1 + rng:below(3))
+  if qty > 0 then
+    local cost = qty * item.price
+    item.supply = item.supply - qty
+    item.traded = item.traded + qty
+    t.gold = t.gold - cost
+    t.spent = t.spent + cost
+    t.stock[want] = (t.stock[want] or 0) + qty
+    t.trades = t.trades + 1
+    self.journal[#self.journal + 1] = string.format("%s bought %d %s @ %d\n", t.name, qty, want, item.price)
+    self.journal_lines = self.journal_lines + 1
+  end
+  if next(t.stock) ~= nil and rng:below(2) == 0 then
+    local owned = {}
+    for _, name in ipairs(self.item_order) do
+      if t.stock[name] then
+        owned[#owned + 1] = name
+      end
+    end
+    local pick = owned[rng:below(#owned) + 1]
+    local goods = self.items[pick]
+    local have = t.stock[pick]
+    local count = 1 + rng:below(have)
+    local unit = goods.price * 9 // 10
+    if have == count then
+      t.stock[pick] = nil
+    else
+      t.stock[pick] = have - count
+    end
+    goods.supply = goods.supply + count
+    goods.traded = goods.traded + count
+    t.gold = t.gold + count * unit
+    t.earned = t.earned + count * unit
+    t.trades = t.trades + 1
+    self.journal[#self.journal + 1] = string.format("%s sold %d %s @ %d\n", t.name, count, pick, unit)
+    self.journal_lines = self.journal_lines + 1
+  end
+end
+
+function Market:adjust_prices()
+  for _, name in ipairs(self.item_order) do
+    local item = self.items[name]
+    if item.demand > item.supply then
+      item.price = item.price + item.price // 10 + 1
+    elseif item.demand * 2 < item.supply then
+      item.price = item.price - (item.price // 20 + 1)
+    end
+    local floor = item.base_price // 2 + 1
+    if item.price < floor then
+      item.price = floor
+    end
+    if item.price > item.base_price * 5 then
+      item.price = item.base_price * 5
+    end
+    item.demand = 0
+    item.supply = item.supply + self.rng:below(3)
+  end
+end
+
+function Market:tick()
+  self.journal = {}
+  for _, name in ipairs(self.trader_order) do
+    self:trade(self.traders[name])
+  end
+  self:adjust_prices()
+  self.journal_hash = hash_text(table.concat(self.journal), self.journal_hash)
+end
+
+function Market:worth_of(t)
+  local result = t.gold
+  for name, qty in pairs(t.stock) do
+    result = result + qty * self.items[name].price
+  end
+  return result
+end
+
+function Market:report(tick_no)
+  local ranked = {}
+  for _, name in ipairs(self.trader_order) do
+    local t = self.traders[name]
+    t.worth = self:worth_of(t)
+    ranked[#ranked + 1] = t
+  end
+  table.sort(ranked, function(a, b)
+    return a.worth > b.worth or (a.worth == b.worth and a.name < b.name)
+  end)
+  local hot = {}
+  for _, name in ipairs(self.item_order) do
+    hot[#hot + 1] = self.items[name]
+  end
+  table.sort(hot, function(a, b)
+    return a.traded > b.traded or (a.traded == b.traded and a.name < b.name)
+  end)
+
+  local lines = { string.format("== tick %d ==\n", tick_no) }
+  for i = 1, 5 do
+    local t = ranked[i]
+    lines[#lines + 1] = string.format("%2d. %-12s worth %7d gold %6d trades %4d goods %2d\n",
+      i, t.name, t.worth, t.gold, t.trades, count_keys(t.stock))
+  end
+  for i = 1, 5 do
+    local it = hot[i]
+    lines[#lines + 1] = string.format("    %-14s price %4d (base %3d) traded %5d\n", it.name, it.price, it.base_price, it.traded)
+  end
+  return table.concat(lines)
+end
+
+local market = Market.new()
+market:setup()
+print(string.format("market: %d items, %d traders", #market.item_order, #market.trader_order))
+
+print("begin")
+local report_hash = 0
+local last_report = ""
+for t = 1, TICKS do
+  market:tick()
+  if t % REPORT_EVERY == 0 then
+    last_report = market:report(t)
+    report_hash = hash_text(last_report, report_hash)
+  end
+end
+print("end")
+
+io.write(last_report)
+local total_gold = 0
+for _, t in pairs(market.traders) do
+  total_gold = total_gold + t.gold
+end
+print(string.format("checksum %d journal %d lines %d gold %d", report_hash, market.journal_hash, market.journal_lines, total_gold))

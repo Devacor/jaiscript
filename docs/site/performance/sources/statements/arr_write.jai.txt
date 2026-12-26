@@ -1,0 +1,12 @@
+int run(int n) {
+	array<int> a = [];
+	for (int i = 0; i < 1024; ++i) {
+		a.push(i);
+	}
+	for (int i = 0; i < n; ++i) {
+		a[i & 1023] = i;
+	}
+	return a[5];
+}
+
+print(run(10000000));

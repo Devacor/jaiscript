@@ -12,15 +12,30 @@ const JaiPlay = (() => {
 		Alt: 135, Escape: 136, Enter: 137, Tab: 138, Backspace: 139 };
 	const GAME_KEYS = new Set([" ", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Tab", "Backspace", "Enter"]);
 	const isolated = typeof SharedArrayBuffer !== "undefined" && self.crossOriginIsolated === true;
+	// the engine, its worker and the games lie beside this script, whichever page loads it
+	const HOME = new URL(".", document.currentScript.src).href;
+	const once = (make) => { let made; return () => (made ??= make()); };
+	// The build's id (engine/build.json, which build_play.py writes) ends the worker's address, and the worker ends every
+	// address it loads with it: a browser keeps a file by its address, so a kept engine never runs another build's scripts
+	const version = once(async () => {
+		try {
+			const reply = await fetch(HOME + "engine/build.json", { cache: "no-store" });
+			return reply.ok ? "?v=" + (await reply.json()).id : "";
+		} catch (error) {
+			return "";
+		}
+	});
+	const versioned = async (path) => HOME + path + await version();
+	const load = async (path) => fetch(await versioned(path));
 	// the threaded engine also needs its worker to start workers of its own; asked once, before the first run
-	const threaded = !isolated ? Promise.resolve(false) : new Promise((resolve) => {
-		const probe = new Worker("play-worker.js");
+	const threaded = once(() => !isolated ? Promise.resolve(false) : versioned("play-worker.js").then((address) => new Promise((resolve) => {
+		const probe = new Worker(address);
 		const done = (ok) => { probe.terminate(); resolve(ok); };
 		const timer = setTimeout(() => done(false), 3000);
 		probe.onmessage = (message) => { if (message.data.threads !== undefined) { clearTimeout(timer); done(message.data.threads); } };
 		probe.onerror = () => { clearTimeout(timer); done(false); };
 		probe.postMessage({ probe: true });
-	});
+	})));
 
 	function keyCode(event) {
 		if (event.key in NAMED) { return NAMED[event.key]; }
@@ -31,14 +46,38 @@ const JaiPlay = (() => {
 		return -1;
 	}
 
+	// Whether a program's pictures have come at SLOW_FPS or fewer a second for SLOW_MS. A longer rest is a pause, a hidden
+	// page or a load, and starts the count again
+	const SLOW_FPS = 10;
+	const SLOW_MS = 5000;
+	const REST_MS = 2000;
+	class Pace {
+		constructor() { this.rest(); }
+		rest() { this.gaps = []; this.sum = 0; this.last = -Infinity; }
+		slowAt(now) {
+			const gap = now - this.last;
+			if (gap > REST_MS) { this.rest(); this.last = now; return false; }
+			this.last = now;
+			this.gaps.push(gap);
+			this.sum += gap;
+			while (this.sum - this.gaps[0] >= SLOW_MS) { this.sum -= this.gaps.shift(); }
+			return this.sum >= SLOW_MS && this.gaps.length * 1000 <= SLOW_FPS * this.sum;
+		}
+	}
+
 	class Session {
-		// options: cols, rows, canvas (a game screen), scrollback, fitHeight, onExit(code), onStatus(text)
+		// options: cols, rows, canvas (a game screen), crop (its drawn part alone), scrollback, fitHeight, onExit(code),
+		// onStatus(text), onTitle(text) from a canvas program that sets its window's title, onSlow() once a run whose pictures come too slowly
 		constructor(element, options) {
 			this.element = element;
 			this.options = options;
 			this.held = new Map();
-			if (options.canvas) {
-				this.screen = new JaiScreen.Screen(element, options.cols, options.rows);
+			// the site's own screen shows text too, where the terminal library could not be fetched
+			if (options.canvas || typeof Terminal !== "function") {
+				this.pace = new Pace();
+				this.screen = new JaiScreen.Screen(element, options.cols, options.rows,
+					{ crop: options.crop, onDraw: () => this.drew(), onTitle: options.onTitle });
+				document.addEventListener("visibilitychange", () => this.pace.rest());
 			} else {
 				this.terminal = new Terminal({
 					cols: options.cols, rows: options.rows, scrollback: options.scrollback || 0, convertEol: true,
@@ -56,17 +95,24 @@ const JaiPlay = (() => {
 			element.addEventListener("keydown", (event) => this.key(event, true), true);
 			element.addEventListener("keyup", (event) => this.key(event, false), true);
 			element.addEventListener("blur", () => this.releaseKeys());
-			threaded.then((ok) => this.status(ok ? "engine: worker, threads"
+			threaded().then((ok) => this.status(ok ? "engine: worker, threads"
 				: isolated ? "engine: worker, stepped (slower: this browser cannot start the engine's threads)"
 				: "engine: worker, stepped (slower: this page is not cross-origin isolated)"));
 		}
 
 		status(text) { if (this.options.onStatus) { this.options.onStatus(text); } }
 
-		// The font size that fits the columns across the stage and the rows into most of the window
+		drew() {
+			if (!this.running || (this.options.crop && !this.screen.hasPicture)) { return; }
+			if (!this.seen) { this.seen = true; if (this.options.onPicture) { this.options.onPicture(); } }
+			if (this.slow || !this.options.onSlow) { return; }
+			if (this.pace.slowAt(performance.now())) { this.slow = true; this.options.onSlow(); }
+		}
+
+		// The font size that fits the columns and rows into options.room(), else across the stage and into most of the window
 		fit() {
-			const width = this.element.parentElement.clientWidth - 16;
-			const height = window.innerHeight * 0.82;
+			const { width, height } = this.options.room ? this.options.room()
+				: { width: this.element.parentElement.clientWidth - 16, height: window.innerHeight * 0.82 };
 			if (this.screen) { this.screen.fit(width, height); return; }
 			const across = width / (this.options.cols * 0.6);
 			const down = this.options.fitHeight === false ? across : height / (this.options.rows * 1.2);
@@ -90,6 +136,9 @@ const JaiPlay = (() => {
 			this.held.clear();
 		}
 
+		// A key by its name, for a page's own buttons
+		press(name, down) { if (this.running) { this.send(keyCode({ key: name }), down); } }
+
 		send(code, down) {
 			if (this.words) {
 				const n = Atomics.load(this.words, 3);
@@ -109,14 +158,18 @@ const JaiPlay = (() => {
 		// the file program.jai beside the source, which edit() rewrites while the run goes on; attended: false for a run
 		// no click began, which leaves the page its focus and the sound locked
 		async start({ game, source, live, budget = 0, attended = true }) {
-			const useThreads = await threaded;
+			const useThreads = await threaded();
+			const address = await versioned("play-worker.js");
 			this.stop();
 			if (attended) { JaiAudio.unlock(); }
 			(this.screen || this.terminal).reset();
 			this.running = true;
-			if (attended) { this.element.focus(); }
+			this.slow = false;
+			this.seen = false;
+			if (this.pace) { this.pace.rest(); }
+			if (attended) { this.element.focus({ preventScroll: true }); }
 			const { cols, rows } = this.options;
-			this.worker = new Worker("play-worker.js");
+			this.worker = new Worker(address);
 			this.worker.onmessage = (message) => {
 				const data = message.data;
 				if (data.out) { this.write(data.out); }
@@ -159,5 +212,5 @@ const JaiPlay = (() => {
 		}
 	}
 
-	return { Session, isolated };
+	return { Session, isolated, load };
 })();

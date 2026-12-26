@@ -1,0 +1,111 @@
+-- Closures and higher-order functions: functions made by factories (closures that keep their own state), composed
+-- pipelines, and map, filter, reduce and sort with lambdas over an array. Lua has no map, filter or reduce, so they are
+-- plain Lua functions.
+local ITEMS <const> = 2000
+local ROUNDS <const> = 80
+local EVENTS <const> = 80000
+local HANDLERS <const> = 16
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+	return setmetatable({state = seed}, Rng)
+end
+
+function Rng:next()
+	self.state = (self.state * 1103515245 + 12345) & 0x7FFFFFFF
+	return self.state >> 16
+end
+
+local function map(list, f)
+	local result = {}
+	for i = 1, #list do
+		result[i] = f(list[i])
+	end
+	return result
+end
+
+local function filter(list, keep)
+	local result = {}
+	for i = 1, #list do
+		local x = list[i]
+		if keep(x) then
+			result[#result + 1] = x
+		end
+	end
+	return result
+end
+
+local function reduce(list, f, initial)
+	local result = initial
+	for i = 1, #list do
+		result = f(result, list[i])
+	end
+	return result
+end
+
+local function make_adder(amount)
+	return function(x) return x + amount end
+end
+
+local function make_scaler(factor)
+	return function(x) return x * factor % 100003 end
+end
+
+local function compose(first, second)
+	return function(x) return second(first(x)) end
+end
+
+local function make_counter(step)
+	local total = 0
+	return function(x)
+		total = (total + step + x % 7) % 1000003
+		return total
+	end
+end
+
+local start = os.clock()
+local rng = Rng.new(20261126)
+local values = {}
+for i = 1, ITEMS do
+	values[i] = rng:next() % 10000
+end
+local pipelines = {
+	make_adder(7),
+	make_scaler(3),
+	compose(make_adder(1), make_scaler(5)),
+	compose(compose(make_scaler(2), make_adder(11)), make_scaler(7)),
+}
+
+local result = 0
+for round = 0, ROUNDS - 1 do
+	local transform = pipelines[round % #pipelines + 1]
+	local skipped_digit = round % 10
+	local mapped = map(values, transform)
+	local kept = filter(mapped, function(x) return x % 10 ~= skipped_digit end)
+	local total = reduce(kept, function(sum, x) return (sum + x) % 1000003 end, 0)
+	local sorted = table.move(kept, 1, #kept, 1, {})
+	table.sort(sorted, function(a, b)
+		if a % 1000 ~= b % 1000 then
+			return a % 1000 < b % 1000
+		end
+		return a < b
+	end)
+	result = (result * 31 + total) & 0xFFFFFFFF
+	result = (result * 31 + #kept) & 0xFFFFFFFF
+	result = (result * 31 + sorted[1]) & 0xFFFFFFFF
+	result = (result * 31 + sorted[#sorted // 2 + 1]) & 0xFFFFFFFF
+	result = (result * 31 + sorted[#sorted]) & 0xFFFFFFFF
+end
+
+local handlers = {}
+for i = 1, HANDLERS do
+	handlers[i] = make_counter(i)
+end
+for event = 0, EVENTS - 1 do
+	result = (result * 31 + handlers[event % HANDLERS + 1](event)) & 0xFFFFFFFF
+end
+local elapsed = (os.clock() - start) * 1000.0
+print(string.format("result %d", result))
+print(string.format("time_ms %.3f", elapsed))

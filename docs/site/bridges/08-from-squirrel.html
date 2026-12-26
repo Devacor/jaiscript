@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -48,7 +48,7 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <article class="chapter"><h1 id="from-squirrel">From Squirrel Bindings<a class="hlink" href="#from-squirrel" aria-label="link">&#8203;</a></h1>
 <p class="lead">A Squirrel host talks to its VM through a stack: push the closure, push the arguments, <code>sq_call</code>, read the result off the top, pop what you pushed. JaiScript has no stack in its API: a host function is a typed C++ callable, a class is one <code>dynamic_binder</code> chain, and a call into script takes a vector of values and returns a result.</p>
 <p>This page compares against Squirrel's raw C API, which the host converted below uses. Binding libraries such as Sqrat wrap that API in class and function binders; a host that uses one maps its binder calls to <code>dynamic_binder</code> the way <a href="07-from-sol2.html#usertypes">a sol2 host</a> does, and the rest of this page applies unchanged.</p>
-<p>The script languages are closer than the APIs: braces, classes, <code>null</code>, generators. The <a href="#script-habits">differences that change results</a> are copies, the empty string, and names that must be declared. The binding API is documented in <a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a> and <a href="../embedding/02-dynamic-binder.html">dynamic_binder</a>.</p>
+<p>The script languages are closer than the APIs: braces, classes, <code>null</code>, generators. The <a href="#script-habits">differences that change results</a> are copies, strings as conditions, and names that must be declared. The binding API is documented in <a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a> and <a href="../embedding/02-dynamic-binder.html">dynamic_binder</a>.</p>
 
 <h2 id="the-concept-map">The concept map<a class="hlink" href="#the-concept-map" aria-label="link">&#8203;</a></h2>
 <p>Headers: <code>&lt;jaiscript/jaiscript.hpp&gt;</code> for the engine, values and binders, and <code>&lt;jaiscript/stdlib/stdlib.hpp&gt;</code> for the standard library.</p>
@@ -93,7 +93,13 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 </tbody></table></div>
 
 <h2 id="a-host-converted">A host converted<a class="hlink" href="#a-host-converted" aria-label="link">&#8203;</a></h2>
-<p>The <a href="../examples/index.html#gloom">GLOOM</a> host that <a href="06-from-chaiscript.html#a-host-converted">From ChaiScript</a> converts also has a Squirrel adapter, written against the raw C API. Its class, one method, and the helper every registration goes through:</p>
+<p>The <a href="../play/index.html#gloom">GLOOM</a> host that <a href="06-from-chaiscript.html#a-host-converted">From ChaiScript</a> converts also has a Squirrel adapter, written against the raw C API. Its class, one method, and the helper every registration goes through:</p>
+<div class="tabs" id="rng-tabs">
+<div class="tab-list" role="tablist" aria-label="The class in Squirrel and in JaiScript" hidden>
+<button type="button" role="tab" id="rng-tab-squirrel" aria-controls="rng-squirrel" aria-selected="true">Squirrel</button>
+<button type="button" role="tab" id="rng-tab-jai" aria-controls="rng-jai" aria-selected="false" tabindex="-1">JaiScript</button>
+</div>
+<div class="tab-panel" id="rng-squirrel" role="tabpanel" aria-labelledby="rng-tab-squirrel" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (Squirrel)</span><pre><code class="lang-cpp">#include &lt;squirrel.h&gt;
 #include &lt;sqstdmath.h&gt;
 
@@ -144,6 +150,8 @@ bind_closure(vm, "constructor", rng_construct, 2, "xn");
 bind_closure(vm, "roll", rng_roll, 3, "xnn");
 sq_newslot(vm, -3, SQFalse);
 sq_pop(vm, 1);</code></pre></div>
+</div>
+<div class="tab-panel" id="rng-jai" role="tabpanel" aria-labelledby="rng-tab-jai" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (JaiScript)</span><pre><code class="lang-cpp">#include &lt;jaiscript/jaiscript.hpp&gt;
 #include &lt;jaiscript/stdlib/stdlib.hpp&gt;
 
@@ -155,12 +163,20 @@ jai::dynamic_binder&lt;gloom_rng&gt;(*eng, "seeded_rng")
     .method("roll", &amp;gloom_rng::roll);
 
 eng-&gt;add_function("host_log", [log](const std::string&amp; line) { log(line); });</code></pre></div>
+</div>
+</div>
 <ul>
 <li><strong>The stack work is the signature.</strong> Every <code>sq_get*</code> that reads an argument and every <code>sq_push*</code> that returns one becomes a C++ parameter or return type, and the parameter-check mask becomes the types themselves.</li>
 <li><strong>The object is a C++ object.</strong> Squirrel reserves <code>sizeof(gloom_rng)</code> bytes in the instance and the constructor builds the object there, so a type with a destructor also needs a release hook. The binder constructs it under a <code>std::shared_ptr</code>, and its destructor runs when the last owner lets go.</li>
 <li><strong>The type tag goes.</strong> The tag check in <code>rng_self</code> guards against a method called on another class's instance; the binder makes that check before every call.</li>
 </ul>
 <p>Calling into the game:</p>
+<div class="tabs" id="frame-tabs">
+<div class="tab-list" role="tablist" aria-label="The call in Squirrel and in JaiScript" hidden>
+<button type="button" role="tab" id="frame-tab-squirrel" aria-controls="frame-squirrel" aria-selected="true">Squirrel</button>
+<button type="button" role="tab" id="frame-tab-jai" aria-controls="frame-jai" aria-selected="false" tabindex="-1">JaiScript</button>
+</div>
+<div class="tab-panel" id="frame-squirrel" role="tabpanel" aria-labelledby="frame-tab-squirrel" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (Squirrel)</span><pre><code class="lang-cpp">sq_pushroottable(vm);
 sq_pushstring(vm, "gloom_frame", -1);
 if (SQ_FAILED(sq_get(vm, -2))) { sq_pop(vm, 1); throw std::runtime_error("gloom_frame: not defined by scripts"); }
@@ -176,12 +192,16 @@ SQInteger len = 0;
 sq_getstringandsize(vm, -1, &amp;s, &amp;len);
 std::string out(s ? s : "", s ? static_cast&lt;size_t&gt;(len) : 0);
 sq_pop(vm, 3);</code></pre></div>
+</div>
+<div class="tab-panel" id="frame-jai" role="tabpanel" aria-labelledby="frame-tab-jai" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (JaiScript)</span><pre><code class="lang-cpp">jai::script_value frame = eng-&gt;get_variable("gloom_frame");
 jai::checked_result&lt;jai::script_value&gt; result = frame.as_function()({
     eng-&gt;make_value(dt), eng-&gt;make_value(key), eng-&gt;make_value(fps),
     eng-&gt;make_value(ms_sim), eng-&gt;make_value(ms_draw)});
 if (!result) { throw std::runtime_error(eng-&gt;format_error(result)); }
 std::string out = result.value().as_string();</code></pre></div>
+</div>
+</div>
 <p>There is nothing to balance afterwards, and nothing to unwind with <code>sq_settop</code> when a call fails: the engine is ready for the next call either way. Where the Squirrel adapter's compiler error handler records one message, a JaiScript load reports every error the checker found, before any statement runs.</p>
 
 <h2 id="script-habits">Script habits that get a different answer<a class="hlink" href="#script-habits" aria-label="link">&#8203;</a></h2>
@@ -197,25 +217,25 @@ std::string out = result.value().as_string();</code></pre></div>
 </tbody></table></div>
 <h3 id="assignment-copies">Assignment copies an instance, an array and a table<a class="hlink" href="#assignment-copies" aria-label="link">&#8203;</a></h3>
 <p>In Squirrel, <code>local q = p;</code> makes a second name for one instance, and the same holds for arrays and tables. In JaiScript a class instance, an array and a map are values: assignment copies them. <code>new</code> makes a <code>shared_ptr</code> handle, which shares:</p>
-<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Point {
-    int x = 0;
-    int y = 0;
-    Point(int px, int py) { x = px; y = py; }
-    int sum() { return x + y; }
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Hero {
+    string name = "";
+    int hp = 0;
+    Hero(string n, int h) { name = n; hp = h; }
+    string text() { return `${name} ${hp}`; }
 }
-Point p = Point(1, 2);
-Point q = p;                       // a copy, where Squirrel's q = p shares the instance
-q.x = 10;
-auto h = new Point(1, 2);          // a shared handle
+Hero p = Hero("Ana", 10);
+Hero q = p;                        // a copy, where Squirrel's q = p shares the instance
+q.hp = 3;
+auto h = new Hero("Bo", 10);       // a shared handle
 auto h2 = h;
-h2.x = 10;
+h2.hp = 5;
 array&lt;int&gt; a = [1, 2, 3];
 array&lt;int&gt; b = a;                  // a copy too
 b[0] = 99;
-print(p.x, " ", q.sum(), " / ", h.x, " / ", a[0], " ", b[0]);</code></pre></div>
-<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">1 12 / 10 / 1 99</code></pre></div>
-<h3 id="the-empty-string-is-false">The empty string is false<a class="hlink" href="#the-empty-string-is-false" aria-label="link">&#8203;</a></h3>
-<p>Squirrel treats <code>null</code>, <code>0</code>, <code>0.0</code> and <code>false</code> as false and every string as true. JaiScript agrees on the first four and also treats the empty string as false.</p>
+print(p.text(), ", ", q.text(), " / ", h.text(), " / ", a[0], " ", b[0]);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">Ana 10, Ana 3 / Bo 5 / 1 99</code></pre></div>
+<h3 id="the-empty-string-is-false">A string is no condition<a class="hlink" href="#the-empty-string-is-false" aria-label="link">&#8203;</a></h3>
+<p>Both languages treat <code>null</code>, <code>0</code>, <code>0.0</code> and <code>false</code> as false. Squirrel takes every string, array and table as true; JaiScript refuses one as a condition (<code>a string is not a condition: write !s.empty()</code>).</p>
 <h3 id="names-are-declared">Names are declared, and checked before anything runs<a class="hlink" href="#names-are-declared" aria-label="link">&#8203;</a></h3>
 <p>A Squirrel function that assigns a name nobody created loads, then fails when it runs (<code>the index 'score' does not exist</code>); <code>&lt;-</code> creates the slot. A JaiScript program-scope declaration is the global, functions read and write it, and an undeclared name stops the load with <code>use of undeclared identifier 'score'</code>.</p>
 <h3 id="integers-do-not-wrap">Integers do not wrap<a class="hlink" href="#integers-do-not-wrap" aria-label="link">&#8203;</a></h3>
@@ -227,7 +247,7 @@ print(p.x, " ", q.sum(), " / ", h.x, " / ", a[0], " ", b[0]);</code></pre></div>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

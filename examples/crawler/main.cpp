@@ -7,6 +7,7 @@
 
 #include <jaiscript/jaiscript.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
+#include <jaiscript/core/load_report.hpp>
 #ifdef JAISCRIPT_ENABLE_DEBUGGER
 #include <jaiscript/debug/connector.hpp>
 #endif
@@ -60,6 +61,9 @@ struct host_options {
 	std::string scripted_input;  // keys fed to read_key(); empty = interactive
 	std::string scripts_dir;
 	std::string save_path = "jai_crawler_save.json";
+	bool load_report = false;   // --load-report: the engine's load report, one JSON line on stderr at exit
+	std::string manifest;        // --manifest FILE: the manifests of every chunk the vm compiles
+	std::string disasm;          // --disasm FILE: their listings
 	bool debug = false;          // stand up the DAP debug_connector
 	bool debug_wait = false;     // also hold boot until a debugger attaches (--debug-wait)
 	int64_t debug_port = 52472;
@@ -506,6 +510,9 @@ void print_usage() {
 		"  --quiet         no frames (useful with --input)\n"
 		"  --time          key->frame latency summary on exit\n"
 		"  --save PATH     save file (default jai_crawler_save.json)\n"
+		"  --load-report   at exit, where loading spent its time, as one JSON line on stderr\n"
+		"  --manifest FILE write the manifests of every chunk the vm compiles to FILE\n"
+		"  --disasm FILE   write their listings to FILE\n"
 		"  --scripts DIR   scripts directory\n"
 		"  --backend B     vm (the only backend this host links)\n"
 		"  --debug         listen for a VS Code debugger for the whole run\n"
@@ -550,9 +557,12 @@ int main(int argc, char** argv) {
 		else if (a == "--dev") { /* hot reload is always on; accepted for muscle memory */ }
 		else if (a == "--god") { opt.god = true; }
 		else if (a == "--load") { opt.load = true; }
+		else if (a == "--load-report") { opt.load_report = true; }
 		else if (a == "--colors") { opt.colors = next_arg("--colors"); }
 		else if (a == "--ascii") { opt.ascii = true; }
 		else if (a == "--save") { opt.save_path = next_arg("--save"); }
+		else if (a == "--manifest") { opt.manifest = next_arg("--manifest"); }
+		else if (a == "--disasm") { opt.disasm = next_arg("--disasm"); }
 		else if (a == "--scripts") { opt.scripts_dir = next_arg("--scripts"); }
 		else if (a == "--debug") { opt.debug = true; }
 		else if (a == "--debug-wait") { opt.debug = true; opt.debug_wait = true; }
@@ -580,7 +590,16 @@ int main(int argc, char** argv) {
 	bool truecolor = opt.colors.empty() ? detect_truecolor(console.vt_enabled) : opt.colors == "24";
 
 	auto eng = jai::engine::make();
+	if (opt.load_report) { eng->load_report(true); }
 	if (opt.miss_every) { eng->cells_miss_every(opt.miss_every); }
+	if (!opt.manifest.empty() || !opt.disasm.empty()) {
+		auto manifest = opt.manifest.empty() ? nullptr : std::make_shared<std::ofstream>(opt.manifest, std::ios::binary | std::ios::trunc);
+		auto listing = opt.disasm.empty() ? nullptr : std::make_shared<std::ofstream>(opt.disasm, std::ios::binary | std::ios::trunc);
+		eng->disassembly_sink([manifest, listing](const std::string& text, const std::string& facts) {
+			if (manifest) { (*manifest) << facts << '\n'; manifest->flush(); }
+			if (listing) { (*listing) << text << '\n'; listing->flush(); }
+		});
+	}
 	eng->execution_budget(0.0);  // the game blocks on read_key(); wall-clock budgets don't apply
 	jai::stdlib::register_all(eng);
 
@@ -599,7 +618,7 @@ int main(int argc, char** argv) {
 	eng->add_function("file::read", [](const std::string& path) -> std::string { return read_file_or_raise(path); });
 	eng->add_function("file::write", [](const std::string& path, const std::string& content) -> bool {
 		return spill_file(path, content);
-	});
+	}, jai::nodiscard);
 	eng->add_function("file::exists", [](const std::string& path) -> bool {
 		return std::filesystem::exists(path);
 	});
@@ -665,5 +684,6 @@ int main(int argc, char** argv) {
 	}
 	restore_terminal();
 	console.perf.report();
+	if (opt.load_report) { std::fprintf(stderr, "%s\n", eng->load_report_snapshot().json().c_str()); }
 	return 0;
 }

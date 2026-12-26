@@ -21,16 +21,18 @@ namespace jai::detail {
 
 // One slot in scope at a yield site, in declaration order
 struct coroutine_local {
-	enum class kind : uint8_t { value, reference, loop_variable };
+	enum class kind : uint8_t { value, reference, loop_variable, static_local };
 	size_t slot = SIZE_MAX;
 	std::string_view name;
 	type_info_ptr type;
 	type_info_ptr inferred;        // an auto declaration's type as the checker inferred it: a load holds the slot to it
+	bool declared_var = false;     // a destructured name that is a var (its type is the declaration's, which names none)
 	kind held = kind::value;
 	bool boxed = false;            // the parser marked it escaping: its slot is a cell from its declaration
 	bool by_reference = false;     // a loop variable declared T& / auto&
 	bool binds_entry = false;      // a structured binding's hidden entry variable
 	uint32_t loop = UINT32_MAX;    // a loop variable's loop, an index into coroutine_site::loops
+	const variable_decl* declaration = nullptr;   // a static local's: a load binds its storage, or fills it from the save
 };
 
 // One construct between a body and a yield statement, outermost first
@@ -121,8 +123,9 @@ void load_coroutine_record(engine& a_engine, const script_value& a_handle, const
 script_value coroutine_record_map(engine& a_engine, coroutine_record a_record);
 
 // Fills a handle made by make_unloaded_coroutine from the record of a_source's state read for a copy (a_sites: the sites it
-// was read against), running a_source's function on a_receiver; false, the handle as it was made, when no frame rebuilds
+// was read against), running a_source's function on a_receiver in a_code_scope; false, the handle as it was made, when no
+// frame rebuilds
 bool copy_coroutine_record(engine& a_engine, const script_value& a_copy, const script_map& a_record, const coroutine_handle& a_source,
-                           const script_value& a_receiver, std::vector<coroutine_site> a_sites);
+                           const script_value& a_receiver, std::shared_ptr<environment> a_code_scope, std::vector<coroutine_site> a_sites);
 
 } // namespace jai::detail

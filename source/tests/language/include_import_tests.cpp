@@ -10,6 +10,7 @@
 #include <sstream>
 #include <thread>
 #include <chrono>
+#include "../case_table.hpp"
 
 using namespace jai;
 using namespace jai::foundry;
@@ -120,6 +121,43 @@ public:
             const std::string listing = eng->last_check_diagnostics().format(root, "<script>");
             check_true(listing.find("warn_region_include.jai:2:") != std::string::npos && listing.find("<script>:2:") == std::string::npos, listing);
             cleanup_temp_file(included);
+        });
+
+        // A load's warnings name the units they stand in, once each. A check runs nothing, so a later run of the same text from its file
+        // meets none of the check's own definitions; a function two files of one load define is reported once, by the definition that
+        // runs later, at its own file and place
+        test("load_warnings_name_their_units_once", [=, this]() {
+            const std::string dir = jai::foundry::test_temp_directory().string();
+            auto broken = create_temp_file("o64_broken.jai", "void o64_broken() { array<int> xs; xs.remove_at(0); }\n");
+            const std::string game = "import \"o64_broken.jai\";\nvoid o64_reload() { print(\"a\"); }\nint o64_other() { return 1; }\no64_other();\n";
+            auto game_path = create_temp_file("o64_game.jai", game);
+            auto eng = make_engine();
+            eng->add_include_path(dir);
+            check_true(eng->check(game).has_errors(), "the imported file fails its check");
+            std::string listing = "<loaded>";
+            try { eng->execute_file(game_path); } catch (const std::exception& e) { listing = e.what(); }
+            check_true(listing.find("no member 'remove_at'") != std::string::npos && listing.find("redefines") == std::string::npos, listing);
+
+            auto m1 = create_temp_file("o64_m1.jai", "int o64_helper() { return 1; }\n");
+            auto m2 = create_temp_file("o64_m2.jai", "int o64_helper() { return 2; }\n");
+            auto twice = create_temp_file("o64_twice.jai", "int o64_twice() { return 1; }\n");
+            const std::string root = "int o64_twice() { return 0; }\nimport \"o64_m1.jai\";\nimport \"o64_m2.jai\";\nimport \"o64_twice.jai\";\nint o64_last() { return o64_helper() + o64_twice(); }\n";
+            auto both = make_engine();
+            both->add_include_path(dir);
+            const std::string warnings = both->check(root).format(root, "main.jai");
+            std::vector<std::string> redefinitions;   // each warning with its file's directory dropped
+            for (size_t at = 0, end; at < warnings.size(); at = end + 1) {
+                end = warnings.find('\n', at);
+                if (end == std::string::npos) { end = warnings.size(); }
+                std::string line = warnings.substr(at, end - at);
+                if (line.find("redefines") == std::string::npos) { continue; }
+                for (size_t cut; (cut = line.find(dir)) != std::string::npos;) { line.erase(cut, dir.size() + 1); }
+                redefinitions.push_back(line);
+            }
+            check_eq(std::string("o64_m2.jai:1:5: warning: 'o64_helper' redefines the function defined in o64_m1.jai:1|"
+                                 "o64_twice.jai:1:5: warning: 'o64_twice' redefines the function defined in <script>:1"),
+                     redefinitions.size() == 2 ? redefinitions[0] + "|" + redefinitions[1] : warnings);
+            for (const auto& f : {broken, game_path, m1, m2, twice}) { cleanup_temp_file(f); }
         });
 
         test("include_with_angle_brackets", [=, this]() {
@@ -440,7 +478,7 @@ public:
             )");
             eng->add_include_path(jai::foundry::test_temp_directory().string());
             check_eq(std::string("3 5 5"), eng->execute(R"(var x = 1; include "textual_lib.jai"; var after = x; x = 5; to_string(after) + " " + to_string(x) + " " + to_string(readx());)").as<std::string>());
-            check_eq(std::string("9 gone 9 gone"), eng->execute(R"(string r = ""; { include "textual_blk.jai"; r = to_string(y); } try { r = r + " " + to_string(y); } catch (e) { r = r + " gone"; } function f() { include "textual_blk.jai"; return y; } r = r + " " + to_string(f()); try { r = r + " " + to_string(y); } catch (e) { r = r + " gone"; } r;)").as<std::string>());
+            check_eq(std::string("9 gone 9 gone"), eng->execute(R"([[warn_mode]]; string r = ""; { include "textual_blk.jai"; r = to_string(y); } try { r = r + " " + to_string(y); } catch (e) { r = r + " gone"; } function f() { include "textual_blk.jai"; return y; } r = r + " " + to_string(f()); try { r = r + " " + to_string(y); } catch (e) { r = r + " gone"; } r;)").as<std::string>());
             cleanup_temp_file(lib);
             cleanup_temp_file(blk);
         });
@@ -493,7 +531,7 @@ public:
             check_eq((size_t)1, hides, "the checker warns once for the hidden program-scope function");
             std::string err;
             try { eng->execute("function reload2() { include \"splice_cls.jai\"; } reload2();"); } catch (const std::exception& ex) { err = ex.what(); }
-            check_true(err.find("an include inside a function body cannot declare class 'SplicedK' (a class is a program-scope type and the included text is the function's own); import 'splice_cls.jai' instead") != std::string::npos, err);
+            check_true(err.find("class 'SplicedK' is declared inside a block or a function body: a class is declared at program scope, in a namespace or in a class; import 'splice_cls.jai' instead of including it there") != std::string::npos, err);
             check_throws([&]() { eng->execute("SplicedK k; k.v;"); });
             cleanup_temp_file(fns);
             cleanup_temp_file(cls);
@@ -518,14 +556,29 @@ public:
             check_false(eng->execute("reload_scripts();").as_bool(), "an untouched module does not re-run");
             cleanup_temp_file(mod);
         });
-        test("a_computed_include_path_inside_a_function_stays_a_runtime_include", [=, this]() {
-            // pay for what you use: a computed path cannot be spliced, so it runs in the function's environment and does not
-            // see the frame (the checker names the included x undeclared at the include's load)
+        test("a_computed_include_path_inside_a_function_runs_among_its_variables", [=, this]() {
             auto eng = make_engine();
             jai::stdlib::register_all(*eng);
             auto local = create_temp_file("splice_dyn.jai", "x = x + 1; x;");
             eng->add_include_path(jai::foundry::test_temp_directory().string());
-            check_throws([&]() { eng->execute("int run(int x) { var p = \"splice_dyn.jai\"; include(p); return x; } run(5);"); });
+            check_eq((int64_t)6, eng->execute("int run(int x) { var p = \"splice_dyn.jai\"; include(p); return x; } run(5);").as_int());
+            cleanup_temp_file(local);
+        });
+        test("a_coroutine_two_classes_include_runs_on_each_ones_object", [=, this]() {
+            auto local = create_temp_file("splice_co.jai", "[[warn_mode]]\ncoroutine var g() { yield v; }");
+            for (bool use_vm : {false, true}) {
+                auto eng = jai::foundry::make_default_engine();
+                eng->set_backend(use_vm ? jai::backend_type::vm : jai::backend_type::interpreter);
+                eng->add_include_path(jai::foundry::test_temp_directory().string());
+                check_eq(std::string("1 b 1"), eng->execute(R"(
+                    var file = "splice_co.jai";
+                    [[warn_mode]] class A { int pad = 5; int v = 1; var mk() { include(file); return g; } }
+                    [[warn_mode]] class B { string v = "b"; float pad = 2.5; var mk() { include(file); return g; } }
+                    var a = A().mk();
+                    var b = B().mk();
+                    `${a().next()} ${b().next()} ${a().next()}`;
+                )").as_string(), use_vm ? "the vm" : "the interpreter");
+            }
             cleanup_temp_file(local);
         });
         test("a_changed_spliced_file_reparses_its_includer", [=, this]() {
@@ -598,6 +651,25 @@ public:
             cleanup_temp_file(reader);
             cleanup_temp_file(writer);
             cleanup_temp_file(fnlib);
+        });
+        // the names an include in expression position brings end with the block it stands in, as a statement include's do
+        test("an_include_expressions_names_are_its_blocks", [=, this]() {
+            const auto file = create_temp_file("brings_n.jai", "int n = 3;\nn;\n");
+            const auto run = [&](const std::string& a_code) {
+                auto e = make_engine();
+                jai::stdlib::register_all(*e);
+                e->add_include_path(jai::foundry::test_temp_directory().string());
+                return printed_output(*e, a_code);
+            };
+            for (const std::string block : {"{ print(include \"brings_n.jai\"); }", "{ { print(include \"brings_n.jai\"); } }", "{ var r = include \"brings_n.jai\"; print(r); }",
+                                            "if (true) { print(include \"brings_n.jai\"); }", "try { print(include \"brings_n.jai\"); } catch (e) {}",
+                                            "for (auto i : [1]) print(include \"brings_n.jai\");", "for (int i = 0; i < 1; ++i) print(include \"brings_n.jai\");",
+                                            "switch (1) { case 1: print(include \"brings_n.jai\"); }", "switch (1) { case 1: { print(include \"brings_n.jai\"); } }"}) {
+                check_eq(std::string("3\n1"), run("int n = 1;\nint f() { " + block + " return n; }\nprint(f());"), "in a function: " + block);
+                check_eq(std::string("3\n1"), run("int n = 1;\n" + block + "\nprint(n);"), "at program scope: " + block);
+            }
+            check_eq(std::string("3\n1"), run("int n = 1; int i = 0;\nfor (; i < 1; ++i) print(include \"brings_n.jai\");\nprint(n);"), "a for with no initializer");
+            cleanup_temp_file(file);
         });
         test("dynamic_import_with_expression", [=, this]() {
             auto eng = make_engine();
@@ -2499,7 +2571,7 @@ public:
 
         test("a_module_rerun_keeps_a_variable_declared_without_an_initializer", [=, this]() {
             // A same-unit re-run resets a variable only when its declaration assigns; `T x;` keeps the
-            // value (the first run defaults it), unless its declared type changed, which resets it to the new type's default
+            // value (the first run defaults it), converted as cast<T> would when its declared type changed
             const auto dir = jai::foundry::test_temp_directory();
             int tick = 100;
             auto write_module = [&](const std::string& name, const std::string& body) {
@@ -2525,7 +2597,7 @@ public:
                          "declarations without an initializer keep their values; the one that assigns resets");
                 write_module("ia_state.jai", "float kills;\nint resets = 0;\narray<int> pack;\nclass KeepBox { int n = 0; }\nKeepBox held;\nvar loose;\n");
                 eng->execute("load_state();");
-                check_eq(std::string("float 0.0 3"), eng->execute("reflect::type_of(kills) + \" \" + to_string(kills) + \" \" + to_string(pack.size());").to_string(), "a declared type change resets to the new default");
+                check_eq(std::string("float 3.0 3"), eng->execute("reflect::type_of(kills) + \" \" + to_string(kills) + \" \" + to_string(pack.size());").to_string(), "a declared type change converts the value");
                 // the host's re-run of the same file is the same unit and keeps too
                 const std::string host_path = (dir / "ia_host_state.jai").string();
                 check_eq((int64_t)0, eng->execute_file_source(host_path, "int hp;\nhp;").as_int());
@@ -2754,7 +2826,7 @@ public:
 
         test("an_enum_in_a_file_included_inside_a_function_or_block_is_local_and_warns", [=, this]() {
             // include is textual: the file's enum is declared where the include runs; inside a function or a block that is a
-            // local enum, so the program-scope enum keeps its values, and the include's report says so (both backends)
+            // type of its own, so the program-scope enum keeps its values, and the include's report says so (both backends)
             create_temp_file("enum_inc.jai", "enum Color { cyan, magenta, yellow, key }\nvar seen = Color.yellow;\n");
             for (bool proofs : {true, false}) {
                 auto eng = make_engine();
@@ -2792,7 +2864,7 @@ public:
             const std::string path = (jai::foundry::test_temp_directory() / "inc_err.jai").string();
             auto run = [&](jai::engine& e, const std::string& body) {
                 create_temp_file("inc_err.jai", body);
-                return e.execute("var r = null;\ntry { include(\"inc_err.jai\"); r = \"no error\"; } catch (e) { r = e; }\nr;");
+                return e.execute("var r = null;\nstring p = \"inc_err.jai\";\ntry { include(p); r = \"no error\"; } catch (e) { r = e; }\nr;");
             };
             for (bool proofs : {true, false}) {
                 auto eng = make_engine();
@@ -2825,6 +2897,119 @@ public:
             }
             cleanup_temp_file(path);
             cleanup_temp_file((jai::foundry::test_temp_directory() / "inc_err_outer.jai").string());
+        });
+
+        // a program of files run twice in one engine, then in another that finds the cache files the first left
+        const auto gives_42 = [=, this](const std::string& folder, const std::vector<std::pair<std::string, std::string>>& files) {
+            const auto dir = jai::foundry::test_temp_directory() / folder;
+            std::filesystem::create_directories(dir / "sub");
+            for (const auto& [name, text] : files) { put_file(dir / name, text); }
+            const std::string root = (dir / "root.jai").string();
+            auto eng = make_engine();
+            check_eq((int64_t)42, eng->execute_file(root).as_int(), folder + ", first load");
+            check_eq((int64_t)42, eng->execute_file(root).as_int(), folder + ", second load");
+            auto another = make_engine();
+            check_eq((int64_t)42, another->execute_file(root).as_int(), folder + ", another engine");
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        };
+        const std::string deep = "int deep_value = 40;\n";
+        const std::string raised = "T raised<T>(T v) {\n\timport \"deep.jai\";\n\treturn v + deep_value;\n}\n";
+
+        test("a_generic_uses_the_names_of_a_file_its_body_imports", [=]() {
+            gives_42("generic_import_own", {{"deep.jai", deep}, {"root.jai", raised + "raised<int>(2);\n"}});
+            gives_42("generic_import", {{"deep.jai", deep}, {"lib.jai", raised}, {"root.jai", "import \"lib.jai\";\nraised<int>(2);\n"}});
+            gives_42("generic_method_import", {{"deep.jai", deep},
+                {"lib.jai", "namespace shop {\n\tclass Shelf<T> {\n\t\tT held;\n\t\tT more<U>(U by) { import \"deep.jai\"; return held + by + deep_value; }\n\t}\n}\n"},
+                {"root.jai", "import \"lib.jai\";\nshop::Shelf<int> s;\ns.held = 1;\ns.more<int>(1);\n"}});
+        });
+
+        test("a_file_a_generic_imports_holds_a_generic_that_imports", [=]() {
+            gives_42("generic_import_nested", {{"deepest.jai", "int deepest_value = 40;\n"},
+                {"deep.jai", "T deeper<T>(T v) { import \"deepest.jai\"; return v + deepest_value; }\n"},
+                {"lib.jai", "T raised<T>(T v) { import \"deep.jai\"; return deeper<T>(v); }\n"},
+                {"root.jai", "import \"lib.jai\";\nraised<int>(2);\n"}});
+        });
+
+        test("two_generics_import_each_others_files", [=]() {
+            gives_42("generic_import_mutual", {
+                {"a.jai", "int from_a = 40;\nT even<T>(T v) { import \"b.jai\"; return v == 0 ? from_b : odd<T>(v - 1); }\n"},
+                {"b.jai", "int from_b = 2;\nT odd<T>(T v) { import \"a.jai\"; return v == 0 ? from_a + from_b : even<T>(v - 1); }\n"},
+                {"root.jai", "import \"a.jai\";\neven<int>(3);\n"}});
+        });
+
+        test("a_generic_includes_a_file_that_imports", [=]() {
+            gives_42("generic_import_included", {{"deep.jai", deep}, {"piece.jai", "import \"deep.jai\";\n"},
+                {"lib.jai", "T raised<T>(T v) {\n\tinclude \"piece.jai\";\n\treturn v + deep_value;\n}\n"},
+                {"root.jai", "import \"lib.jai\";\nraised<int>(2);\n"}});
+        });
+
+        test("a_root_uses_the_names_another_files_instance_imports", [=]() {
+            gives_42("generic_import_third", {{"deep.jai", deep}, {"lib.jai", raised},
+                {"user.jai", "import \"lib.jai\";\nint later(int v) { return raised<int>(v); }\n"},
+                {"root.jai", "import \"user.jai\";\nint first = later(2);\nfirst + deep_value - 40;\n"}});
+        });
+
+        test("a_generic_imports_from_its_own_files_folder", [=]() {
+            // the deep.jai beside the root is no file of the program: its mistake is nobody's
+            gives_42("generic_import_folder", {{"deep.jai", "int other = nothing_declares_this;\n"}, {"sub/deep.jai", deep}, {"sub/lib.jai", raised},
+                {"root.jai", "import \"sub/lib.jai\";\nraised<int>(2);\n"}});
+        });
+
+        test("a_reload_that_adds_a_generics_import_gathers_its_file", [=, this]() {
+            const auto dir = jai::foundry::test_temp_directory() / "generic_import_reload";
+            std::filesystem::create_directories(dir);
+            put_file(dir / "deep.jai", deep);
+            put_file(dir / "deeper.jai", "int deeper_value = 100;\n");
+            put_file(dir / "lib.jai", raised);
+            put_file(dir / "mod.jai", "int f() { return 1; }\n");
+            put_file(dir / "root.jai", "import \"mod.jai\";\nint step() { import(\"mod.jai\"); return f(); }\nstep();\n");
+            auto eng = make_engine();
+            check_eq((int64_t)1, eng->execute_file((dir / "root.jai").string()).as_int());
+            put_file(dir / "mod.jai", "import \"lib.jai\";\nint f() { return raised<int>(2); }\n");
+            check_eq((int64_t)42, eng->execute("step();").as_int(), "the module calls a generic that imports");
+            put_file(dir / "lib.jai", "T raised<T>(T v) { import \"deep.jai\"; import \"deeper.jai\"; return v + deep_value + deeper_value; }\n");
+            check_eq((int64_t)142, eng->execute("step();").as_int(), "the generic imports another file");
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        });
+
+        test("a_generic_that_imports_fails_where_a_plain_function_does", [=, this]() {
+            const auto dir = jai::foundry::test_temp_directory() / "generic_import_fails";
+            std::filesystem::create_directories(dir);
+            put_file(dir / "broken.jai", "int broken_value = undeclared_thing;\n");
+            const auto refused = [&](const std::string& lib, const std::string& call, const std::string& text) {
+                put_file(dir / "lib.jai", lib);
+                put_file(dir / "root.jai", "import \"lib.jai\";\n" + call);
+                std::string raised_text;
+                try { make_engine()->execute_file((dir / "root.jai").string()); } catch (const std::exception& e) { raised_text = e.what(); }
+                check_true(raised_text.find(text) != std::string::npos, text + " in: " + raised_text);
+            };
+            refused("T kept<T>(T v) {\n\timport \"nofile.jai\";\n\treturn v;\n}\n", "kept<int>(1);\n", "Failed to open import file: nofile.jai");
+            refused("T used<T>(T v) {\n\timport \"nofile.jai\";\n\treturn v + nofile_value;\n}\n", "used<int>(1);\n",
+                    "lib.jai:3:13: error: use of undeclared identifier 'nofile_value'");
+            // a file is judged with the program that names it, whether the body that imports it runs or not
+            const std::string mistake = "broken.jai:1:20: error: use of undeclared identifier 'undeclared_thing'";
+            refused("int never(int v) { import \"broken.jai\"; return v; }\n", "1;\n", mistake);
+            refused("T never<T>(T v) { import \"broken.jai\"; return v; }\n", "1;\n", mistake);
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        });
+
+        test("a_reload_that_adds_imports_gathers_their_files", [=, this]() {
+            const auto dir = jai::foundry::test_temp_directory() / "reload_adds_imports";
+            std::filesystem::create_directories(dir);
+            put_file(dir / "beside.jai", "int beside_value = 2;\n");
+            put_file(dir / "within.jai", "int within_value = 40;\n");
+            put_file(dir / "mod.jai", "int f() { return 1; }\n");
+            put_file(dir / "root.jai", "import \"mod.jai\";\nf();\n");
+            auto eng = make_engine();
+            eng->add_include_path(dir.string());
+            check_eq((int64_t)1, eng->execute_file((dir / "root.jai").string()).as_int());
+            put_file(dir / "mod.jai", "import \"beside.jai\";\nint f() { import \"within.jai\"; return beside_value + within_value; }\n");
+            check_eq((int64_t)42, eng->execute_file((dir / "root.jai").string()).as_int());
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
         });
     }
 };

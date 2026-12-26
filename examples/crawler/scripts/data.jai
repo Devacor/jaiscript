@@ -43,12 +43,12 @@ array<Profession> PROFESSIONS = [
 ];
 
 function species_of(string id) -> Species {
-	for (auto s : SPECIES) { if (s.id == id) { return s; } }
+	for (const auto& s : SPECIES) { if (s.id == id) { return s; } }
 	throw `unknown species '${id}'`;
 }
 
 function profession_of(string id) -> Profession {
-	for (auto p : PROFESSIONS) { if (p.id == id) { return p; } }
+	for (const auto& p : PROFESSIONS) { if (p.id == id) { return p; } }
 	throw `unknown profession '${id}'`;
 }
 
@@ -134,13 +134,12 @@ class SpawnTable { array<string> kinds; array<int> weights; }
 
 function spawn_table(int floor) -> SpawnTable {
 	SpawnTable table;
-	for (auto kv : BESTIARY) {
-		Breed breed = kv.second;
+	for (const auto& [id, breed] : BESTIARY) {
 		if (breed.behavior == "boss" || floor < breed.min_floor || floor > breed.max_floor) { continue; }
 		int weight = 10;
 		if (breed.behavior == "mimic") { weight = 3; }
 		if (breed.tier >= 3 && floor < 7) { weight = 6; }
-		table.kinds.push(kv.first);
+		table.kinds.push(id);
 		table.weights.push(weight);
 	}
 	return table;
@@ -171,7 +170,7 @@ array<Rarity> RARITIES = [
 ];
 
 function rarity_ink(string id) -> int {
-	for (auto r : RARITIES) { if (r.id == id) { return r.ink; } }
+	for (const auto& r : RARITIES) { if (r.id == id) { return r.ink; } }
 	return INK_TEXT;
 }
 

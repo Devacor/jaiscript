@@ -1,0 +1,10 @@
+local function run(n)
+	local a = {}
+	for i = 0, n - 1 do
+		a[#a + 1] = i
+		a[#a] = nil
+	end
+	return #a
+end
+
+print(run(10000000))

@@ -36,6 +36,12 @@ namespace jai {
 		bool (*connect_source_fn)(void*, const std::string&, const script_value&) = nullptr;
 		void (*disconnect_fn)(void*, const std::string&) = nullptr;
 		bool (*connected_fn)(void*, const std::string&) = nullptr;
+		std::shared_ptr<void> (*connection_fn)(void*, const std::string&) = nullptr;
+		void (*undo_connect_fn)(const std::shared_ptr<void>&, const std::string&,
+		                        const std::weak_ptr<void>&, const std::shared_ptr<void>&) noexcept = nullptr;
+		const script_value* (*extract_script_cb_fn)(const std::shared_ptr<void>&, bool&) noexcept = nullptr;
+		void (*reconnect_script_cb_fn)(const std::shared_ptr<void>&, const std::string&,
+		                               const script_value&, bool) noexcept = nullptr;
 
 		bool valid() const { return source != nullptr && connect_fn != nullptr; }
 	};
@@ -75,6 +81,12 @@ namespace jai {
 		ops.connected_fn = +[](void* src, const std::string& id) {
 			return static_cast<state_type*>(src)->connected(id);
 		};
+		ops.connection_fn = +[](void* src, const std::string& id) -> std::shared_ptr<void> {
+			return static_cast<state_type*>(src)->connection(id);
+		};
+		ops.undo_connect_fn = &state_type::undo_sandbox_connect;
+		ops.extract_script_cb_fn = &state_type::extract_sandbox_script_callback;
+		ops.reconnect_script_cb_fn = &state_type::reconnect_sandbox_script_callback;
 		return ops;
 	}
 

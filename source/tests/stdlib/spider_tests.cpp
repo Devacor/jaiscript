@@ -2,6 +2,9 @@
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/http_transport.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
+#ifdef _WIN32
+#include "../../../tools/jaiscript/http_transport.hpp"
+#endif
 #include <deque>
 #include <functional>
 #include <memory>
@@ -55,7 +58,7 @@ class spider_tests : public suite {
 public:
 	spider_tests() : suite("Spider Client") {}
 
-	std::shared_ptr<engine> spider_engine(const std::shared_ptr<scripted_transport>& a_transport) {
+	std::shared_ptr<engine> spider_engine(const std::shared_ptr<http_transport>& a_transport) {
 		auto result = make_engine();
 		stdlib::register_all(*result);
 		stdlib::register_spider(*result);
@@ -249,6 +252,19 @@ public:
 			check_eq(std::string("spider::get: http://h/throws: the stack fell over"), caught(e, R"(spider::get("http://h/throws");)"));
 		});
 
+#ifdef _WIN32
+		test("winhttp_opens_its_session_at_the_first_request", [this, text, caught]() {
+			auto transport = std::make_shared<jai_runner::winhttp_transport>();
+			auto e = spider_engine(transport);
+			check_eq(std::string("404"), text(e, "to_string(spider::response(404, \"missing\").status);"));
+			check_eq(std::string("spider::get: 'ftp://h/' is not an http or https URL"), caught(e, "spider::get(\"ftp://h/\");"));
+			check(!transport->opened(), "a program that sends nothing opens nothing");
+			const std::string url = "http://" + std::string(300, 'a') + "/";   // a host longer than WinHTTP takes: no network is touched
+			check_eq("spider::get: " + url + ": malformed URL", caught(e, "spider::get(\"" + url + "\");"));
+			check(transport->opened(), "the first request opens the session");
+		});
+#endif
+
 		test("a_response_is_built_and_edited_by_a_server", [this, text]() {
 			auto e = spider_engine(std::make_shared<scripted_transport>());
 			check_eq(std::string("404|missing|text/plain|2|ok"), text(e, R"(
@@ -266,6 +282,23 @@ public:
 				`${r.headers.size()} ${r.header("x-b")} ${(copy.headers.size() - r.headers.size())}`;
 			)"));
 			check_eq(std::string("200 0 true"), text(e, "spider::response r; `${r.status} ${r.body.size()} ${r.ok()}`;"));
+		});
+
+		test("a_response_is_made_the_ways_any_class_is", [this, text, caught]() {
+			auto e = spider_engine(std::make_shared<scripted_transport>());
+			check_eq(std::string("200x|201made|204|404gone|500down|503"), text(e, R"(
+				using spider::response;
+				class Page { spider::response answer = spider::response(500, "down"); }
+				spider::response a(200, "x");
+				const response b(201, "made");
+				response c(204);
+				auto d = spider::response(404, "gone");
+				Page p;
+				auto h = make_shared<spider::response>(503);
+				`${a.status}${a.body}|${b.status}${b.body}|${c.status}${c.body}|${d.status}${d.body}|${p.answer.status}${p.answer.body}|${h->status}`;
+			)"));
+			check_eq(std::string("No overload of 'spider::response' takes (string)"), caught(e, "var s = \"gone\"; spider::response r(s);"));
+			check_eq(std::string("No overload of 'spider::response' takes (int, string, int)"), caught(e, "var n = 1; spider::response(n, \"a\", n);"));
 		});
 
 		test("set_cookie_writes_one_line_per_cookie_with_the_safe_defaults", [this, text, caught]() {

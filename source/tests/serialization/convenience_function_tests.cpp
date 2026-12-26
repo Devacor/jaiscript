@@ -11,6 +11,7 @@
 #include <jaiscript/stdlib/stdlib.hpp>
 #include <jaiscript/core/dynamic_binder_serialization.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
+#include "../case_table.hpp"
 
 #include <limits>
 #include <cmath>
@@ -1365,6 +1366,40 @@ public:
 
         // A script value holding shared_ptr handles round-trips through to_binary as through to_json (it raised Unsupported type
         // for binary serialization: 13); handles to one object stay one object after the load
+        test("a_map_keyed_by_a_class_loads_back_from_binary_as_from_json", []() {
+            const std::pair<const char*, const char*> cases[] = {
+                {R"(map<V, string> k; k[V(1)] = "x"; k[V(2)] = "y"; var u = from_@(to_@(k)); print(u, u[V(2)]); map<V, string> a = from_@(to_@(k)); print(a, a[V(1)]);)", "{V{x: 1}: \"x\", V{x: 2}: \"y\"}y\n{V{x: 1}: \"x\", V{x: 2}: \"y\"}x"},
+                {R"(map<V, string> k; k[V(1)] = "x"; print(from_@<map<V, string>>(to_@(k)));)", "{V{x: 1}: \"x\"}"},
+                {R"(map<W, string> k; k[W(3)] = "c"; k[W(1)] = "a"; k[W(2)] = "b"; var u = from_@(to_@(k)); print(u, u[W(2)]);)", "loaded 1\nloaded 2\nloaded 3\n{W{x: 1}: \"a\", W{x: 2}: \"b\", W{x: 3}: \"c\"}b"},
+                {R"(map<var, int> k; k[V(1)] = 1; k[W(2)] = 2; k[E::b] = 3; k["s"] = 4; k[7] = 5; print(from_@(to_@(k)));)", "loaded 2\n{b: 3, 7: 5, \"s\": 4, V{x: 1}: 1, W{x: 2}: 2}"},
+                {R"(H h; h.m[V(1)] = "x"; h.n[W(2)] = V(3); H y = from_@(to_@(h)); print(y, y.m[V(1)], y.n[W(2)].x);)", "loaded 2\nH{m: {V{x: 1}: \"x\"}, n: {W{x: 2}: V{x: 3}}}x3"},
+                {R"(map<V, map<W, int>> k; map<W, int> in; in[W(2)] = 3; k[V(1)] = in; print(from_@(to_@(k)));)", "loaded 2\n{V{x: 1}: {W{x: 2}: 3}}"},
+                {R"(map<var, int> k; k[{"a": V(1)}] = 4; print(from_@(to_@(k)));)", "{{\"a\": V{x: 1}}: 4}"},
+                {R"(class P { int n = 0; } class Q { shared_ptr<P> p; int operator<=>(const Q& o) { return p.n <=> o.p.n; } } auto p = make_shared<P>(); p.n = 5; Q q; q.p = p; map<Q, shared_ptr<P>> k; k[q] = p; var u = from_@(to_@(k)); for (auto& [key, v] : u) { v.n = 9; print(key.p.n); })", "9"},
+                {R"(map<E, int> k; k[E::b] = 1; print(from_@(to_@(k)), from_@<map<E, int>>(to_@(k)));)", "{2: 1}{b: 1}"},
+            };
+            const std::string prelude = R"(enum E { a = 1, b = 2 } class V { int x; V() {} V(int a) { x = a; } bool operator==(const V& o) { return x == o.x; } int hash() { return x; } }
+                class W { int x; W() {} W(int a) { x = a; } int operator<=>(const W& o) { return x <=> o.x; } void post_load(int version) { print("loaded ", x); } }
+                class H { map<V, string> m; map<W, V> n; }
+            )";
+            for (const std::string format : {"json", "binary"}) {
+                std::vector<std::pair<std::string, std::string>> rows;
+                for (const auto& [code, expected] : cases) {
+                    std::string program = code;
+                    for (size_t at; (at = program.find('@')) != std::string::npos;) { program.replace(at, 1, format); }
+                    rows.emplace_back(std::move(program), expected);
+                }
+                check_outputs(rows, prelude, true);
+            }
+        });
+
+        test("binary_names_the_type_it_cannot_write", []() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"to_binary([](int x) { return x; });", "ERROR Unsupported type for binary serialization: function"},
+                {"function<int(int)> g = [](int x) { return x; }; to_binary([g]);", "ERROR Unsupported type for binary serialization: function"},
+            }, "", true);
+        });
+
         test("shared_handles_round_trip_through_to_binary", [this]() {
             auto eng = make_engine();
             stdlib::register_all(*eng);

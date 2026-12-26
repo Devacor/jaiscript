@@ -13,8 +13,122 @@
 #include <string_view>
 #include <vector>
 
+#if defined(_WIN32)
+// MinGW's headers default _WIN32_WINNT lower and hide SystemTimeToTzSpecificLocalTimeEx
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace jai {
 namespace stdlib {
+
+    namespace time_zone_detail {
+        constexpr int64_t day_seconds = 86400;
+        // The years whose every instant, a day either side, the platform's zone API answers for: Windows' starts at 1601, a
+        // 32-bit time_t spans 1901 to 2038
+#if defined(_WIN32)
+        constexpr int64_t first_answered_year = 1602;
+        constexpr int64_t last_answered_year = time_calendar::max_year + 1;
+#else
+        constexpr int64_t first_answered_year = sizeof(std::time_t) >= 8 ? time_calendar::min_year - 1 : 1902;
+        constexpr int64_t last_answered_year = sizeof(std::time_t) >= 8 ? time_calendar::max_year + 1 : 2037;
+#endif
+
+        int64_t jan1_weekday(int64_t a_year) { return ((time_calendar::days_from_civil(a_year, 1, 1) + 4) % 7 + 7) % 7; }
+
+        // The year nearest the answered range with the calendar of a_year (its leap day and the weekday of its January 1),
+        // so the zone's rules for that edge of the range apply on a_year's own weekdays
+        int64_t answered_year_like(int64_t a_year) {
+            const bool leap = time_calendar::is_leap(a_year);
+            const int64_t weekday = jan1_weekday(a_year);
+            const int64_t step = a_year < first_answered_year ? 1 : -1;
+            int64_t result = a_year < first_answered_year ? first_answered_year : last_answered_year;
+            while (time_calendar::is_leap(result) != leap || jan1_weekday(result) != weekday) { result += step; }
+            return result;
+        }
+
+        // The machine's zone: read once per conversion, asked for its offset at UTC seconds
+        class machine_zone {
+        public:
+#if defined(_WIN32)
+            machine_zone() { known = GetDynamicTimeZoneInformation(&zone) != TIME_ZONE_ID_INVALID; }
+#endif
+
+            // the offset from UTC in seconds at a UTC second of any year; a zone the machine does not name is UTC
+            int64_t offset_at(int64_t a_seconds) const {
+                const int64_t year = time_calendar::civil_from_days(time_calendar::floor_div(a_seconds, day_seconds)).year;
+                int64_t shift = 0;
+                if (year < first_answered_year || year > last_answered_year) {
+                    shift = (time_calendar::days_from_civil(answered_year_like(year), 1, 1) - time_calendar::days_from_civil(year, 1, 1)) * day_seconds;
+                }
+                int64_t result = 0;
+                return platform_offset(a_seconds + shift, result) ? result : 0;
+            }
+
+        private:
+#if defined(_WIN32)
+            DYNAMIC_TIME_ZONE_INFORMATION zone{};
+            bool known = false;
+
+            bool platform_offset(int64_t a_seconds, int64_t& a_offset) const {
+                if (!known) { return false; }
+                ULARGE_INTEGER ticks{};
+                ticks.QuadPart = static_cast<uint64_t>(a_seconds + 11644473600LL) * 10000000ULL;   // FILETIME counts 100 ns from 1601
+                const FILETIME instant{ticks.LowPart, ticks.HighPart};
+                SYSTEMTIME utc{};
+                SYSTEMTIME local{};
+                if (!FileTimeToSystemTime(&instant, &utc) || !SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &local)) { return false; }
+                a_offset = time_calendar::days_from_civil(local.wYear, local.wMonth, local.wDay) * day_seconds + local.wHour * 3600 +
+                           local.wMinute * 60 + local.wSecond - a_seconds;
+                return true;
+            }
+#else
+            bool platform_offset(int64_t a_seconds, int64_t& a_offset) const {
+                const std::time_t instant = static_cast<std::time_t>(a_seconds);
+                if (static_cast<int64_t>(instant) != a_seconds) { return false; }
+                std::tm local{};
+                if (!localtime_r(&instant, &local)) { return false; }
+                a_offset = time_calendar::days_from_civil(int64_t(local.tm_year) + 1900, local.tm_mon + 1, local.tm_mday) * day_seconds +
+                           local.tm_hour * 3600 + local.tm_min * 60 + (local.tm_sec > 59 ? 59 : local.tm_sec) - a_seconds;
+                return true;
+            }
+#endif
+        };
+    }
+
+    date date::from_unix_ms_local(int64_t ms) {
+        const time_zone_detail::machine_zone zone;
+        const int64_t offset = zone.offset_at(time_calendar::floor_div(ms, 1000));
+        date result = from_unix_ms_utc(ms + offset * 1000);
+        result.utc = false;
+        result.read_offset = static_cast<int32_t>(offset);
+        return result;
+    }
+
+    // The instant whose local date this is. A repeated hour reads as its first pass unless the date was read from the second;
+    // an hour the zone skips reads with the offset before the change, so it lands past the change
+    int64_t date::local_unix_ms() const {
+        const time_zone_detail::machine_zone zone;
+        const int64_t wall = wall_ms();
+        auto offset_ms = [&zone](int64_t a_ms) { return zone.offset_at(time_calendar::floor_div(a_ms, 1000)) * 1000; };
+        if (read_offset != no_offset && offset_ms(wall - int64_t(read_offset) * 1000) == int64_t(read_offset) * 1000) {
+            return wall - int64_t(read_offset) * 1000;
+        }
+        const int64_t before = offset_ms(wall - 36 * 3600000LL);
+        const int64_t after = offset_ms(wall + 36 * 3600000LL);
+        if (offset_ms(wall - before) == before) { return wall - before; }
+        if (offset_ms(wall - after) == after) { return wall - after; }
+        return wall - before;
+    }
 
     // Expands ${name} / ${name:spec} placeholders (the template-string spec mini-language); an empty result
     // means success, else the error text
@@ -71,20 +185,22 @@ namespace stdlib {
     // time:: namespace (docs/site/guide/14-time.html): clocks through the engine's time source
     // (engine_time::source), stopwatches and calendar dates
     void register_time_functions(engine& eng_ref) {
+        detail::engine_access::library_names own_names(eng_ref);
         engine* eng = &eng_ref;
         using R = checked_result<script_value>;
         using args_t = std::vector<const script_value*>;
 
         dynamic_binder<stopwatch>(eng_ref, "time::stopwatch")
             .constructor<>()
-            .method("start", [](stopwatch& s) { s.start(); })
-            .method("stop", [](stopwatch& s) { return s.stop(); })
-            .method("delta", [](stopwatch& s) { return s.delta(); })
-            .method("elapsed", [](const stopwatch& s) { return s.elapsed(); })
-            .method("pause", [](stopwatch& s) { return s.pause(); })
-            .method("resume", [](stopwatch& s) { return s.resume(); })
+            .method("start", [](stopwatch& s) { s.start(); }, jai::serial)
+            .method("stop", [](stopwatch& s) { return s.stop(); }, jai::serial)
+            .method("delta", [](stopwatch& s) { return s.delta(); }, jai::serial)
+            .method("elapsed", [](const stopwatch& s) { return s.elapsed(); }, jai::serial)
+            .method("pause", [](stopwatch& s) { return s.pause(); }, jai::serial)
+            .method("resume", [](stopwatch& s) { return s.resume(); }, jai::serial)
             .method("is_running", [](const stopwatch& s) { return s.running; })
             .method("is_paused", [](const stopwatch& s) { return s.paused; })
+            .clone_by_copy()
             .build();
 
         auto whole = [](script_float v, const char* what) -> int64_t {
@@ -99,7 +215,7 @@ namespace stdlib {
             if (!std::isfinite(ms) || std::fabs(ms) > 1e15) throw runtime_error(std::string("time::date::") + what + " is out of range");
             return static_cast<int64_t>(std::llround(ms));
         };
-        auto instant = [](const date& d) { return d.unix_ms_or_throw(); };
+        auto instant = [](const date& d) { return d.unix_ms(); };
         // The field setters and the operators are registered below as checked functions: a refused store or a
         // non-date operand raises a catchable error (a throw from those call sites would leave the script)
         auto unused_setter = [](date&, script_int) {};
@@ -135,8 +251,11 @@ namespace stdlib {
                 const int64_t t = instant(d), x = instant(a), y = instant(b);
                 return x <= y ? (x <= t && t <= y) : (y <= t && t <= x);
             })
+            .clone_by_copy()
             .build();
 
+        detail::engine_access::library_class(eng_ref, "time::stopwatch");
+        detail::engine_access::library_class(eng_ref, "time::date");
         const auto date_class = detail::engine_access::get_class_definition(eng_ref, "time::date");
         const uint64_t date_type = date_class->get_type_id();
         auto as_date = [date_type](const script_value& v) -> date* {
@@ -160,23 +279,27 @@ namespace stdlib {
         struct date_operator { const char* token; int kind; };   // kind: 0 compare, 1 equality, 2 subtraction
         for (const date_operator op : {date_operator{"<", 0}, {"<=", 0}, {">", 0}, {">=", 0}, {"==", 1}, {"!=", 1}, {"-", 2}}) {
             const std::string token = op.token;
-            date_class->add_method(token, [=](const std::vector<script_value>& a) -> R {
+            date_class->add_host_method(token, /*writes=*/false, [=](const std::vector<script_value>& a) -> R {
                 date* x = a.size() == 2 ? as_date(a[0]) : nullptr;
                 date* y = a.size() == 2 ? as_date(a[1]) : nullptr;
                 if (!x || !y) {
                     if (op.kind == 1 && x) return script_value(token == "!=", eng);
                     return checked_text("time::date: '" + token + "' needs two dates, got " + (a.size() == 2 ? detail::slot_source_type_name(a[1], eng) : std::string("no operand")));
                 }
-                int64_t tx = 0, ty = 0;
-                if (!x->unix_ms(tx) || !y->unix_ms(ty)) return checked_text("time::date: a date is outside the local time the platform can represent");
+                const int64_t tx = x->unix_ms(), ty = y->unix_ms();
                 if (op.kind == 2) return script_value(static_cast<script_float>(tx - ty) / 1000.0, eng);
                 const bool r = token == "<" ? tx < ty : token == "<=" ? tx <= ty : token == ">" ? tx > ty : token == ">=" ? tx >= ty : token == "==" ? tx == ty : tx != ty;
                 return script_value(r, eng);
             });
         }
 
-        detail::engine_access::serial_namespace(eng_ref, "time");
-        auto& ns = detail::engine_access::script_namespaces(eng_ref)[detail::engine_access::symbolize(eng_ref, "time")];
+        // a clock read in a parallel body would hand each element the reading its scheduling gave it, and the host's clock source runs
+        // on the engine's thread: the reads are serial, calendar dates are values
+        for (const char* name : {"time::engine_elapsed", "time::execute_elapsed", "time::unix_time", "time::unix_ms", "time::date_now", "time::local_now", "time::utc_now"}) {
+            detail::engine_access::serial_function(eng_ref, name);
+        }
+        const uint64_t space_id = detail::engine_access::symbolize(eng_ref, "time");
+        auto& ns = detail::engine_access::script_namespaces(eng_ref)[space_id];
         if (!ns) { ns = std::make_shared<script_namespace_data>(); }
         using svt = script_value_type;
         auto sig = [](uint8_t min_args, uint8_t max_args, std::vector<svt> params, svt result, const char* result_class = "") {
@@ -191,12 +314,12 @@ namespace stdlib {
 
         auto def = [&](const char* name, host_entry_signature signature, auto fn) {
             const uint64_t id = detail::engine_access::symbolize(eng_ref, name);
-            ns->variables[id] = script_value::make_function([eng, fn](const std::vector<script_value>& raw) -> R {
+            detail::engine_access::set_namespace_entry(eng_ref, space_id, id, script_value::make_function([eng, fn](const std::vector<script_value>& raw) -> R {
                 args_t args;
                 args.reserve(raw.size());
                 for (const auto& a : raw) { args.push_back(&a.deref()); }
                 return fn(eng, args);
-            }, &eng_ref);
+            }, &eng_ref));
             ns->signatures[id] = std::move(signature);
         };
         auto count_error = [](const char* text) { return R(make_error_code(runtime_error_code::argument_count_mismatch), text); };   // static texts: the result holds a view
@@ -296,7 +419,7 @@ namespace stdlib {
         }
         for (const char* name : {"stopwatch", "date"}) {
             const uint64_t id = detail::engine_access::symbolize(eng_ref, name);
-            ns->variables[id] = eng_ref.get_variable(std::string("time::") + name);
+            detail::engine_access::set_namespace_entry(eng_ref, space_id, id, eng_ref.get_variable(std::string("time::") + name));
             ns->signatures[id] = sig(0, 0, {}, svt::jai_object_type, name == std::string_view("date") ? "time::date" : "time::stopwatch");
         }
     }

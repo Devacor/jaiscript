@@ -1,7 +1,7 @@
 // jaiscript_image_fuzz: the image:: decoders against mutated fixtures, on their own (no engine, no test framework), so a
 // sanitizer build links only this file and the codecs.
 //
-//   jaiscript_image_fuzz [--seed N] [--iterations N] [--format png|jpeg|gif] [--dump FILE]
+//   jaiscript_image_fuzz [--seed N] [--iterations N] [--format png|jpeg|gif|webp] [--dump FILE]
 //
 // Runs cases seed .. seed + iterations - 1 of each format (default 0 and 2000) and prints one line a format: the cases run,
 // the images returned, the errors by catalogued text and the wall time. --dump writes the one case --seed names (with
@@ -28,7 +28,7 @@ int main(int a_count, char** a_arguments) {
 		else if (argument == "--format" && value) { only = value; ++i; }
 		else if (argument == "--dump" && value) { dump = value; ++i; }
 		else {
-			std::fprintf(stderr, "usage: jaiscript_image_fuzz [--seed N] [--iterations N] [--format png|jpeg|gif] [--dump FILE]\n");
+			std::fprintf(stderr, "usage: jaiscript_image_fuzz [--seed N] [--iterations N] [--format png|jpeg|gif|webp] [--dump FILE]\n");
 			return 2;
 		}
 	}

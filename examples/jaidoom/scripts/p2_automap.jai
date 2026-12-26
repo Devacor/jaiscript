@@ -80,7 +80,7 @@ function main() -> int {
 		}
 		preview += row + "\n";
 	}
-	file::write("p2_preview.txt", preview);
+	auto _ = file::write("p2_preview.txt", preview);
 	return 0;
 }
 

@@ -34,7 +34,7 @@ public:
                 }
             }
         };
-        auto caught = [](const std::string& body) { return "var out = \"none\"; try { " + body + "; } catch (e) { out = e; } out"; };
+        auto caught = [](const std::string& body, const std::string& declared = "") { return declared + "var out = \"none\"; try { " + body + "; } catch (e) { out = e; } out"; };
         const std::string all256 = "array<int> ALL = []; for (int i = 0; i < 256; ++i) { ALL.push(i); } ";
 
         test("to_bytes_reads_every_byte_as_an_int", [expect, caught]() {
@@ -49,12 +49,12 @@ public:
             expect(caught("auto b = \"xyz\".to_bytes(); int v = 256; b.push(v)"), "Cannot store 256 in array<uint8> (0..255)", "the result keeps the byte range");
             expect("array<int> b = \"xyz\".to_bytes(); b.push(1000); to_json(b)", "[120,121,122,1000]", "an array<int> takes the bytes by value");
             expect("var r = \"\x01\x02\".reader(); array<uint8> b = r.bytes(2); int v = 256; string e = \"\"; try { b.push(v); } catch (x) { e = x; } to_json(b) + \" \" + e", "[1,2] Cannot store 256 in array<uint8> (0..255)", "r.bytes(n) is an array<uint8>");
-            expect(caught("\"abc\".to_bytes(4)"), "to_bytes(4) out of bounds for string of size 3", "an offset past the end");
-            expect(caught("\"abc\".to_bytes(1, 3)"), "to_bytes(1, 3) out of bounds for string of size 3", "a count past the end");
-            expect(caught("\"abc\".to_bytes(-1)"), "to_bytes(-1) out of bounds for string of size 3", "a negative offset");
-            expect(caught("\"abc\".to_bytes(0, -1)"), "to_bytes(0, -1) out of bounds for string of size 3", "a negative count");
-            expect(caught("\"abc\".to_bytes(\"x\")"), "to_bytes() arguments must be integers", "a non-int argument");
-            expect(caught("\"abc\".to_bytes(0, 1, 2)"), "to_bytes() takes 0 to 2 arguments ([offset], [count])", "three arguments");
+            expect(caught("auto _ = \"abc\".to_bytes(4)"), "to_bytes(4) out of bounds for string of size 3", "an offset past the end");
+            expect(caught("auto _ = \"abc\".to_bytes(1, 3)"), "to_bytes(1, 3) out of bounds for string of size 3", "a count past the end");
+            expect(caught("auto _ = \"abc\".to_bytes(-1)"), "to_bytes(-1) out of bounds for string of size 3", "a negative offset");
+            expect(caught("auto _ = \"abc\".to_bytes(0, -1)"), "to_bytes(0, -1) out of bounds for string of size 3", "a negative count");
+            expect(caught("auto _ = \"abc\".to_bytes(\"x\")"), "to_bytes() arguments must be integers", "a non-int argument");
+            expect(caught("auto _ = \"abc\".to_bytes(0, 1, 2)"), "to_bytes() takes 0 to 2 arguments ([offset], [count])", "three arguments");
         });
 
         test("to_bytes_on_a_utf8_string_gives_its_utf8_bytes", [expect]() {
@@ -288,8 +288,8 @@ public:
             expect(layout + "binary::writer w; try { w.pack(L, {\"name\": \"x\"}); } catch (e) {} to_string(w.size())", "0", "a failed pack writes nothing");
             expect(caught(layout + "\"abcdef\".reader().unpack(L)"), "Cannot read field 'pos' (int32) at position 4: 4 bytes wanted, 2 remain", "unpack past the end names the field");
             expect(layout + "var r = \"abcdef\".reader(); try { r.unpack(L); } catch (e) {} to_string(r.pos())", "0", "a failed unpack leaves the cursor");
-            expect(caught(layout + "class One { int a; } var k = One; \"abcdefgh\".reader().read(k, L)"), "Cannot read One from a layout of 2 fields: One has 1 field", "a field count mismatch");
-            expect(caught(layout + "class Two { int name; int pos; } var k = Two; \"abcdefgh\".reader().read(k, L)"), "Cannot read field 'name' (text(4)) into Two.name (declared int)", "a field kind mismatch");
+            expect(caught(layout + "var k = One; \"abcdefgh\".reader().read(k, L)", "class One { int a; } "), "Cannot read One from a layout of 2 fields: One has 1 field", "a field count mismatch");
+            expect(caught(layout + "var k = Two; \"abcdefgh\".reader().read(k, L)", "class Two { int name; int pos; } "), "Cannot read field 'name' (text(4)) into Two.name (declared int)", "a field kind mismatch");
             expect(caught(layout + "\"abcdefgh\".reader().read(5, L)"), "read expects a class, got int", "not a class");
             // widths whose total wraps would size a pack's staging below what its fields write
             const std::string huge = "binary::text(9223372036854775807)";

@@ -128,13 +128,13 @@ array<Spot> SPAWNS = [];
 
 function split_gloop(int x, int y) -> void {
 	int made = 0;
-	for (Step d : EIGHT_DIRS) {
+	for (const Step& d : EIGHT_DIRS) {
 		if (made >= 2) { break; }
 		int nx = x + d.dx;
 		int ny = y + d.dy;
 		if (!is_walkable(nx, ny) || (nx == G.player.x && ny == G.player.y) || monster_index_at(nx, ny) >= 0) { continue; }
 		bool taken = false;
-		for (auto s : SPAWNS) {
+		for (const auto& s : SPAWNS) {
 			if (s.x == nx && s.y == ny) { taken = true; }
 		}
 		if (taken) { continue; }
@@ -144,7 +144,7 @@ function split_gloop(int x, int y) -> void {
 }
 
 function flush_spawns() -> void {
-	for (auto s : SPAWNS) {
+	for (const auto& s : SPAWNS) {
 		if (monster_index_at(s.x, s.y) < 0 && !(s.x == G.player.x && s.y == G.player.y)) { spawn_monster("gloopling", s.x, s.y); }
 	}
 	SPAWNS = [];

@@ -212,6 +212,34 @@ public:
             check_eq(std::string("mine"), engine->execute(R"(function format(a, b) { return "mine"; } format("{}", 1);)").as<std::string>());
         });
 
+        test("literals_joined_with_plus_are_a_format_string_and_a_conditional_is_text", [this]() {
+            const std::string source = R"jai(
+                print("Qty " +
+                      "{}", 3);
+                print(true ? "x {}" : "y {}", 7);
+                print((("value {}")), 5);
+                print(R"(raw {})", 9);
+                void show() {
+                    print(("{" + "}"), 8);
+                    print(false ? "a" : "b {}", 4);
+                }
+                show();
+            )jai";
+            auto eng = make_engine();
+            stdlib::register_all(*eng);
+            const std::string expected = "Qty 3\nx {}7\nvalue 5\nraw 9\n8\nb {}4\n";
+            check_eq(expected, printed_text(*eng, source));
+            auto loaded = make_engine();
+            stdlib::register_all(*loaded);
+            auto capture = std::make_shared<std::ostringstream>();
+            loaded->set_output_stream(capture);
+            loaded->jaibite_load_bytes(eng->jaibite(source).save_bytes()).execute();
+            check_eq(expected, capture->str());
+            check_throws<static_check_error>([&]() { eng->execute(R"(print("Qty " + "{}");)"); });
+            check_eq(std::string("Qty 3"), eng->execute(R"(format("Qty " + "{}", 3))").as<std::string>());
+            check_throws<static_check_error>([&]() { eng->execute(R"(format(true ? "x {}" : "y {}", 3);)"); });
+        });
+
         test("format_of_a_runtime_text_is_a_load_error", [this]() {
             auto engine = make_engine();
             stdlib::register_all(*engine);

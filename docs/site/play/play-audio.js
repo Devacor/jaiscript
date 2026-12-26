@@ -546,6 +546,8 @@ const JaiAudio = (() => {
 	function stopVoices(sound) {
 		if (sound.source) { try { sound.source.stop(); } catch (error) { /* already ended */ } sound.source = null; }
 		if (sound.timer) { clearInterval(sound.timer); sound.timer = 0; }
+		if (sound.stream && sound.stream.owner === sound) { sound.stream.player.pause(); sound.stream.owner = null; }
+		sound.stream = null;
 		for (const bus of [sound.bus, sound.wet]) {
 			if (bus) {
 				bus.gain.setTargetAtTime(0, context.currentTime, 0.01);
@@ -613,11 +615,52 @@ const JaiAudio = (() => {
 		sound.timer = setInterval(schedule, 150);
 	}
 
+	// A WAV file whose first chunk is "strm" (milliseconds, then an address beside this script) has no samples of its own: the
+	// address plays from there while it downloads. It keeps to the clock that began with play(), by up to 6% faster or slower
+	const HOME = document.currentScript.src;
+	const streams = new Map();   // by address: what was downloaded serves the next jump
+
+	function parseStream(bytes) {
+		if (bytes.length < 24 || String.fromCharCode(...bytes.subarray(12, 16)) !== "strm") { return null; }
+		const view = new DataView(bytes.buffer, bytes.byteOffset);
+		const size = view.getUint32(16, true);
+		return { from: view.getUint32(20, true) / 1000, address: new TextDecoder().decode(bytes.subarray(24, 20 + size)).trim() };
+	}
+
+	function streamOf(address) {
+		if (!streams.has(address)) {
+			const player = new Audio(new URL(address, HOME).href);
+			player.preload = "auto";
+			streams.set(address, { player, node: context.createMediaElementSource(player), owner: null });
+		}
+		return streams.get(address);
+	}
+
+	function playStream(sound) {
+		const { player, node } = sound.stream = streamOf(sound.streamed.address);
+		sound.stream.owner = sound;
+		node.disconnect();
+		node.connect(sound.bus = newBus(sound, master));
+		const began = context.currentTime;
+		const from = sound.streamed.from;
+		player.loop = sound.loop;
+		player.playbackRate = 1;
+		player.currentTime = from;
+		player.onended = () => { if (sound.stream && sound.stream.owner === sound) { stopVoices(sound); finished(sound); } };
+		player.play().catch(() => { /* not a format this browser plays: silent */ });
+		sound.timer = setInterval(() => {
+			if (player.readyState < 3 || player.seeking || sound.loop) { return; }
+			const behind = from + (context.currentTime - began) - player.currentTime;
+			if (Math.abs(behind) > 0.4) { player.currentTime += behind + 0.05; player.playbackRate = 1; }
+			else { player.playbackRate = Math.abs(behind) < 0.015 ? 1 : 1 + Math.max(-0.06, Math.min(0.06, behind)); }
+		}, 250);
+	}
+
 	function start(sound) {
 		if (!context || !sound.ready) { sound.pending = true; return; }
 		stopVoices(sound);
 		sound.playing = true;
-		if (sound.midi) { playMidi(sound); } else if (sound.buffer) { playBuffer(sound); }
+		if (sound.midi) { playMidi(sound); } else if (sound.streamed) { playStream(sound); } else if (sound.buffer) { playBuffer(sound); }
 	}
 
 	function handle(op, id, bytes, value) {
@@ -634,6 +677,9 @@ const JaiAudio = (() => {
 				sound.midi = parseMidi(bytes);
 				sound.ready = !!sound.midi;
 				if (sound.ready && sound.pending) { sound.pending = false; start(sound); }
+			} else if ((sound.streamed = parseStream(bytes))) {
+				streamOf(sound.streamed.address);
+				sound.ready = true;
 			} else {
 				context.decodeAudioData(bytes.buffer).then((buffer) => {
 					sound.buffer = buffer;

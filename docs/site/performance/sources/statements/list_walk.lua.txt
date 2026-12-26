@@ -1,0 +1,12 @@
+local function run(n)
+	local head = nil
+	for i = 0, 1023 do head = {v = i, next = head} end
+	local s = 0
+	for r = 1, n // 1024 do
+		local cur = head
+		while cur ~= nil do s = s + cur.v; cur = cur.next end
+	end
+	return s
+end
+
+print(run(10000000))

@@ -10,8 +10,11 @@
 // Other primitive and container targets convert through the typed-slot table
 // (detail::convert_for_typed_slot via enforce_type_compatibility) and only borrow the error text here.
 
+#include <jaiscript/core/execution_backend.hpp>
 #include <jaiscript/detail/ref_lvalue.hpp>
 #include <jaiscript/detail/container_enforce.hpp>
+#include <jaiscript/detail/math_component_store.hpp>
+#include <bit>
 #include <string>
 #include <string_view>
 
@@ -37,6 +40,19 @@ namespace jai::detail {
 		return cast_operand_mode::value;
 	}
 
+	// A conditional is storage only where each arm is (C++): beside a call through a variable or a field, the function it holds says whether a binding arm is
+	inline bool binding_arm_is_value(const cast_expr& arm, const caller_frame_view& caller, environment* env, engine* eng, string_symbolizer* symbolizer) {
+		return std::any_of(arm.called_beside.begin(), arm.called_beside.end(), [&](const expression_ptr& callee) {
+			std::optional<checked_result<void>> refused;
+			const script_value* held = ref_identifier_storage(static_cast<const identifier_expr*>(callee.get()), caller, env, eng, symbolizer, refused);
+			if (!held || held->deref().raw_storage_index() != script_value::TYPEID_FUNCTION) { return true; }
+			const auto* thunk = held->deref().unchecked_as_function().target<script_callable_thunk>();
+			const type_info* returns = !thunk ? nullptr : thunk->payload.ast() ? thunk->payload.ast()->return_type.get()
+			                         : thunk->payload.declared_function() ? thunk->payload.declared_function()->return_type.get() : nullptr;
+			return !returns || !returns->is_reference();
+		});
+	}
+
 	// Copy-on-cast gate for the value form: identifier/member/subscript operands are
 	// existing storage (a typed declaration clones those), everything else is a temporary.
 	inline bool cast_lvalue_source(const expression* e) {
@@ -54,10 +70,6 @@ namespace jai::detail {
 	inline constexpr std::string_view from_this_of_value_text = "{0}() needs an object reached through a shared_ptr, and this one is a class value";
 	// `this` stored into a handle slot on an object reached as a value: a copy would be a different object
 	inline constexpr std::string_view this_into_handle_text = "'this' becomes a handle only on an object reached through a shared_ptr, and this one is a class value";
-
-	inline constexpr std::string_view cast_non_lvalue_text =
-		"Cannot take reference of non-lvalue expression in cast<T&> (computed properties, "
-		"C++-backed members and non-object receivers are not ref-bindable)";
 
 	inline bool cast_target_is_class(const type_info& t) {
 		return t.base_type == script_value_type::jai_object_type ||
@@ -132,11 +144,13 @@ namespace jai::detail {
 	// Shared reference admission is in ref_lvalue.hpp; casts, parameters, loops and returns use it.
 
 	// A typed range-for variable's element: by value it takes the element as `T x = element;` would, by
-	// reference it binds an element that holds a T (a class: T or a subclass). auto and var bind the element as it is
+	// reference it binds an element that holds a T (a class: T or a subclass) and is the declared reference `T& x = element;`
+	// makes: a store through it runs T's table where the element's storage has none. A const reference takes any other element
+	// as `const T& x = element;` does, converted and its own for the pass. auto and var bind the element as it is
 	inline bool range_for_declared(const type_info* declared) {
 		return declared && declared->base_type != script_value_type::jai_any_type && declared->base_type != script_value_type::jai_null_type;
 	}
-	inline checked_result<script_value> range_for_bind(script_value element, const type_info_ptr& declared, bool by_ref, std::string_view name, engine* eng) {
+	inline checked_result<script_value> range_for_bind(script_value element, const type_info_ptr& declared, bool by_ref, std::string_view name, engine* eng, bool by_const = false) {
 		if (!declared) { return element; }
 		if (declared->base_type == script_value_type::jai_any_type) {   // var: takes the element as var x = element; would
 			// a handle keeps its own type, so a copy of the loop variable shares the object as a copy of the handle does
@@ -148,16 +162,37 @@ namespace jai::detail {
 		if (!range_for_declared(declared.get())) { return element; }
 		const slot_site site{slot_kind::declaration, name, {}};
 		if (by_ref) {
-			if (!reference_binding_admits(declared.get(), element, eng)) {
-				return typed_slot_rejection(element.deref(), *declared, site, eng);
+			// a cursor's step leaves the last element's declared type on the variable: the bind judges this element itself
+			if (element.is_reference() && ref_declared_type(element)) { element.set_type_info(type_info_ptr{}); }
+			if (auto named = bind_handle_object(element, declared.get(), eng); !named) { return named.error_value(); }
+			script_value::bind_view(element);
+			if (reference_binding_admits(declared.get(), element, eng)) {
+				ref_declare(element, declared.get(), eng);
+				return element;
 			}
-			return element;
+			if (!by_const) { return typed_slot_rejection(element.deref(), *declared, site, eng); }
+			const bool viewed = element.is_reference() && element.get_reference_holder()->object_view;   // of a handle: no element is a Q&
+			element = const_reference_source(element, viewed, declared.get(), eng);
 		}
 		auto stored = typed_store_convert(element, declared, eng, [&]() { return site; });
 		if (!stored) { return stored.error_value(); }
+		// no unwinding assert here: a conversion that threw leaves a placeholder in a loop variable that dies with the throw
 		script_value v = std::move(stored.value());
 		v.set_type_info(declared);
 		return v;
+	}
+
+	// A map's entry for a loop variable declared a type: a pair is the variable, any other type takes the pair as an element
+	inline checked_result<script_value> range_for_bind_entry(script_value pair, const type_info_ptr& declared, bool by_ref, std::string_view name, engine* eng, bool by_const) {
+		if (!range_for_declared(declared.get()) || reference_binding_admits(declared.get(), pair, eng)) { return pair; }
+		return range_for_bind(std::move(pair), declared, by_ref, name, eng, by_const);
+	}
+
+	// range_for_bind's by-reference form over an element known to hold exactly the declared type: the same declared reference, the
+	// element unread (an inline array's elements are instances of exactly its class)
+	JAI_FORCEINLINE void range_for_declare(script_value& element, const type_info_ptr& declared, engine* eng) {   // out of line it costs every declared step a call
+		if (element.is_reference() && ref_declared_type(element)) { element.set_type_info(type_info_ptr{}); }
+		ref_declare(element, declared.get(), eng);
 	}
 
 	// Value and shared_ptr forms with a CLASS target: null passes tagged into the shared_ptr form alone; an admitted object is
@@ -176,6 +211,13 @@ namespace jai::detail {
 		script_value out(seen.unchecked_as_int(), eng);
 		out.set_type_info(c.target->enum_value_type);
 		return out;
+	}
+
+	// cast<T>(v) of a class value T where v is no T nor derived from one: T's one-parameter constructor makes one, an explicit one
+	// included, as C++'s static_cast<T>(v) direct-initializes (both backends: the typed slot's row under an explicit request)
+	inline bool cast_constructs(const script_value& seen, const cast_expr& c, engine* eng) {
+		if (c.dynamic || c.target->is_enum || c.target->base_type != script_value_type::jai_object_type || seen.is_null()) { return false; }
+		return !cast_class_admits(seen, *c.target, eng);
 	}
 
 	inline checked_result<script_value> cast_class_value(script_value seen, const cast_expr& c, bool lvalue_source,
@@ -251,6 +293,11 @@ namespace jai::detail {
 
 	// cast<int>(float) truncates toward zero (no int slot takes a float); out of range raises the checked kernel's text
 	// cast<math::ivecN>(vecN) truncates each component the same way
+	// cast<int>(w) of a weak_ptr reads the object it locks, as cast<int>(p) of a shared_ptr does; an empty or expired one is null
+	inline bool cast_reads_through_weak(const script_value& seen, const type_info& target) {
+		return target.base_type == script_value_type::jai_int_type && seen.deref().raw_storage_index() == script_value::TYPEID_WEAK_PTR;
+	}
+
 	inline bool cast_truncation_applies(const script_value& seen, const type_info& target) {
 		if (seen.raw_storage_index() == script_value::TYPEID_FLOAT) { return target.base_type == script_value_type::jai_int_type; }
 		return math::is_kind(seen.raw_storage_index()) && math::narrows(math::kind_of(seen), target.base_type);
@@ -260,6 +307,23 @@ namespace jai::detail {
 		auto result = checked_float_to_integer(seen.unchecked_as_float());
 		if (!result) { return result.error_value(); }
 		return script_value(result.value(), eng);
+	}
+
+	// cast<int>, cast<float> or cast<bool> of an int, a float or a bool over payload bits (a bool's are 0 or 1): the cast's rows for those pairs
+	// (cast_truncated for a float into an int, the typed-slot table's for the rest: a bool as 0 or 1, an int widened, truthiness for a bool).
+	// false: a float no int holds, which the general cast raises
+	JAI_FORCEINLINE bool cast_scalar_bits(size_t from, int64_t bits, size_t to, int64_t& out) noexcept {
+		if (from == to) { out = bits; return true; }
+		if (to == script_value::TYPEID_INT) {
+			if (from == script_value::TYPEID_BOOL) { out = bits; return true; }
+			const script_float x = std::bit_cast<script_float>(bits);
+			if (!float_fits_script_int(x)) { return false; }
+			out = static_cast<int64_t>(static_cast<script_int>(x));
+			return true;
+		}
+		if (to == script_value::TYPEID_FLOAT) { out = std::bit_cast<int64_t>(static_cast<script_float>(static_cast<script_int>(bits))); return true; }
+		out = from == script_value::TYPEID_INT ? (bits != 0 ? 1 : 0) : (std::bit_cast<script_float>(bits) != 0.0 ? 1 : 0);
+		return true;
 	}
 
 	// cast<string>(e) and cast<utf8_string>(e) are the explicit stringify: e's display text, as to_string(e) gives it (a string slot
@@ -303,6 +367,22 @@ namespace jai::detail {
 			}
 		}
 		return ref;
+	}
+
+	// cast<T&>(e) where e came by value names storage: an object something else holds. A member or an element read by value (a getter, a character)
+	// is a copy of what it names
+	inline bool cast_names_storage(const cast_expr& c, const script_value& value) {
+		const size_t kind = value.raw_storage_index();
+		const auto* object = kind == script_value::TYPEID_OBJECT ? value.unchecked_object_handle().get() : nullptr;
+		return object ? value.is_shared_ptr_type() || !object->is_instance() || (!read_chain_link(c.operand.get()) && object->object_use_count() > 1)
+		              : value.is_null() || kind == script_value::TYPEID_WEAK_PTR || kind == script_value::TYPEID_CPP_BOUND;
+	}
+
+	// cast<T&>(e) = v and cast<T&>(e).x = v where e came by value (chain_cast): the store dies with it, unless e named storage (both backends)
+	JAI_NOINLINE inline checked_result<void> cast_store_guard(const assignment_expr& store, const cast_expr& c, const script_value& value, engine* eng, string_symbolizer* symbols) {
+		if (read_chain_link(store.target.get())) { return temporary_part_store_guard(store, value, 1, eng, symbols); }
+		if (cast_names_storage(c, value)) { return {}; }
+		return checked_result<void>(make_error_code(runtime_error_code::invalid_assignment_target), "{0}", symbols->intern(non_lvalue_target_text(&c)));
 	}
 
 	// A temporary bound by cast<T&>: the reference holder owns it

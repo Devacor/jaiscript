@@ -86,19 +86,20 @@ public:
 			const std::pair<std::string, std::string> actions[] = {
 				{"math::itrunc(source);", out_of_range}, {"math::ifloor(source);", out_of_range}, {"cast<int>(source);", out_of_range},
 				{"int target = cast<int>(source);", out_of_range},
-				{"class Number { var value = 0; int to_int() { return cast<int>(value); } } auto n = Number(); n.value = source; int target = n;", out_of_range},
+				{"auto n = Number(); n.value = source; int target = n;", out_of_range},
 				{"int target = source;", "Cannot initialize 'target' (declared int) with float"},
 				{"int target = 7; target = source;", "Cannot assign float to 'target' (declared int)"},
 				{"int accept(int x) { return x; } accept(source);", "Cannot pass float to parameter 'x' of 'accept' (declared int)"},
 				{"int convert(var x) { return x; } convert(source);", "Cannot return float from 'convert' (declared -> int)"},
-				{"class Box { int value = 7; } auto box = Box(); box.value = source;", "Cannot assign float to field 'value' of Box (declared int)"}};
+				{"auto box = Box(); box.value = source;", "Cannot assign float to field 'value' of Box (declared int)"}};
 			for (double input : {0x1p63, std::nextafter(-0x1p63, -INFINITY), 1e100, -1e100,
 				std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
 				std::numeric_limits<double>::quiet_NaN()}) {
 				for (const auto& [action, expected] : actions) {
 					auto eng = make_engine();
 					eng->add_global("input", script_value(input, eng.get()));
-					auto result = eng->execute("var source = input; string message = \"\"; try { " + action +
+					auto result = eng->execute("class Number { var value = 0; int to_int() { return cast<int>(value); } } class Box { int value = 7; } "
+						"var source = input; string message = \"\"; try { " + action +
 						" } catch (e) { message = e; } message;");
 					check_eq(expected, result.as_string(), action);
 					check_eq(script_int{42}, eng->execute("40 + 2;").as_int());

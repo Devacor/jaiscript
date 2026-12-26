@@ -21,6 +21,9 @@ public:
 		class Self { int x = 1; int seen = 0; void operator=(const Self& o) { if (same_object(this, o)) { seen = 1; } else { x = o.x; } } }
 		class W { R r; int k = 0; void put(R o) { r = o; } }
 		class G { static R sr; }
+		class P { int x = 1; void operator=(int v) { if (v < 0) { throw "negative"; } if (v == 9) { pm.clear(); } x = v; } }
+		class N { int x; N(int a, int b) : x(a + b) {} void operator=(int v) { x = v; } }
+		map<int, P> pm;
 		R gr;
 		string run(function f) { string out = ""; try { out = f(); } catch (e) { out = "ERR " + e; } return out; }
 	)";
@@ -70,6 +73,18 @@ public:
 			expect("a map<K, Q> value takes an int through operator=(int)", R"(map<int, Q> m = {0: Q()}; m[0] = 6; return to_string(m[0].x);)", "6");
 			expect("operator=(int) takes an int",R"(Q a = Q(); a = 5; return to_string(a.x) + " " + to_string(a.y);)", "5 2");
 			expect("an unrelated value stays an error", R"(R a = R(); a = 3; return "stored";)", "ERR Cannot convert int to R (no suitable single-argument constructor)");
+		});
+
+		test("a_store_that_makes_a_map_entry_runs_the_operator_on_a_default_value", [this]() {
+			expect("an int through operator=(int)", R"(map<int, Q> m; m[0] = 6; return `${m[0].x} ${m[0].y}`;)", "6 2");
+			expect("an int a var holds", R"(var v = 7; map<int, Q> m; for (int i = 0; i < 3; ++i) { m[i] = v; } return `${m.size()} ${m[2].x}`;)", "3 7");
+			expect("a nested map", R"(map<string, map<string, Q>> m; map<string, Q> none; m["a"] = none; m["a"]["b"] = 5; return to_string(m["a"]["b"].x);)", "5");
+			expect("the expression's value is the entry", R"(map<int, Q> m; Q q = (m[4] = 8); m[4] = 9; return `${q.x} ${m[4].x}`;)", "8 9");
+			expect("an operator that throws leaves no entry", R"(pm.clear(); try { pm[1] = -1; } catch (e) { return `caught ${e} ${pm.size()}`; } return "none";)", "caught negative 0");
+			expect("an operator that clears the map", R"(pm.clear(); pm[1] = 9; int gone = pm.size(); pm[2] = 3; return `${gone} ${pm.size()} ${pm[2].x}`;)", "0 1 3");
+			expect("a value no overload takes", R"(var v = "w"; map<int, Q> m; try { m[0] = v; } catch (e) { return `${e} ${m.size()}`; } return "none";)", "Cannot assign 'string' to element of type 'Q' 0");
+			expect("a class without a default constructor", R"(map<int, N> m; try { m[0] = 5; } catch (e) { return `${e} ${m.size()}`; } return "none";)", "No constructor of 'N' takes () 0");
+			expect("a value of the class is copied into a new entry", R"(R b = R(); b.x = 7; map<string, R> m; m["k"] = b; return to_string(m["k"].x);)", "7");
 		});
 
 		test("self_assignment_and_a_throwing_operator", [this]() {

@@ -3,9 +3,13 @@
 // by name as bound, then `this`, then the definition environment; its field initializers resolve as C++ default member initializers
 // do, in the class (`this` and the members), then the definition environment, never the parameters. Every case holds both backends
 // to one result, and to the stated value where it is fixed.
+#include "../agreed_answer.hpp"
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
+#include <jaiscript/core/script_class.hpp>
+#include <jaiscript/detail/engine_access.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
+#include <sstream>
 #include <string>
 
 using namespace jai;
@@ -28,7 +32,7 @@ public:
 		const std::string interp = run(false, program, warn_region);
 		const std::string vm = run(true, program, warn_region);
 		check_eq(interp, vm, what + ": both backends");
-		if (!expected.empty()) { check_eq(expected, vm, what); }
+		check_answer(expected, vm, what);
 		const std::string again = run(true, program + "\n", warn_region);   // a second engine compiles the chunks afresh
 		check_eq(vm, again, what + ": repeatable");
 	}
@@ -105,6 +109,46 @@ public:
 			both("class L { var g = [](int count_in) { return count_in * 2; }; L(int count_in) {} } L(1).g(4);", "8", "the lambda's own parameter");
 		});
 
+		test("a_default_construction_reads_program_consts_and_default_constructs_value_fields_as_its_initializers_would", [this]() {
+			const std::string classes = "const float FAR = 1000.0; const int LIMIT = 3; class V { float x = 0.0; float y = 0.0; V() {} V(float a, float b) { x = a; y = b; } } "
+			                            "class H { float d = FAR; V p; int n = LIMIT; V q; float r = 0.5; } ";
+			both(classes + "H h; to_string(h.d + h.p.x + h.q.y + h.r) + \" \" + to_string(h.n);", "1000.5 3", "the fields");
+			both(classes + "H a; H b; a.p.x = 3.0; a.q.y = 4.0; to_string(b.p.x + b.q.y) + \" \" + to_string(a.p.x + a.q.y);", "0.0 7.0", "each value field its own");
+			both(classes + "array<H> hs; for (int i = 0; i < 3; ++i) { H h; h.p.x = i; hs.push(h); } to_string(hs[0].p.x + hs[2].p.x) + \" \" + to_string(hs[1].d);", "2.0 1000.0",
+			     "in a loop");
+			both("float far = 5.0; class H { float d = far; } H h; far = 6.0; H g; to_string(h.d) + \" \" + to_string(g.d);", "5.0 6.0", "a global that is no const");
+			both("const float FAR = 1.0; class H { float FAR = 2.0; float d = FAR; } H h; h.d;", "2.0", "a member of the name");
+			both("int made = 0; class V { float x = 0.0; V() { made = made + 1; } } class H { V p; V q; } H h; H g; made;", "4", "a value class's constructor that runs");
+		});
+
+		test("a_value_fields_class_reload_or_another_units_const_leaves_each_default_construction_what_its_initializers_give", [this]() {
+			for (bool vm : {false, true}) {
+				auto out = std::make_shared<std::ostringstream>();
+				auto e = jai::foundry::make_default_engine();
+				e->set_backend(vm ? backend_type::vm : backend_type::interpreter);
+				stdlib::register_all(*e);
+				e->set_output_stream(out);
+				e->execute("const float FAR = 1.0; class V { float x = 0.0; V() {} } class H { float d = FAR; V p; } H a; print(a.d);");
+				e->execute("const float FAR = 2.0; class K { float d = FAR; } K k; print(k.d);");   // another unit's FAR: H's initializer still reads its own
+				e->execute("H b; print(b.d);");
+				e->execute("class V { float x = 0.0; V() { print(\"V()\"); } }");
+				e->execute("H c; print(c.d + c.p.x);");
+				check_eq(std::string("1.0\n2.0\n1.0\nV()\n1.0\n"), out->str(), vm ? "vm" : "interpreter");
+			}
+		});
+
+		// the engine builds its step debugger only when a host asks for it: a default construction's plan and a later load build none
+		test("default_constructions_and_a_second_load_construct_no_debugger", [this]() {
+			for (bool vm : {true, false}) {
+				auto e = jai::foundry::make_default_engine();
+				e->set_backend(vm ? backend_type::vm : backend_type::interpreter);
+				stdlib::register_all(*e);
+				check_eq(std::string("7.0"), e->execute("class V { float x = 1.0; } class H { float d = 2.0; V p; } H a; float f() { H h; return h.d + h.p.x; } to_string(a.d + a.p.x + f() + 1.0);").to_string(), vm ? "vm" : "interpreter");
+				check_eq(std::string("3"), e->execute_file_source("D:/virtual/construction_scope/second.jai", "class K { int n = 3; } K k; k.n;").to_string(), vm ? "vm: the second load" : "interpreter: the second load");
+				check(detail::engine_access::constructed_debugger(*e) == nullptr, vm ? "vm: no debugger constructed" : "interpreter: no debugger constructed");
+			}
+		});
+
 		test("the_initializer_list_and_the_body_still_see_the_parameters", [this]() {
 			both("int n = 40; class L { int l = 0; L(int v) { l = v; } } class M : L { int x = n; int y = 0; M(int n) : super(n) { y = n; } } auto m = M(5); [m.l, m.x, m.y];",
 			     "[5, 40, 5]", "a field initializer beside the list and the body");
@@ -161,9 +205,35 @@ public:
 			both("int n = 40; class P { int p = n; } class C : P { C(int n) {} } C(5).p;", "40", "a base's initializers do not see the derived constructor's parameters");
 		});
 
+		// C++ [class.base.init], [dcl.init.aggr]: `: super(args)` makes a base without a constructor as T(args) alone does
+		test("a_base_without_a_constructor_takes_the_arguments_its_class_alone_takes", [this]() {
+			both("class A { int x = 1; string s = \"d\"; int y = x + 1; } class B : A { int k = y * 2; B(int n) : super(n) {} B(int n, string t) : super(n, t) { k += 1; } } "
+			     "B b(5); B c(6, \"q\"); `${b.x} ${b.s} ${b.y} ${b.k} ${c.x} ${c.s} ${c.y} ${c.k}`;", "5 d 6 12 6 q 7 15", "the first fields, the rest by their initializers");
+			both("class Z { int q = 3; } class A : Z { float x = 1.0; } class B : A { B(int n) : super(n, n + 1) {} } class D : B { D() : super(5) {} } D d; `${d.q} ${d.x + 0.5}`;",
+			     "5 6.5", "its own base's fields first, each converted, under a base level");
+			both("class M { int m = 2; } class A { int x = 1; } class B : M, A { B(int n) : A(n + 1), M(n) {} B() : A(9) {} } B b(5); B c; `${b.m} ${b.x} ${c.m} ${c.x}`;",
+			     "5 6 2 9", "each base by its name");
+			both("class A { array<int> xs; } class B : A { B(array<int>& v) : super(v) { xs.push(3); } } array<int> v = [1, 2]; B b(v); `${v.size()} ${b.xs.size()}`;", "2 3", "a container's copy");
+			both("class A { private: int x = 3; public: int y = 2; int get() { return x; } void put(int v) { x = v; } } class B : A { B(const A& a) : super(a) {} B(shared_ptr<A> a) : super(a) {} } class E : A { int e = 1; } "
+			     "A a; a.put(4); a.y = 7; B b(a); a.y = 8; E e; e.y = 6; B c(e); auto h = make_shared<A>(a); B d(h); h.y = 9; `${b.get()} ${b.y} ${c.y} ${d.y}`;", "4 7 6 8",
+			     "a copy of an object of the class, a derived one's or a handle's");
+			const std::string traced = "string log = \"\"; int note(string s, int v) { log = log + s + \";\"; return v; } "
+			                           "class T { int t = 0; T(int n) { t = n; } T(const T& o) { t = o.t + 100; note(\"copy\", 0); } ~T() { note(`~T${t}`, 0); } } ";
+			both(traced + "class A { T a; int x = note(\"A.x\", 1); } class B : A { int b = note(\"B.b\", 1); B(int n) : super(T(n)) { note(\"B()\", 0); } } void f() { B b(1); note(`${b.a.t}`, 0); } f(); log;",
+			     "A.x;B.b;B();1;~T1;", "a temporary is the field");
+			both(traced + "class A { T a; } class B : A { B(const A& a) : super(a) {} } void f() { A a(T(1)); log = \"\"; B b(a); note(`${b.a.t}`, 0); } f(); log;",
+			     "copy;101;~T101;~T1;", "the copy runs its fields' copy constructors once");
+		});
+
 		test("an_initializer_list_a_level_cannot_honor_raises_at_every_level", [this]() {
-			both("class P { int p = 1; } class B : P { B() : super(7) {} } class C : B { C() : super() {} } string r = \"made\"; try { C(); } catch (e) { r = to_string(e); } r;",
-			     "No matching parent constructor found for super()", "arguments to a base without a constructor");
+			both("class P { int p = 1; } class B : P { B(var v) : super(v) {} } class C : B { C() : super(\"s\") {} } string r = \"made\"; try { C(); } catch (e) { r = to_string(e); } r;",
+			     "Cannot assign string to field 'p' of P (declared int)", "an argument the field of a base without a constructor does not take");
+			both("class P { private: int p = 1; } class B : P { B(var v) : super(v) {} } string r = \"made\"; try { B(1); } catch (e) { r = to_string(e); } r;",
+			     "No constructor of 'P' takes (int)", "arguments to a base that is no aggregate");
+			refused("class P { int p = 1; } class B : P { B() : super(1, 2) {} } B();", "too many initializers for 'P': it has 1 field, got 2",
+			        "Too many initializers for 'P': it has 1 field, got 2", "more arguments than a base without a constructor has fields");
+			refused("class P { int p = 1; } class M { int m = 1; } class B : M, P { B() : P(\"s\") {} } B();", "cannot assign 'string' to field 'p' declared 'int'",
+			        "Cannot assign string to field 'p' of P (declared int)", "a second base named with an argument its field does not take");
 			both("class B { B() : super() {} } class C : B { C() : super() {} } string r = \"made\"; try { C(); } catch (e) { r = to_string(e); } r;",
 			     "Cannot call super() - class has no base class", "super() in a base-less base");
 		});
@@ -203,25 +273,25 @@ public:
 		test("a_reference_parameter_without_a_place_raises", [this]() {
 			// the checker sees this call and refuses it at load; a [[warn_mode]] region leaves it to the bind
 			both("[[warn_mode]]; int f() { return 3; } class D { int d = 0; D(int& r) { r = r + 1; d = r; } } string s = \"made\"; try { D(f()); } catch (e) { s = to_string(e); } s;",
-			     "Cannot pass non-lvalue to reference parameter", "the class's own constructor");
+			     "Cannot pass non-lvalue to reference parameter 'r' of 'D'", "the class's own constructor");
 			both("int f() { return 3; } class S { S(int& x) { x = x * 2; } } class U : S { U() : super(f()) {} } string s = \"made\"; try { U(); } catch (e) { s = to_string(e); } s;",
-			     "Cannot pass non-lvalue to reference parameter", "a base level's constructor");
+			     "Cannot pass non-lvalue to reference parameter 'x' of 'S'", "a base level's constructor");
 		});
 
 		test("every_construction_shape_agrees_across_the_backends", [this]() {
 			const std::string note = "string log = \"\"; int note(string s, int v) { log = log + s + \";\"; return v; } ";
 			const char* shapes[] = {
-				"class P { int p = note(\"P\", 1); } class Q : P { int q = note(\"Q\", 2); } class R : Q { int r = note(\"R\", 3); } R x = R(); log + x.p + x.q + x.r;",
-				"class A { int a = 0; A(int v) { a = v; note(\"A\" + v, 0); } A() : this(7) { note(\"A()\", 0); } } class B : A { B() : super() { note(\"B\", 0); } } B x = B(); log + x.a;",
-				"class L { int l = note(\"L\", 1); } class R { int r = 0; R(int v) { r = v; note(\"R\", 0); } } class M : L, R { int m = note(\"M\", 3); M() : R(5) {} } M x = M(); log + x.l + x.r + x.m;",
-				"class V { int v = id(); int id() { return 1; } V() {} } class W : V { int w = id(); int id() override { return 2; } W() {} } W x = W(); to_string(x.v) + x.w;",
-				"class A { int a = 1; A() {} } class B : A { int b = a + 1; B() : super() {} } class C : B { int c = a + b; C() {} } C x = C(); to_string(x.a) + x.b + x.c;",
-				"class Inner { int i = note(\"I\", 4); Inner() {} } class Outer { Inner held = Inner(); int o = note(\"O\", 5); Outer() { note(\"O()\", 0); } } Outer x = Outer(); log + x.held.i + x.o;",
+				"class P { int p = note(\"P\", 1); } class Q : P { int q = note(\"Q\", 2); } class R : Q { int r = note(\"R\", 3); } R x = R(); `${log}${x.p}${x.q}${x.r}`;",
+				"class A { int a = 0; A(int v) { a = v; note(`A${v}`, 0); } A() : this(7) { note(\"A()\", 0); } } class B : A { B() : super() { note(\"B\", 0); } } B x = B(); `${log}${x.a}`;",
+				"class L { int l = note(\"L\", 1); } class R { int r = 0; R(int v) { r = v; note(\"R\", 0); } } class M : L, R { int m = note(\"M\", 3); M() : R(5) {} } M x = M(); `${log}${x.l}${x.r}${x.m}`;",
+				"class V { int v = id(); int id() { return 1; } V() {} } class W : V { int w = id(); int id() override { return 2; } W() {} } W x = W(); `${x.v}${x.w}`;",
+				"class A { int a = 1; A() {} } class B : A { int b = a + 1; B() : super() {} } class C : B { int c = a + b; C() {} } C x = C(); `${x.a}${x.b}${x.c}`;",
+				"class Inner { int i = note(\"I\", 4); Inner() {} } class Outer { Inner held = Inner(); int o = note(\"O\", 5); Outer() { note(\"O()\", 0); } } Outer x = Outer(); `${log}${x.held.i}${x.o}`;",
 				"class Base { int seen = 0; Base() { Base other = Base(1); seen = other.seen + 1; } Base(int v) { seen = v * 10; } } Base x = Base(); x.seen;",
 				"class T { int t = 0; T(int a, int b = 4) { t = a * 10 + b; } } class U : T { U(int k) : super(k) {} } U(4).t;",
-				"class S { array<int> items = [1]; S(array<int> more) { more.push(2); items.push(more.size()); } } class D : S { D(array<int> a) : super(a) { a.push(7); } } array<int> keep = [5]; D x = D(keep); to_string(x.items) + to_string(keep);",
+				"class S { array<int> items = [1]; S(array<int> more) { more.push(2); items.push(more.size()); } } class D : S { D(array<int> a) : super(a) { a.push(7); items.push(a.size() * 10); } } array<int> keep = [5]; D x = D(keep); to_string(x.items) + to_string(keep);",
 				"class K { var f = [this](int q) { return q + base; }; int base = 3; K() {} } K().f(4);",
-				"class N { int n = 0; N(int v) { n = v; } } class O : N { O() : super(note(\"arg\", 6)) { note(\"O\", 0); } } O x = O(); log + x.n;",
+				"class N { int n = 0; N(int v) { n = v; } } class O : N { O() : super(note(\"arg\", 6)) { note(\"O\", 0); } } O x = O(); `${log}${x.n}`;",
 			};
 			for (const char* shape : shapes) { both(note + shape, "", shape); }
 		});
@@ -236,7 +306,7 @@ public:
 			both("class T { int i = 7; int x = [1, 2][i]; T(int n) {} } string r = \"made\"; try { T(7); } catch (err) { r = to_string(err); } r;", "", "an index past the end in a field initializer");
 			both("function fail(int n) -> int { throw \"no \" + to_string(n); } class U { int x = 0; U(int v) { x = v; } } class V : U { V(int n) : super(fail(n)) {} } "
 			     "string r = \"made\"; try { V(4); } catch (err) { r = to_string(err); } r;", "no 4", "a throw in an initializer-list argument");
-			both("class W { int x = q; W(int n) {} } W(1).x;", "", "an unknown name in a field initializer");
+			refused("class W { int x = q; W(int n) {} } W(1).x;", "use of undeclared identifier 'q'", "Undefined variable 'q'", "an unknown name in a field initializer");
 		});
 
 		test("a_closure_in_an_initializer_list_keeps_the_level_environment", [this]() {
@@ -270,6 +340,18 @@ public:
 			both("class F { float f; string s; F(int k) : f(k), s('c') {} } to_string(F(2).f) + F(2).s;", "2.0c", "each value converts as a store to its field does");
 		});
 
+		test("each_level_reads_names_in_its_own_namespace", [this]() {
+			const std::string space = "int go() { return 0; } namespace ns { int go() { return 7; } ";
+			both(space + "class C { int z = go(); } } class H : ns::C { int y = go(); } `${H().z} ${H().y} ${ns::C().z} ${make_shared<H>().z}`;", "7 0 7 7",
+			     "a base in a namespace under a class outside it");
+			both("int go() { return 0; } class B { int g = go(); } namespace ns { int go() { return 7; } class C : B { int h = go(); } } class H : ns::C {} `${ns::C().g} ${ns::C().h} ${H().g} ${H().h}`;",
+			     "0 7 0 7", "a base outside it under a class in the namespace");
+			both(space + "class C { int z = go(); C(int k) { z += k + go(); } } } class H : ns::C { H() : super(go() + 1) {} } H().z;", "15", "a constructor's body, its arguments the derived class's");
+			both(space + "class C { int z; C(int k) : z(go() + k) {} C() : this(go()) {} } } class H : ns::C {} H().z;", "14", "a delegation and an initializer list");
+			both(space + "class C { int a = 1; int z = go(); } } class H : ns::C { int y = go(); } `${H{4}.a} ${H{4}.z} ${H{4}.y}`;", "4 7 0", "an aggregate");
+			both(space + "class C { int z = go(); } } class H : ns::C { int y = go(); } `${from_json<ns::C>(\"{}\").z} ${from_json<H>(\"{}\").z} ${from_json<H>(\"{}\").y}`;", "7 7 0", "a load");
+		});
+
 		test("a_member_initializer_constructs_every_kind_of_field", [this]() {
 			both("class V { int x; V(int a) { x = a; } } "
 			     "class H { V v; array<int> xs; array<int> sized; math::vec2 p; map<string, int> m; shared_ptr<V> h; "
@@ -278,6 +360,25 @@ public:
 			     "a class value with no default constructor, arrays, a math value, a map and a handle");
 			both("class V { int x; V(int a) { x = a; } } class D { V v; D(int k) : v(k) {} D() : D(9) {} } D().v.x;", "9",
 			     "a class value field every constructor initializes, one through its delegation");
+			both("enum E { A, B } class P { int n = 3; } class H { shared_ptr<P> h; weak_ptr<P> w; function<int(int)> f; E e; math::ivec2 v; "
+			     "H(shared_ptr<P> p) : h(p), w(p), f([](int x) { return x + 1; }), e(E::B), v(1, 2) {} } "
+			     "auto p = make_shared<P>(); H o(p); `${o.h.n} ${o.w.lock().n} ${o.f(4)} ${o.e} ${o.v}`;", "3 3 5 B (1, 2)", "handles, a function, an enum and an int vector");
+		});
+
+		test("a_coroutines_handle_takes_the_one_it_is_given_as_an_assignment_would", [this]() {
+			const std::string gen = "coroutine int gen(int n) { yield n; yield n + 1; } ";
+			both(gen + "class H { coroutine<int> c; coroutine<int> d; H(coroutine<int> g) : c(g), d{gen(7)} {} } H h(gen(1)); `${h.c.next()} ${h.d.next()} ${h.c.next()}`;", "1 7 2",
+			     "a field, from a parameter and from a call");
+			both(gen + "class H { coroutine<int> c; coroutine<int> d; H() : c(), d(null) {} } H h; `${h.c} ${h.d}`;", "null null", "a field given nothing, and null");
+			both(gen + "class Box<T> { T v; Box(T a) : v(a) {} } Box<coroutine<int>> b(gen(4)); b.v.next();", "4", "a generic's field");
+			both(gen + "coroutine<int> a(gen(1)); coroutine<int> b{gen(5)}; coroutine<int> n{}; int go() { coroutine<int> c(gen(8)); return c.next(); } "
+			           "`${a.next()} ${b.next()} ${n} ${go()}`;", "1 5 null 8", "a declaration");
+			for (bool vm : {false, true}) {
+				const std::string wrong = run(vm, gen + "class H { coroutine<int> c; H() : c(3) {} } H();");
+				check(wrong.find("cannot assign 'int' to field 'c' declared 'coroutine<int>'") != std::string::npos, "a value that is no handle: " + wrong);
+				const std::string two = run(vm, gen + "class H { coroutine<int> c; H() : c(gen(1), 2) {} } H();");
+				check(two.find("field 'c' declared 'coroutine<int>' is initialized by one value, not 2") != std::string::npos, "two values: " + two);
+			}
 		});
 
 		test("a_member_initializer_that_throws_destroys_what_was_initialized", [this]() {
@@ -298,6 +399,96 @@ public:
 			        "A constructor of 'E' that delegates names nothing else in its initializer list: remove 'x'", "a delegation beside a field");
 			refused("class E { int x; E() : x(\"s\") {} } E();", "cannot assign 'string' to field 'x' declared 'int'", "Cannot assign string to field 'x' of E (declared int)",
 			        "a value the field refuses");
+		});
+
+		// class_definition's own answer beside what a construction from one object of the class does: neither backend is the other's oracle here,
+		// the rule is one they share
+		test("a_class_says_whether_one_object_of_it_takes_the_implicit_copy", [this]() {
+			const std::string classes = R"(
+				string log = "";
+				class Base { int b = 1; }
+				class None { int x = 1; array<int> a; }
+				class Many : Base { int x = 1; Many() {} Many(var v) { log += "var;"; } Many(const Base& b, int k = 0) { log += "base;"; } Many(float f) { log += "float;"; } }
+				class Derived : Many { int y = 2; }
+				class Own { int x = 1; Own() {} Own(const Own& o) { log += "own;"; x = o.x; } }
+				class OwnValue { int x = 1; OwnValue() {} OwnValue(OwnValue& o, int k = 5) { log += "own;"; x = o.x; } }
+				class OfOwn : Own { int z = 3; }
+				class HoldsOwn { Own o; int x = 1; HoldsOwn() {} }
+				nocopy class Fixed { int x = 3; }
+				class OfFixed : Fixed { int y = 1; }
+				class HoldsFixed { Fixed p; int n = 1; HoldsFixed() {} HoldsFixed(int k) { n = k; } }
+				class HoldsFixedDeep { HoldsFixed h; int m = 2; }
+				class HandleToFixed { shared_ptr<Fixed> p; int n = 1; HandleToFixed() {} }
+				class Node { int x = 1; array<Node> kids; Node() {} }
+			)";
+			const std::string refusal = "Cannot copy an instance of nocopy class 'Fixed': hold it by reference (auto&/var&) or share it (shared_ptr)";
+			struct row { const char* name; bool picks; std::string made; };
+			const std::vector<row> rows{
+				{"Base", true, ""}, {"None", true, ""}, {"Many", true, ""}, {"Derived", true, ""}, {"Own", false, "own;"}, {"OwnValue", false, "own;"}, {"OfOwn", true, "own;"},
+				{"HoldsOwn", true, "own;"}, {"HoldsFixed", false, refusal}, {"HoldsFixedDeep", false, refusal}, {"HandleToFixed", true, ""}, {"Node", true, ""},
+			};
+			for (const row& r : rows) {
+				const std::string name = r.name;
+				both(classes + "string made() { " + name + " a; try { " + name + " b(a); return log; } catch (e) { return to_string(e); } } made();", r.made, name + " from one object of it");
+			}
+			for (bool vm : {false, true}) {
+				auto e = jai::foundry::make_default_engine();
+				e->set_backend(vm ? backend_type::vm : backend_type::interpreter);
+				stdlib::register_all(*e);
+				e->execute(classes);
+				const auto picks = [&](const std::string& name) {
+					const auto cls = detail::engine_access::get_class_definition(*e, name);
+					return cls && cls->is_script_class() && static_cast<const script_class_definition&>(*cls).picks_implicit_copy();
+				};
+				for (const row& r : rows) { check_eq(r.picks, picks(r.name), std::string(r.name) + " picks the implicit copy"); }
+				check_eq(false, picks("Fixed"), "a nocopy class");
+				check_eq(false, picks("OfFixed"), "a class over a nocopy class");
+				e->execute("class None { int x = 1; None() {} None(const None& o) { x = o.x + 1; } }");
+				check_eq(false, picks("None"), "a copy constructor gained by a reload");
+				e->execute("class None { int x = 1; }");
+				check_eq(true, picks("None"), "and lost again");
+			}
+		});
+
+		test("a_copy_constructor_with_further_defaulted_parameters_builds_every_copy", [this]() {
+			const auto places = [](const std::string& constructor) {
+				return R"JAI(
+					string log = ""; string text = "";
+					class D { int x = 0; D() {} D(int a) : x(a) {} )JAI" + constructor + R"JAI( }
+					class S : D { int z = 3; }
+					class H { D d; int n = 1; void put(const D& a) { d = a; } }
+					class M { D d; M(const D& a) : d(a) {} }
+					D top(1);
+					D global_one() { return top; } D member_of(H& h) { return h.d; } D parameter(D p) { return p; } D local() { D l(2); return l; }
+					void by_value(D p) { log += "|"; } void step(string n, int x) { text += `${n} ${log} ${x}; `; log = ""; }
+					void run() {
+						D a(1); D b = a; step("declaration", b.x); D c(a); step("construction", c.x); D c2{a}; step("braces", c2.x); by_value(a); step("parameter", 0); by_value(D(1)); step("temporary", 0);
+						S s; S t = s; step("derived", t.x); H h; H g = h; step("a field's object", g.d.x); h.d = a; h.put(a); step("assignment", h.d.x);
+						D r = global_one(); step("returned global", r.x); r = member_of(h); step("returned member", r.x); D q = parameter(a); step("returned parameter", q.x); D l = local(); step("returned local", l.x);
+						array<D> xs = [a, a]; step("literal", xs[1].x); xs.push(a); step("push", xs[2].x); auto ys = xs; step("array", ys[0].x); for (D e : xs) { } step("range-for", 0);
+						map<string, D> m = {"k": a}; m["j"] = a; step("map", m["j"].x); auto f = [a]() { return a.x; }; step("capture", f());
+						auto p = make_shared<D>(a); step("make_shared", p.x); auto w = new D(a); step("new", w.x); M mm(a); step("list", mm.d.x); var v = a; step("var", v.x); D z = p; step("handle", z.x);
+					}
+					run(); run(); text;
+				)JAI";
+			};
+			const std::string pass = "declaration c 6; construction c 6; braces c 6; parameter c| 0; temporary | 0; derived c 5; a field's object c 5; assignment  1; returned global c 6; "
+			                         "returned member c 6; returned parameter cc 11; returned local  2; literal cc 6; push c 6; array ccc 11; range-for ccc 0; map cc 6; capture c 6; make_shared c 6; "
+			                         "new c 6; list c 6; var c 6; handle c 11; ";
+			both(places("D(const D& o) : x(o.x + 5) { log += \"c\"; }"), pass + pass, "one parameter");
+			both(places("D(const D& o, int k = 5, string s = \"c\") : x(o.x + k) { log += s; }"), pass + pass, "two more with defaults");
+			both(R"JAI(
+				class W { int x = 0; int seen = 0; W() {} W(W& o, int k = 5) { x = o.x + k; o.seen += 1; } }
+				class Two { int x = 1; Two() {} Two(const Two& o, float k) { x = 100; } }
+				class Pick { int x = 0; Pick() {} Pick(const Pick& o, int k = 5) { x = o.x + 100; } Pick(const Pick& o) { x = o.x + 1; } }
+				int calls = 0; int step() { calls += 1; return calls * 10; }
+				class Late { int x = 0; Late() {} Late(const Late& o, int k = step()) { x = o.x + k; } }
+				class Auto { auto n; Auto() : n(1) {} Auto(const Auto& o, int k = 5) : n(o.n) {} }
+				class Base { int b = 0; Base() {} Base(const Base& o, int k = 7) { b = o.b + k; } } class Mid : Base { int m = 1; } class Own : Base { Own() {} Own(const Own& o) : Base(o) {} }
+				string run() { W w; W w2 = w; array<W> ws = [w]; Two t; Two t2 = t; Pick p; Pick p2 = p; Pick p3(p); Late l; Late l2 = l; Late l3 = l2; Auto a; Auto a2 = a; Mid m; Mid m2 = m; Own o; Own o2 = o;
+					return `${w2.x} ${w.seen} ${ws[0].x} | ${t2.x} | ${p2.x} ${p3.x} | ${l2.x} ${l3.x} ${calls} | ${a2.n} | ${m2.b} ${m2.m} ${o2.b}`; }
+				run();
+			)JAI", "5 2 5 | 1 | 1 1 | 10 30 2 | 1 | 7 1 7", "T&, one that needs a second argument, two of them, a default that runs, an auto member and a base's");
 		});
 	}
 };

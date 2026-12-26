@@ -19,6 +19,11 @@ namespace jai {
     class string_symbolizer;
     class class_definition;
 
+    namespace detail {
+        // w.lock(): the handle the weak_ptr's object is reached through, or null once it is empty or expired (builtin_methods.cpp)
+        script_value locked_weak_handle(const script_value& weak, engine* eng);
+    }
+
     // shared_ptr HANDLE builtin method names that a user class method now SHADOWS and
     // WINS over. weak_ptr's lock/expired never collide here - they dispatch on weak_ptr
     // VALUES, which are not user class instances.
@@ -40,6 +45,13 @@ namespace jai {
         std::string_view{"erase"}, std::string_view{"remove_prefix"}, std::string_view{"remove_suffix"},
         std::string_view{"reverse"}, std::string_view{"repeat"}
     };
+
+    inline constexpr std::string_view k_handle_reset_name = "reset";
+    // the builtins that write the string or the handle itself where their receiver stands, not what a copy of it shares
+    inline constexpr bool writes_receiver_storage(std::string_view a_name) noexcept {
+        for (std::string_view m : k_string_mutator_method_names) { if (m == a_name) { return true; } }
+        return a_name == k_handle_reset_name;
+    }
 
     // The builtins that change their receiver in place and return nothing, each with the namespace function that returns a
     // copy instead ('@' stands for the receiver as written; empty: none). A call whose result is used raises
@@ -95,8 +107,7 @@ namespace jai {
     inline bool is_in_place_method_name(std::string_view a_name) noexcept {
         for (const auto& m : k_array_in_place_methods) { if (m.name == a_name) { return true; } }
         for (const auto& m : k_map_in_place_methods) { if (m.name == a_name) { return true; } }
-        for (std::string_view m : k_string_mutator_method_names) { if (m == a_name) { return true; } }
-        return a_name == "reset";
+        return writes_receiver_storage(a_name);
     }
 
     // The whitespace the string library classifies (trim, split's no-separator form): string::whitespace spells it, and
@@ -113,6 +124,8 @@ namespace jai {
         bool (*unwinding_fn)(void*) = nullptr;
         void* backend_self = nullptr;
 		bool copy_array_result = false; // namespace transforms create a result; dot forms mutate
+		bool args_owned = false;   // the argument list is the call's own: push takes a temporary container from it
+		bool takes_handle = false; // the result initializes a variable or is returned by value: a stored handle is handed out itself, its slot unnamed
 
         engine* get_engine() const { return engine_ref; }
         string_symbolizer* get_string_symbolizer() const { return symbolizer; }
@@ -132,14 +145,21 @@ namespace jai {
     };
 
     using builtin_method = std::function<checked_result<script_value>(const builtin_method_context&, script_value&, const std::vector<script_value>&)>;
+    using builtin_method_fn = checked_result<script_value> (*)(const builtin_method_context&, script_value&, const std::vector<script_value>&);
+
+    // A builtin's context through a declared container reference over an untyped container: the declared container type, whose
+    // element type an untyped callback instantiation declares each reference its callback takes with (builtin_method_registries)
+    struct untyped_method_context : builtin_method_context {
+        const type_info* declared = nullptr;
+    };
 
     namespace detail {
-        // engine::memory_cap chokepoint for a builtin that grows a value by count items of `each` bytes: false when the
-        // growth is denied (nothing was charged; the caller raises builtin_memory_cap). Templates so the engine is complete
-        // where they are used.
+        // engine::memory_cap's check for a builtin about to make or grow a value by count items of `each` bytes: false when the
+        // growth would pass the cap (the caller raises builtin_memory_cap and makes nothing). The made value charges itself.
+        // Templates so the engine is complete where they are used.
         template<typename Engine>
-        bool builtin_memory_charge(Engine* a_engine, size_t a_count, size_t a_each = 1) {
-            return !a_engine || engine_access::execution_limits(*a_engine).memory_charge_items(a_count, a_each);
+        bool builtin_memory_admits(Engine* a_engine, size_t a_count, size_t a_each = 1) {
+            return !a_engine || engine_access::execution_limits(*a_engine).memory_admits_items(a_count, a_each);
         }
         template<typename Engine>
         error_propagator builtin_memory_cap(Engine* a_engine) {
@@ -152,6 +172,13 @@ namespace jai {
         // a non-negative script count as a size, saturated where size_t is narrower than script_int (a 32-bit host)
         inline size_t saturating_count(script_int a_count) noexcept {
             return static_cast<uint64_t>(a_count) > SIZE_MAX ? SIZE_MAX : static_cast<size_t>(a_count);
+        }
+        // to_lower / to_upper, the method and the string:: function alike: ASCII letters only, whatever the host's locale
+        inline void ascii_to_lower(std::string& a_text) noexcept {
+            for (char& c : a_text) { if (c >= 'A' && c <= 'Z') { c = static_cast<char>(c + ('a' - 'A')); } }
+        }
+        inline void ascii_to_upper(std::string& a_text) noexcept {
+            for (char& c : a_text) { if (c >= 'a' && c <= 'z') { c = static_cast<char>(c - ('a' - 'A')); } }
         }
     }
 
@@ -195,6 +222,14 @@ namespace jai {
         std::unordered_map<uint64_t, builtin_method> utf8_methods;
         std::unordered_map<uint64_t, builtin_method> weak_ptr_methods;
         std::unordered_map<uint64_t, builtin_method> shared_ptr_methods;
+        // the methods that call back per element, instantiated for a declared container reference over an untyped container: called
+        // with an untyped_method_context, each reference their callback takes holds its element at every read, as a range-for's does
+        std::unordered_map<uint64_t, builtin_method_fn> untyped_array_callbacks;
+        std::unordered_map<uint64_t, builtin_method_fn> untyped_map_callbacks;
+        static builtin_method_fn untyped_callback(const std::unordered_map<uint64_t, builtin_method_fn>& a_callbacks, uint64_t a_id) {
+            const auto found = a_callbacks.find(a_id);
+            return found != a_callbacks.end() ? found->second : nullptr;
+        }
 
         // Dense dispatch tables, NAME-SORTED so indices are identical for every engine
         // of the same binary (symbol ids are engine-local; names are not) — call sites

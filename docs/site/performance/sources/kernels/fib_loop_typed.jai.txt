@@ -1,0 +1,41 @@
+// dasProfile's sampling model: one call calibrates, each batch under the budget regrows the
+// count (1.2x the projection, at most 100x); the batch that meets the budget is reported.
+float PROFILE_BUDGET_MS = 500.0;
+
+function profile_it(string name, function fn) -> float {
+	int n = 1;
+	float total = 0.0;
+	time::stopwatch batch;
+	while (true) {
+		batch.start();
+		for (int i = 0; i < n; ++i) { fn(); }
+		total = batch.elapsed() * 1000.0;
+		if (total >= PROFILE_BUDGET_MS || n >= 1000000000) { break; }
+		float per = math::max(total / n, 0.000001);
+		int next = cast<int>(PROFILE_BUDGET_MS / per * 1.2);
+		next = math::min(next, 100 * n);
+		next = math::max(next, n + 1);
+		n = math::min(next, 1000000000);
+	}
+	float seconds = total / 1000.0 / n;
+	print("\"{}\", {:.8f}, {}", name, seconds, n);
+	return seconds;
+}
+
+// int32 wraparound like the das reference: script ints are checked int64, so the mask spells it
+int fib_loop(int n) {
+	int last = 0;
+	int cur = 1;
+	n = n - 1;
+	while (n > 0) {
+		n = n - 1;
+		int tmp = cur;
+		cur = (last + cur) & 0xFFFFFFFF;
+		last = tmp;
+	}
+	return cur;
+}
+
+int result = 0;
+profile_it("fibonacci loop", []() { result = fib_loop(6511134); });
+print("checksum {}", result);

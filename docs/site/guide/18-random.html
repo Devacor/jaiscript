@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Random Numbers &amp; Crypto</title>
+<title>Random Numbers &amp; Crypto — JaiScript Guide</title>
 <meta name="description" content="The random type: a generator you own, seeded streams that replay bit for bit on every platform, copies and save files for rollback, draws in parallel loops; and crypto:: for secrets: secure random bytes, SHA-2, HMAC and PHP-compatible bcrypt passwords.">
 <meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="JaiScript docs">
-<meta property="og:title" content="Random Numbers &amp; Crypto">
+<meta property="og:title" content="Random Numbers &amp; Crypto — JaiScript Guide">
 <meta property="og:description" content="The random type: a generator you own, seeded streams that replay bit for bit on every platform, copies and save files for rollback, draws in parallel loops; and crypto:: for secrets: secure random bytes, SHA-2, HMAC and PHP-compatible bcrypt passwords.">
 <meta property="og:image" content="https://jaiscript.com/assets/og-card.png">
 <meta property="og:image:width" content="1200">
@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html" class="active" aria-current="page">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html" class="active" aria-current="page">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -41,7 +41,7 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Guide<span class="sidebar-current">Random Numbers &amp; Crypto</span></summary><ol class="chapter-list"><li><a href="../guide/01-hello.html">Hello &amp; Basics</a></li><li><a href="../guide/02-type-ladder.html">The Type Ladder: typed, auto, var</a></li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a></li><li><a href="../guide/04-operators.html">Operators &amp; Arithmetic</a></li><li><a href="../guide/05-control-flow.html">Control Flow</a></li><li><a href="../guide/06-functions.html">Functions &amp; Lambdas</a></li><li><a href="../guide/07-classes.html">Classes</a></li><li><a href="../guide/08-coroutines.html">Coroutines</a></li><li><a href="../guide/09-containers-strings.html">Containers &amp; Strings</a></li><li><a href="../guide/10-modules.html">Modules: include vs import</a></li><li><a href="../guide/11-kitchen-sink.html">Enums, Namespaces, Destructuring &amp; Friends</a></li><li><a href="../guide/12-reflection.html">Reflection: reflect::</a></li><li><a href="../guide/13-strict-checking.html">Types That Fail Early: strict checking</a></li><li><a href="../guide/14-time.html">Time: Clocks, Stopwatches &amp; Dates</a></li><li><a href="../guide/15-math.html">Math: Vectors &amp; Colors</a></li><li><a href="../guide/16-parallel.html">Parallel Loops</a></li><li><a href="../guide/17-web.html">The web:: Library</a></li><li class="current"><a href="../guide/18-random.html" aria-current="page">Random Numbers &amp; Crypto</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../guide/19-templates.html">HTML Templates</a></li><li><a href="../guide/20-terminal-games.html">A Terminal Game in One File</a></li><li><a href="../guide/21-generics.html">Generics</a></li></ol></details></aside>
+<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Guide<span class="sidebar-current">Random Numbers &amp; Crypto</span></summary><ol class="chapter-list"><li><a href="../guide/01-hello.html">Hello &amp; Basics</a></li><li><a href="../guide/02-type-ladder.html">The Type Ladder: typed, auto, var</a></li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a></li><li><a href="../guide/04-operators.html">Operators &amp; Arithmetic</a></li><li><a href="../guide/05-control-flow.html">Control Flow</a></li><li><a href="../guide/06-functions.html">Functions &amp; Lambdas</a></li><li><a href="../guide/07-classes.html">Classes</a></li><li><a href="../guide/08-coroutines.html">Coroutines</a></li><li><a href="../guide/09-containers-strings.html">Containers &amp; Strings</a></li><li><a href="../guide/10-modules.html">Modules: include vs import</a></li><li><a href="../guide/11-kitchen-sink.html">Enums, Namespaces, Destructuring &amp; Friends</a></li><li><a href="../guide/12-reflection.html">Reflection: reflect::</a></li><li><a href="../guide/13-strict-checking.html">Types That Fail Early: strict checking</a></li><li><a href="../guide/14-time.html">Time: Clocks, Stopwatches &amp; Dates</a></li><li><a href="../guide/15-math.html">Math: Vectors &amp; Colors</a></li><li><a href="../guide/16-parallel.html">Parallel Loops</a></li><li><a href="../guide/17-web.html">The web:: Library</a></li><li class="current"><a href="../guide/18-random.html" aria-current="page">Random Numbers &amp; Crypto</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../guide/19-templates.html">HTML Templates</a></li><li><a href="../guide/20-terminal-games.html">A Terminal Game in One File</a></li><li><a href="../guide/21-generics.html">Generics</a></li><li><a href="../guide/22-profiling.html">Profiling a Script</a></li></ol></details></aside>
 <script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
 var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
 <main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span><a href="index.html">Guide</a><span class="sep" aria-hidden="true">/</span>18</nav>
@@ -53,7 +53,7 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <li>Secrets (tokens, keys, salts, passwords) come from <a href="#crypto"><code>crypto::</code></a>, which can never be seeded.</li>
 </ul>
 <h2 id="a-generator-you-own">A generator you own<a class="hlink" href="#a-generator-you-own" aria-label="link">&#8203;</a></h2>
-<p><code>next_int(lo, hi)</code> includes both bounds. <code>next_float()</code> is in [0, 1) and <code>next_float(lo, hi)</code> in [lo, hi). <code>next_bool()</code> is a fair coin, <code>pick(values)</code> returns one element, <code>shuffle(values)</code> shuffles an array in place and <code>next_bytes(n)</code> returns a string of n bytes (<a href="../reference/api.html#group-random">signatures</a>). An inverted range, a non-finite float bound, an empty <code>pick</code>, a <code>shuffle</code> of a non-array and a negative byte count raise (<a href="../reference/errors.html#err-random-inverted">texts</a>). Under strict checking the constructor and every method are held to their signatures: <code>random r("x");</code>, <code>random r(1, 2);</code> and <code>r.next_int(1)</code> fail the load.</p>
+<p><code>next_int(lo, hi)</code> includes both bounds. <code>next_float()</code> is in [0, 1) and <code>next_float(lo, hi)</code> in [lo, hi). <code>next_bool()</code> is a fair coin, <code>pick(values)</code> returns one element, <code>shuffle(values)</code> shuffles an array in place and <code>next_bytes(n)</code> returns a string of n bytes (<a href="../reference/api.html#group-random">signatures</a>). An inverted range, a non-finite float bound, an empty <code>pick</code>, a <code>shuffle</code> of a non-array or of a <code>const</code> one and a negative byte count raise (<a href="../reference/errors.html#err-random-inverted">texts</a>). Under strict checking the constructor and every method are held to their signatures: <code>random r("x");</code>, <code>random r(1, 2);</code> and <code>r.next_int(1)</code> fail the load.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">random dice;                          // seeded by the operating system: new numbers every run
 int roll = dice.next_int(1, 6);
 print(roll &gt;= 1 &amp;&amp; roll &lt;= 6);
@@ -88,7 +88,8 @@ random saved = a;                     // a snapshot
 int before = a.next_int(0, 1000);
 a = saved;                            // roll back
 string json = to_json(saved);
-print(before == a.next_int(0, 1000), " ", from_json(json).next_int(0, 1000) == before, " ", from_json(json).state == saved.state);
+print(before == a.next_int(0, 1000), " ", from_json(json).next_int(0, 1000) == before, " ",
+      from_json(json).state == saved.state);
 print(json);</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">70 70 70
 27 27 27
@@ -119,7 +120,7 @@ print(drops.join(" "), " / serial: ", in_order.join(" "));</code></pre></div>
 <li><strong>Digests</strong>: <code>crypto::sha256(s)</code> and <code>crypto::sha512(s)</code> hash the bytes of <code>s</code> to lowercase hex. <code>crypto::sha1</code> and <code>crypto::md5</code> exist only to read and write formats that name them and protect nothing. <code>crypto::sha256_file(path)</code> streams a file and needs the filesystem permission.</li>
 <li><strong>MACs</strong>: <code>crypto::hmac_sha256(key, message)</code> and <code>crypto::hmac_sha512</code>. Check one with <code>crypto::constant_time_equals(a, b)</code>, which takes time that depends only on the length.</li>
 <li>Every digest and MAC has a <code>_bytes</code> twin that returns raw bytes (<code>crypto::sha256_bytes</code>).</li>
-<li>Every function runs in a parallel body except <code>crypto::sha256_file</code> (<code>parallel_for: crypto::sha256_file cannot be called in a parallel body (it reads a file)</code>).</li>
+<li>Every function runs in a parallel body, <code>crypto::sha256_file</code> included.</li>
 </ul>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">print(crypto::sha256("abc"), " ", crypto::sha256_bytes("abc").size());
 string signature = crypto::hmac_sha256("server secret", "user=7&amp;expires=1700000000");
@@ -147,7 +148,7 @@ $2y$10$ 60 true</code></pre></div>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

@@ -13,6 +13,17 @@ namespace type_argument_probe {
 	struct store {
 		std::string last;
 	};
+
+	struct stamped {
+		stamped() = default;
+		explicit stamped(const std::string& a_id) : id_(a_id) {}
+		std::string id() const { return id_; }
+		std::string name() const { return name_; }
+		void set_name(const std::string& a_name) { name_ = a_name; }
+
+		std::string id_ {"fresh"};
+		std::string name_;
+	};
 }
 
 class type_argument_tests : public suite {
@@ -307,6 +318,11 @@ public:
 			check_eq(std::string("b"), e->execute("auto all = from_json<array<Item>>(\"[{\\\"name\\\": \\\"a\\\"}, {\\\"name\\\": \\\"b\\\"}]\"); all[1].name;").as_string());
 			check_eq(script_int(6), e->execute("from_json<int>(\"5\") + 1;").as_int());
 			check_eq(std::string("from_json: the JSON is map<string,var>, not array<int>"), failure(*e, "from_json<array<int>>(\"{}\");"));
+			// an element the declared type refuses is named by its place in the document
+			check_eq(std::string("from_json: element [1] of the JSON is string, not int"), failure(*e, "from_json<array<int>>(\"[1, \\\"x\\\"]\");"));
+			check_eq(std::string("from_json: element [1][1] of the JSON is string, not int"), failure(*e, "from_json<array<array<int>>>(\"[[1], [2, \\\"y\\\"]]\");"));
+			check_eq(std::string("from_json: element [\"b\"] of the JSON is string, not int"), failure(*e, "from_json<map<string, int>>(\"{\\\"a\\\": 1, \\\"b\\\": \\\"z\\\"}\");"));
+			check_eq(std::string("from_json: element [0][\"k\"] of the JSON is array, not string"), failure(*e, "from_json<array<map<string, string>>>(\"[{\\\"k\\\": [1]}]\");"));
 			check_true(contains(e->check("class Receipt { int id; } auto r = from_json<Receipt>(\"{}\"); r.Idd;").format(), "no member 'Idd' in class 'Receipt'"));
 			check_eq(std::string("x"), e->execute("var plain = from_json(\"{\\\"a\\\": \\\"x\\\"}\"); plain[\"a\"];").as_string());
 		});
@@ -324,10 +340,38 @@ public:
 			check_eq(std::string("b"), e->execute("map<int, string> m; m[3] = \"b\"; from_binary<map<int, string>>(to_binary(m))[3];").as_string());
 			check_eq(std::string("hat"), e->execute("from_binary<Item>(base64_decode(base64_encode(to_binary(hat)))).name;").as_string());
 			check_eq(std::string("from_binary: the data is map, not array<int>"), failure(*e, "from_binary<array<int>>(to_binary({}));"));
+			check_eq(std::string("from_binary: element [1] of the data is string, not int"), failure(*e, "from_binary<array<int>>(to_binary([1, \"x\"]));"));
 			check_eq(std::string("from_binary: field 'qty' of 'Item' is int, not string"), failure(*e, "from_binary<Item>(to_binary({\"qty\": \"x\"}));"));
 			check_eq(std::string("from_json: field 'qty' of 'Item' is int, not string"), failure(*e, "from_json<Item>(to_json({\"qty\": \"x\"}));"));
 			check_true(contains(e->check("class Receipt { int id; } auto r = from_binary<Receipt>(to_binary(1)); r.Idd;").format(), "no member 'Idd' in class 'Receipt'"));
 			check_eq(std::string("x"), e->execute("var plain = from_binary(to_binary({\"a\": \"x\"})); plain[\"a\"];").as_string());
+		});
+
+		// a host class's getter-only property is skipped by every load, typed or not: it keeps the constructor's value while the
+		// writable one loads (to_json and to_binary write both)
+		test("a_typed_load_skips_a_host_class_getter_only_property", [this]() {
+			auto e = make_engine();
+			stdlib::register_all(*e);
+			dynamic_binder<type_argument_probe::stamped>(*e, "Stamped")
+				.constructor<>()
+				.constructor<std::string>()
+				.property("id", &type_argument_probe::stamped::id, nullptr)
+				.property("name", &type_argument_probe::stamped::name, &type_argument_probe::stamped::set_name)
+				.build();
+			e->execute(R"(
+				Stamped saved = Stamped("saved");
+				saved.name = "kept";
+				string shown(Stamped s) { return s.id + " " + s.name; }
+			)");
+			check_true(contains(e->execute("to_json(saved);").as_string(), "\"id\":\"saved\""), "the save holds the getter-only id");
+			for (const std::string load : {"from_json(to_json(saved))", "from_binary(to_binary(saved))", "from_json<Stamped>(to_json(saved))",
+			                               "from_binary<Stamped>(to_binary(saved))"}) {
+				std::string got;
+				try {
+					got = e->execute("shown(" + load + ");").as_string();
+				} catch (const std::exception& error) { got = std::string("threw: ") + error.what(); }
+				check_eq(std::string("fresh kept"), got, load);
+			}
 		});
 	}
 

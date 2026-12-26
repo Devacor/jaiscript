@@ -36,7 +36,10 @@ function pump_both(int times) -> void {
 }
 
 function main() -> int {
-	check(srv.listen(28666), `listen (${srv.status()})`);
+	check(srv.listen(28666, "127.0.0.1"), `listen on this machine only (${srv.status()})`);
+	var second = new net_channel();
+	check(!second.listen(28666, "127.0.0.1") && second.status() == "error: bind/listen failed (port taken?)", `a taken port is refused (${second.status()})`);
+	check(!second.listen(28668, "localhost") && second.status() == "error: not an IPv4 address: localhost", `a host that is no IPv4 address is refused (${second.status()})`);
 	check(cli.connect("127.0.0.1", 28666), `connect started (${cli.status()})`);
 	int waited = 0;
 	while ((SRV_UP == 0 || CLI_UP == 0) && waited < 200) { pump_both(1); waited = waited + 1; }
@@ -100,7 +103,8 @@ function net_server_section() -> void {
 	host.on_client_connect.connect("j", [](var id) { SRV2_JOINS.push(id); });
 	host.on_client_packet.connect("p", [](var id, var bytes) { SRV2_GOT.push(`${id}:${bytes}`); });
 	host.on_client_disconnect.connect("d", [](var id, var reason) { SRV2_DROPS.push(`${id}:${reason}`); });
-	check(host.listen(28766), "server listens");
+	check(!host.listen(28766, "localhost") && !host.listening(), "a server refuses a host that is no IPv4 address");
+	check(host.listen(28766, "127.0.0.1"), "server listens on this machine only");
 
 	var peers = [];
 	for (int p2 = 0; p2 < 4; ++p2) {

@@ -325,7 +325,7 @@ jai_gate_key() {
 		toolchain="cmake=$cmake_version cxx=$cxx_version"
 	fi
 	case "$gate" in
-		gloom | gloom-workers | gloom-long | demoreel | crawler | gatorquest | timedemo | embed-quickstart) config="$config hashes=${HASH_BACKENDS:-vm interp}" ;;
+		gloom | gloom-workers | gloom-long | old-reel | crawler | gatorquest | timedemo | embed-quickstart) config="$config hashes=${HASH_BACKENDS:-vm interp}" ;;
 		fuzz | fuzz-vm-reference | fuzz-order) config="$config iterations=${FUZZ_ITERATIONS:-300}" ;;
 		ci-scripts)
 			for ps in pwsh powershell; do command -v "$ps" >/dev/null 2>&1 && shells="$shells,$ps"; done

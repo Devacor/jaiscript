@@ -95,6 +95,10 @@ inline bool parse_format_spec(std::string_view s, format_spec& out) {
     return i == s.size();
 }
 
+// A template splice's spec desugars to `::format#splice((expr), "spec")`: the engine-core builtin format_value also names, which no
+// script name can shadow (a '#' name is no identifier a script spells)
+inline constexpr std::string_view k_splice_formatter = "format#splice";
+
 // ONE runtime formatter shared by the template-string desugar (the engine-core
 // `format_value` builtin) and the stdlib format()/print spec placeholders, so
 // both execution backends produce byte-identical output and error text by
@@ -102,6 +106,17 @@ inline bool parse_format_spec(std::string_view s, format_spec& out) {
 // the universal header path. Throws jai::runtime_error on a type-vs-spec
 // mismatch (e.g. `${str:.2f}`).
 std::string format_value_with_spec(const script_value& value, const format_spec& spec, std::string_view raw_spec);
+// The same text written into out (its capacity reused), out's earlier contents replaced
+void format_value_into(std::string& out, const script_value& value, const format_spec& spec, std::string_view raw_spec);
+
+// Whether a spec applies to a value of the kind (is_int, is_float): format_value_with_spec raises "does not apply" for every other
+inline bool format_spec_fits(const format_spec& spec, bool is_int, bool is_float) {
+    const bool numeric = is_int || is_float;
+    if ((spec.sign || spec.zero || spec.group) && !numeric) return false;
+    if (spec.type == 'x' || spec.type == 'X' || spec.type == 'b' || spec.type == 'd') return is_int;
+    if (spec.type == 'e' || spec.type == 'g' || spec.type == 'f' || spec.precision >= 0) return numeric;
+    return true;
+}
 
 // A spec that applies to numbers only (sign, zero padding, precision, a type); width, fill and align apply to any text
 inline bool format_spec_needs_number(const format_spec& spec) {

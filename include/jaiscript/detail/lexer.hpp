@@ -1,6 +1,7 @@
 #pragma once
 
 #include <jaiscript/core/types.hpp>
+#include <jaiscript/detail/native_stack.hpp>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -55,20 +56,22 @@ namespace jai {
 
         ampersand_equal, pipe_equal, caret_equal, left_shift_equal, right_shift_equal,   // appended: .jaibite stores token numbers
         inline_keyword,
-        question_question, question_question_equal, fat_arrow
+        question_question, question_question_equal, fat_arrow,
+        template_text   // a run of a code template's text (lexer::tokenize_template_code): never lexed from a program
     };
-    inline constexpr token_type k_last_token_type = token_type::fat_arrow;   // the bound a .jaibite's token numbers are read against: move it with a new last member
+    inline constexpr token_type k_last_token_type = token_type::template_text;   // the bound a .jaibite's token numbers are read against: move it with a new last member
     
     class string_symbolizer;
 
     struct token {
         token_type type;
         bool joins_text = false;   // a template string's own '+': its splice becomes text, as `${x}` promises
+        bool argument = false;     // in an instance's text: of a type argument's name, which is written in full whatever the names around it are
         uint8_t less_reading = 0;  // a '<' of a generic's text whose reading its declaration settled (detail/less_than.hpp): 1 compares, 2 opens type arguments
         std::string_view lexeme;  // symbolizer storage or a static string; a literal's points into the lexer's copy of the source, which dies with the lexer (a token kept longer owns its text: detail::own_token_text)
         uint64_t symbol_id = 0;   // Pre-interned symbol ID for identifiers (0 = not interned)
         source_location location;
-        std::string_view using_name;   // the first token of a name a using declaration rewrote: the name as written (declaration sites reject it)
+        std::string_view using_name;   // the first token of a name a using declaration or its namespace qualified: the name as written (declaration sites reject it)
         uint32_t offset = 0;   // a punctuation token's byte offset in the lexed source (a lambda's saved text is cut by it)
 
         union {
@@ -99,6 +102,11 @@ namespace jai {
         std::vector<token> tokenize();
         // the source as a template file's text: joiner(part, splice((expr)), splice((expr), "spec"), ...) then eof
         std::vector<token> tokenize_template(uint64_t joiner, uint64_t splice);
+        // a template with code lines ($ at column 0): its statements, a text run as `template_text buffer += text(buffer, parts);`,
+        // a web::html function holding text given its own buffer and its result (docs/site/guide/19-templates.html)
+        struct template_code_names { uint64_t splice, text, buffer, finish; };
+        std::vector<token> tokenize_template_code(const template_code_names& a_names);
+        static bool template_has_code_lines(std::string_view a_text);
         token next_token();
         bool is_at_end() const { return current_ >= source_.length(); }
         static bool is_reserved_word(std::string_view word);
@@ -124,6 +132,7 @@ namespace jai {
         bool match(char expected);
         void skip_whitespace();
         void skip_comment();
+        bool skip_to_token();   // over whitespace and comments, noting where the token starts; false at a block comment nothing closes
 
         token make_token(token_type type);
         token make_token(token_type type, std::string_view lexeme);
@@ -142,6 +151,8 @@ namespace jai {
         bool scan_splice(std::vector<token>& out, std::vector<token>& expr_tokens, std::string& spec_text, bool& has_spec);
         void emit_splice_call(std::vector<token>& out, uint64_t callee, std::vector<token>& expr_tokens, const std::string& spec_text, bool has_spec,
                               const std::string* description = nullptr);
+
+        detail::native_stack_mark stack_;   // a splice in a template string in a splice scans on the native stack
 
         // Pending token queue for template string desugaring
         std::vector<token> pending_tokens_;

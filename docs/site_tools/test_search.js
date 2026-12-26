@@ -31,7 +31,8 @@ var CASES = [
   ["Control Flow", 1, "guide/05-control-flow.html"],
   ["dynamic_binder", 1, "embedding/02-dynamic-binder.html"],
   ["shared_ptr", 3, "guide/03-value-semantics.html"],
-  ["sandbox", 3, "play/index.html"]
+  ["snapshot", 1, "embedding/23-snapshot-and-clone.html"],
+  ["browser sandbox", 2, "play/index.html"]
 ];
 
 function main() {

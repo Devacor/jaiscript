@@ -14,6 +14,7 @@
 #include "../../include/jaiscript/detail/less_than.hpp"
 #include "../../include/jaiscript/detail/type_checker.hpp"
 #include "../../include/jaiscript/detail/method_value.hpp"
+#include "../../include/jaiscript/detail/namespace_scope.hpp"   // static_path_of
 #include <algorithm>
 #include <iterator>
 #include <map>
@@ -53,14 +54,61 @@ namespace {
         struct loop_variable { for_stmt* loop; uint64_t symbol; };
         std::vector<loop_variable> loop_variables;
         std::vector<uint64_t> catch_variables;   // the handlers being walked: their variables, and a typed chain's names for one
+        std::vector<std::vector<uint64_t>*> includes;   // the includes that stand in the scope being walked itself: the names around them it declares
         detail::native_stack_mark stack;
         // class bodies being walked: inside one, an unqualified name resolves to a member (a script field or a
         // native property) before a same-named program global, and fields are never registered here
         size_t class_depth = 0;
         string_symbolizer* symbolizer = nullptr;
         bool names_execute_elapsed = false;   // the engine stamps host entries once a loaded program can read them
+        bool declares_static_locals = false;
+        struct enclosing_lambda { lambda_expr* lambda; size_t created_in; };   // created_in: the scopes around its creation
+        std::vector<enclosing_lambda> lambdas;   // the lambdas around the node being walked, outermost first
 
-        void escape(uint64_t symbol, bool lambda_capture = false) {
+        // What the named functions of a program's blocks name past the blocks. A variable the block declares below the function is not what
+        // the function means: the name is the program's (::name), as in a function's body, whose later locals its functions never see
+        struct past_block_name { size_t position; identifier_expr* use; lambda_expr* taker; };
+        std::unordered_map<uint64_t, std::vector<past_block_name>> past_blocks;
+        size_t past_block_names = 0;
+        size_t block_start = 0;   // the position the block being walked starts at
+        void name_past_block(uint64_t symbol, identifier_expr* use, lambda_expr* taker) { past_blocks[symbol].push_back({past_block_names++, use, taker}); }
+        void declare_below(uint64_t symbol) {
+            const auto named = scopes.size() == 1 ? past_blocks.find(symbol) : past_blocks.end();
+            if (named == past_blocks.end()) { return; }
+            for (auto& names = named->second; !names.empty() && names.back().position >= block_start; names.pop_back()) {
+                if (names.back().use) { name_the_programs(*names.back().use); } else { take_the_programs(*names.back().taker, symbol); }
+            }
+        }
+        static void name_the_programs(identifier_expr& use) {
+            use.binding.global_qualified = true;
+            use.binding.var_declaration = false;
+            use.binding.declared_ref = nullptr;
+            use.binding.declared_ref_kind = 0;
+        }
+        // [n] is [n = ::n]; [&n] of a program's variable takes nothing, for the body reads it by name
+        static void take_the_programs(lambda_expr& taker, uint64_t symbol) {
+            const auto cap = std::find_if(taker.captures.begin(), taker.captures.end(), [symbol](const auto& c) { return c.symbol_id == symbol; });
+            if (cap->by_reference) { taker.captures.erase(cap); return; }
+            auto name = std::make_shared<identifier_expr>(taker.location, cap->name, symbol);
+            name->binding.global_qualified = true;
+            cap->initializer = std::move(name);
+        }
+
+        // How many of the scopes, the program's first, may declare what a name names: a function's own variable has a slot in its body,
+        // so a same-named local of a closed block there is another one, and a lambda takes a name from the frame it is created in
+        size_t scopes_naming(const identifier_expr& id) const {
+            const uint64_t name = id.symbol_id;
+            if (scopes.size() == 1 || id.binding.slot_index != SIZE_MAX || scopes.back().params.count(name)) { return scopes.size(); }
+            for (auto l = lambdas.rbegin(); l != lambdas.rend(); ++l) {
+                for (const auto& taken : l->lambda->outer_slots) { if (taken.first == name) { return l->created_in; } }
+                for (const auto& cap : l->lambda->captures) { if (cap.symbol_id == name && cap.outer_slot != SIZE_MAX) { return l->created_in; } }
+            }
+            return id.binding.enclosing ? scopes.size() : scopes.size() - 1;   // enclosing in no lambda's list: named behind an include
+        }
+        auto innermost(size_t of) const { return scopes.rbegin() + (of < scopes.size() ? scopes.size() - of : 0); }
+
+        void escape(const identifier_expr& id) { escape(id.symbol_id, false, scopes_naming(id)); }
+        void escape(uint64_t symbol, bool lambda_capture, size_t of = SIZE_MAX) {
             if (symbol == UINT64_MAX) {
                 return;
             }
@@ -71,10 +119,15 @@ namespace {
                     break;
                 }
             }
-            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            for (auto it = innermost(of); it != scopes.rend(); ++it) {
                 bool found = false;
+                // a lambda never captures a program variable: it reads the variable when it runs, so its storage stays as declared
+                const bool keeps_program_variables = lambda_capture && std::next(it) == scopes.rend();
                 auto vr = it->vars.equal_range(symbol);
-                for (auto v = vr.first; v != vr.second; ++v) { v->second->ref_escaping = true; found = true; }
+                for (auto v = vr.first; v != vr.second; ++v) {
+                    found = true;
+                    if (!keeps_program_variables || !program_variables.count(v->second)) { v->second->ref_escaping = true; }
+                }
                 auto pr = it->params.equal_range(symbol);
                 for (auto p = pr.first; p != pr.second; ++p) { p->second->ref_escaping = true; found = true; }
                 auto rr = it->range_vars.equal_range(symbol);
@@ -82,11 +135,12 @@ namespace {
                 auto dr = it->destructures.equal_range(symbol);
                 for (auto d = dr.first; d != dr.second; ++d) {
                     destructuring_decl* decl = d->second.first;
+                    found = true;
+                    if (keeps_program_variables && program_variables.count(decl)) { continue; }
                     if (decl->ref_escaping.size() < decl->names.size()) {
                         decl->ref_escaping.resize(decl->names.size(), false);
                     }
                     decl->ref_escaping[d->second.second] = true;
-                    found = true;
                 }
                 if (found) {
                     if (lambda_capture && it->body) { it->body->shares_cells = true; }
@@ -99,7 +153,7 @@ namespace {
         // box the caller's storage in place on demand (share_env_ref / share_boxed_env_storage).
         void escape_arg(const expression* arg) {
             if (arg && arg->get_type() == node_type::identifier_expr) {
-                escape(static_cast<const identifier_expr*>(arg)->symbol_id);
+                escape(*static_cast<const identifier_expr*>(arg));
             }
         }
         // A returned chain (local[0], local.h.x, either arm of a conditional) keeps alive the local it starts from: the local
@@ -127,33 +181,10 @@ namespace {
             }
         }
 
-        // Default-[&] lambda bodies: every identifier resolving OUTSIDE the lambda's own
-        // scope is captured by reference, so its declaration must cell-box (C++ lambda
-        // semantics are the contract). Stack of scope-boundary
-        // indexes: while inside a [&] body, an identifier declared at a scope BELOW the
-        // innermost boundary escapes.
-        std::vector<size_t> by_ref_capture_boundaries;
-
-        void escape_if_outer_read(uint64_t symbol) {
-            if (symbol == UINT64_MAX || by_ref_capture_boundaries.empty()) {
-                return;
-            }
-            const size_t boundary = by_ref_capture_boundaries.back();
-            // Find the innermost scope declaring the symbol; only scopes BELOW the
-            // lambda boundary mark (lambda-own declarations are ordinary locals)
-            for (size_t i = scopes.size(); i-- > 0;) {
-                auto& sc = scopes[i];
-                const bool declared_here =
-                    sc.vars.count(symbol) || sc.params.count(symbol) ||
-                    sc.range_vars.count(symbol) || sc.destructures.count(symbol);
-                if (declared_here) {
-                    if (i < boundary) {
-                        escape(symbol, true);
-                    }
-                    return;
-                }
-            }
-        }
+        // A [&] lambda takes by reference what its body reads from outside it, so each such declaration must cell-box (C++ lambda
+        // semantics are the contract): the locals of the frame it is created in (lambda_expr::outer_slots), and in these bodies a name
+        // no function around it holds, which is a program-scope block's variable
+        size_t by_reference_lambdas = 0;
 
         // The innermost scope that declares `symbol`: whether a declaration there is a reference (ref param / auto& decl /
         // auto& loop var; destructured names are always value decls) and whether that scope is the program's
@@ -162,12 +193,12 @@ namespace {
             bool is_ref = false;
             bool program_scope = false;
         };
-        declaration_hit innermost_declaration(uint64_t symbol) const {
+        declaration_hit innermost_declaration(uint64_t symbol, size_t of) const {
             declaration_hit result;
             if (symbol == UINT64_MAX) {
                 return result;
             }
-            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            for (auto it = innermost(of); it != scopes.rend(); ++it) {
                 auto vr = it->vars.equal_range(symbol);
                 for (auto v = vr.first; v != vr.second; ++v) {
                     result.found = true;
@@ -202,17 +233,17 @@ namespace {
 
         // True when the innermost scope that declares `symbol` declares it as a reference (unresolved symbols answer
         // false: value-decl semantics is the safe default for stores)
-        bool names_reference_decl(uint64_t symbol) const {
-            return innermost_declaration(symbol).is_ref;
+        bool names_reference_decl(uint64_t symbol, size_t of) const {
+            return innermost_declaration(symbol, of).is_ref;
         }
 
         // True when the innermost scope that declares `symbol` declares it a by-value var (a var local, a var or untyped
         // parameter, a var loop variable): a store to it rebinds whatever handle it holds (detail::slot_value_assign)
-        bool names_var_decl(uint64_t symbol) const {
+        bool names_var_decl(uint64_t symbol, size_t of) const {
             if (symbol == UINT64_MAX) {
                 return false;
             }
-            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            for (auto it = innermost(of); it != scopes.rend(); ++it) {
                 auto vr = it->vars.equal_range(symbol);
                 auto pr = it->params.equal_range(symbol);
                 auto rr = it->range_vars.equal_range(symbol);
@@ -237,11 +268,11 @@ namespace {
 
         // The T of the `T& name` declaration or `T& p` parameter a name resolves to, slot-resident with a concrete T (the store
         // decides by T)
-        type_info* names_declared_reference(uint64_t symbol) const {
+        type_info* names_declared_reference(uint64_t symbol, size_t of) const {
             if (symbol == UINT64_MAX) {
                 return nullptr;
             }
-            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            for (auto it = innermost(of); it != scopes.rend(); ++it) {
                 auto vr = it->vars.equal_range(symbol);
                 const bool declared_here = vr.first != vr.second || it->params.count(symbol) || it->range_vars.count(symbol) ||
                                            it->destructures.count(symbol);
@@ -273,11 +304,11 @@ namespace {
         }
 
         // The declared type of the value declaration a name resolves to (a typed local, a by-value parameter), else null
-        const type_info* resolved_value_type(uint64_t symbol) const {
+        const type_info* resolved_value_type(uint64_t symbol, size_t of) const {
             if (symbol == UINT64_MAX) {
                 return nullptr;
             }
-            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            for (auto it = innermost(of); it != scopes.rend(); ++it) {
                 auto vr = it->vars.equal_range(symbol);
                 auto pr = it->params.equal_range(symbol);
                 if (vr.first == vr.second && pr.first == pr.second && !it->range_vars.count(symbol) && !it->destructures.count(symbol)) {
@@ -300,11 +331,11 @@ namespace {
 
         // A reference declaration whose reference value reaches another binding (a call argument may bind a reference
         // parameter): it carries its declared type with it (the runtime stamp, detail::ref_declare)
-        void escape_reference_decl(uint64_t symbol) {
+        void escape_reference_decl(uint64_t symbol, size_t of) {
             if (symbol == UINT64_MAX) {
                 return;
             }
-            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            for (auto it = innermost(of); it != scopes.rend(); ++it) {
                 auto vr = it->vars.equal_range(symbol);
                 bool found = it->range_vars.count(symbol) || it->destructures.count(symbol);
                 for (auto v = vr.first; v != vr.second; ++v) {
@@ -325,18 +356,43 @@ namespace {
         // Whether the name resolves to a VALUE declaration at all (false for a reference declaration and for a name the
         // unit does not declare: another unit's global, a host name); a program-scope hit inside a class body may be
         // shadowed by a member at runtime
-        bool names_known_value_decl(uint64_t symbol) const {
-            const declaration_hit hit = innermost_declaration(symbol);
+        bool names_known_value_decl(uint64_t symbol, size_t of) const {
+            const declaration_hit hit = innermost_declaration(symbol, of);
             return hit.found && !hit.is_ref && !(hit.program_scope && class_depth > 0);
         }
 
         void walk_args(const std::vector<expression_ptr>& args) {
             for (const auto& a : args) {
-                if (a && a->get_type() == node_type::identifier_expr) { escape_reference_decl(static_cast<const identifier_expr*>(a.get())->symbol_id); }
+                if (a && a->get_type() == node_type::identifier_expr) {
+                    const auto& id = static_cast<const identifier_expr&>(*a);
+                    escape_reference_decl(id.symbol_id, scopes_naming(id));
+                }
                 walk_expr(a.get());
             }
         }
 
+        // The variables and the enums a block declares, wherever in it, and a function's body its parameters: C++'s one scope, for the includes that stand there
+        void name_block(const block_stmt& block) {
+            if (includes.empty()) { return; }
+            std::vector<uint64_t> names;
+            if (scopes.back().body == &block) {
+                for (const auto& p : scopes.back().params) { names.push_back(p.first); }
+            }
+            for (const auto& d : block.declarations) {
+                if (!d) { continue; }
+                if (d->get_type() == node_type::variable_decl) { names.push_back(static_cast<const variable_decl&>(*d).name_id); }
+                if (d->get_type() == node_type::enum_decl) {
+                    const auto& e = static_cast<const enum_decl&>(*d);
+                    names.insert(names.end(), {symbolizer->intern(e.written()), symbolizer->intern(e.location.to_string())});
+                }
+                if (d->get_type() == node_type::destructuring_decl) {
+                    for (const auto& name : static_cast<const destructuring_decl&>(*d).names) { names.push_back(name.second); }
+                }
+            }
+            for (auto* names_of : includes) { *names_of = names; }
+        }
+
+        std::string_view space;   // the namespace whose code is being walked
         // Innermost function's ref-return-ness: return statements inside a reference-
         // returning function bind their operand as a reference (return_stmt stamping)
         std::vector<char> ref_return_stack;
@@ -345,7 +401,10 @@ namespace {
                            const std::vector<constructor_initializer>* inits = nullptr,
                            bool returns_reference = false) {
             scopes.emplace_back();
-            if (body && body->get_type() == node_type::block_stmt) { scopes.back().body = static_cast<block_stmt*>(body); }
+            if (body && body->get_type() == node_type::block_stmt) {
+                scopes.back().body = static_cast<block_stmt*>(body);
+                scopes.back().body->space = space;
+            }
             ref_return_stack.push_back(returns_reference ? 1 : 0);
             for (auto& p : params) { p.declared_ref_escapes = false; }
             for (auto& p : params) {
@@ -376,12 +435,14 @@ namespace {
             switch (e->get_type()) {
                 case node_type::identifier_expr: {
                     auto* id = static_cast<identifier_expr*>(e);
-                    id->names_value_decl = !names_reference_decl(id->symbol_id);
-                    id->names_var_decl = !id->global_qualified && names_var_decl(id->symbol_id);
-                    id->names_known_value = names_known_value_decl(id->symbol_id);
-                    id->declared_ref = id->global_qualified ? nullptr : names_declared_reference(id->symbol_id);
-                    id->declared_ref_kind = detail::declared_ref_kind(id->declared_ref);
-                    escape_if_outer_read(id->symbol_id);   // default-[&] body: outer reads escape
+                    const size_t of = scopes_naming(*id);
+                    id->binding.reference_declaration = names_reference_decl(id->symbol_id, of);
+                    id->binding.var_declaration = !id->binding.global_qualified && names_var_decl(id->symbol_id, of);
+                    id->binding.known_value = names_known_value_decl(id->symbol_id, of);
+                    id->binding.declared_ref = id->binding.global_qualified ? nullptr : names_declared_reference(id->symbol_id, of);
+                    id->binding.declared_ref_kind = detail::declared_ref_kind(id->binding.declared_ref);
+                    if (by_reference_lambdas && !id->binding.is_local() && !id->binding.region_read) { escape(id->symbol_id, true, 1); }
+                    if (id->binding.past_block) { name_past_block(id->symbol_id, id, nullptr); }
                     break;
                 }
                 case node_type::binary_expr: {
@@ -418,7 +479,10 @@ namespace {
                 }
                 case node_type::lambda_expr: {
                     auto* l = static_cast<lambda_expr*>(e);
-                    for (const auto& cap : l->captures) { walk_expr(cap.initializer.get()); }   // init-captures evaluate in this scope
+                    for (const auto& cap : l->captures) {
+                        walk_expr(cap.initializer.get());   // init-captures evaluate in this scope
+                        if (cap.past_block) { name_past_block(cap.symbol_id, nullptr, l); }
+                    }
                     // Explicit by-ref captures escape the captured variable
                     for (const auto& cap : l->captures) {
                         if (cap.by_reference) {
@@ -428,24 +492,23 @@ namespace {
                             escape(cap.symbol_id, true);
                         }
                     }
-                    // Default-[&]: the boundary is the lambda's own scope (pushed by
-                    // walk_function = scopes.size() at entry); outer reads in the body
-                    // escape via escape_if_outer_read in the identifier case
                     const bool default_by_ref = l->default_capture == lambda_expr::capture_default::by_reference;
                     if (default_by_ref) {
-                        by_ref_capture_boundaries.push_back(scopes.size());
+                        for (const auto& [symbol, slot] : l->outer_slots) { escape(symbol, true); }
+                        ++by_reference_lambdas;
                     }
+                    lambdas.push_back({l, scopes.size()});
                     walk_function(l->parameters, l->body.get(), nullptr,
                                   l->return_type && l->return_type->base_type == script_value_type::jai_reference_type);
-                    if (default_by_ref) {
-                        by_ref_capture_boundaries.pop_back();
-                    }
+                    lambdas.pop_back();
+                    if (default_by_ref) { --by_reference_lambdas; }
                     break;
                 }
                 case node_type::new_expr:
                     walk_args(static_cast<new_expr*>(e)->arguments);
                     break;
                 case node_type::include_expr:
+                    includes.push_back(&static_cast<include_expr*>(e)->around.declared);
                     walk_expr(static_cast<include_expr*>(e)->path_expr.get());
                     break;
                 case node_type::import_expr:
@@ -479,7 +542,7 @@ namespace {
                     auto* c = static_cast<cast_expr*>(e);
                     // cast<T&>(x) shares x's cell exactly like auto& r = x
                     if (c->by_reference && c->operand->get_type() == node_type::identifier_expr) {
-                        escape(static_cast<identifier_expr*>(c->operand.get())->symbol_id);
+                        escape(*static_cast<identifier_expr*>(c->operand.get()));
                     }
                     walk_expr(c->operand.get());
                     break;
@@ -501,9 +564,14 @@ namespace {
                 case node_type::block_stmt: {
                     const size_t hidden = loop_variables.size();
                     const size_t handlers = catch_variables.size();
+                    auto outer = std::exchange(includes, {});
+                    const size_t start_around = std::exchange(block_start, past_block_names);
                     for (const auto& d : static_cast<block_stmt*>(s)->declarations) {
                         walk_stmt(d.get());
                     }
+                    name_block(static_cast<const block_stmt&>(*s));
+                    includes = std::move(outer);
+                    block_start = start_around;
                     loop_variables.resize(hidden);
                     catch_variables.resize(handlers);
                     break;
@@ -523,6 +591,8 @@ namespace {
                 }
                 case node_type::for_stmt: {
                     auto* f = static_cast<for_stmt*>(s);
+                    auto around = std::exchange(includes, {});   // its header is a scope of its own
+                    const size_t start_around = std::exchange(block_start, past_block_names);
                     const size_t outer = loop_variables.size();
                     f->fresh_binding = false;
                     walk_stmt(f->initializer.get());
@@ -534,6 +604,8 @@ namespace {
                     walk_expr(f->condition.get());
                     walk_expr(f->update.get());
                     walk_stmt(f->body.get());
+                    includes = std::move(around);
+                    block_start = start_around;
                     loop_variables.resize(outer);
                     break;
                 }
@@ -588,10 +660,12 @@ namespace {
                 case node_type::switch_stmt: {
                     auto* sw = static_cast<switch_stmt*>(s);
                     walk_expr(sw->condition.get());
+                    auto around = std::exchange(includes, {});
                     for (const auto& c : sw->cases) {
                         walk_stmt(c.get());
                     }
                     walk_stmt(sw->default_case.get());
+                    includes = std::move(around);
                     break;
                 }
                 case node_type::case_stmt: {
@@ -612,22 +686,34 @@ namespace {
                     break;
                 case node_type::variable_decl: {
                     auto* d = static_cast<variable_decl*>(s);
+                    if (d->names_outside()) {   // a lambda in the block may take the cell
+                        const auto& outside = static_cast<const identifier_expr&>(*d->initializer);
+                        escape(outside.symbol_id, true, scopes_naming(outside));
+                        break;
+                    }
                     // Ref decl: the identifier source escapes (auto& x = y shares y's cell)
                     if (d->type && d->type->base_type == script_value_type::jai_reference_type &&
                         d->initializer && d->initializer->get_type() == node_type::identifier_expr) {
-                        escape(static_cast<identifier_expr*>(d->initializer.get())->symbol_id);
+                        escape(*static_cast<identifier_expr*>(d->initializer.get()));
                     }
                     walk_expr(d->initializer.get());
                     d->declared_ref_storage_enforced = false;
                     if (d->type && d->type->base_type == script_value_type::jai_reference_type && d->initializer &&
-                        d->initializer->get_type() == node_type::identifier_expr && !static_cast<identifier_expr*>(d->initializer.get())->global_qualified) {
+                        d->initializer->get_type() == node_type::identifier_expr && !static_cast<identifier_expr*>(d->initializer.get())->binding.global_qualified) {
                         const type_info* referent = d->type->element_type().get();
-                        const type_info* source = resolved_value_type(static_cast<identifier_expr*>(d->initializer.get())->symbol_id);
+                        const auto& named = static_cast<const identifier_expr&>(*d->initializer);
+                        const type_info* source = resolved_value_type(named.symbol_id, scopes_naming(named));
                         const uint8_t kind = detail::declared_ref_kind(referent);
                         d->declared_ref_storage_enforced = source && kind && kind != 0xFF && detail::declared_ref_kind(source) == kind;
                     }
                     if (!scopes.empty() && d->name_id != UINT64_MAX) {
                         scopes.back().vars.emplace(d->name_id, d);
+                        declare_below(d->name_id);
+                    }
+                    if (d->is_static && d->slot_index != SIZE_MAX) {   // a static local: its slot holds the engine storage's cell
+                        d->ref_escaping = true;
+                        declares_static_locals = true;
+                        for (const auto& around : lambdas) { around.lambda->declares_static_local = true; }
                     }
                     if (d->name_id != UINT64_MAX) { loop_variables.push_back({nullptr, d->name_id}); }
                     // a typed chain's `var& name = <caught>`
@@ -662,11 +748,14 @@ namespace {
                     }
                     break;
                 }
-                case node_type::namespace_decl:
+                case node_type::namespace_decl: {
+                    const std::string_view outer = std::exchange(space, static_cast<namespace_decl*>(s)->name);   // a nested block's name is its full path
                     for (const auto& d : static_cast<namespace_decl*>(s)->declarations) {
                         walk_stmt(d.get());
                     }
+                    space = outer;
                     break;
+                }
                 case node_type::expression_decl:
                     walk_expr(static_cast<expression_decl*>(s)->expression.get());
                     break;
@@ -677,12 +766,14 @@ namespace {
                         for (size_t i = 0; i < d->names.size(); ++i) {
                             if (d->names[i].second != UINT64_MAX) {
                                 scopes.back().destructures.emplace(d->names[i].second, std::make_pair(d, i));
+                                declare_below(d->names[i].second);
                             }
                         }
                     }
                     break;
                 }
                 case node_type::include_decl:
+                    includes.push_back(&static_cast<include_decl*>(s)->around.declared);
                     walk_expr(static_cast<include_decl*>(s)->path_expr.get());
                     break;
                 case node_type::import_decl:
@@ -693,13 +784,147 @@ namespace {
             }
         }
 
+        // the program's own variables: its top-level declarations and its namespaces' (a top-level block's or loop's locals are not)
+        std::unordered_set<const statement*> program_variables;
+        void note_program_variables(const std::vector<declaration_ptr>& declarations) {
+            for (const auto& d : declarations) {
+                const statement* s = d.get();
+                if (s && s->get_type() == node_type::statement_decl) { s = static_cast<const statement_decl*>(s)->statement.get(); }
+                if (!s) { continue; }
+                if (s->get_type() == node_type::variable_decl || s->get_type() == node_type::destructuring_decl) { program_variables.insert(s); }
+                if (s->get_type() == node_type::namespace_decl) { note_program_variables(static_cast<const namespace_decl*>(s)->declarations); }
+            }
+        }
+
         void run(const std::vector<declaration_ptr>& program) {
+            note_program_variables(program);
             scopes.emplace_back();   // program scope: top-level decls = globals
             for (const auto& d : program) {
                 walk_stmt(d.get());
             }
             scopes.pop_back();
         }
+    };
+
+    // Each static local's place in the program, which names its storage (engine::note_static_local_site) across every run of
+    // the code: its namespaces and class, its function (name and parameter types; a generic's instance is named with its type
+    // arguments), the lambdas around it by position among their function's lambdas, its name and its position among that
+    // function's statics of the name. A field's or a program-scope or namespace variable's initializer is a place named by the
+    // variable; other code outside a function is its unit's (a file, or one unnamed text).
+    struct static_local_places {
+        struct frame {
+            std::string name;
+            size_t lambdas = 0;
+            std::unordered_map<std::string_view, size_t> statics;
+        };
+        engine& eng;
+        std::vector<frame> frames;
+        frame outside;   // the unit's code outside every function, whose lambdas count on across its statements
+        detail::native_stack_mark stack;
+
+        static_local_places(engine& a_engine, uint32_t a_unit) : eng(a_engine), outside{"<" + std::to_string(a_unit) + ">"} {}
+
+        static std::string signature(const std::string& a_path, const function_decl& a_function) {
+            std::string result = a_path + std::string(a_function.name) + "(";
+            for (size_t i = 0; i < a_function.parameters.size(); ++i) {
+                const auto& type = a_function.parameters[i].type;
+                result += (i ? "," : "") + (type ? type->canonical_name() : std::string("var"));
+            }
+            return result + ")";
+        }
+
+        // A function's body (its parameters' default values and its constructor initializers first), or the expression a variable's
+        // initializer is
+        void body(std::string a_name, const statement_ptr& a_body, const std::vector<parameter>* a_parameters = nullptr,
+                  const std::vector<constructor_initializer>* a_initializers = nullptr, const expression_ptr& a_expression = nullptr) {
+            stack.guard(a_body ? a_body->location : a_expression ? a_expression->location : source_location{});
+            frames.push_back({std::move(a_name)});
+            walk(a_body, a_parameters, a_initializers, a_expression);
+            frames.pop_back();
+        }
+
+        // What runs in the innermost frame
+        void walk(const statement_ptr& a_body, const std::vector<parameter>* a_parameters, const std::vector<constructor_initializer>* a_initializers,
+                  const expression_ptr& a_expression) {
+            detail::body_walker walker;
+            walker.symbolizer = nullptr;
+            walker.on_variable = [this](const variable_decl& v) {
+                if (!v.is_static || v.slot_index == SIZE_MAX) { return; }
+                frame& here = frames.back();
+                const size_t position = here.statics[v.name]++;
+                detail::engine_access::note_static_local_site(eng, const_cast<variable_decl&>(v), here.name + "#" + std::string(v.name) + "#" + std::to_string(position));
+            };
+            walker.on_lambda = [this](const lambda_expr& l) {
+                frame& here = frames.back();
+                body(here.name + "/lambda" + std::to_string(here.lambdas++), l.body, &l.parameters);
+            };
+            walker.on_statement = [this](statement* st) {
+                if (st->get_type() == node_type::function_decl) {
+                    const auto* nested = static_cast<const function_decl*>(st);
+                    body(signature(frames.back().name + "/", *nested), nested->body, &nested->parameters);
+                }
+            };
+            if (a_parameters) {
+                for (const auto& parameter : *a_parameters) { walker.expr(parameter.default_value); }
+            }
+            if (a_initializers) {
+                for (const auto& init : *a_initializers) {
+                    for (const auto& argument : init.arguments) { walker.expr(argument); }
+                    walker.expr(init.value);
+                }
+            }
+            if (a_expression) { walker.expr(a_expression); }
+            if (a_body) { walker.stmt(a_body); }
+        }
+
+        void declarations(const std::vector<declaration_ptr>& a_declarations, const std::string& a_path) {
+            for (const auto& d : a_declarations) {
+                if (!d) { continue; }
+                switch (d->get_type()) {
+                    case node_type::function_decl: {
+                        const auto& function = static_cast<const function_decl&>(*d);
+                        body(signature(a_path, function), function.body, &function.parameters, &function.initializers);
+                        break;
+                    }
+                    case node_type::namespace_decl: {
+                        const auto& space = static_cast<const namespace_decl&>(*d);
+                        declarations(space.declarations, a_path + std::string(space.name) + "::");
+                        break;
+                    }
+                    case node_type::class_decl: {
+                        const auto& cls = static_cast<const class_decl&>(*d);
+                        const std::string inside = a_path + std::string(cls.name) + "::";
+                        std::vector<declaration_ptr> members;
+                        for (const auto& member : cls.members) {
+                            if (member.declaration && member.declaration->get_type() == node_type::function_decl) {
+                                members.push_back(member.declaration);
+                            } else if (member.declaration && member.declaration->get_type() == node_type::variable_decl) {
+                                const auto& field = static_cast<const variable_decl&>(*member.declaration);
+                                if (field.initializer) { body(inside + std::string(field.name) + "=", nullptr, nullptr, nullptr, field.initializer); }
+                            }
+                        }
+                        declarations(members, inside);
+                        break;
+                    }
+                    case node_type::generic_instance_decl:
+                        break;
+                    case node_type::variable_decl: {
+                        const auto& variable = static_cast<const variable_decl&>(*d);
+                        if (variable.initializer) { body(a_path + std::string(variable.name) + "=", nullptr, nullptr, nullptr, variable.initializer); }
+                        break;
+                    }
+                    default: {
+                        frames.push_back(std::move(outside));
+                        walk(d, nullptr, nullptr, nullptr);
+                        outside = std::move(frames.back());
+                        frames.pop_back();
+                        break;
+                    }
+                }
+            }
+        }
+
+        void run(const std::vector<declaration_ptr>& a_program) { declarations(a_program, ""); }
     };
 
 } // namespace
@@ -740,17 +965,22 @@ void detail::release_operands(std::initializer_list<expression_ptr*> operands, s
 }
 
 bool detail::run_ast_marking_passes(const std::vector<declaration_ptr>& declarations,
-                                    string_symbolizer* symbolizer) {
+                                    string_symbolizer* symbolizer, engine* eng) {
 	bool names_execute_elapsed = false;
-	detail::program_slot_pass().run(declarations);   // ahead of the escape marking, which reads the slots
+	detail::program_slot_pass(symbolizer).run(declarations);   // ahead of the escape marking, which reads the slots
 	{
 		ref_escape_marker marker;
 		marker.symbolizer = symbolizer;
 		marker.run(declarations);
 		names_execute_elapsed = marker.names_execute_elapsed;
+		if (marker.declares_static_locals && eng) { detail::engine_access::note_static_local_use(*eng); }
 	}
 	detail::mark_transient_reads(declarations);
 	return names_execute_elapsed;
+}
+
+void detail::place_static_locals(const std::vector<declaration_ptr>& declarations, engine& eng, uint32_t unit) {
+	static_local_places(eng, unit).run(declarations);
 }
 
 parser::parser(const std::vector<token>& tokens, string_symbolizer* symbolizer, engine* eng, const std::unordered_set<std::string>& registeredTemplateTypes, const std::string& filename)
@@ -776,6 +1006,7 @@ bool parser::apply_using_declarations(const std::vector<token>& in, std::vector<
     out.clear();
     out.reserve(in.size());
     const size_t n = in.size();
+    const std::unordered_set<size_t> nested = nested_class_uses(in);
     auto statement_start = [&]() {
         if (out.empty()) return true;
         const token_type k = out.back().type;
@@ -820,7 +1051,7 @@ bool parser::apply_using_declarations(const std::vector<token>& in, std::vector<
             i = j < n && in[j].type == token_type::semicolon ? j : j - 1;
             continue;
         }
-        if (t.type == token_type::identifier && !aliases.empty()) {
+        if (t.type == token_type::identifier && !aliases.empty() && !nested.count(i)) {
             const token_type before = out.empty() ? token_type::eof : out.back().type;
             // after '.', '?.' or '::' a name is a member; after '->' it is a member unless a body or a reference follows (a return type)
             const token_type after = i + 1 < n ? in[i + 1].type : token_type::eof;
@@ -849,9 +1080,12 @@ namespace {
     struct name_scope {
         enum kind_t { other, space, klass, enumeration } kind;
         std::string name;
-        size_t outer = SIZE_MAX;
+        size_t outer = SIZE_MAX;   // a class's: the class or the namespace whose body declares it
         std::vector<std::string_view> local_enums;   // the enums a function or a block declared so far: its own, whatever the namespace declares
     };
+
+    // An answer of detail::class_member names a class
+    bool names_a_class(const std::string& member) { return !member.empty() && (member[0] == 'c' || member[0] == 'C'); }
 
     struct name_scope_walk {
         std::vector<name_scope> scopes;
@@ -898,7 +1132,10 @@ namespace {
                     break;
                 }
                 case token_type::class_keyword:
-                    if (i + 1 < in.size() && in[i + 1].type == token_type::identifier) { pending = {name_scope::klass, std::string(in[i + 1].lexeme)}; }
+                    if (i + 1 < in.size() && in[i + 1].type == token_type::identifier) {
+                        const bool declared_there = !scopes.empty() && (scopes.back().kind == name_scope::klass || scopes.back().kind == name_scope::space);
+                        pending = {name_scope::klass, std::string(in[i + 1].lexeme), declared_there ? scopes.size() - 1 : SIZE_MAX};
+                    }
                     break;
                 case token_type::enum_keyword:
                     if (i + 1 < in.size() && in[i + 1].type == token_type::identifier) { pending = {name_scope::enumeration, std::string(in[i + 1].lexeme)}; }
@@ -918,6 +1155,22 @@ namespace {
             }
         }
     };
+}
+
+// The identifiers in a class's code that name a class it or a base declares, whatever a namespace or a using declaration calls so
+std::unordered_set<size_t> parser::nested_class_uses(const std::vector<token>& in) {
+    std::unordered_set<size_t> result;
+    if (!unit_classes_) { return result; }
+    name_scope_walk walk;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i].type == token_type::identifier && !walk.scopes.empty() && nested_class_named(in[i].lexeme)) {
+            for (size_t k = walk.scopes.size(); k-- > 0 && walk.scopes[k].kind != name_scope::space;) {
+                if (walk.scopes[k].kind == name_scope::klass && names_a_class(class_member(walk.qualified(k), in[i].lexeme))) { result.insert(i); }
+            }
+        }
+        walk.step(in, i);
+    }
+    return result;
 }
 
 bool parser::qualify_namespace_classes(const std::vector<token>& in, std::vector<token>& out) {
@@ -1013,6 +1266,7 @@ bool parser::qualify_namespace_classes(const std::vector<token>& in, std::vector
     };
     out.clear();
     out.reserve(in.size());
+    const std::unordered_set<size_t> nested = nested_class_uses(in);
     name_scope_walk walk;
     bool any = false;
     bool in_extern = false;   // an extern's own name is already relative to its namespace (namespace game { extern ai::depth; })
@@ -1020,7 +1274,7 @@ bool parser::qualify_namespace_classes(const std::vector<token>& in, std::vector
         const token& t = in[i];
         if (t.type == token_type::extern_keyword) { in_extern = true; }
         if (t.type == token_type::semicolon) { in_extern = false; }
-        if (t.type == token_type::identifier && !walk.scopes.empty()) {
+        if (t.type == token_type::identifier && !walk.scopes.empty() && !t.argument) {
             const token_type before = out.empty() ? token_type::eof : out.back().type;
             if (before == token_type::enum_keyword && walk.scopes.back().kind != name_scope::space) { walk.scopes.back().local_enums.push_back(t.lexeme); }
             const token_type after = i + 1 < in.size() ? in[i + 1].type : token_type::eof;
@@ -1037,14 +1291,16 @@ bool parser::qualify_namespace_classes(const std::vector<token>& in, std::vector
                  out[out.size() - 2].type == token_type::protected_keyword);
             const bool constructor = walk.scopes.back().kind == name_scope::klass && walk.scopes.back().name == t.lexeme &&
                 after == token_type::left_paren && (before == token_type::left_brace || before == token_type::semicolon ||
-                                                    before == token_type::right_brace || after_visibility);
-            if (!member_name && !declared_name && !constructor && !walk.local_enum(t.lexeme)) {
+                                                    before == token_type::right_brace || after_visibility ||
+                                                    (before == token_type::identifier && out.back().lexeme == "explicit"));
+            if (!member_name && !declared_name && !constructor && !walk.local_enum(t.lexeme) && !nested.count(i)) {
                 if (const std::string space = qualifier_for(walk, t.lexeme, after == token_type::colon_colon && !in_extern); !space.empty()) {
                     for (size_t start = 0;;) {
                         const size_t cut = space.find("::", start);
                         const std::string_view segment = std::string_view(space).substr(start, cut == std::string::npos ? std::string::npos : cut - start);
                         const auto [segment_id, segment_view] = symbolizer_->intern_with_view(segment);
                         out.emplace_back(token_type::identifier, segment_view, segment_id, t.location);
+                        if (start == 0) { out.back().using_name = t.lexeme; }
                         out.emplace_back(token_type::colon_colon, "::", t.location);
                         if (cut == std::string::npos) { break; }
                         start = cut + 2;
@@ -1062,11 +1318,11 @@ bool parser::qualify_namespace_classes(const std::vector<token>& in, std::vector
     return any;
 }
 
-// A declaration's name: never a using name (the name stands for its qualified spelling) nor a qualified spelling
+// A declaration's name: never a using name (the name stands for its qualified spelling)
 bool parser::reject_using_name(const token& t, const char* what) {
     if (t.type != token_type::identifier) return false;
     if (!t.using_name.empty()) {
-        // the using name expanded to its qualified spelling's tokens in place: t is the first, the rest follow it
+        // the name expanded to its qualified spelling's tokens in place: t is the first, the rest follow it
         std::string qualified(t.lexeme);
         if (&t == &peek()) {
             for (size_t k = current_ + 1; k + 1 < stream_->size() && (*stream_)[k].type == token_type::colon_colon &&
@@ -1075,11 +1331,7 @@ bool parser::reject_using_name(const token& t, const char* what) {
             }
         }
         report_error("'" + std::string(t.using_name) + "' names " + qualified +
-                     " by a using declaration; a " + std::string(what) + " cannot be declared with that name", t);
-        return true;
-    }
-    if (t.lexeme.find('<') == std::string_view::npos && t.lexeme.find("::") != std::string_view::npos) {   // an instance's name (Stack<shop::Item>) is no source spelling
-        report_error("'" + std::string(t.lexeme) + "' is a qualified name; a " + std::string(what) + " cannot be declared with it", t);
+                     " here; a " + std::string(what) + " cannot be declared with that name", t);
         return true;
     }
     return false;
@@ -1122,10 +1374,159 @@ void parser::adopt_pass(parser& a_pass) {
     spliced_files_ = std::move(a_pass.spliced_files_);
     unsettled_file_ = std::move(a_pass.unsettled_file_);
     namespace_queries_ = std::move(a_pass.namespace_queries_);
+    nested_names_ = std::move(a_pass.nested_names_);
+    names_past_a_class_ = a_pass.names_past_a_class_;
     foreign_stop_ = a_pass.foreign_stop_;
     less_sites_ = std::move(a_pass.less_sites_);
     less_site_index_ = std::move(a_pass.less_site_index_);
     less_queries_ = std::move(a_pass.less_queries_);
+}
+
+// Whether the unit is parsed again to read its nested classes' names: it declares one, or names something past a class where the program
+// has one, and no pass has read it with the bases this one found
+bool parser::resolve_nested_classes(const std::vector<declaration_ptr>& unit) {
+    if ((nested_names_.empty() && !names_past_a_class_) || reads_an_instance_) { return false; }
+    program_nests_ = detail::engine_access::namespace_class_known(*engine_, *namespace_queries_.insert("::").first);
+    if (nested_names_.empty() && !program_nests_) { return false; }
+    auto classes = std::make_shared<detail::program_class_map>();
+    detail::collect_unit_classes(unit, *classes);
+    if (unit_classes_ && std::all_of(classes->begin(), classes->end(), [&](const auto& c) {
+            const auto held = unit_classes_->find(c.first);
+            return held != unit_classes_->end() && held->second->base_classes == c.second->base_classes; })) { return false; }
+    unit_classes_ = classes;
+    std::vector<std::pair<class_decl*, std::vector<std::string_view>>> written;
+    for (const auto& [name, cls] : *classes) { if (!cls->base_classes.empty()) { written.emplace_back(cls.get(), cls->base_classes); } }
+    bool moved = true;
+    for (size_t round = 0; moved && round <= written.size(); ++round) {   // a base may be named through a class whose own bases are not resolved yet
+        moved = false;
+        class_answers_.clear();
+        for (const auto& [cls, bases] : written) {
+            enclosing_class_ = symbolizer_->intern_with_view(class_around(std::string(cls->name))).second;
+            for (size_t i = 0; i < bases.size(); ++i) {
+                if (bases[i].find('<') != std::string_view::npos) { continue; }
+                std::string named;
+                for (size_t at = 0, cut; at != std::string_view::npos; at = cut == std::string_view::npos ? cut : cut + 2) {
+                    cut = bases[i].find("::", at);
+                    named = class_named(token(token_type::identifier, bases[i].substr(at, cut == std::string_view::npos ? cut : cut - at), cls->location), named);
+                }
+                moved = moved || named != cls->base_classes[i];
+                cls->base_classes[i] = symbolizer_->intern_with_view(named).second;
+            }
+        }
+    }
+    enclosing_class_ = {};
+    return true;
+}
+
+static void collect_nested_names(const std::vector<declaration_ptr>& a_declarations, std::unordered_set<std::string>& out) {
+    for (const auto& d : a_declarations) {
+        if (d && d->get_type() == node_type::class_decl) {
+            for (const auto& type : static_cast<const class_decl&>(*d).nested_types) { out.emplace(type.name); }
+        } else if (d && d->get_type() == node_type::namespace_decl) {
+            collect_nested_names(static_cast<const namespace_decl&>(*d).declarations, out);
+        }
+    }
+}
+
+void parser::class_answers(const std::map<std::string, std::string>& answers, const std::vector<declaration_ptr>& unit, std::string_view enclosing) {
+    program_nests_ = detail::engine_access::namespace_class_known(*engine_, "::");
+    collect_nested_names(unit, nested_names_);
+    if (answers.empty() && !program_nests_ && nested_names_.empty()) { return; }
+    reads_an_instance_ = true;
+    auto classes = std::make_shared<detail::program_class_map>();
+    if (!nested_names_.empty()) { detail::collect_unit_classes(unit, *classes); }
+    unit_classes_ = std::move(classes);
+    class_answers_ = answers;
+    enclosing_class_ = enclosing;
+    for (const auto& [asked, answer] : answers) { if (names_a_class(answer)) { nested_names_.insert(asked.substr(asked.find('|') + 1)); } }
+}
+
+bool parser::nested_class_named(std::string_view name) {
+    return type_parameter_generic(name).empty() && (nested_names_.count(std::string(name)) != 0 ||
+           (program_nests_ && detail::engine_access::namespace_class_known(*engine_, *namespace_queries_.insert("::" + std::string(name)).first)));
+}
+
+std::string parser::class_member(const std::string& cls, std::string_view name) {
+    const auto [held, fresh] = class_answers_.try_emplace(cls + "|" + std::string(name));
+    if (fresh) {
+        held->second = detail::class_member(*unit_classes_, cls, name, [&](const std::string& beyond) {
+            std::string answer = detail::engine_access::class_member(*engine_, beyond, name);
+            namespace_queries_.insert(beyond + "|" + std::string(name) + "=" + answer);
+            return answer;
+        });
+    }
+    return held->second;
+}
+
+// The class whose body declares `cls`; empty for a class of a namespace or of the program
+std::string parser::class_around(const std::string& cls) {
+    const size_t cut = class_qualifier_cut(cls);
+    if (cut == std::string::npos) { return {}; }
+    const std::string around = cls.substr(0, cut);
+    const std::string member = class_member(around, std::string_view(cls).substr(cut + 2));
+    return names_a_class(member) && member.compare(1, std::string::npos, around) == 0 ? around : std::string();
+}
+
+// The full name of the class `member` (class_member's answer) names, reported where it is private and no class around the use reaches it
+std::string parser::nested_class(const std::string& member, const token& name) {
+    const std::string declarer = member.substr(1);
+    if (member[0] == 'C' && !name.argument) {
+        std::string cls(enclosing_class_);
+        while (!cls.empty() && class_member(cls, ":" + declarer).empty()) { cls = class_around(cls); }
+        if (cls.empty()) { report_error("Cannot access private member '" + std::string(name.lexeme) + "' of class '" + declarer + "'", name); }
+    }
+    return declarer + "::" + std::string(name.lexeme);
+}
+
+// The name, in full, of the type or the base `name` stands for, written after the one `past` names: a nested class goes by its bare
+// name in the code of the classes around it and of those derived from them, and past the name of any of these
+std::string parser::class_named(const token& name, const std::string& past) {
+    if (const uint64_t type = past.empty() && !name.argument ? local_enum_named(get_symbol_id(name), true) : 0) { return std::string(symbolizer_->get_string(type)); }
+    if (unit_classes_ && !name.argument && nested_class_named(name.lexeme)) {
+        std::string member = past.empty() ? std::string() : class_member(past, name.lexeme);
+        if (past.empty()) { for (std::string cls(enclosing_class_); !cls.empty() && member.empty(); cls = class_around(cls)) { member = class_member(cls, name.lexeme); } }
+        if (names_a_class(member)) { return nested_class(member, name); }
+    }
+    return past.empty() ? std::string(name.lexeme) : past + "::" + std::string(name.lexeme);
+}
+
+// A bare name in a class's code, past the variables: what the class, then each class around it declares under it (C++). A nested class
+// holds no object of the class around it, so only that one's classes and statics have a meaning there
+checked_result<expression_ptr> parser::name_in_class(std::shared_ptr<identifier_expr> id, const token& name) {
+    const bool declared_here = std::any_of(function_scope_stack_.begin(), function_scope_stack_.end(), [&](const function_scope& scope) { return scope.declares_function(id->symbol_id); }) ||
+                               program_block_name(id->symbol_id) != nullptr;
+    if (id->binding.global_qualified || names_variable(*id) || declared_here) { return expression_ptr(std::move(id)); }
+    const bool past_lambda = around_ && around_->object != include_names::barrier::none;   // the lambda around the include runs in no scope of the class
+    if (!past_lambda && !nested_class_named(id->name) && class_around(std::string(enclosing_class_)).empty()) { return expression_ptr(std::move(id)); }
+    for (std::string cls(enclosing_class_); !cls.empty(); cls = class_around(cls)) {
+        const std::string member = class_member(cls, id->name);
+        if (member.empty()) { continue; }
+        if (names_a_class(member)) {
+            const auto [class_id, class_name] = symbolizer_->intern_with_view(nested_class(member, name));
+            return expression_ptr(std::make_shared<identifier_expr>(id->location, class_name, class_id));
+        }
+        if (cls == enclosing_class_ && !(past_lambda && member[0] == 's')) {
+            if (past_lambda) { check_object_around(name, id->name); }
+            break;
+        }
+        if (member[0] == 's') {
+            const auto [cls_id, cls_name] = symbolizer_->intern_with_view(cls);
+            return expression_ptr(std::make_shared<member_expr>(id->location, std::make_shared<identifier_expr>(id->location, cls_name, cls_id), id->name, id->symbol_id, false, true));
+        }
+        report_error_at("'" + std::string(id->name) + "' is a " + (member[0] == 'f' ? "field" : "method") + " of class '" + cls + "': class '" + std::string(enclosing_class_) +
+                        "' is declared in it but holds no " + cls + ", so name the object it belongs to", id->location);
+        return make_error_code(parse_error_code::syntax_error);
+    }
+    return expression_ptr(std::move(id));
+}
+
+// What a class's body declared stands ahead of it, in the region it stands in
+void parser::place_nested(std::vector<declaration_ptr>& nested, std::vector<declaration_ptr>& out, uint8_t check_mode) {
+    for (auto& declared : nested) {
+        declared->check_mode_attr = check_mode;
+        out.push_back(std::move(declared));
+    }
+    nested.clear();
 }
 
 // a pass records each '<' site with the reading it took; the lookup answers every site over the
@@ -1134,6 +1535,27 @@ checked_result<std::vector<declaration_ptr>> parser::parse() {
     using parsed = checked_result<std::vector<declaration_ptr>>;
     std::optional<parsed> result;
     result.emplace(parse_pass());
+    const auto resolve = [&] { return resolve_nested_classes(*result ? result->value() : recovered_); };
+    const auto parse_again = [&](const std::map<less_place, bool>& a_fixed) {
+        bool moved = true;
+        for (int pass = 0; moved && pass < 4; ++pass) {
+            parser again(*tokens_, symbolizer_, engine_, registered_template_types_, filename_);
+            again.source_ = source_;
+            again.included_as_ = included_as_;
+            again.around_ = around_;
+            again.less_fixed_ = a_fixed;
+            again.inherited_check_mode_ = inherited_check_mode_;
+            again.namespace_queries_ = namespace_queries_;
+            again.unit_classes_ = unit_classes_;
+            again.nested_names_ = nested_names_;
+            again.class_answers_ = class_answers_;
+            again.program_nests_ = program_nests_;
+            result.emplace(again.parse_pass());
+            adopt_pass(again);
+            moved = resolve();
+        }
+    };
+    if (resolve()) { parse_again({}); }
     if (less_sites_.empty()) { return std::move(*result); }
     std::optional<parsed> first_failure;
     std::vector<parse_diagnostic> first_errors;
@@ -1166,12 +1588,7 @@ checked_result<std::vector<declaration_ptr>> parser::parse() {
             first_recovered = recovered_;
             first_failure.emplace(std::move(*result));
         }
-        parser again(*tokens_, symbolizer_, engine_, registered_template_types_, filename_);
-        again.source_ = source_;
-        again.less_fixed_ = std::move(fixed);
-        again.inherited_check_mode_ = inherited_check_mode_;
-        result.emplace(again.parse_pass());
-        adopt_pass(again);
+        parse_again(fixed);
     }
     if (!*result && forced && first_failure) {
         errors_ = std::move(first_errors);
@@ -1187,6 +1604,7 @@ checked_result<std::vector<declaration_ptr>> parser::parse_pass() {
     paren_close_.clear();
     std::vector<declaration_ptr> declarations;
     bool reload_hook_seen = false;
+    if (around_) { stand_at_include(); }
     if (qualify_namespace_classes(*stream_, namespace_stream_)) { stream_ = &namespace_stream_; }
     if (apply_using_declarations(*stream_, using_stream_)) { stream_ = &using_stream_; }
 
@@ -1204,7 +1622,9 @@ checked_result<std::vector<declaration_ptr>> parser::parse_pass() {
             } else {
                 auto decl = std::move(decl_result.value());
                 flush_generic_uses(declarations);
-                if (decl) {
+                if (decl && !splice_include(decl, declarations)) {
+                    place_nested(nested_enums_, declarations, decl->check_mode_attr);
+                    place_nested(nested_classes_, declarations, decl->check_mode_attr);
                     check_reload_hook(*decl, reload_hook_seen);
                     if (decl->get_type() == node_type::variable_decl) {
                         unit_variables_.insert(static_cast<const variable_decl&>(*decl).name_id);
@@ -1238,7 +1658,7 @@ checked_result<std::vector<declaration_ptr>> parser::parse_pass() {
     // Escape-mark + transient-read passes (shared with jaibite loads, which must
     // re-derive the parser-pass flags the serializer does not carry)
     try {
-        if (detail::run_ast_marking_passes(declarations, symbolizer_)) { detail::engine_access::note_execute_elapsed_use(*engine_); }
+        if (detail::run_ast_marking_passes(declarations, symbolizer_, engine_)) { detail::engine_access::note_execute_elapsed_use(*engine_); }
     } catch (const detail::nesting_exhausted& e) {
         report_error_at(std::string(detail::k_nesting_too_deep_listing), e.location());
         return failed_parse();
@@ -1396,11 +1816,7 @@ namespace {
                " name - rename it (e.g. '" + name + "name')";
     }
 
-    // JSON-style map keys: one single token immediately followed by ':'. Literal keys
-    // beyond identifier/string are legal (int/float/char/bool - the runtime map model is
-    // key-type-agnostic); the set must stay single-token so block-vs-map lookahead never
-    // has to parse an expression. Used by BOTH detection sites (looks_like_map_literal
-    // and parse_map_literal's probe) so {1: "a"} and {"s": 0, 1: "a"} agree.
+    // The one-token keys a `{ key:` where a statement starts is recognized by (parser::json_map_ahead)
     bool is_json_map_key_token(token_type type) {
         switch (type) {
             case token_type::identifier:
@@ -1688,6 +2104,7 @@ JAI_NOINLINE checked_result<expression_ptr> parser::primary_rest() {
     // by declaration(), so statement semantics are unchanged. Same three path forms as
     // the directive: "path", <path>, (expr).
     if (match(token_type::include_keyword)) {
+        ++includes_;
         token includeToken = previous();
         if (match(token_type::left_paren)) {
             JAISCRIPT_TRY_ASSIGN(expression_ptr path_expr, expression());
@@ -1733,7 +2150,7 @@ JAI_NOINLINE checked_result<expression_ptr> parser::primary_rest() {
         token typeToken = advance();
         auto [math_id, math_view] = symbolizer_->intern_with_view("math");
         auto math_ident = std::make_shared<identifier_expr>(typeToken.location, math_view, math_id);
-        math_ident->slot_index = lookup_slot(math_id);
+        bind_name(*math_ident);
         auto [kind_id, kind_view] = symbolizer_->intern_with_view(typeToken.lexeme.substr(6));
         return std::make_shared<member_expr>(typeToken.location, math_ident, kind_view, kind_id, false, true);
     }
@@ -1747,7 +2164,7 @@ JAI_NOINLINE checked_result<expression_ptr> parser::primary_rest() {
         advance();   // '::'
         token identToken = advance();
         auto id_expr = std::make_shared<identifier_expr>(identToken.location, identToken.lexeme, get_symbol_id(identToken));
-        id_expr->global_qualified = true;
+        id_expr->binding.global_qualified = true;
         return id_expr;
     }
 
@@ -1789,6 +2206,7 @@ JAI_NOINLINE checked_result<expression_ptr> parser::primary_rest() {
         return id_expr;
     }
 
+    if (check(token_type::template_text)) { return braceless_template_text(); }
     report_error("expected expression", peek());
     return make_error_code(parse_error_code::syntax_error);
 }
@@ -1806,7 +2224,7 @@ bool parser::template_hides(uint64_t symbol_id) const {
     for (size_t b = template_barriers_.size(); b-- > 0;) {
         const template_barrier& barrier = template_barriers_[b];
         for (size_t i = barrier.scope_count; i < top; ++i) {
-            if (function_scope_stack_[i].symbol_to_slot.count(symbol_id)) { return false; }
+            if (function_scope_stack_[i].declares(symbol_id)) { return false; }
         }
         if (std::find(barrier.names.begin(), barrier.names.end(), symbol_id) == barrier.names.end()) { return true; }
         if (barrier.untrusted) { return false; }
@@ -1824,22 +2242,68 @@ void parser::resolve_name(identifier_expr& id) {
             id.name = raw_view;
             id.symbol_id = raw_id;
         }
-        id.global_qualified = true;
-        id.slot_index = SIZE_MAX;
+        id.binding.global_qualified = true;
+        id.binding.slot_index = SIZE_MAX;
         return;
     }
-    id.slot_index = lookup_slot(id.symbol_id);
+    if (!previous().argument) { read_local_enum(id, check(token_type::colon_colon)); }   // a type argument means what it did where it was written
+    if (default_argument_ && !check(token_type::colon_colon)) { check_default_argument_name(id.symbol_id); }
+    bind_name(id);
+}
+
+// C++ [dcl.fct.default]: a default argument names no parameter, no capture and no local of a function or a block around it. A static local
+// has storage of its own, which the lambdas between hold by reference as they do for a body's use
+void parser::check_default_argument_name(uint64_t symbol_id) {
+    const auto refuse = [&](const std::string& kind, const char* rule) {
+        report_error("default value of '" + default_argument_->parameters.back().name + "' names " + kind + " '" +
+                     std::string(symbolizer_->get_string(symbol_id)) + "': a default cannot read " + rule, previous());
+    };
+    const auto named = [symbol_id](const auto& declared) { return declared.symbol_id == symbol_id; };
+    std::vector<lambda_expr*> between;   // from the use out to the declaration; null: a function, which captures nothing
+    size_t at = function_scope_stack_.size();
+    for (const default_argument* from = default_argument_;; from = from->outer) {
+        for (; at > (from ? from->scopes : 0); --at) {
+            const function_scope& scope = function_scope_stack_[at - 1];
+            const auto found = scope.symbol_to_slot.find(symbol_id);
+            const bool function = scope.declares_function(symbol_id);
+            if (found == scope.symbol_to_slot.end() && !function) { between.push_back(scope.owner); continue; }
+            if (from == default_argument_) { return; }   // the default's own
+            if (function) { return refuse("local function", "a local of the surrounding function"); }
+            if (std::find(scope.static_slots.begin(), scope.static_slots.end(), found->second) == scope.static_slots.end() ||
+                std::find(between.begin(), between.end(), nullptr) != between.end()) {
+                return refuse("local", "a local of the surrounding function");
+            }
+            for (lambda_expr* lambda : between) {
+                if (std::any_of(lambda->captures.begin(), lambda->captures.end(), named)) { continue; }
+                lambda_expr::capture held(symbolizer_->get_string(symbol_id), true);
+                held.symbol_id = symbol_id;
+                held.outer_slot = lambda == between.back() ? found->second : SIZE_MAX;
+                lambda->captures.push_back(std::move(held));
+            }
+            return;
+        }
+        if (!from) {
+            if (const auto* declared = program_block_name(symbol_id)) { refuse(declared->variable ? "local" : "local function", "a local of the surrounding function"); }
+            return;
+        }
+        if (std::any_of(from->parameters.begin(), from->parameters.end(), named)) { return refuse("parameter", "a parameter"); }
+        if (from->owner && std::any_of(from->owner->captures.begin(), from->owner->captures.end(), [&](const auto& c) { return named(c) && c.initializer; })) {
+            return refuse("capture", "a capture");
+        }
+        between.push_back(from->owner);
+    }
 }
 
 expression_ptr parser::template_builtin(std::string_view name, const source_location& at, std::vector<expression_ptr> arguments) {
     auto [id, view] = symbolizer_->intern_with_view(name);
     auto callee = std::make_shared<identifier_expr>(at, view, id);
-    callee->global_qualified = true;
+    callee->binding.global_qualified = true;
     return std::make_shared<call_expr>(at, std::move(callee), std::move(arguments));
 }
 
 // A template's text parsed here, under `barrier`: its tokens replace the stream until the body ends
 checked_result<expression_ptr> parser::template_text_body(const std::string& content, const std::string& file, template_barrier barrier) {
+    if (lexer::template_has_code_lines(content)) { return template_code_body(content, file, std::move(barrier)); }
     detail::load_phase_scope reporting(engine_ ? detail::engine_access::load_report_collector(*engine_) : nullptr, file, load_phase::template_compile);
     lexer lex(content, symbolizer_, file);
     const std::vector<token> tokens = lex.tokenize_template(symbolizer_->intern(detail::template_library::k_joiner), symbolizer_->intern(detail::template_library::k_splice));
@@ -1862,6 +2326,105 @@ checked_result<expression_ptr> parser::template_text_body(const std::string& con
     }
     if (errors_.size() != errors_before) { return make_error_code(parse_error_code::syntax_error); }
     return body;
+}
+
+// A template with code lines: an immediately called [](const auto& name, ...) -> web::html, each passed name its parameter under
+// its own spelling (the checker types it from its argument), whose body declares the text buffer, runs the template's statements
+// and returns the buffer. An untrusted template's takes no parameter: args is its render's own.
+JAI_NOINLINE checked_result<expression_ptr> parser::template_code_body(const std::string& content, const std::string& file, template_barrier barrier) {
+    detail::load_phase_scope reporting(engine_ ? detail::engine_access::load_report_collector(*engine_) : nullptr, file, load_phase::template_compile);
+    const auto [buffer_id, buffer_name] = hidden_name("template_text");
+    const uint64_t finish_id = symbolizer_->intern(detail::template_library::k_raw);
+    lexer lex(content, symbolizer_, file);
+    std::vector<token> body = lex.tokenize_template_code({symbolizer_->intern(detail::template_library::k_splice),
+                                                           symbolizer_->intern(detail::template_library::k_text), buffer_id, finish_id});
+    const source_location at{file, 1, 1};
+    std::vector<token> tokens;
+    tokens.reserve(body.size() + 8 * barrier.names.size() + 24);
+    auto synth = [&](token_type a_type, std::string_view a_text) { tokens.push_back(token(a_type, symbolizer_->intern_with_view(a_text).second, at)); };
+    auto name = [&](uint64_t a_id) { tokens.push_back(token(token_type::identifier, symbolizer_->get_string(a_id), a_id, at)); };
+    const std::vector<uint64_t> parameters = barrier.untrusted ? std::vector<uint64_t>{} : barrier.names;
+    synth(token_type::left_bracket, "[");
+    synth(token_type::right_bracket, "]");
+    synth(token_type::left_paren, "(");
+    for (size_t i = 0; i < parameters.size(); ++i) {
+        if (i != 0) { synth(token_type::comma, ","); }
+        synth(token_type::const_keyword, "const");
+        synth(token_type::auto_keyword, "auto");
+        synth(token_type::ampersand, "&");
+        name(parameters[i]);
+    }
+    synth(token_type::right_paren, ")");
+    synth(token_type::arrow, "->");
+    tokens.push_back(token(token_type::identifier, symbolizer_->intern_with_view("web").second, symbolizer_->intern("web"), at));
+    synth(token_type::colon_colon, "::");
+    tokens.push_back(token(token_type::identifier, symbolizer_->intern_with_view("html").second, symbolizer_->intern("html"), at));
+    synth(token_type::left_brace, "{");
+    synth(token_type::string_keyword, "string");
+    name(buffer_id);
+    synth(token_type::equal, "=");
+    tokens.push_back(token(token_type::string_literal, symbolizer_->intern_with_view("").second, at));
+    synth(token_type::semicolon, ";");
+    for (size_t i = 0; i + 1 < body.size(); ++i) { tokens.push_back(std::move(body[i])); }
+    if (!body.empty() && body.back().type != token_type::eof) { tokens.push_back(std::move(body.back())); }
+    synth(token_type::return_keyword, "return");
+    name(finish_id);
+    synth(token_type::left_paren, "(");
+    name(buffer_id);
+    synth(token_type::right_paren, ")");
+    synth(token_type::semicolon, ";");
+    synth(token_type::right_brace, "}");
+    synth(token_type::left_paren, "(");
+    for (size_t i = 0; i < parameters.size(); ++i) {
+        if (i != 0) { synth(token_type::comma, ","); }
+        name(parameters[i]);
+    }
+    synth(token_type::right_paren, ")");
+    tokens.push_back(token(token_type::eof, std::string_view(), at));
+
+    struct restore {   // a nesting error unwinds through here: the stream and the barriers are the caller's again
+        parser& p;
+        const std::vector<token>* stream;
+        size_t current;
+        std::optional<token> pushed_back;
+        size_t barriers;
+        ~restore() {
+            p.stream_ = stream; p.current_ = current; p.pushed_back_token_ = pushed_back;
+            p.template_barriers_.resize(barriers);
+        }
+    } restored{*this, stream_, current_, pushed_back_token_, template_barriers_.size()};
+    stream_ = &tokens; current_ = 0; pushed_back_token_.reset();
+    template_barriers_.push_back(std::move(barrier));
+    const size_t errors_before = errors_.size();
+    auto result = expression();
+    if (result && !is_at_end()) { report_error("unexpected text after the template body", peek()); }
+    paren_close_.erase(&tokens);
+    if (!result) {
+        if (errors_.size() == errors_before) { report_error_at(format_error(result, *symbolizer_), at); }
+        return result.error_value();
+    }
+    if (errors_.size() != errors_before) { return make_error_code(parse_error_code::syntax_error); }
+    return result;
+}
+
+// A run of a code template's text writes the buffer of the function it stands in: the template's own or a web::html function's
+JAI_NOINLINE bool parser::template_text_owned() {
+    const token marker = advance();
+    const uint64_t buffer = peek().symbol_id;
+    if (!function_scope_stack_.empty() && function_scope_stack_.back().symbol_to_slot.count(buffer)) { return true; }
+    report_error("template text inside a function whose result is not web::html: declare it web::html name(...) to give it text", marker);
+    return false;
+}
+
+JAI_NOINLINE checked_result<declaration_ptr> parser::template_text_declaration() {
+    if (!template_text_owned()) { return make_error_code(parse_error_code::syntax_error); }
+    return statement_declaration();
+}
+
+// A code template's text right after a braceless if, else, for or while: the statement a text run makes needs a block
+JAI_NOINLINE checked_result<expression_ptr> parser::braceless_template_text() {
+    report_error("template text after a $ line's if, else, for or while needs braces: write $ if (...) { and close it with $ }", peek());
+    return make_error_code(parse_error_code::syntax_error);
 }
 
 // template(path, a, b, ...): a literal path renders here, in the caller, seeing a, b, ... by name and the program; any other
@@ -1909,7 +2472,7 @@ JAI_NOINLINE checked_result<expression_ptr> parser::template_call() {
     for (const token& n : names) {
         auto id = std::make_shared<identifier_expr>(n.location, n.lexeme, get_symbol_id(n));
         resolve_name(*id);
-        barrier.names.push_back(id->symbol_id);
+        barrier.names.push_back(symbolizer_->intern(enum_decl::written_name(id->name)));
         if (!spelled.empty()) { spelled += ','; }
         spelled += n.lexeme;
         passed.push_back(std::move(id));
@@ -2003,6 +2566,7 @@ JAI_NOINLINE checked_result<expression_ptr> parser::untrusted_template_call(bool
             report_error(unsettled_file_ == resolved_path ? detail::unsettled_source_text(resolved_path) : "template file '" + source + "' cannot be read", name);
             return reported();
         }
+        spliced_files_.back().identity = {};   // judged against the engine's untrusted folders at each parse: its unit keeps no cache
         label = resolved_path;
     }
     template_barrier barrier;
@@ -2042,10 +2606,29 @@ checked_result<expression_ptr> parser::parse_untrusted_template_body() {
     return body;
 }
 
+checked_result<expression_ptr> parser::parse_untrusted_template_code(const std::string& content, const std::string& label) {
+    template_barrier barrier;
+    barrier.names.push_back(symbolizer_->intern("args"));
+    barrier.untrusted = true;
+    auto body = template_code_body(content, label, std::move(barrier));
+    if (body && errors_.empty()) {
+        std::vector<detail::template_library::violation> violations;
+        detail::template_library::untrusted_violations(*body.value(), *symbolizer_, violations);
+        for (const auto& v : violations) { report_error_at(v.message, v.at); }
+    }
+    if (!body && errors_.empty()) { report_error_at(format_error(body, *symbolizer_), source_location{label, 1, 1}); }
+    if (!errors_.empty()) {
+        auto failed = failed_parse();
+        return failed.error_value();
+    }
+    return body;
+}
+
 JAI_NOINLINE checked_result<expression_ptr> parser::new_expression(bool make_shared_spelling) {
     const token& newToken = make_shared_spelling ? advance() : previous();
     if (make_shared_spelling) { advance(); }
     JAISCRIPT_TRY_ASSIGN(type_info_ptr pointee_type, parse_type());
+    if (section_handle_refused(pointee_type, "make_shared")) { return make_error_code(parse_error_code::syntax_error); }
     if (make_shared_spelling) {
         consume_greater_in_generic("expected '>' after make_shared type");
         if (!check(token_type::left_paren)) {
@@ -2101,6 +2684,7 @@ JAI_NOINLINE checked_result<expression_ptr> parser::identifier_expression() {
 
     auto id_expr = std::make_shared<identifier_expr>(identToken.location, identToken.lexeme, get_symbol_id(identToken));
     resolve_name(*id_expr);
+    if (unit_classes_ && !enclosing_class_.empty() && !identToken.argument) { return name_in_class(std::move(id_expr), identToken); }
     return id_expr;
 }
 
@@ -2535,14 +3119,15 @@ JAI_NOINLINE checked_result<type_info_ptr> parser::named_type() {
 
     // User-defined type (potentially templated)
     if (match(token_type::identifier)) {
-        std::string type_name(previous().lexeme);
+        std::string type_name = class_named(previous());
         // ns::Type names a class by its qualified name: a host's (time::date) or one a script namespace declares
         while (check(token_type::colon_colon) &&
                current_ + 1 < stream_->size() && (*stream_)[current_ + 1].type == token_type::identifier) {
             advance();
-            type_name += "::";
-            type_name += advance().lexeme;
+            type_name = class_named(advance(), type_name);
+            names_past_a_class_ = true;
         }
+        if (type_name == "profile::section") { return store_type_info(type_info::make_profile_section(*symbolizer_)); }
 
         // A name followed by type arguments is a template's instance: a host template's (Point<int>), which keeps precedence,
         // else a generic class's (Stack<int>), declared by the unit that names it; the bare name stays an ordinary identifier
@@ -2628,6 +3213,7 @@ JAI_NOINLINE checked_result<type_info_ptr> parser::map_type() {
         "expected '<' after 'map' - 'map' is the built-in map type keyword (map<K, V>); "
         "if this was meant as a variable, rename it"));
     JAISCRIPT_TRY_ASSIGN(type_info_ptr keyType, parse_type());
+    if (check(token_type::ampersand)) { return expected_token(reference_storage_text(keyType, "a map key")); }
     JAISCRIPT_TRY(expect(token_type::comma, "expected ',' after map key type"));
     JAISCRIPT_TRY_ASSIGN(type_info_ptr valueType, parse_type());
     if (check(token_type::ampersand)) { return expected_token(reference_storage_text(valueType, "an element")); }
@@ -2642,6 +3228,7 @@ JAI_NOINLINE checked_result<type_info_ptr> parser::weak_ptr_type() {
         return make_error_code(parse_error_code::syntax_error);
     }
     JAISCRIPT_TRY_ASSIGN(type_info_ptr pointee_type, parse_type());
+    if (section_handle_refused(pointee_type, "a weak_ptr")) { return make_error_code(parse_error_code::syntax_error); }
     consume_greater_in_generic("expected '>' after weak_ptr type");
     return weak_ptr_type_of(pointee_type);
 }
@@ -2659,8 +3246,16 @@ JAI_NOINLINE checked_result<type_info_ptr> parser::shared_ptr_type() {
         return make_error_code(parse_error_code::syntax_error);
     }
     JAISCRIPT_TRY_ASSIGN(type_info_ptr pointee_type, parse_type());
+    if (section_handle_refused(pointee_type, "a shared_ptr")) { return make_error_code(parse_error_code::syntax_error); }
     consume_greater_in_generic("expected '>' after shared_ptr type");
     return shared_ptr_type_of(pointee_type);
+}
+
+// profile::section is a builtin kind whose copies are already one section: no handle holds it
+JAI_NOINLINE bool parser::section_handle_refused(const type_info_ptr& a_pointee, std::string_view a_handle) {
+    if (!a_pointee || a_pointee->base_type != script_value_type::jai_profile_section_type) { return false; }
+    report_error("profile::section is no class for " + std::string(a_handle) + ": a section already shares, every copy of it is the same section", previous());
+    return true;
 }
 
 JAI_NOINLINE type_info_ptr parser::byte_element_type() {
@@ -2849,69 +3444,34 @@ bool parser::json_map_ahead(size_t offset) const {
     return at + 1 < stream_->size() && is_json_map_key_token((*stream_)[at].type) && (*stream_)[at + 1].type == token_type::colon;
 }
 
-// Helper function to check if { starts a map literal (as opposed to a block statement)
-// This avoids using exceptions for control flow
-// At a key token: the key (one token, or a name qualified with ::) is followed by ':'. Leaves the position past the key.
-bool parser::json_map_key_follows() {
-    const bool name = check(token_type::identifier);
-    advance();
-    while (name && check(token_type::colon_colon)) {
-        advance();
-        if (!check(token_type::identifier)) { return false; }
-        advance();
-    }
-    return check(token_type::colon);
-}
-
-bool parser::looks_like_map_literal() {
-    // Save position for lookahead
-    size_t savedPos = current_;
-
-    // Consume the {
-    advance();
-
-    // Empty braces {} is an empty map
-    if (check(token_type::right_brace)) {
-        current_ = savedPos;
-        return true;
-    }
-
-    // Check for keywords that indicate a block statement, not a map
-    if (check(token_type::auto_keyword) || check(token_type::var_keyword) ||
-        check(token_type::if_keyword) || check(token_type::while_keyword) ||
-        check(token_type::for_keyword) || check(token_type::return_keyword) ||
-        check(token_type::class_keyword) || check(token_type::function_keyword)) {
-        current_ = savedPos;
-        return false;
-    }
-
-    // Check for function calls: identifier followed by (
-    // This indicates a block with statements, not a map
-    if (check(token_type::identifier)) {
-        advance(); // consume identifier
-        if (check(token_type::left_paren)) {
-            current_ = savedPos;
-            return false;
+// A '{' where an expression starts opens a map or nothing: {}, {{key, value}, ...} or {key: value, ...}, the key any expression, so its ':'
+// comes before the entry ends (a ternary's own ':' answers its '?', and a comma in f<int, int>(1) ends no entry)
+bool parser::looks_like_map_literal() const {
+    const token_type first = (*stream_)[current_ + 1].type;
+    if (first == token_type::right_brace || first == token_type::left_brace) { return true; }
+    int depth = 0, ternaries = 0, angles = 0;
+    for (size_t i = current_ + 1; i < stream_->size(); ++i) {
+        const token_type kind = (*stream_)[i].type;
+        switch (kind) {
+            case token_type::left_paren: case token_type::left_bracket: case token_type::left_brace: ++depth; break;
+            case token_type::right_paren: case token_type::right_bracket: case token_type::right_brace:
+                if (--depth < 0) { return false; }
+                break;
+            case token_type::less: if (depth == 0) { ++angles; } break;
+            case token_type::greater: if (depth == 0) { --angles; } break;
+            case token_type::question: if (depth == 0) { ++ternaries; } break;
+            case token_type::colon:
+                if (depth == 0 && ternaries-- == 0) { return true; }
+                break;
+            case token_type::comma:
+                if (depth == 0 && angles <= 0) { return false; }
+                break;
+            case token_type::semicolon:
+                if (depth == 0) { return false; }
+                break;
+            default: break;
         }
-        current_ = savedPos + 1; // back to after {
     }
-
-    // Check for JSON-style map: one key token (identifier/string/int/float/char/bool), or a qualified name (E::v),
-    // followed by ':'
-    if (is_json_map_key_token(peek().type)) {
-        const bool isMap = json_map_key_follows();
-        current_ = savedPos;
-        return isMap;
-    }
-
-    // Check for C++ style map: {{ ...
-    if (check(token_type::left_brace)) {
-        current_ = savedPos;
-        return true;
-    }
-
-    // Default: not a map (could be block or other construct)
-    current_ = savedPos;
     return false;
 }
 
@@ -2926,32 +3486,18 @@ checked_result<expression_ptr> parser::parse_map_literal() {
         return std::make_shared<map_literal_expr>(startLoc, std::vector<std::pair<expression_ptr, expression_ptr>>());
     }
 
-    // Save position to check for JSON style
-    size_t savedPos = current_;
-
-    // Check if it's JSON style by looking for "key": value pattern
-    bool isJsonStyle = false;
-
-    // First, check if the first token could be a key (identifier/string/int/float/
-    // char/bool - keep in lockstep with looks_like_map_literal via is_json_map_key_token)
-    if (is_json_map_key_token(peek().type)) {
-        isJsonStyle = json_map_key_follows();
-        current_ = savedPos;
-    }
-
     std::vector<std::pair<expression_ptr, expression_ptr>> entries;
     entries.reserve(8);
 
-    if (isJsonStyle) {
+    if (!check(token_type::left_brace)) {
         // Parse JSON style: {key: value, key2: value2} or {"key": value}
         do {
             expression_ptr key;
 
-            // a bare identifier key is its name as a string: {x: 10} is {"x": 10}; a qualified name is its value
-            if (check(token_type::identifier) && current_ + 1 < stream_->size() && (*stream_)[current_ + 1].type != token_type::colon_colon) {
+            // a bare identifier key is its name as a string: {x: 10} is {"x": 10}; any other key is an expression's value
+            if (check(token_type::identifier) && (*stream_)[current_ + 1].type == token_type::colon) {
                 key = identifier_map_key();
             } else {
-                // Parse as expression (for quoted strings or computed keys)
                 JAISCRIPT_TRY_ASSIGN(key, expression());
             }
 
@@ -3030,7 +3576,7 @@ static bool enum_initializer_value(const expression* e, const enum_decl& d, std:
                 name = static_cast<const identifier_expr*>(e)->name;
             } else {
                 const auto* m = static_cast<const member_expr*>(e);
-                if (m->null_safe || m->is_arrow || !m->object || !spells_enum_name(m->object.get(), d.name)) {
+                if (m->null_safe || !m->object || !spells_enum_name(m->object.get(), d.name)) {
                     why = "needs a constant integer";
                     return false;
                 }
@@ -3373,7 +3919,7 @@ bool parser::less_site_reading(const jai::expression& a_head) {
     for (const std::string& part : current_namespace_path_) { query.space += (query.space.empty() ? "" : "::") + part; }
     const identifier_expr* root = less_head_root(a_head);
     if (a_head.get_type() == node_type::identifier_expr) {
-        query.form = root->global_qualified ? detail::less_head::global : detail::less_head::bare;
+        query.form = root->binding.global_qualified ? detail::less_head::global : detail::less_head::bare;
         query.head = std::string(root->name);
     } else if (root && static_cast<const member_expr&>(a_head).is_static) {
         query.form = detail::less_head::qualified;
@@ -3751,19 +4297,23 @@ declaration_ptr parser::parse_generic_text(const std::vector<token>& text, detai
     const size_t saved_generics = file_generics_.size();
     std::vector<std::string> saved_namespace = std::move(current_namespace_path_);
     std::vector<function_scope> saved_scopes = std::move(function_scope_stack_);
-    std::vector<uint64_t> saved_block_variables = std::move(program_block_variables_);
+    std::vector<declared_name> saved_block_names = std::move(program_block_names_);
     std::vector<size_t> saved_block_marks = std::move(program_block_marks_);
+    const std::string saved_include = std::exchange(included_as_, {});
+    const include_names* const saved_around = std::exchange(around_, nullptr);
     std::vector<template_barrier> saved_barriers = std::move(template_barriers_);
     const jump_targets saved_jumps = jumps_;
     const int saved_nesting = nesting_depth_;
     const size_t saved_boundary = slot_lookup_boundary_;
+    const default_argument* const saved_default = std::exchange(default_argument_, nullptr);
     const bool saved_flags[] = {in_switch_case_, in_coroutine_, in_constructor_, returns_reference_, coroutine_body_pending_, returns_value_};
     generic_uses_.clear(); current_namespace_path_.clear(); function_scope_stack_.clear(); template_barriers_.clear();
-    program_block_variables_.clear(); program_block_marks_.clear();
+    program_block_names_.clear(); program_block_marks_.clear();
     jumps_ = {}; nesting_depth_ = 0; slot_lookup_boundary_ = 0;
     in_switch_case_ = in_coroutine_ = in_constructor_ = returns_reference_ = coroutine_body_pending_ = returns_value_ = false;
     stream_ = &text; current_ = 0; pushed_back_token_.reset();
     const size_t errors_before = errors_.size();
+    std::map<std::string, std::string> saved_answers = std::exchange(class_answers_, {});   // it holds what this text asks
     std::vector<less_site> readings;
     const std::vector<type_parameter_name> saved_parameters = generic_type_parameters_;   // a generic class's stay types in its generic methods
     std::vector<less_site>* const saved_readings = generic_text_readings_;
@@ -3774,6 +4324,8 @@ declaration_ptr parser::parse_generic_text(const std::vector<token>& text, detai
     auto parsed = declaration();
     generic_type_parameters_ = saved_parameters;
     generic_text_readings_ = saved_readings;
+    if (definition) { for (const auto& [asked, answer] : class_answers_) { if (!answer.empty()) { definition->class_answers.emplace(asked, answer); } } }
+    class_answers_.merge(saved_answers);
     if (definition) {   // each site's reading rides its '<': an instance's parse reads the text as its declaration did
         for (const less_site& site : readings) {
             for (token& t : definition->tokens) {
@@ -3786,10 +4338,12 @@ declaration_ptr parser::parse_generic_text(const std::vector<token>& text, detai
     generic_uses_ = std::move(saved_uses);
     current_namespace_path_ = std::move(saved_namespace);
     function_scope_stack_ = std::move(saved_scopes);
-    program_block_variables_ = std::move(saved_block_variables);
+    program_block_names_ = std::move(saved_block_names);
     program_block_marks_ = std::move(saved_block_marks);
+    included_as_ = saved_include;
+    around_ = saved_around;
     template_barriers_ = std::move(saved_barriers);
-    jumps_ = saved_jumps; nesting_depth_ = saved_nesting; slot_lookup_boundary_ = saved_boundary;
+    jumps_ = saved_jumps; nesting_depth_ = saved_nesting; slot_lookup_boundary_ = saved_boundary; default_argument_ = saved_default;
     in_switch_case_ = saved_flags[0]; in_coroutine_ = saved_flags[1]; in_constructor_ = saved_flags[2];
     returns_reference_ = saved_flags[3]; coroutine_body_pending_ = saved_flags[4]; returns_value_ = saved_flags[5];
     paren_close_.erase(&text);
@@ -3836,9 +4390,7 @@ checked_result<declaration_ptr> parser::generic_declaration(const generic_site& 
         current_ = end;
         return make_error_code(parse_error_code::syntax_error);
     };
-    if (in_function_scope()) {
-        return refuse("generic '" + std::string(name.lexeme) + "' is declared inside a function body: a generic is declared at program scope, in a namespace or in a class", name);
-    }
+    if (site.kind != detail::generic_kind::method && in_block()) { refuse_in_block("generic", name); }
     if (!generic_parameters(*definition, site.name_at + 1, list_end)) {
         current_ = end;
         return make_error_code(parse_error_code::syntax_error);
@@ -3870,9 +4422,10 @@ checked_result<declaration_ptr> parser::generic_declaration(const generic_site& 
         return make_error_code(parse_error_code::syntax_error);
     }
     const declaration_ptr parsed = parse_generic_text(detail::generic_instance_tokens(*definition, {}, definition->name, *symbolizer_), definition.get());
-    definition->stamp = detail::generic_stamp(definition->tokens);
+    definition->stamp = detail::generic_stamp(definition->tokens, definition->class_answers);
     current_ = end;
     if (!parsed) { return make_error_code(parse_error_code::syntax_error); }
+    detail::collect_unit_imports({parsed}, definition->imports);
     if (is_class) {
         const jai::declaration* d = parsed.get();
         while (d && d->get_type() == node_type::namespace_decl && !static_cast<const namespace_decl*>(d)->declarations.empty()) {
@@ -4072,6 +4625,15 @@ JAI_NOINLINE checked_result<expression_ptr> parser::static_member_access(express
         return make_error_code(parse_error_code::syntax_error);
     }
     const token name = advance();
+    names_past_a_class_ = true;
+    if (unit_classes_ && nested_class_named(name.lexeme)) {
+        if (const std::string cls = detail::static_path_of(expr.get()); !cls.empty()) {
+            if (const std::string member = class_member(cls, name.lexeme); names_a_class(member)) {
+                const auto [nested_id, nested] = symbolizer_->intern_with_view(nested_class(member, name));
+                return std::make_shared<identifier_expr>(name.location, nested, nested_id);
+            }
+        }
+    }
     return std::make_shared<member_expr>(name.location, expr, name.lexeme, get_symbol_id(name), false, true);
 }
 
@@ -4230,6 +4792,21 @@ expression_ptr parser::desugar_incdec(const token& op, const expression_ptr& tar
     return node;
 }
 
+// What a chain of members and elements starts from: (c ? a : b) in (c ? a : b).x[i]
+static expression_ptr& chain_base(expression_ptr& chain) {
+    expression_ptr* base = &chain;
+    while (*base) {
+        if ((*base)->get_type() == node_type::binary_expr && static_cast<binary_expr*>(base->get())->op.type == token_type::left_bracket) {
+            base = &static_cast<binary_expr*>(base->get())->left;
+        } else if (auto* m = (*base)->get_type() == node_type::member_expr ? static_cast<member_expr*>(base->get()) : nullptr; m && !m->is_static && !m->null_safe) {
+            base = &m->object;
+        } else {
+            break;
+        }
+    }
+    return *base;
+}
+
 // The C++ lvalues past names, members, elements and cast<T&> as an assignment target: a conditional of lvalues reads its
 // arms as references, an assignment yields the reference it stored through, and a prefix ++/-- on a name is that
 // assignment (`x += 1` yielding x); anything else stays as written and raises as a non-lvalue
@@ -4258,16 +4835,8 @@ expression_ptr parser::lvalue_target(const expression_ptr& target) {
         case node_type::binary_expr:
         case node_type::member_expr: {
             // an element or member of a conditional of lvalues names storage in the arm it picks: (c ? a : b)[i] = v
-            jai::expression* container = target.get();
-            while (true) {
-                if (container->get_type() == node_type::binary_expr && static_cast<binary_expr*>(container)->op.type == token_type::left_bracket) {
-                    container = static_cast<binary_expr*>(container)->left.get();
-                } else if (container->get_type() == node_type::member_expr && !static_cast<member_expr*>(container)->is_static) {
-                    container = static_cast<member_expr*>(container)->object.get();
-                } else {
-                    break;
-                }
-            }
+            expression_ptr whole = target;
+            jai::expression* container = chain_base(whole).get();
             if (container->get_type() == node_type::ternary_expr && detail::lvalue_capable(container)) {
                 auto* c = static_cast<ternary_expr*>(container);
                 c->then_expression = bound_reference(c->then_expression);
@@ -4280,25 +4849,33 @@ expression_ptr parser::lvalue_target(const expression_ptr& target) {
     }
 }
 
-expression_ptr parser::bound_reference(const expression_ptr& piece) {
-    if (piece->get_type() == node_type::cast_expr && static_cast<cast_expr*>(piece.get())->by_reference) { return piece; }
-    auto cast = std::make_shared<cast_expr>(piece->location, store_type_info(type_info::make_any(*symbolizer_)), true, lvalue_target(piece));
+// Out of the walks below, which recurse through nested conditionals: making the type takes most of a frame
+JAI_NOINLINE std::shared_ptr<cast_expr> parser::implicit_reference(const source_location& at, expression_ptr operand) {
+    auto cast = std::make_shared<cast_expr>(at, store_type_info(type_info::make_any(*symbolizer_)), true, std::move(operand));
     cast->implicit_ref = true;
     return cast;
 }
 
-// A conditional whose arms both name storage, where a reference may bind it (an argument, a T& declaration, default or return,
-// a cast<T&> operand), reads its arms as references, so the binding names the variable the condition picks (C++)
+expression_ptr parser::bound_reference(const expression_ptr& piece) {
+    if (piece->get_type() == node_type::cast_expr && static_cast<cast_expr*>(piece.get())->by_reference) { return piece; }
+    return implicit_reference(piece->location, lvalue_target(piece));
+}
+
+// A conditional whose arms both name storage, where a reference may bind it or a part of it (an argument, a T& declaration,
+// default or return, a cast<T&> operand, the receiver of a method that writes its storage), reads its arms as references, so the
+// binding names the variable the condition picks (C++), or its member or element; a call is a reference already where it returns T&,
+// and `this` becomes one where the conditional's place is taken (type_checker::infer_ternary): a handle parameter takes its handle
 expression_ptr parser::bound_conditional(expression_ptr value) {
-    if (!detail::conditional_names_storage(value.get())) { return value; }
-    auto* c = static_cast<ternary_expr*>(value.get());
+    const expression_ptr& picked = chain_base(value);
+    if (!detail::conditional_may_name_storage(picked.get())) { return value; }
+    auto* c = static_cast<ternary_expr*>(picked.get());
     for (expression_ptr* arm : {&c->then_expression, &c->else_expression}) {
         if ((*arm)->get_type() == node_type::ternary_expr) {
             *arm = bound_conditional(*arm);
-        } else if ((*arm)->get_type() != node_type::cast_expr || !static_cast<cast_expr*>(arm->get())->by_reference) {
+        } else if ((*arm)->get_type() != node_type::call_expr && (*arm)->get_type() != node_type::this_expr &&
+                   ((*arm)->get_type() != node_type::cast_expr || !static_cast<cast_expr*>(arm->get())->by_reference)) {
             // a member may name no storage (an enumerator, a computed property): the arm keeps its value then
-            auto cast = std::make_shared<cast_expr>((*arm)->location, store_type_info(type_info::make_any(*symbolizer_)), true, *arm);
-            cast->implicit_ref = true;
+            auto cast = implicit_reference((*arm)->location, *arm);
             cast->binding_ref = true;
             *arm = cast;
         }
@@ -4310,7 +4887,7 @@ expression_ptr parser::bound_conditional(expression_ptr value) {
 // as the object it names (C++ *this), a reference to it
 expression_ptr parser::reference_binding(expression_ptr value) {
     if (value && value->get_type() == node_type::this_expr && !enclosing_class_.empty()) {
-        return std::make_shared<cast_expr>(value->location, store_type_info(type_info::make_object(*symbolizer_, enclosing_class_)), true, std::move(value));
+        return detail::this_by_reference(store_type_info(type_info::make_object(*symbolizer_, enclosing_class_)), std::move(value));
     }
     return bound_conditional(std::move(value));
 }
@@ -4367,6 +4944,10 @@ checked_result<declaration_ptr> parser::declaration_body() {
         case token_type::return_keyword: case token_type::break_keyword: case token_type::continue_keyword: case token_type::try_keyword:
         case token_type::switch_keyword: case token_type::fallthrough_keyword:
             return statement_declaration();
+        case token_type::static_keyword:   // here, where the token is already switched on: no statement pays a test for it
+            return static_local_declaration();
+        case token_type::template_text:
+            return template_text_declaration();
         default:
             break;
     }
@@ -4392,15 +4973,12 @@ JAI_NOINLINE checked_result<declaration_ptr> parser::declaration_rest() {
     }
 
     if (match(token_type::nocopy_keyword)) {
-        const token at = previous();
         JAISCRIPT_TRY(expect(token_type::class_keyword, "expected 'class' after 'nocopy'"));
-        reject_class_in_function_body(at);
         JAISCRIPT_TRY_ASSIGN(auto result, class_declaration(true));
         match(token_type::semicolon);
         return result;
     }
     if (match(token_type::class_keyword)) {
-        reject_class_in_function_body(previous());
         JAISCRIPT_TRY_ASSIGN(auto result, class_declaration());
         match(token_type::semicolon);  // Consume optional semicolon after class
         return result;
@@ -4428,7 +5006,11 @@ JAI_NOINLINE checked_result<declaration_ptr> parser::declaration_rest() {
         return result;
     }
 
-    if (match(token_type::enum_keyword)) { return enum_declaration(); }
+    if (match(token_type::enum_keyword)) {
+        JAISCRIPT_TRY_ASSIGN(auto result, enum_declaration());
+        match(token_type::semicolon);  // Consume optional semicolon after enum
+        return result;
+    }
 
     if (callable_type_ahead()) { return callable_typed_declaration(); }
 
@@ -4680,21 +5262,34 @@ JAI_NOINLINE checked_result<declaration_ptr> parser::declaration_rest() {
 // Helper method implementations
 JAI_NOINLINE checked_result<expression_ptr> parser::finish_call(expression_ptr callee) {
     std::vector<expression_ptr> arguments;
+    bool first_string_literal = false;
 
     if (!check(token_type::right_paren)) {
         // Reserve capacity for common case of 2-4 arguments
         arguments.reserve(4);
         do {
             JAISCRIPT_TRY_ASSIGN(auto arg, expression());
+            if (arguments.empty()) { first_string_literal = arg->get_type() == node_type::literal_expr && static_cast<const literal_expr&>(*arg).value.is_string(); }
             arguments.push_back(bound_conditional(std::move(arg)));
         } while (match(token_type::comma));
     }
 
     JAISCRIPT_TRY(expect(token_type::right_paren, "expected ')' after arguments"));
-    return std::make_shared<call_expr>(previous().location, callee, std::move(arguments));
+    if (auto* method = callee->get_type() == node_type::member_expr ? static_cast<member_expr*>(callee.get()) : nullptr; method && !method->is_static && writes_receiver_storage(method->member)) {
+        method->object = bound_conditional(std::move(method->object));   // it writes the variable the condition picks
+    }
+    auto call = std::make_shared<call_expr>(previous().location, callee, std::move(arguments));
+    call->first_string_literal = first_string_literal;
+    return call;
 }
 
 JAI_NOINLINE checked_result<expression_ptr> parser::finish_member_access(expression_ptr object, bool is_arrow) {
+    if (conversion_operator_head(current_)) {
+        const token head = advance();
+        const std::string_view name = detail::conversion_method_name(conversion_operator_kind(advance().type));
+        auto [name_id, name_view] = symbolizer_->intern_with_view(std::string(name));
+        return std::make_shared<member_expr>(head.location, object, name_view, name_id, is_arrow);
+    }
     if (is_keyword_word(peek().type)) {
         token name = advance();
         return std::make_shared<member_expr>(name.location, object, name.lexeme, get_symbol_id(name), is_arrow);
@@ -4704,7 +5299,19 @@ JAI_NOINLINE checked_result<expression_ptr> parser::finish_member_access(express
     return std::make_shared<member_expr>(name.location, object, name.lexeme, member_id, is_arrow);
 }
 
-checked_result<std::vector<parameter>> parser::parse_parameter_list() {
+// An operator is given its operand's value, never the variable: a const T& to what a copy leaves equal in every way is that value, as a T is
+static void take_operands_by_value(std::vector<parameter>& operands) {
+    for (parameter& p : operands) {
+        if (!p.is_reference || !p.is_const || !p.type) { continue; }
+        switch (p.type->base_type) {
+            case script_value_type::jai_int_type: case script_value_type::jai_float_type: case script_value_type::jai_bool_type: case script_value_type::jai_char_type:
+            case script_value_type::jai_string_type: case script_value_type::jai_shared_ptr_type: p.is_reference = false; break;
+            default: break;
+        }
+    }
+}
+
+checked_result<std::vector<parameter>> parser::parse_parameter_list(lambda_expr* owner) {
     std::vector<parameter> params;
 
     if (std::exchange(postfix_marker_ahead_, false) && check(token_type::int_keyword) && current_ + 1 < stream_->size() &&
@@ -4782,12 +5389,12 @@ checked_result<std::vector<parameter>> parser::parse_parameter_list() {
             param.symbol_id = symbolizer_->intern(name);
             param.untyped = untyped;
 
-            if (match(token_type::equal)) {
-                JAISCRIPT_TRY_ASSIGN(param.default_value, expression());
-                if (is_reference) { param.default_value = bound_conditional(std::move(param.default_value)); }
-            }
-
             params.push_back(std::move(param));
+            if (match(token_type::equal)) {
+                const default_argument parsing(*this, params, owner);
+                JAISCRIPT_TRY_ASSIGN(expression_ptr value, expression());
+                params.back().default_value = is_reference ? reference_binding(std::move(value)) : std::move(value);
+            }
         } while (match(token_type::comma));
     }
 
@@ -4839,7 +5446,15 @@ JAI_NOINLINE checked_result<void> parser::lambda_captures(lambda_expr& lambda) {
         if (cap.symbol_id != UINT64_MAX && !cap.initializer && !template_barriers_.empty() && template_hides(cap.symbol_id)) {
             report_error("a lambda in a template captures '" + std::string(cap.name) + "', which the template does not see", previous());
         }
-        if (cap.symbol_id != UINT64_MAX && !cap.initializer) cap.outer_slot = lookup_capture_slot(cap.symbol_id);   // an init-capture names no outer variable
+        if (!cap.initializer) { read_local_enum(cap, false); }
+        if (cap.symbol_id != UINT64_MAX && !cap.initializer && names_static_local(cap.symbol_id)) {
+            report_error("'" + std::string(cap.name) + "' is a static local: a lambda reaches it without capturing it; drop it from the capture list", previous());
+        }
+        if (cap.symbol_id == UINT64_MAX || cap.initializer) { continue; }   // an init-capture names no outer variable
+        if (default_argument_) { check_default_argument_name(cap.symbol_id); }
+        name_binding taken;
+        cap.outer_slot = lookup_slot(cap.symbol_id, &taken);
+        cap.past_block = taken.past_block;
     }
     return expect(token_type::right_bracket, "expected ']' after capture list");
 }
@@ -4862,7 +5477,7 @@ checked_result<expression_ptr> parser::finish_lambda_after_captures(std::shared_
 // The parameters and the optional trailing return type
 JAI_NOINLINE checked_result<void> parser::lambda_signature(lambda_expr& lambda) {
     JAISCRIPT_TRY(expect(token_type::left_paren, "expected '(' for lambda parameters"));
-    JAISCRIPT_TRY_ASSIGN(lambda.parameters, parse_parameter_list());
+    JAISCRIPT_TRY_ASSIGN(lambda.parameters, parse_parameter_list(&lambda));
     JAISCRIPT_TRY(expect(token_type::right_paren, "expected ')' after parameters"));
     if (const_method_suffix()) { return make_error_code(parse_error_code::syntax_error); }
 
@@ -4931,7 +5546,7 @@ checked_result<expression_ptr> parser::arrow_function_expression() {
         lambda->parameters.push_back(std::move(param));
     } else {
         JAISCRIPT_TRY(expect(token_type::left_paren, "expected '(' for arrow function parameters"));
-        JAISCRIPT_TRY_ASSIGN(lambda->parameters, parse_parameter_list());
+        JAISCRIPT_TRY_ASSIGN(lambda->parameters, parse_parameter_list(lambda.get()));
         JAISCRIPT_TRY(expect(token_type::right_paren, "expected ')' after arrow function parameters"));
     }
     JAISCRIPT_TRY(expect(token_type::fat_arrow, "expected '=>' after arrow function parameters"));
@@ -4963,10 +5578,7 @@ checked_result<expression_ptr> parser::finish_lambda_body(std::shared_ptr<lambda
     in_coroutine_ = false;
     coroutine_scope ctor_scope{in_constructor_, in_constructor_};
     in_constructor_ = false;
-    coroutine_scope ref_return_scope{returns_reference_, returns_reference_};
-    returns_reference_ = lambda->return_type && lambda->return_type->base_type == script_value_type::jai_reference_type;
-    coroutine_scope value_return_scope{returns_value_, returns_value_};
-    returns_value_ = declares_a_value(lambda->return_type.get());
+    returns_scope returned(*this, lambda->return_type.get());
     if (expression_body && !check(token_type::left_brace)) { return lambda_expression_body(std::move(lambda)); }
     if (check(token_type::identifier) && peek().lexeme == "mutable") {
         report_foreign(detail::foreign_word::mutable_lambda, peek());
@@ -4993,12 +5605,14 @@ checked_result<expression_ptr> parser::finish_lambda_body(std::shared_ptr<lambda
 // An arrow function's one expression, its value returned; finish_lambda_body has entered the function scope
 JAI_NOINLINE checked_result<expression_ptr> parser::lambda_expression_body(std::shared_ptr<lambda_expr> lambda) {
     const source_location at = peek().location;
+    const size_t around = includes_;
     auto value = expression();
     if (!value) {
         exit_function_scope();
         return value.error_value();
     }
     std::vector<declaration_ptr> body;
+    if (std::exchange(includes_, around) != around) { name_variables(body, outer_variables(0), at); }
     auto ret = std::make_shared<return_stmt>(at, returns_reference_ ? reference_binding(value.value()) : value.value());
     discard_returned_call(*ret);
     body.push_back(std::make_shared<statement_decl>(at, ret));
@@ -5143,6 +5757,8 @@ checked_result<statement_ptr> parser::statement_body() {
         case token_type::try_keyword: advance(); return try_statement();
         case token_type::switch_keyword: advance(); return switch_statement();
         case token_type::import_keyword: advance(); return import_statement();
+        case token_type::include_keyword: if (literal_include_ahead()) { return include_statement(); } break;
+        case token_type::class_keyword: case token_type::nocopy_keyword: case token_type::namespace_keyword: return refused_statement();
         case token_type::fallthrough_keyword: advance(); return fallthrough_statement();
         default:
             break;
@@ -5163,6 +5779,43 @@ JAI_NOINLINE checked_result<statement_ptr> parser::import_statement() {
     return statement_ptr(std::make_shared<block_stmt>(at, std::vector<declaration_ptr>{std::move(imported)}));
 }
 
+// `if (debug) include "extra.jai";`: the file as a block of its own. A computed path is an expression, whose file runs where it is reached
+JAI_NOINLINE checked_result<statement_ptr> parser::include_statement() {
+    const source_location at = peek().location;
+    block_scope_guard block(*this);
+    std::vector<declaration_ptr> declarations;
+    const size_t around = includes_;
+    JAISCRIPT_TRY(block_declaration(declarations));
+    includes_ = around;
+    return name_outer_variables(std::make_shared<block_stmt>(at, std::move(declarations)));
+}
+
+bool parser::literal_include_ahead() const {
+    const auto kind = [&](size_t ahead) { return current_ + ahead < stream_->size() ? (*stream_)[current_ + ahead].type : token_type::eof; };
+    if (kind(1) != token_type::left_paren) { return true; }
+    return kind(2) == token_type::string_literal && kind(3) == token_type::right_paren && kind(4) == token_type::semicolon;
+}
+
+// A class or a namespace as the one statement of an if, a loop or a case: refused as one in braces is
+JAI_NOINLINE checked_result<statement_ptr> parser::refused_statement() {
+    const source_location at = peek().location;
+    block_scope_guard block(*this);
+    JAISCRIPT_TRY_ASSIGN(declaration_ptr refused, declaration());
+    return statement_ptr(std::make_shared<block_stmt>(at, std::vector<declaration_ptr>{std::move(refused)}));
+}
+
+// The statement of a branch, a loop or a case. One that includes a file is a block of its own, as every such statement is in C++: the file's names
+// end with it, and a loop's next turn declares them again
+checked_result<statement_ptr> parser::substatement() {
+    block_scope_guard block(*this);
+    const size_t around = includes_;
+    auto body = statement();
+    if (!body || std::exchange(includes_, around) == around || body.value()->get_type() == node_type::block_stmt) { return body; }
+    const source_location at = body.value()->location;
+    if (in_function_scope()) { function_scope_stack_.back().block_marks.back().includes = true; }
+    return name_outer_variables(std::make_shared<block_stmt>(at, std::vector<declaration_ptr>{std::make_shared<statement_decl>(at, std::move(body.value()))}));
+}
+
 JAI_NOINLINE checked_result<statement_ptr> parser::fallthrough_statement() {
     if (!in_switch_case_) {
         report_error("'fallthrough' can only be used inside a switch case", previous());
@@ -5179,7 +5832,7 @@ JAI_NOINLINE checked_result<statement_ptr> parser::case_body_statement() {
     const size_t errors_before = errors_.size();
     const std::optional<token> pushed_before = pushed_back_token_;
     const token at = peek();
-    auto stmt = statement();
+    auto stmt = substatement();
     if (stmt) { return stmt; }
     current_ = start;
     errors_.resize(errors_before);
@@ -5204,45 +5857,161 @@ checked_result<statement_ptr> parser::block_statement() {
     block_scope_guard block_scope(*this);
     nesting_guard nesting(nesting_depth_);
 
-    while (!check(token_type::right_brace) && !is_at_end()) {
-        JAISCRIPT_TRY_ASSIGN(declaration_ptr decl, declaration());
-        if (!splice_include(decl, declarations)) { declarations.push_back(std::move(decl)); }
-    }
+    const size_t around = includes_;
+    while (!check(token_type::right_brace) && !is_at_end()) { JAISCRIPT_TRY(block_declaration(declarations)); }
+    includes_ = around;
 
     JAISCRIPT_TRY(expect(token_type::right_brace, "expected '}' after block"));
 
-    return std::make_shared<block_stmt>(leftBrace.location, std::move(declarations));
+    return name_outer_variables(std::make_shared<block_stmt>(leftBrace.location, std::move(declarations)));
 }
 
-// A class is a program-scope type: a function or lambda body cannot declare one, written there or pasted in by an include
-void parser::reject_class_in_function_body(const token& at) {
-    if (function_scope_stack_.empty()) { return; }
-    if (!splice_spelled_.empty()) {
-        report_error("an include inside a function body cannot declare class '" + std::string(peek().lexeme) +
-                     "' (a class is a program-scope type and the included text is the function's own); import '" + splice_spelled_.back() + "' instead", at);
-        return;
+checked_result<void> parser::block_declaration(std::vector<declaration_ptr>& out) {
+    const size_t before = includes_;
+    const size_t declared = in_function_scope() ? function_scope_stack_.back().shadow_undo.size() : 0;
+    JAISCRIPT_TRY_ASSIGN(declaration_ptr decl, declaration());
+    if (splice_include(decl, out)) { return {}; }
+    if (decl && decl->get_type() == node_type::include_decl) { ++includes_; }
+    if (includes_ != before && in_function_scope()) { name_block_variables(out, declared, decl->location); }
+    out.push_back(std::move(decl));
+    return {};
+}
+
+// The variables of the function with a slot, as they were visible before the declarations from undo_from on, in the order declared
+parser::variable_slots parser::outer_variables(size_t undo_from) const {
+    const auto& scope = function_scope_stack_.back();
+    auto visible = scope.symbol_to_slot;
+    for (size_t i = scope.shadow_undo.size(); i-- > undo_from;) {
+        const auto [symbol_id, slot] = scope.shadow_undo[i];
+        if (slot == function_scope::k_unnamed) { visible.erase(symbol_id); } else { visible[symbol_id] = slot; }
     }
-    report_error("a class cannot be declared inside a function body (a class is a program-scope type); declare it at program scope or import its file", at);
+    variable_slots result;
+    for (const auto& [symbol_id, slot] : visible) { if (slot != SIZE_MAX) { result.emplace_back(symbol_id, slot); } }
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    return result;
 }
 
-// A file this parse reads into the program (a function-body include, a template): its bytes from the engine's loader, noted
+// `auto& n = n;` for each: an included file runs in the environment of its block, where no slot is seen
+void parser::name_variables(std::vector<declaration_ptr>& out, const variable_slots& variables, const source_location& at) {
+    for (const auto& [symbol_id, slot] : variables) {
+        const std::string_view name = symbolizer_->get_string(symbol_id);
+        if (name == "_" || name.starts_with('\x01')) { continue; }
+        auto outside = std::make_shared<identifier_expr>(at, name, symbol_id);
+        outside->binding.slot_index = slot;
+        out.push_back(std::make_shared<variable_decl>(at, reference_to(nullptr), name, symbol_id, std::move(outside)));
+    }
+}
+
+// Ahead of a statement that includes a file: the variables the block has declared so far, and the parameters in the function's body
+void parser::name_block_variables(std::vector<declaration_ptr>& out, size_t declared, const source_location& at) {
+    auto& scope = function_scope_stack_.back();
+    auto& mark = scope.block_marks.back();
+    variable_slots own;
+    if (!mark.includes) {
+        scope.includes = mark.includes = true;
+        mark.named = mark.shadowed;
+        if (scope.block_marks.size() == 1) { own = outer_variables(mark.shadowed); }
+    }
+    for (; mark.named < declared; ++mark.named) {
+        const auto variable = scope.symbol_to_slot.find(scope.shadow_undo[mark.named].first);
+        if (variable != scope.symbol_to_slot.end()) { own.push_back(*variable); }
+    }
+    name_variables(out, own, at);
+}
+
+// `{ include(p); print(n); }` with an n of the function outside it is `{ auto& n = n; { include(p); print(n); } }`: the file sees n, and n
+// behind the include, read by name, is the file's variable where the file declares one. Where the block itself stands behind an include, n has
+// its name already, the one or the other
+statement_ptr parser::name_outer_variables(std::shared_ptr<block_stmt> block) {
+    if (!in_function_scope()) { return block; }
+    const auto& scope = function_scope_stack_.back();
+    const auto& marks = scope.block_marks;
+    if (marks.size() == 1 || !marks.back().includes) { return block; }
+    variable_slots outer = outer_variables(marks.back().shadowed);
+    std::erase_if(outer, [&](const auto& variable) { return behind_include(scope, variable.first, marks.size() - 1); });
+    std::vector<declaration_ptr> declarations;
+    name_variables(declarations, outer, block->location);
+    if (declarations.empty()) { return block; }
+    declarations.push_back(std::make_shared<statement_decl>(block->location, block));
+    return std::make_shared<block_stmt>(block->location, std::move(declarations));
+}
+
+// The text of a file an include runs in a block: what stands around the include is declared ahead of it, and it is the code of the class there
+void parser::stand_at_include() {
+    splice_spelled_.assign(1, included_as_);
+    for (const include_names::name& seen : around_->seen) {
+        if (seen.kind == include_names::kind_t::namespace_member) { continue; }
+        const uint64_t type = seen.kind == include_names::kind_t::enumeration ? symbolizer_->intern(seen.of) : 0;
+        program_block_names_.push_back({symbolizer_->intern(seen.spelled), seen.kind == include_names::kind_t::variable, type, &seen});
+    }
+    begin_block_scope();
+    if (around_->enclosing_class.empty()) { return; }
+    enclosing_class_ = symbolizer_->intern_with_view(around_->enclosing_class).second;
+    program_nests_ = detail::engine_access::namespace_class_known(*engine_, *namespace_queries_.insert("::").first);
+    if (!unit_classes_ && (program_nests_ || around_->object != include_names::barrier::none)) { unit_classes_ = std::make_shared<detail::program_class_map>(); }
+}
+
+// A use of a name a block at program scope declares, or the code around the include that runs this text does
+void parser::check_block_name(const declared_name& name) {
+    using barrier = include_names::barrier;
+    switch (name.around ? name.around->held_out : barrier::none) {
+        case barrier::named_function: refuse_enclosing_local(name.around->of, name.symbol_id); return;
+        case barrier::capture_list: refuse_uncaptured_local(name.symbol_id); return;
+        case barrier::default_capture: refuse_late_capture(name.around->spelled, previous()); return;
+        case barrier::none: break;
+    }
+    if (!name.variable) { return; }
+    for (const auto& scope : function_scope_stack_) {
+        if (refuse_enclosing_local(scope, name.symbol_id)) { return; }
+    }
+}
+
+// A use of the object whose code the include that runs this text stands in: this, super, or a member by its bare name
+void parser::check_object_around(const token& at, std::string_view member) {
+    if (!around_ || around_->static_code) { return; }
+    if (around_->object == include_names::barrier::capture_list) {
+        report_error("lambda capture list does not capture 'this'" + (member.empty() ? std::string() : " for member '" + std::string(member) + "'") + "; use [this], [=] or [&]", at);
+    } else if (around_->object == include_names::barrier::default_capture) {
+        refuse_late_capture("this", at);
+    }
+}
+
+void parser::refuse_late_capture(std::string_view name, const token& at) {
+    const std::string held(name);
+    report_error("the lambda that includes this file does not capture '" + held + "': it is made before the file is read, and [&], [=] and => take what its own code names; name '" +
+                 held + "' in its capture list or its body", at);
+}
+
+std::string detail::block_declaration_text(std::string_view a_kind, std::string_view a_name, std::string_view a_included) {
+    const std::string kind(a_kind);
+    std::string result = kind + " '" + std::string(a_name) + "' is declared inside a block or a function body: a " + kind +
+                         (kind == "namespace" ? " is declared at program scope or in a namespace" : " is declared at program scope, in a namespace or in a class");
+    if (!a_included.empty()) { result += "; import '" + std::string(a_included) + "' instead of including it there"; }
+    return result;
+}
+
+void parser::refuse_in_block(std::string_view kind, const token& name) {
+    report_error(detail::block_declaration_text(kind, name.lexeme, splice_spelled_.empty() ? std::string_view{} : splice_spelled_.back()), name);
+}
+
+// A file this parse reads into the program (an include in a block or a function body, a template): its bytes from the engine's loader, noted
 // with the stamp of those bytes. False = it cannot be opened, or it never read whole (unsettled_file_ names it then).
 bool parser::load_spliced(const std::string& resolved_path, std::string& content) {
     detail::loaded_source loaded = detail::engine_access::load_source(*engine_, resolved_path, detail::source_mode::binary);
     if (loaded.status == detail::loaded_source::state::unsettled && unsettled_file_.empty()) { unsettled_file_ = resolved_path; }
     if (loaded.status != detail::loaded_source::state::loaded) return false;
+    spliced_files_.push_back({resolved_path, loaded.stamp.mtime, loaded.stamp.size, detail::jaibite_identity_of(loaded.text)});
     content = std::move(loaded.text);
-    spliced_files_.push_back({resolved_path, loaded.stamp.mtime, loaded.stamp.size});
     return true;
 }
 
-// A literal include inside a function body is textual at parse time, as C++'s is: the included file's declarations are
+// A literal include in a block or a function body is textual at parse time, as C++'s is: the included file's declarations are
 // parsed here, in this scope, so the function's parameters and locals are theirs and theirs are the function's, and the
-// checker and both backends see one function. A computed path stays a runtime include (it runs in the environment and
-// never sees the frame), an unresolved or unreadable path is left to the runtime include's own error, and a function
+// checker and both backends see one text. A computed path stays a runtime include (it runs in the environment of
+// its block, where name_block_variables names the frame's variables for it), an unresolved or unreadable path is left to the runtime include's own error, and a function
 // without an include pays nothing.
 bool parser::splice_include(const declaration_ptr& decl, std::vector<declaration_ptr>& out) {
-    if (!decl || decl->get_type() != node_type::include_decl || function_scope_stack_.empty() || !engine_) return false;
+    if (!decl || decl->get_type() != node_type::include_decl || !in_block() || !engine_) return false;
     auto* inc = static_cast<include_decl*>(decl.get());
     std::string path = inc->path;
     if (inc->path_expr) {
@@ -5277,13 +6046,11 @@ bool parser::splice_include(const declaration_ptr& decl, std::vector<declaration
     ++splice_depth_; splice_active_.push_back(resolved.value()); splice_spelled_.push_back(path);
     while (!is_at_end()) {
         const size_t errors_before = errors_.size();
-        auto d = declaration();
+        auto d = block_declaration(out);
         if (!d) {
             if (errors_.size() == errors_before && d.error() != std::error_code()) { report_error(format_error(d, *symbolizer_), peek()); }
             synchronize();
-            continue;
         }
-        if (d.value() && !splice_include(d.value(), out)) { out.push_back(std::move(d.value())); }
     }
     splice_spelled_.pop_back();
     splice_active_.pop_back(); --splice_depth_;
@@ -5380,13 +6147,7 @@ JAI_NOINLINE checked_result<declaration_ptr> parser::unterminated_declaration(bo
         JAISCRIPT_TRY_ASSIGN(type_info_ptr spelled_type, parse_type());
         type = std::move(spelled_type);
     }
-    if (match(token_type::ampersand)) {
-        type_info refType(script_value_type::jai_reference_type);
-        refType.type_name = type ? (type->type_name + "&") : "auto&";
-        refType.type_params.push_back(type);
-        refType.id = symbolizer_->intern(refType.canonical_name());
-        type = store_type_info(std::move(refType));
-    }
+    if (match(token_type::ampersand)) { type = reference_to(type); }
     JAISCRIPT_TRY_ASSIGN(token name, consume_name("expected variable name", "variable"));
 
     expression_ptr initializer = nullptr;
@@ -5446,11 +6207,11 @@ checked_result<statement_ptr> parser::if_statement() {
     JAISCRIPT_TRY_ASSIGN(expression_ptr condition, condition_clause(declarations, /*init_allowed=*/true));
     JAISCRIPT_TRY(expect(token_type::right_paren, "expected ')' after if condition"));
 
-    JAISCRIPT_TRY_ASSIGN(statement_ptr then_statement, statement());
+    JAISCRIPT_TRY_ASSIGN(statement_ptr then_statement, substatement());
     statement_ptr else_statement = nullptr;
 
     if (match(token_type::else_keyword)) {
-        JAISCRIPT_TRY_ASSIGN(else_statement, statement());
+        JAISCRIPT_TRY_ASSIGN(else_statement, substatement());
     }
 
     statement_ptr test = std::make_shared<if_stmt>(ifToken.location, condition, then_statement, else_statement);
@@ -5469,7 +6230,7 @@ checked_result<statement_ptr> parser::while_statement() {
     JAISCRIPT_TRY_ASSIGN(expression_ptr condition, condition_clause(declarations, /*init_allowed=*/false));
     JAISCRIPT_TRY(expect(token_type::right_paren, "expected ')' after while condition"));
 
-    JAISCRIPT_TRY_ASSIGN(statement_ptr body, statement());
+    JAISCRIPT_TRY_ASSIGN(statement_ptr body, substatement());
 
     if (declarations.empty()) { return std::make_shared<while_stmt>(whileToken.location, condition, body); }
     // while (T x = e) body: for (;;) { T x = e; if (!x) break; body }
@@ -5673,7 +6434,7 @@ checked_result<expression_ptr> parser::counted_parallel_range(const type_info_pt
     }
     auto [range_id, range_view] = symbolizer_->intern_with_view(parallel_for_stmt::k_counted_range);
     auto callee = std::make_shared<identifier_expr>(at, range_view, range_id);
-    callee->slot_index = lookup_slot(range_id);
+    bind_name(*callee);
     std::vector<expression_ptr> arguments;
     arguments.push_back(std::move(start));
     arguments.push_back(std::move(bound));
@@ -5727,19 +6488,21 @@ checked_result<statement_ptr> parser::for_statement() {
 
         // for (auto [k, v] : m): the entry's key and value by name, C++17's structured binding. The loop walks a hidden entry
         // variable and the names are declarations reading its halves: by value both are the iteration's copies, with auto& the
-        // value is a reference to the map's entry (detail::stamp_map_entry_bindings marks the shape for both backends)
+        // value is a reference to the map's entry (detail::stamp_map_entry_bindings marks the shape for both backends). Any other
+        // count of names unpacks an array element as auto [a, b, c] = element; does
         const token_type spelled = (*stream_)[savedPosition + (is_const ? 1 : 0)].type;
         if (check(token_type::left_bracket) && (bare_const || spelled == token_type::auto_keyword || spelled == token_type::var_keyword)) {
             const token bracket = advance();
-            const bool auto_spelled = !element_type;
             std::vector<token> names;
             do {
                 JAISCRIPT_TRY_ASSIGN(token name, consume_name("expected a name in the structured binding", "variable"));
                 names.push_back(name);
             } while (match(token_type::comma));
             JAISCRIPT_TRY(expect(token_type::right_bracket, "expected ']' after the structured binding's names"));
-            if (names.size() != 2) {
-                report_error("a map entry binds two names, the key and the value: for (auto [k, v] : m)", bracket);
+            const bool by_position = names.size() != 2;
+            if (by_position && is_reference) {
+                report_error("a structured binding of " + std::to_string(names.size()) +
+                             " names copies an array element's values: for (auto [a, b, c] : rows); a map entry binds two names", bracket);
                 return make_error_code(parse_error_code::syntax_error);
             }
             JAISCRIPT_TRY(expect(token_type::colon, "expected ':' after the structured binding"));
@@ -5750,17 +6513,22 @@ checked_result<statement_ptr> parser::for_statement() {
             const auto [pair_id, pair_name] = hidden_name("entry");
             const size_t pair_slot = in_function_scope() ? allocate_slot(pair_id) : SIZE_MAX;
             std::vector<declaration_ptr> bindings;
-            const char* halves[2] = {"first", "second"};
-            for (size_t i = 0; i < 2; ++i) {
-                // the key is a copy (a map key is read-only, as std::map's const Key is); by reference the value is the entry's
-                type_info_ptr binding_type = element_type;
-                if (i == 1 && is_reference) {
-                    type_info ref_type(script_value_type::jai_reference_type);
-                    ref_type.type_name = auto_spelled ? "auto&" : element_type->type_name + "&";
-                    ref_type.type_params.push_back(element_type);
-                    ref_type.id = symbolizer_->intern(ref_type.canonical_name());
-                    binding_type = store_type_info(std::move(ref_type));
+            if (by_position) {
+                auto destructure = std::make_shared<destructuring_decl>(bracket.location, hidden_identifier(pair_id, pair_name, bracket.location));
+                for (const token& name : names) {
+                    auto [name_id, name_view] = symbolizer_->intern_with_view(name.lexeme);
+                    destructure->names.push_back({name_view, name_id});
+                    destructure->slot_indices.push_back(allocate_slot(name_id));
                 }
+                destructure->is_const = is_const;
+                destructure->is_var = spelled == token_type::var_keyword;
+                bindings.push_back(std::move(destructure));
+            }
+            const char* halves[2] = {"first", "second"};
+            for (size_t i = 0; i < 2 && !by_position; ++i) {
+                // by reference both names are references: an array element's two elements, an object's members, a map entry's value
+                // and a reference to a copy of its key (a map key is read-only, as std::map's const Key is)
+                const type_info_ptr binding_type = is_reference ? reference_to(element_type) : element_type;
                 auto [half_id, half_view] = symbolizer_->intern_with_view(halves[i]);
                 auto half = std::make_shared<member_expr>(names[i].location, hidden_identifier(pair_id, pair_name, names[i].location), half_view, half_id, false);
                 auto binding = std::make_shared<variable_decl>(names[i].location, binding_type, names[i].lexeme,
@@ -5769,7 +6537,7 @@ checked_result<statement_ptr> parser::for_statement() {
                 binding->slot_index = allocate_slot(binding->name_id);
                 bindings.push_back(std::move(binding));
             }
-            JAISCRIPT_TRY_ASSIGN(statement_ptr body, statement());
+            JAISCRIPT_TRY_ASSIGN(statement_ptr body, substatement());
             bindings.push_back(std::make_shared<statement_decl>(body->location, body));
             auto block = std::make_shared<block_stmt>(body->location, std::move(bindings));
             auto result = std::make_shared<range_for_stmt>(forToken.location, element_type, pair_name, pair_id, is_reference, is_const, container, block);
@@ -5800,7 +6568,7 @@ checked_result<statement_ptr> parser::for_statement() {
                     var_slot = allocate_slot(var_id);
                 }
 
-                JAISCRIPT_TRY_ASSIGN(statement_ptr body, statement());
+                JAISCRIPT_TRY_ASSIGN(statement_ptr body, substatement());
 
                 auto result = std::make_shared<range_for_stmt>(
                     forToken.location, element_type, varName.lexeme, var_id,
@@ -5830,7 +6598,10 @@ traditional_for:
 
     // Consume semicolon after init
     if (init) {
-        JAISCRIPT_TRY(expect(token_type::semicolon, "expected ';' after for loop initializer"));
+        if (!match(token_type::semicolon)) [[unlikely]] {
+            if (init->get_type() == node_type::expression_decl) { return expected_token("expected ';' after for loop initializer"); }
+            return declaration_end_missing("expected ';' after for loop initializer", detail::foreign_word::for_multiple_declarators);
+        }
     }
 
     // Condition
@@ -5849,7 +6620,7 @@ traditional_for:
     }
     JAISCRIPT_TRY(expect(token_type::right_paren, "expected ')' after for loop clauses"));
 
-    JAISCRIPT_TRY_ASSIGN(statement_ptr body, statement());
+    JAISCRIPT_TRY_ASSIGN(statement_ptr body, substatement());
 
     return std::make_shared<for_stmt>(forToken.location, init, condition, update, body);
 }
@@ -5879,6 +6650,11 @@ void parser::discard_returned_call(return_stmt& a_return) const {
     if (!a_return.value || returns_value_ || in_coroutine_) { return; }
     a_return.value_discarded = true;
     mark_result_discarded(a_return.value.get());
+}
+
+parser::returns_scope::returns_scope(parser& a_parser, const type_info* declared) : p(a_parser), reference(a_parser.returns_reference_), value(a_parser.returns_value_) {
+    p.returns_reference_ = declared && declared->base_type == script_value_type::jai_reference_type;
+    p.returns_value_ = declares_a_value(declared);
 }
 
 // A declared result that is a value: not void or auto (a deduced body returns whatever its returns give); var declares one
@@ -5995,12 +6771,7 @@ checked_result<statement_ptr> parser::try_statement() {
         };
         // `var& name = <caught>`: the handler's name for the caught value where the clause keeps it dynamic
         const auto name_of_caught = [&](const token& name) {
-            type_info reference(script_value_type::jai_reference_type);
-            type_info_ptr dynamic = store_type_info(type_info::make_any(*symbolizer_));
-            reference.type_name = dynamic->type_name + "&";
-            reference.type_params.push_back(dynamic);
-            reference.id = symbolizer_->intern(reference.canonical_name());
-            auto declared = std::make_shared<variable_decl>(name.location, store_type_info(std::move(reference)), name.lexeme, get_symbol_id(name),
+            auto declared = std::make_shared<variable_decl>(name.location, reference_to(store_type_info(type_info::make_any(*symbolizer_))), name.lexeme, get_symbol_id(name),
                                                             hidden_identifier(caught_id, caught_name, name.location));
             if (declared->name_id != UINT64_MAX) { declared->slot_index = allocate_slot(declared->name_id); }
             return declared;
@@ -6021,8 +6792,7 @@ checked_result<statement_ptr> parser::try_statement() {
                     report_error("expected a type in the catch clause: catch (Type name)", peek());
                     return make_error_code(parse_error_code::syntax_error);
                 }
-                const type_info* named = type->base_type == script_value_type::jai_shared_ptr_type && !type->type_params.empty() ? type->type_params[0].get() : type.get();
-                type_name = named->type_name;
+                type_name = type->canonical_name();
             }
             (void)match(token_type::ampersand);   // the variable is the thrown value either way
             JAISCRIPT_TRY_ASSIGN(token var_name, consume(token_type::identifier, "expected variable name in catch"));
@@ -6084,13 +6854,19 @@ checked_result<statement_ptr> parser::try_statement() {
 }
 
 // declaration parsing implementations
-checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::string_view space) {
+checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::string_view space, std::string_view around) {
     stack_.guard(peek().location);
     if (check(token_type::identifier) && reject_using_name(peek(), "class")) { return make_error_code(parse_error_code::syntax_error); }
     JAISCRIPT_TRY_ASSIGN(token className, consume(token_type::identifier, "expected class name"));
+    if (check(token_type::semicolon)) {   // C++'s forward declaration: a class is visible everywhere in its program
+        report_error("Hey, silly, this is a scripting language, you don't need to forward declare '" + std::string(className.lexeme) +
+                     "': a class is visible everywhere in its program", peek());
+        return make_error_code(parse_error_code::syntax_error);
+    }
     if (check(token_type::less) && !pushed_back_token_) {   // class Name<T, ...>: a generic class
         return generic_declaration({detail::generic_kind::class_type, current_ - 2 - (nocopy ? 1 : 0), current_ - 1, space, {}});
     }
+    if (around.empty() && in_block()) { refuse_in_block("class", className); }
     if (check(token_type::identifier) && peek().lexeme == "extends") {
         report_foreign(detail::foreign_word::extends_base, peek());
         return make_error_code(parse_error_code::syntax_error);
@@ -6098,6 +6874,7 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
 
     std::vector<std::string_view> base_classes;
     if (match(token_type::colon)) {
+        names_past_a_class_ = true;
         do {
             if (check(token_type::identifier) && !pushed_back_token_) {   // Base<Args>: a template's or a generic's instance, by its one name
                 size_t after = current_ + 1;
@@ -6110,16 +6887,16 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
                 }
             }
             JAISCRIPT_TRY_ASSIGN(token base_class_tok, consume(token_type::identifier, "expected base class name"));
-            if (!check(token_type::colon_colon)) {
+            if (!check(token_type::colon_colon) && !unit_classes_) {
                 // Token lexeme already points to symbolizer storage (identifiers are interned during lexing)
                 base_classes.emplace_back(base_class_tok.lexeme);
                 continue;
             }
             // a qualified base (ns::Base, binary::writer): the class registered under that spelling
-            std::string qualified(base_class_tok.lexeme);
+            std::string qualified = class_named(base_class_tok);
             while (check(token_type::colon_colon) && current_ + 1 < stream_->size() && (*stream_)[current_ + 1].type == token_type::identifier) {
                 advance();
-                qualified += "::" + std::string(advance().lexeme);
+                qualified = class_named(advance(), qualified);
             }
             base_classes.emplace_back(symbolizer_->intern_with_view(qualified).second);
         } while (match(token_type::comma));
@@ -6128,20 +6905,20 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
     JAISCRIPT_TRY(expect(token_type::left_brace, "expected '{' before class body"));
     const size_t class_open_index = current_ - 1;
 
-    // a class a namespace declares is named ns::Name (C++); its constructors and destructor carry that name
-    auto [class_name_id, class_name_view] = space.empty() ? symbolizer_->intern_with_view(className.lexeme)
-                                                          : symbolizer_->intern_with_view(std::string(space) + "::" + std::string(className.lexeme));
+    // a class a namespace or a class declares is named ns::Name (C++); its constructors and destructor carry that name
+    const std::string_view qualifier = around.empty() ? space : around;
+    auto [class_name_id, class_name_view] = qualifier.empty() ? symbolizer_->intern_with_view(className.lexeme)
+                                                              : symbolizer_->intern_with_view(std::string(qualifier) + "::" + std::string(className.lexeme));
     auto classDecl = std::make_shared<class_decl>(className.location, class_name_view, class_name_id);
     struct enclosing_class_restore { std::string_view& slot; std::string_view saved; ~enclosing_class_restore() { slot = saved; } } enclosing_scope{enclosing_class_, enclosing_class_};
     enclosing_class_ = class_name_view;
     classDecl->base_classes = std::move(base_classes);
     classDecl->nocopy = nocopy;
+    classDecl->nested = !around.empty();
 
     // Parse class members
     class_decl::member_visibility visibility = class_decl::Public;
     const bool class_entry_in_coroutine = in_coroutine_;
-    struct constructor_scope { bool& flag; bool saved; ~constructor_scope() { flag = saved; } } class_ctor_scope{in_constructor_, in_constructor_};
-    in_constructor_ = false;   // a class declared inside a constructor body: its members are their own bodies
     nesting_guard nesting(nesting_depth_);
 
     while (!check(token_type::right_brace) && !is_at_end()) {
@@ -6180,6 +6957,33 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
                 continue;
             }
             visibility = class_decl::Protected;
+            continue;
+        }
+
+        if (check(token_type::class_keyword) || check(token_type::nocopy_keyword) || check(token_type::enum_keyword)) {   // Q::Z, declared ahead of Q
+            const bool nested_nocopy = match(token_type::nocopy_keyword);
+            const bool is_enum = !nested_nocopy && match(token_type::enum_keyword);
+            if (!is_enum && !consume(token_type::class_keyword, "expected 'class' after 'nocopy'")) {
+                synchronize_class_member(class_open_index);
+                continue;
+            }
+            const token nested_name = peek();
+            const bool generic = !is_enum && current_ + 1 < stream_->size() && (*stream_)[current_ + 1].type == token_type::less;
+            if (generic || !generic_type_parameters_.empty()) {
+                report_error(std::string(is_enum ? "enum '" : generic ? "generic class '" : "class '") + std::string(nested_name.lexeme) + "' cannot be declared in " +
+                             (generic ? "class '" : "generic class '") + std::string(className.lexeme) + "': declare it beside '" + std::string(className.lexeme) + "'", nested_name);
+                synchronize_class_member(class_open_index);
+                continue;
+            }
+            auto nested = is_enum ? enum_declaration(class_name_view) : class_declaration(nested_nocopy, space, class_name_view);
+            if (!nested) {
+                synchronize_class_member(class_open_index);
+                continue;
+            }
+            classDecl->nested_types.push_back({nested_name.lexeme, nested_name.location, visibility});
+            nested_names_.insert(std::string(nested_name.lexeme));
+            (is_enum ? nested_enums_ : nested_classes_).push_back(std::move(nested.value()));
+            match(token_type::semicolon);
             continue;
         }
 
@@ -6230,7 +7034,8 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
                     }
                     init = std::move(init_result.value());
                 }
-                if (!consume(token_type::semicolon, "expected ';' after field declaration")) {
+                if (!match(token_type::semicolon)) [[unlikely]] {
+                    declaration_end_missing("expected ';' after field declaration");
                     synchronize_class_member(class_open_index);
                     continue;
                 }
@@ -6267,6 +7072,20 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
             }
         }
 
+        // explicit (C++): a constructor or a conversion operator that never converts implicitly
+        bool member_explicit = false;
+        if (check(token_type::identifier) && peek().lexeme == "explicit") {
+            const bool ctor_head = current_ + 2 < stream_->size() && (*stream_)[current_ + 1].type == token_type::identifier &&
+                                   (*stream_)[current_ + 1].lexeme == className.lexeme && (*stream_)[current_ + 2].type == token_type::left_paren;
+            if (!ctor_head && !conversion_operator_head(current_ + 1)) {
+                report_error(explicit_misplaced_text(current_ + 1), peek());
+                synchronize_class_member(class_open_index);
+                continue;
+            }
+            advance();
+            member_explicit = true;
+        }
+
         // Parse member declaration
         declaration_ptr member;
 
@@ -6276,6 +7095,34 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
             advance(); // consume class name
             auto body_result = parse_function_body(class_name_view, class_name_id, nullptr, /*allow_ctor_initializers=*/true);
             if (!body_result) {
+                synchronize_class_member(class_open_index);
+                continue;
+            }
+            static_cast<function_decl&>(*body_result.value()).is_explicit = member_explicit;
+            member = std::move(body_result.value());
+        } else if (conversion_operator_head(current_) || (check(token_type::static_keyword) && conversion_operator_head(current_ + 1))) {
+            // operator int() is int to_int(), stored under the method's name and shown as declared
+            if (match(token_type::static_keyword)) { leading_static = true; }
+            const token head = advance();
+            const uint8_t kind = conversion_operator_kind(advance().type);
+            if (leading_static) {
+                report_error(std::string(detail::conversion_operator_text(kind)) + "() converts the object it is called on: it cannot be static", head);
+                synchronize_class_member(class_open_index);
+                continue;
+            }
+            auto [method_name_id, method_name_view] = symbolizer_->intern_with_view(std::string(detail::conversion_method_name(kind)));
+            auto body_result = parse_function_body(method_name_view, method_name_id, conversion_operator_type(kind));
+            if (!body_result) {
+                synchronize_class_member(class_open_index);
+                continue;
+            }
+            auto& func = static_cast<function_decl&>(*body_result.value());
+            func.location = head.location;
+            func.conversion_spelling = kind;
+            func.is_explicit = member_explicit;
+            func.is_override = leading_override;
+            if (!func.parameters.empty()) {
+                report_error(std::string(detail::conversion_operator_text(kind)) + "() takes no parameters: it converts the object it is called on", head);
                 synchronize_class_member(class_open_index);
                 continue;
             }
@@ -6313,8 +7160,8 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
                 }
                 init = std::move(init_result.value());
             }
-            auto semicolon_result = consume(token_type::semicolon, "expected ';' after field declaration");
-            if (!semicolon_result) {
+            if (!match(token_type::semicolon)) [[unlikely]] {
+                declaration_end_missing("expected ';' after field declaration");
                 synchronize_class_member(class_open_index);
                 continue;
             }
@@ -6398,6 +7245,7 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
                 std::string method_name(name.lexeme);
 
                 // Check for operator overload: function operator=(Type arg) or function operator+(...)
+                bool takes_operands = false;
                 if (method_name == "operator") {
                     auto op_name = parse_operator_method_symbol();
                     if (!op_name) {
@@ -6405,6 +7253,7 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
                         continue;
                     }
                     method_name = std::move(*op_name);
+                    takes_operands = method_name != "()";
                 }
 
                 if (match(token_type::left_paren)) {
@@ -6433,6 +7282,7 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
                         continue;
                     }
                     func->parameters = std::move(params_result.value());
+                    if (takes_operands) { take_operands_by_value(func->parameters); }
 
                     auto close_paren_result = consume(token_type::right_paren, "expected ')' after parameters");
                     if (!close_paren_result) {
@@ -6488,39 +7338,69 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
                         continue;
                     }
 
-                    // Now parse the body
-                    if (!match(token_type::left_brace)) {
-                        report_error("expected '{' before function body", peek());
-                        synchronize_class_member(class_open_index);
-                        continue;
-                    }
-
-                    struct ref_return_restore { bool& flag; bool saved; ~ref_return_restore() { flag = saved; } } ref_return_scope{returns_reference_, returns_reference_};
-                    returns_reference_ = func->return_type && func->return_type->base_type == script_value_type::jai_reference_type;
-                    ref_return_restore value_return_scope{returns_value_, returns_value_};
-                    returns_value_ = declares_a_value(func->return_type.get());
-
-                    // Enter function scope for slot-based local variable tracking
-                    enter_function_scope();
-
-                    // Assign slots to parameters
-                    for (auto& param : func->parameters) {
-                        if (param.symbol_id == UINT64_MAX) {
-                            param.symbol_id = symbolizer_->intern(param.name);
+                    // R name(params) = 0;: a pure method; super::name() yields its R x; value, any other call that reaches it raises
+                    if (match(token_type::equal)) {
+                        if (!match(token_type::integer_literal) || previous().int_value != 0) {
+                            report_error("expected '0' after '=': a pure method is declared R name(params) = 0;", previous());
+                            synchronize_class_member(class_open_index);
+                            continue;
                         }
-                        param.slot_index = allocate_slot(param.symbol_id);
-                    }
+                        const token zero = previous();
+                        if (func->is_static) {
+                            report_error("a static method cannot be pure (= 0): it is not virtual", name);
+                            synchronize_class_member(class_open_index);
+                            continue;
+                        }
+                        if (!consume(token_type::semicolon, "expected ';' after '= 0'")) {
+                            synchronize_class_member(class_open_index);
+                            continue;
+                        }
+                        func->is_pure = true;
+                        enter_function_scope(nullptr, func->name);
+                        for (auto& param : func->parameters) {
+                            if (param.symbol_id == UINT64_MAX) { param.symbol_id = symbolizer_->intern(param.name); }
+                            param.slot_index = allocate_slot(param.symbol_id);
+                        }
+                        script_value text(script_value::ast_literal_tag{}, detail::pure_method_call_text(class_name_view, func->name));
+                        auto raise = std::make_shared<throw_expr>(zero.location, std::make_shared<literal_expr>(zero.location, text));
+                        std::vector<declaration_ptr> body;
+                        body.push_back(std::make_shared<statement_decl>(zero.location, std::make_shared<expression_stmt>(zero.location, raise)));
+                        func->body = std::make_shared<block_stmt>(zero.location, std::move(body));
+                        func->local_count = exit_function_scope();
+                        func->pure_default = default_initializer(func->return_type, zero.location);
+                        member = func;
+                    } else {
+                        // Now parse the body
+                        if (!match(token_type::left_brace)) {
+                            report_error("expected '{' before function body", peek());
+                            synchronize_class_member(class_open_index);
+                            continue;
+                        }
 
-                    auto body_result = block_statement();
-                    if (!body_result) {
-                        exit_function_scope();  // Clean up on error
-                        synchronize_class_member(class_open_index);
-                        continue;
-                    }
-                    func->body = std::dynamic_pointer_cast<block_stmt>(body_result.value());
-                    func->local_count = exit_function_scope();
+                        returns_scope returned(*this, func->return_type.get());
 
-                    member = func;
+                        // Enter function scope for slot-based local variable tracking
+                        enter_function_scope(nullptr, func->name);
+
+                        // Assign slots to parameters
+                        for (auto& param : func->parameters) {
+                            if (param.symbol_id == UINT64_MAX) {
+                                param.symbol_id = symbolizer_->intern(param.name);
+                            }
+                            param.slot_index = allocate_slot(param.symbol_id);
+                        }
+
+                        auto body_result = block_statement();
+                        if (!body_result) {
+                            exit_function_scope();  // Clean up on error
+                            synchronize_class_member(class_open_index);
+                            continue;
+                        }
+                        func->body = std::dynamic_pointer_cast<block_stmt>(body_result.value());
+                        func->local_count = exit_function_scope();
+
+                        member = func;
+                    }
                 } else {
                     // Variable
                     expression_ptr init = nullptr;
@@ -6533,8 +7413,8 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
                         init = std::move(init_result.value());
                     }
 
-                    auto semicolon_result = consume(token_type::semicolon, "expected ';' after field declaration");
-                    if (!semicolon_result) {
+                    if (!match(token_type::semicolon)) [[unlikely]] {
+                        declaration_end_missing("expected ';' after field declaration");
                         synchronize_class_member(class_open_index);
                         continue;
                     }
@@ -6597,8 +7477,67 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
     in_coroutine_ = class_entry_in_coroutine;
     JAISCRIPT_TRY(expect(token_type::right_brace, "expected '}' after class body"));
     resolve_constructor_initializers(*classDecl);
+    refuse_both_conversion_spellings(*classDecl);
 
     return classDecl;
+}
+
+// A class converts to a type through one method: int to_int() or operator int(), never both (C++ would call them ambiguous)
+void parser::refuse_both_conversion_spellings(const class_decl& cls) {
+    const function_decl* seen[2][5] = {};   // [operator spelled][kind]
+    for (const auto& member : cls.members) {
+        if (!member.declaration || member.declaration->get_type() != node_type::function_decl) { continue; }
+        const auto& fn = static_cast<const function_decl&>(*member.declaration);
+        const uint8_t kind = fn.conversion_spelling ? fn.conversion_spelling : detail::conversion_of_method(fn.name);
+        if (!kind || fn.is_static || !fn.parameters.empty()) { continue; }
+        const bool spelled = fn.conversion_spelling != detail::conversion_none;
+        if (!seen[spelled][kind]) { seen[spelled][kind] = &fn; }
+        if (seen[!spelled][kind] && seen[spelled][kind] == &fn) {
+            report_error_at(conversion_both_spellings_text(cls.name, kind), fn.location);
+        }
+    }
+}
+
+std::string parser::conversion_both_spellings_text(std::string_view class_name, uint8_t kind) {
+    return "class '" + std::string(class_name) + "' declares both " + std::string(detail::conversion_method_name(kind)) + "() and " +
+           std::string(detail::conversion_operator_text(kind)) + "(): keep one";
+}
+
+// `operator int (`: a conversion operator's head, int, float, bool or string
+bool parser::conversion_operator_head(size_t at) const {
+    return at + 2 < stream_->size() && (*stream_)[at].type == token_type::identifier && (*stream_)[at].lexeme == "operator" &&
+           conversion_operator_kind((*stream_)[at + 1].type) != detail::conversion_none && (*stream_)[at + 2].type == token_type::left_paren;
+}
+
+uint8_t parser::conversion_operator_kind(token_type type) {
+    switch (type) {
+        case token_type::int_keyword: return detail::conversion_int;
+        case token_type::float_keyword: return detail::conversion_float;
+        case token_type::bool_keyword: return detail::conversion_bool;
+        case token_type::string_keyword: return detail::conversion_string;
+        default: return detail::conversion_none;
+    }
+}
+
+JAI_NOINLINE type_info_ptr parser::conversion_operator_type(uint8_t kind) {
+    switch (kind) {
+        case detail::conversion_int: return store_type_info(type_info::make_int(*symbolizer_));
+        case detail::conversion_float: return store_type_info(type_info::make_float(*symbolizer_));
+        case detail::conversion_bool: return store_type_info(type_info::make_bool(*symbolizer_));
+        default: return store_type_info(type_info::make_string(*symbolizer_));
+    }
+}
+
+// `explicit` before anything but a constructor or a conversion operator; before a to_*() method, the operator that is its explicit form
+std::string parser::explicit_misplaced_text(size_t at) const {
+    const std::string text = "explicit qualifies a constructor or a conversion operator";
+    if (at + 2 < stream_->size() && (*stream_)[at + 2].type == token_type::left_paren && (*stream_)[at + 1].type == token_type::identifier) {
+        if (const uint8_t kind = detail::conversion_of_method((*stream_)[at + 1].lexeme); kind != detail::conversion_none) {
+            return text + "; " + std::string(detail::conversion_method_name(kind)) + "() converts implicitly: declare explicit " +
+                   std::string(detail::conversion_operator_text(kind)) + "()";
+        }
+    }
+    return text;
 }
 
 // C++ [class.base.init]: a name in a constructor's initializer list is the class itself (a delegation, as `this`), one of its bases,
@@ -6636,8 +7575,8 @@ void parser::resolve_constructor_initializers(class_decl& cls) {
 }
 
 // A field's member initializer, name(arguments) or name{arguments}: a class or math value is constructed from them, as the declaration
-// `T name(arguments);` constructs it; any other field takes its one value as `=` would store it (no argument: the type's default);
-// an array also takes a braced list of two or more elements and a (size, value) pair
+// `T name(arguments);` constructs it; any other field, a coroutine's handle too, takes its one value as `=` would store it (no
+// argument: the type's default); an array also takes a braced list of two or more elements and a (size, value) pair
 expression_ptr parser::field_initializer_value(const variable_decl& field, std::vector<expression_ptr> arguments, bool brace, const source_location& at) {
     const type_info_ptr& type = field.type;
     const script_value_type base = type ? type->base_type : script_value_type::jai_any_type;
@@ -6647,7 +7586,7 @@ expression_ptr parser::field_initializer_value(const variable_decl& field, std::
     case script_value_type::jai_ivec2_type: case script_value_type::jai_ivec3_type:
         return math_constructor_call(base, std::move(arguments), at);
     case script_value_type::jai_object_type:
-        if (!type->type_name.empty()) { return std::make_shared<new_expr>(at, type, std::move(arguments)); }
+        if (!type->type_name.empty() && !type->is_coroutine) { return std::make_shared<new_expr>(at, type, std::move(arguments)); }
         break;
     case script_value_type::jai_array_type:
         if (brace && arguments.size() >= 2) { return std::make_shared<array_literal_expr>(at, std::move(arguments)); }
@@ -6669,23 +7608,69 @@ expression_ptr parser::field_initializer_value(const variable_decl& field, std::
     return null_value();
 }
 
-// enum Name { a, b = 2 } after the keyword; one a namespace declares is named ns::Name, as its classes are
+// The type a function's or a block's own enum declares: its outermost function's name, then its own (f().Kind; C::m().Kind;
+// outside every function its file's, {menu.jai}.Kind, or {}.Kind in unnamed text), and from the second enum of that name there its
+// place in the source (f().Kind#2)
+std::string parser::local_enum_type(const token& name) {
+    const std::string& file = name.location.filename;
+    std::string type = "{" + (file == "<script>" ? std::string() : file.substr(file.find_last_of("/\\") + 1)) + "}";
+    if (!function_scope_stack_.empty() && !function_scope_stack_.front().name.empty()) {
+        type.clear();
+        if (!enclosing_class_.empty() && !around_) { type = std::string(enclosing_class_) + "::"; }   // a namespace's class is named with it
+        else { for (const std::string& part : current_namespace_path_) { type += part + "::"; } }
+        type += std::string(function_scope_stack_.front().name) + "()";
+    }
+    type += "." + std::string(name.lexeme);
+    auto& sites = local_enum_sites_[type];
+    const std::string at = name.location.to_string();
+    const size_t nth = static_cast<size_t>(std::find(sites.begin(), sites.end(), at) - sites.begin());
+    if (nth == sites.size()) { sites.push_back(at); }
+    return nth == 0 ? type : type + "#" + std::to_string(nth + 1);
+}
+
+// enum Name { a, b = 2 } after the keyword, a comma after the last value or not; one a namespace declares is named ns::Name, as
+// its classes are. enum_flags Name { a, b } takes no values: a flag's bit is its place in the list
 checked_result<declaration_ptr> parser::enum_declaration(std::string_view space) {
-    if (check(token_type::identifier) && reject_using_name(peek(), "enum")) { return make_error_code(parse_error_code::syntax_error); }
+    const bool flags = previous().lexeme == "enum_flags";
+    const std::string kind = flags ? "enum_flags" : "enum";
+    if (check(token_type::identifier) && reject_using_name(peek(), kind.c_str())) { return make_error_code(parse_error_code::syntax_error); }
     JAISCRIPT_TRY_ASSIGN(token name_tok, consume(token_type::identifier, "expected enum name"));
-    auto [name_id, name_view] = symbolizer_->intern_with_view(space.empty() ? std::string(name_tok.lexeme) : std::string(space) + "::" + std::string(name_tok.lexeme));
+    const bool local = space.empty() && in_block();
+    auto [name_id, name_view] = symbolizer_->intern_with_view(local ? local_enum_type(name_tok) : space.empty() ? std::string(name_tok.lexeme) : std::string(space) + "::" + std::string(name_tok.lexeme));
+    if (local) { declare_local_name(get_symbol_id(name_tok), name_id); }
     JAISCRIPT_TRY(expect(token_type::left_brace, "expected '{' after enum name"));
 
     auto decl = std::make_shared<enum_decl>(name_tok.location, name_view, name_id);
+    decl->is_flags = flags;
 
     if (!check(token_type::right_brace)) {
         do {
+            if (check(token_type::right_brace)) { break; }   // a comma ended the list
             const bool keyword_value = is_declarable_keyword_name(peek().type) && current_ + 1 < stream_->size() &&
                                        ((*stream_)[current_ + 1].type == token_type::comma || (*stream_)[current_ + 1].type == token_type::right_brace ||
                                         (*stream_)[current_ + 1].type == token_type::equal);
             JAISCRIPT_TRY_ASSIGN(token val_tok, keyword_value ? checked_result<token>(advance()) : consume(token_type::identifier, "expected enum value name"));
             auto [val_id, val_view] = symbolizer_->intern_with_view(val_tok.lexeme);
+            for (const auto& declared : decl->values) {
+                if (declared.second == val_id) {
+                    report_error(kind + " '" + std::string(name_view) + "' declares '" + std::string(val_tok.lexeme) + "' twice", val_tok);
+                    return make_error_code(parse_error_code::syntax_error);
+                }
+            }
             decl->values.push_back({val_view, val_id});
+            if (flags) {
+                if (check(token_type::equal)) {
+                    report_error("an enum_flags member takes no value: its bit is its place in the list ('" + std::string(val_tok.lexeme) + "' is bit " +
+                                 std::to_string(decl->numbers.size()) + ")", peek());
+                    return make_error_code(parse_error_code::syntax_error);
+                }
+                if (decl->numbers.size() == 63) {
+                    report_error("enum_flags '" + std::string(name_view) + "' declares a 64th flag ('" + std::string(val_tok.lexeme) + "'): an enum_flags holds at most 63 (bits 0 to 62)", val_tok);
+                    return make_error_code(parse_error_code::syntax_error);
+                }
+                decl->numbers.push_back(int64_t{1} << decl->numbers.size());
+                continue;
+            }
             script_int number = 0;
             if (match(token_type::equal)) {
                 const token& at = peek();
@@ -6712,7 +7697,8 @@ checked_result<declaration_ptr> parser::namespace_declaration() {
     // Accept identifier or any keyword as namespace name
     // Supports: namespace string {}, namespace mylib {}, namespace my::nested::nspace {}
     std::vector<std::string> namespace_path;
-    source_location start_loc = peek().location;
+    token written = peek();
+    source_location start_loc = written.location;
 
     // Parse first namespace name
     if (!check(token_type::identifier) && !is_keyword_word(peek().type)) {
@@ -6747,6 +7733,7 @@ checked_result<declaration_ptr> parser::namespace_declaration() {
     }
 
     // Append the new namespace path
+    const size_t around = full_namespace_name.size();
     full_namespace_name += namespace_path[0];
     for (size_t i = 1; i < namespace_path.size(); ++i) {
         full_namespace_name += "::" + namespace_path[i];
@@ -6755,6 +7742,10 @@ checked_result<declaration_ptr> parser::namespace_declaration() {
     // Intern the namespace name at parse time for fast comparisons later
     auto [ns_id, ns_view] = symbolizer_->intern_with_view(full_namespace_name);
     auto namespace_decl_node = std::make_shared<namespace_decl>(start_loc, ns_view, ns_id);
+    if (in_block()) {
+        written.lexeme = ns_view.substr(around);
+        refuse_in_block("namespace", written);
+    }
 
     // Push this namespace onto the context stack for nested namespaces
     for (const auto& part : namespace_path) {
@@ -6799,6 +7790,7 @@ checked_result<declaration_ptr> parser::namespace_declaration() {
                 continue;
             }
             member_decl = std::move(class_result.value());
+            place_nested(nested_classes_, namespace_decl_node->declarations);
             match(token_type::semicolon);  // Consume optional semicolon after class
         } else if (!inline_member && !const_member && !callable_type_ahead() && match(token_type::coroutine_keyword)) {
             // a coroutine member: the program-scope spellings (a namespace body is declaration*)
@@ -6828,6 +7820,7 @@ checked_result<declaration_ptr> parser::namespace_declaration() {
                 continue;
             }
             member_decl = std::move(enum_result.value());
+            match(token_type::semicolon);
         } else if (match(token_type::namespace_keyword)) {
             // Nested namespaces
             auto namespace_result = namespace_declaration();
@@ -6836,6 +7829,13 @@ checked_result<declaration_ptr> parser::namespace_declaration() {
                 continue;
             }
             member_decl = std::move(namespace_result.value());
+        } else if (!inline_member && !const_member && check(token_type::static_keyword)) {
+            auto static_result = static_local_declaration();   // a namespace body is no function's: it reports where a static goes
+            if (!static_result) {
+                synchronize();
+                continue;
+            }
+            member_decl = std::move(static_result.value());
         } else if (!inline_member && !const_member && match(token_type::extern_keyword)) {
             auto extern_result = extern_declaration();
             if (!extern_result) {
@@ -6868,6 +7868,10 @@ checked_result<declaration_ptr> parser::namespace_declaration() {
                 continue;
             }
 
+            if (reject_using_name(peek(), "member")) {
+                synchronize();
+                continue;
+            }
             token member_name = advance();
 
             if (match(token_type::left_paren)) {
@@ -6922,9 +7926,10 @@ checked_result<declaration_ptr> parser::namespace_declaration() {
                     synchronize();
                     continue;
                 }
+                returns_scope returned(*this, func->return_type.get());
 
                 // Enter function scope for slot-based local variable tracking
-                enter_function_scope();
+                enter_function_scope(nullptr, func->name);
 
                 // Assign slots to parameters
                 for (auto& param : func->parameters) {
@@ -6956,8 +7961,8 @@ checked_result<declaration_ptr> parser::namespace_declaration() {
                     init = std::move(init_result.value());
                 }
 
-                auto semicolon_result = consume(token_type::semicolon, "expected ';' after variable declaration");
-                if (!semicolon_result) {
+                if (!match(token_type::semicolon)) [[unlikely]] {
+                    declaration_end_missing("expected ';' after variable declaration");
                     synchronize();
                     continue;
                 }
@@ -7237,7 +8242,7 @@ bool parser::untyped_member_declaration_ahead() const {
 // inline [type] name [= init];: the C++17 inline variable - one variable shared by every unit that declares it
 checked_result<declaration_ptr> parser::inline_variable_declaration() {
     const token at = previous();
-    if (nesting_depth_ != 0) {
+    if (in_block()) {
         report_error("an inline variable is declared at program scope or in a namespace", at);
         return make_error_code(parse_error_code::syntax_error);
     }
@@ -7247,7 +8252,7 @@ checked_result<declaration_ptr> parser::inline_variable_declaration() {
         token name = advance();
         expression_ptr init;
         if (match(token_type::equal)) { JAISCRIPT_TRY_ASSIGN(init, expression()); }
-        JAISCRIPT_TRY(expect(token_type::semicolon, "expected ';' after variable declaration"));
+        if (!match(token_type::semicolon)) [[unlikely]] { return declaration_end_missing("expected ';' after variable declaration"); }
         decl = std::make_shared<variable_decl>(name.location, type_info_ptr{}, name.lexeme, get_symbol_id(name), init);
         decl->default_initialized = !init;
     } else {
@@ -7265,9 +8270,11 @@ checked_result<declaration_ptr> parser::inline_variable_declaration() {
 
 // [x, y, z] = expr; after auto, var or a bare const: the '[' is next
 checked_result<declaration_ptr> parser::destructuring_declaration() {
+    const bool is_var = previous().type == token_type::var_keyword;
     advance();
     auto loc = previous().location;
     auto decl = std::make_shared<destructuring_decl>(loc, nullptr);
+    decl->is_var = is_var;
     do {
         JAISCRIPT_TRY_ASSIGN(token name_tok, consume_name("expected variable name in destructuring", "variable"));
         auto [sym_id, sym_view] = symbolizer_->intern_with_view(name_tok.lexeme);
@@ -7296,7 +8303,7 @@ checked_result<declaration_ptr> parser::const_declaration() {
         token name = advance();
         expression_ptr init;
         if (match(token_type::equal)) { JAISCRIPT_TRY_ASSIGN(init, expression()); }
-        JAISCRIPT_TRY(expect(token_type::semicolon, "expected ';' after variable declaration"));
+        if (!match(token_type::semicolon)) [[unlikely]] { return declaration_end_missing("expected ';' after variable declaration"); }
         auto var = std::make_shared<variable_decl>(name.location, type_info_ptr{}, name.lexeme, get_symbol_id(name), init);
         var->default_initialized = !init;
         if (var->name_id != UINT64_MAX) { var->slot_index = allocate_slot(var->name_id); }
@@ -7309,6 +8316,40 @@ checked_result<declaration_ptr> parser::const_declaration() {
     }
     if (!finish_const(decl, at, false)) { return make_error_code(parse_error_code::syntax_error); }
     return decl;
+}
+
+// static T name = value; in a function body: one variable every call of the function shares, initialized the first time a call
+// reaches it (C++ [stmt.dcl])
+JAI_NOINLINE checked_result<declaration_ptr> parser::static_local_declaration() {
+    const token at = advance();
+    declaration_ptr decl;
+    if (!check(token_type::inline_keyword) && !check(token_type::extern_keyword) && !check(token_type::static_keyword)) {
+        JAISCRIPT_TRY_ASSIGN(decl, check(token_type::const_keyword) ? const_declaration() : declaration_body());
+    }
+    auto* variable = decl && decl->get_type() == node_type::variable_decl ? static_cast<variable_decl*>(decl.get()) : nullptr;
+    if (!variable || variable->is_inline) {
+        report_error("'static' declares a variable: static T name = value;", at);
+        return make_error_code(parse_error_code::syntax_error);
+    }
+    if (function_scope_stack_.empty() || variable->slot_index == SIZE_MAX) {
+        report_error("static '" + std::string(variable->name) + "' is declared at program scope: 'static' declares a variable of a function body; a program-scope variable already lives until the engine ends", at);
+        return make_error_code(parse_error_code::syntax_error);
+    }
+    variable->is_static = true;
+    function_scope_stack_.back().static_slots.push_back(variable->slot_index);
+    return decl;
+}
+
+// The name, looked up where a capture list stands, is a static local of a function being parsed
+bool parser::names_static_local(uint64_t symbol_id) const {
+    for (size_t i = function_scope_stack_.size(); i-- > slot_lookup_boundary_;) {
+        const auto found = function_scope_stack_[i].symbol_to_slot.find(symbol_id);
+        if (found != function_scope_stack_[i].symbol_to_slot.end()) {
+            const auto& statics = function_scope_stack_[i].static_slots;
+            return std::find(statics.begin(), statics.end(), found->second) != statics.end();
+        }
+    }
+    return false;
 }
 
 // Marks a const declaration and holds it to its initializer; false (an error reported) for anything that is not a variable
@@ -7425,15 +8466,12 @@ bool parser::reference_method_head() const {
     return (*stream_)[current_ + 1].lexeme == "operator" || (*stream_)[current_ + 2].type == token_type::left_paren;
 }
 
+type_info_ptr parser::reference_to(type_info_ptr referent) {
+    return store_type_info(type_info::make_reference(*symbolizer_, std::move(referent)));
+}
+
 type_info_ptr parser::wrap_reference_return_type(type_info_ptr return_type) {
-    if (!match(token_type::ampersand)) {
-        return return_type;
-    }
-    type_info refType(script_value_type::jai_reference_type);
-    refType.type_name = return_type ? (return_type->type_name + "&") : "auto&";
-    refType.type_params.push_back(return_type);
-    refType.id = symbolizer_->intern(refType.canonical_name());
-    return store_type_info(std::move(refType));
+    return match(token_type::ampersand) ? reference_to(std::move(return_type)) : return_type;
 }
 
 // `coroutine name(` / `coroutine operator+(`: no leading type and no `function` keyword.
@@ -7566,10 +8604,10 @@ checked_result<declaration_ptr> parser::parse_function_body(std::string_view nam
                     JAISCRIPT_TRY_ASSIGN(type_info_ptr base, named_type());
                     written = base->type_name;
                 } else {
-                    written = std::string(advance().lexeme);
+                    written = class_named(advance());
                     while (check(token_type::colon_colon) && current_ + 1 < stream_->size() && (*stream_)[current_ + 1].type == token_type::identifier) {
                         advance();
-                        written += "::" + std::string(advance().lexeme);   // a qualified base, or a namespace's class by its full name
+                        written = class_named(advance(), written);   // a qualified base, or a namespace's class by its full name
                     }
                 }
                 const bool brace = check(token_type::left_brace);
@@ -7585,15 +8623,14 @@ checked_result<declaration_ptr> parser::parse_function_body(std::string_view nam
         } while (match(token_type::comma));
     }
 
-    coroutine_scope ref_return_scope{returns_reference_, returns_reference_};
-    returns_reference_ = func->return_type && func->return_type->base_type == script_value_type::jai_reference_type;
-    coroutine_scope value_return_scope{returns_value_, returns_value_};
-    returns_value_ = declares_a_value(func->return_type.get());
+    returns_scope returned(*this, func->return_type.get());
 
     // Enter function scope for slot-based local variable tracking
-    const bool nested_function = in_function_scope();
-    enter_function_scope();
-    if (nested_function) { function_scope_stack_.back().nested_function = name_id; }
+    const bool nested_function = declare_local_name(name_id);
+    enter_function_scope(nullptr, func->name);
+    if (nested_function) {
+        function_scope_stack_.back().nested_function = name_id;
+    }
 
     // Assign slots to parameters (they get slots 0, 1, 2, ...)
     for (auto& param : func->parameters) {
@@ -7638,6 +8675,14 @@ expression_ptr parser::default_initializer(const type_info_ptr& type, const sour
     case script_value_type::jai_vec2_type: case script_value_type::jai_vec3_type: case script_value_type::jai_vec4_type: case script_value_type::jai_color_type:
     case script_value_type::jai_ivec2_type: case script_value_type::jai_ivec3_type:
         return math_constructor_call(type->base_type, {}, loc);
+    case script_value_type::jai_profile_section_type: {   // profile::section(): the inert section
+        auto [profile_id, profile_view] = symbolizer_->intern_with_view("profile");
+        auto profile_ident = std::make_shared<identifier_expr>(loc, profile_view, profile_id);
+        bind_name(*profile_ident);
+        auto [section_id, section_view] = symbolizer_->intern_with_view("section");
+        auto callee = std::make_shared<member_expr>(loc, profile_ident, section_view, section_id, false, true);
+        return std::make_shared<call_expr>(loc, callee, std::vector<expression_ptr>());
+    }
     default: return nullptr;
     }
 }
@@ -7646,7 +8691,7 @@ expression_ptr parser::default_initializer(const type_info_ptr& type, const sour
 expression_ptr parser::math_constructor_call(script_value_type kind, std::vector<expression_ptr> arguments, const source_location& loc) {
     auto [math_id, math_view] = symbolizer_->intern_with_view("math");
     auto math_ident = std::make_shared<identifier_expr>(loc, math_view, math_id);
-    math_ident->slot_index = lookup_slot(math_id);
+    bind_name(*math_ident);
     auto [kind_id, kind_view] = symbolizer_->intern_with_view(std::string_view(math_type_name(kind)).substr(6));
     auto callee = std::make_shared<member_expr>(loc, math_ident, kind_view, kind_id, false, true);
     return std::make_shared<call_expr>(loc, callee, std::move(arguments));
@@ -7664,7 +8709,7 @@ checked_result<expression_ptr> parser::construction(const type_info_ptr& type, s
     }
     auto [array_id, array_view] = symbolizer_->intern_with_view("array");
     auto array_ident = std::make_shared<identifier_expr>(loc, array_view, array_id);
-    array_ident->slot_index = lookup_slot(array_id);
+    bind_name(*array_ident);
     auto [function_id, function_view] = symbolizer_->intern_with_view(brace ? "concat" : "resize");
     auto callee = std::make_shared<member_expr>(loc, array_ident, function_view, function_id, false, true);
     std::vector<expression_ptr> call_arguments;
@@ -7682,6 +8727,9 @@ checked_result<expression_ptr> parser::initializer_from_arguments(const type_inf
     case script_value_type::jai_vec2_type: case script_value_type::jai_vec3_type: case script_value_type::jai_vec4_type: case script_value_type::jai_color_type:
     case script_value_type::jai_ivec2_type: case script_value_type::jai_ivec3_type:
         return math_constructor_call(type->base_type, std::move(arguments), loc);
+    case script_value_type::jai_object_type:
+        if (!type->is_coroutine) { return construction(type, std::move(arguments), brace, loc); }
+        [[fallthrough]];   // a coroutine's handle: null, or the one it is given
     case script_value_type::jai_int_type: case script_value_type::jai_float_type: case script_value_type::jai_bool_type:
     case script_value_type::jai_char_type: case script_value_type::jai_string_type: case script_value_type::jai_utf8_string_type:
         // a primitive: () and {} are its zero, one argument is its value
@@ -7715,12 +8763,7 @@ checked_result<declaration_ptr> parser::variable_declaration() {
     bool is_reference = false;
     if (match(token_type::ampersand)) {
         is_reference = true;
-        // Create a reference type
-        type_info refType(script_value_type::jai_reference_type);
-        refType.type_name = type ? (type->type_name + "&") : "auto&";
-        refType.type_params.push_back(type);
-        refType.id = symbolizer_->intern(refType.canonical_name());
-        type = store_type_info(std::move(refType));
+        type = reference_to(type);
     }
 
     JAISCRIPT_TRY_ASSIGN(token name, consume_name("expected variable name", "variable"));
@@ -7747,7 +8790,7 @@ checked_result<declaration_ptr> parser::variable_declaration() {
         initializer = default_initializer(type, name.location);   // T x;: the type's default (a class default-constructs)
     }
 
-    JAISCRIPT_TRY(expect(token_type::semicolon, "expected ';' after variable declaration"));
+    if (!match(token_type::semicolon)) [[unlikely]] { return declaration_end_missing("expected ';' after variable declaration"); }
 
     auto decl = std::make_shared<variable_decl>(name.location, type, name.lexeme, get_symbol_id(name), initializer);
     decl->function_spelling = function_spelling;
@@ -7794,6 +8837,7 @@ checked_result<statement_ptr> parser::switch_statement() {
     JAISCRIPT_TRY(expect(token_type::left_brace, "expected '{' after switch condition"));
 
     auto switchStmt = std::make_shared<switch_stmt>(switchToken.location, condition);
+    if (!function_scope_stack_.empty() && detail::switch_subject_temporary(*condition)) { switchStmt->subject_slot = function_scope_stack_.back().next_slot++; }
     bool empty_case_above = false;
 
     // Parse cases and default
@@ -7910,6 +8954,7 @@ checked_result<statement_ptr> parser::switch_statement() {
             }
             empty_case_above = false;
             switchStmt->default_case = defaultStmt;
+            switchStmt->default_at = switchStmt->cases.size();
 
         } else {
             report_error("expected 'case' or 'default' in switch statement", peek());
@@ -7930,7 +8975,7 @@ std::pair<uint64_t, std::string_view> parser::hidden_name(std::string_view stem)
 
 expression_ptr parser::hidden_identifier(uint64_t id, std::string_view name, const source_location& loc) {
     auto ident = std::make_shared<identifier_expr>(loc, name, id);
-    ident->slot_index = lookup_slot(id);
+    bind_name(*ident);
     return ident;
 }
 
@@ -7965,6 +9010,12 @@ checked_result<statement_ptr> parser::do_while_statement() {
     auto update = std::make_shared<assignment_expr>(while_token.location, hidden_identifier(flag_id, flag_name, while_token.location), assign,
                                                     std::make_shared<literal_expr>(while_token.location, later_pass));
     return std::make_shared<for_stmt>(do_token.location, flag, test, update, body);
+}
+
+JAI_NOINLINE error_propagator parser::declaration_end_missing(std::string_view expected, detail::foreign_word w) {
+    if (!check(token_type::comma)) { return expected_token(expected); }
+    stop_at_foreign(w, peek());
+    return {make_error_code(parse_error_code::syntax_error), {}};
 }
 
 void parser::report_foreign(detail::foreign_word w, const token& at) {

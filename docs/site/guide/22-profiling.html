@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Profiling a Script — JaiScript Guide</title>
+<meta name="description" content="jaiscript --profile: where a script's time goes by function and line, the host functions and builtins it calls with their exact call counts, sections and counters a script places with profile::scoped and profile::count, how the samples are taken, what a profile cannot show, and a speedscope flame graph.">
+<meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="JaiScript docs">
+<meta property="og:title" content="Profiling a Script — JaiScript Guide">
+<meta property="og:description" content="jaiscript --profile: where a script's time goes by function and line, the host functions and builtins it calls with their exact call counts, sections and counters a script places with profile::scoped and profile::count, how the samples are taken, what a profile cannot show, and a speedscope flame graph.">
+<meta property="og:image" content="https://jaiscript.com/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://jaiscript.com/assets/og-card.png">
+<link rel="canonical" href="https://jaiscript.com/guide/22-profiling.html">
+<meta property="og:url" content="https://jaiscript.com/guide/22-profiling.html">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&amp;family=Chakra+Petch:wght@500;600;700&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap">
+<link rel="stylesheet" href="../assets/style.css">
+<script>(function(){var t=null;try{t=localStorage.getItem("jai-theme")}catch(e){}
+if(!t)t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";
+document.documentElement.setAttribute("data-theme",t);}())</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html" class="active" aria-current="page">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
+<div class="header-tools">
+<div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
+<a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
+<button id="theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">&#9681;</button>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Guide<span class="sidebar-current">Profiling a Script</span></summary><ol class="chapter-list"><li><a href="../guide/01-hello.html">Hello &amp; Basics</a></li><li><a href="../guide/02-type-ladder.html">The Type Ladder: typed, auto, var</a></li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a></li><li><a href="../guide/04-operators.html">Operators &amp; Arithmetic</a></li><li><a href="../guide/05-control-flow.html">Control Flow</a></li><li><a href="../guide/06-functions.html">Functions &amp; Lambdas</a></li><li><a href="../guide/07-classes.html">Classes</a></li><li><a href="../guide/08-coroutines.html">Coroutines</a></li><li><a href="../guide/09-containers-strings.html">Containers &amp; Strings</a></li><li><a href="../guide/10-modules.html">Modules: include vs import</a></li><li><a href="../guide/11-kitchen-sink.html">Enums, Namespaces, Destructuring &amp; Friends</a></li><li><a href="../guide/12-reflection.html">Reflection: reflect::</a></li><li><a href="../guide/13-strict-checking.html">Types That Fail Early: strict checking</a></li><li><a href="../guide/14-time.html">Time: Clocks, Stopwatches &amp; Dates</a></li><li><a href="../guide/15-math.html">Math: Vectors &amp; Colors</a></li><li><a href="../guide/16-parallel.html">Parallel Loops</a></li><li><a href="../guide/17-web.html">The web:: Library</a></li><li><a href="../guide/18-random.html">Random Numbers &amp; Crypto</a></li><li><a href="../guide/19-templates.html">HTML Templates</a></li><li><a href="../guide/20-terminal-games.html">A Terminal Game in One File</a></li><li><a href="../guide/21-generics.html">Generics</a></li><li class="current"><a href="../guide/22-profiling.html" aria-current="page">Profiling a Script</a><ol class="page-toc" data-page-toc></ol></li></ol></details></aside>
+<script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
+var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
+<main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span><a href="index.html">Guide</a><span class="sep" aria-hidden="true">/</span>22</nav><article class="chapter"><h1 id="profiling-a-script">Profiling a Script<a class="hlink" href="#profiling-a-script" aria-label="link">&#8203;</a></h1>
+<p>The VM can tell you where a script spends its time. Run a program with <code>jaiscript --profile</code> and, when it ends, a profile prints on stderr: the functions the time went to, the lines inside them, and the host functions and builtins the script called, each with its exact number of calls. Nothing in the script changes and nothing has to be added to it; a script that wants to name a stretch of its own work or count something adds a <a href="#sections-and-counters">section or a counter</a>. A host turns the same profiler on and off around any part of its own run with <code>engine::profile</code> (<a href="../embedding/22-profiler.html">The Script Profiler</a>).</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Ball {
+    float y = 0.0;
+    float v = 0.0;
+    void step(float dt) {
+        v -= 9.8 * dt;
+        y += v * dt;
+        if (y &lt; 0.0) { y = -y; v = -v * 0.9; }
+    }
+}
+
+float settle(array&lt;Ball&gt;&amp; balls, int frames) {
+    for (int f = 0; f &lt; frames; ++f) {
+        for (Ball&amp; b : balls) { b.step(0.001); }
+    }
+    float highest = 0.0;
+    for (Ball&amp; b : balls) { highest = math::max(highest, b.y); }
+    return highest;
+}
+
+array&lt;Ball&gt; balls;
+for (int i = 0; i &lt; 100; ++i) { Ball b; b.y = i * 0.25; balls.push(b); }
+array&lt;int&gt; order;
+for (int i = 0; i &lt; 50000; ++i) { order.push((i * 7919) % 50021); }
+order.sort();
+print(settle(balls, 8000) &gt; 0.0, " ", order[0], " ", order[49999]);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">true 0 50020</code></pre></div>
+<p>Run with <code>--profile</code>, the program prints what it prints, and then the profile (one run on one machine; every run reads a little differently):</p>
+<div class="codeblock cb-plain"><span class="cb-label">shell</span><pre><code class="lang-plain">$ jaiscript --profile main.jai
+true 0 50020
+script profile (vm): 29 samples, 34.7 ms sampled, 1.0 ms an interval
+  6.4 ms late in 2 samples: a poll gap longer than the interval (native code no row names, or a busy machine)
+   self ms  self %  total %   late ms        calls  function
+      31.2    89.8     89.8       3.4               settle  main.jai:12
+       3.0     8.6    100.0       3.0               &lt;script&gt;  main.jai
+       0.6     1.6      1.6       0.0            1  array.sort (builtin)
+       0.0     0.0      0.0       0.0            1  print (host)
+   self ms  self %  line
+      31.2    89.8  main.jai:13  settle
+       3.0     8.6  main.jai:23  &lt;script&gt;
+       0.6     1.6  main.jai:24  &lt;script&gt;</code></pre></div>
+<p><code>Ball.step</code> has no row: the compiler <a href="#what-a-profile-cannot-show">inlined it</a> into <code>settle</code>, and its time stands at the line that calls it.</p>
+<h2 id="reading-the-table">Reading the table<a class="hlink" href="#reading-the-table" aria-label="link">&#8203;</a></h2>
+<p>The first line says how many samples were taken, how much time they cover and how far apart they were taken (a millisecond of script time). Lines under it say what the numbers cannot: time that arrived late, a step budget, a debugger.</p>
+<ul>
+<li><strong>self ms</strong> and <strong>self %</strong>: the time the row was the innermost thing running.</li>
+<li><strong>total %</strong>: the time the row was anywhere on the stack, the functions it called included. The top level, <code>&lt;script&gt;</code>, holds everything.</li>
+<li><strong>late ms</strong>: the part of the row&#x27;s time that arrived in one gap longer than the interval, with nothing sampled inside it. It is native code no row names, or the machine running something else: a profile wants a quiet machine.</li>
+<li><strong>calls</strong>: for a host function or a builtin only, the exact number of times the script called it while profiling. Script functions have no call count; the profiler samples them (<a href="#what-a-profile-cannot-show">What a profile cannot show</a>).</li>
+<li><strong>function</strong>: a script function by name, with the file and line where its body starts. A method is <code>Class.method</code>, a lambda <code>&lt;lambda&gt;</code>, the program&#x27;s top level <code>&lt;script&gt;</code>. A function the host bound is <code>name (host)</code> (the standard library&#x27;s bound functions too), a builtin method of a string, array or map is <code>array.sort (builtin)</code>, a section the script opened is <code>name (section)</code>, and the places the profiler books on its own are in brackets: <code>[sleep]</code>, <code>[parallel worker]</code>, <code>[parallel join]</code>, and <code>[...]</code> for the middle of a stack deeper than 256 frames. Joining a template string&#x27;s splices, format specs included, makes no call and no row: that time is its line&#x27;s.</li>
+</ul>
+<p>The second table ranks lines: the line each sample stood at in its innermost script function, and for a host function or a builtin, the line that called it. A host call&#x27;s time is its own row, under the function that called it; script it calls back (a comparator <code>sort</code> runs, a callback a host function makes) stands under that row in turn.</p>
+<h2 id="sections-and-counters">Sections and counters<a class="hlink" href="#sections-and-counters" aria-label="link">&#8203;</a></h2>
+<p>A profile&#x27;s rows are functions. To give a row to something that is not one (a phase of a frame, the stretch around one host call), or to count something exactly, a script places a marker: <code>profile::scoped(&quot;name&quot;)</code> opens a section and <code>profile::count(&quot;name&quot;)</code> adds to a counter. Markers do nothing unless the host is profiling, so they can stay in the script: it prints what it prints without them (<a href="#marker-cost">what a marker costs</a>).</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class World {
+    array&lt;float&gt; ys;
+    array&lt;float&gt; vs;
+
+    void integrate(float dt) {
+        for (int i = 0; i &lt; ys.size(); ++i) {
+            vs[i] -= 9.8 * dt;
+            ys[i] += vs[i] * dt;
+            if (ys[i] &lt; 0.0) {
+                ys[i] = -ys[i];
+                vs[i] = -vs[i] * 0.9;
+                profile::count("bounces");
+            }
+        }
+    }
+
+    float highest() {
+        float top = 0.0;
+        for (int i = 0; i &lt; ys.size(); ++i) { top = math::max(top, ys[i]); }
+        return top;
+    }
+}
+
+float frame(World&amp; w) {
+    auto physics = profile::scoped("physics");    // ends when physics does: at the return
+    w.integrate(0.001);
+    physics.stop();                               // the scan is not physics
+    float top = w.highest();
+    physics.start();
+    w.integrate(0.001);
+    return top;
+}
+
+World w;
+for (int i = 0; i &lt; 100; ++i) { w.ys.push(i * 0.25); w.vs.push(0.0); }
+float top = 0.0;
+for (int f = 0; f &lt; 4000; ++f) { top = frame(w); }
+print(top &gt; 0.0);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">true</code></pre></div>
+<p>Profiled, the section is a row of the function table, and two tables follow the lines:</p>
+<div class="codeblock cb-plain"><span class="cb-label">shell</span><pre><code class="lang-plain">$ jaiscript --profile main.jai
+true
+script profile (vm): 35 samples, 38.1 ms sampled, 1.0 ms an interval
+  3.1 ms late in 1 samples: a poll gap longer than the interval (native code no row names, or a busy machine)
+   self ms  self %  total %   late ms        calls  function
+      23.6    61.9     61.9       0.0               World.integrate  main.jai:6
+       7.2    18.9     18.9       0.0               World.highest  main.jai:18
+       4.2    10.9     97.2       3.1               frame  main.jai:25
+       2.1     5.4     67.3       0.0               physics (section)
+       1.1     2.8    100.0       0.0               &lt;script&gt;  main.jai
+       0.0     0.0      0.0       0.0            1  print (host)
+   self ms  self %  line
+      23.6    61.9  main.jai:12  World.integrate
+       7.2    18.9  main.jai:19  World.highest
+       4.2    10.9  main.jai:25  frame
+       1.1     2.8  main.jai:37  &lt;script&gt;
+       1.0     2.7  main.jai:27  frame
+       1.0     2.7  main.jai:31  frame
+   entries   wall ms  sampled ms  section
+     4,000      30.2        25.6  physics
+          count  counter
+          2,428  bounces</code></pre></div>
+<ul>
+<li><strong>A section is a row.</strong> While it runs, <code>physics (section)</code> stands on the stack above the function that opened it, so what that function does and calls from there on is under the section&#x27;s row: its <em>total %</em> is the share of the run spent in the section, and in speedscope it is a frame like any other. Here <code>integrate</code> is under it and <code>highest</code>, called while it was stopped, is not.</li>
+<li><strong>It ends when its value does.</strong> <code>profile::scoped</code> returns a <code>profile::section</code>, and the section ends where that value does: at the end of its scope, at a <code>return</code>, when an error unwinds past it. Keep it in a variable: <code>auto s = profile::scoped(&quot;x&quot;);</code>, <code>profile::section s = profile::scoped(&quot;x&quot;);</code>, or <code>profile::section s;</code> given one later; a parameter, a return and a field of the type hold one too. Every copy of the value is the same section, which ends with the last one. A statement that drops the value, <code>profile::scoped(&quot;physics&quot;);</code> alone, fails the load: that section would end where it began.</li>
+<li><strong><code>stop()</code> and <code>start()</code></strong> take the section off the stack and put it back, and its stopwatch with it. <code>stop()</code> on a stopped section and <code>start()</code> on a running one do nothing, and a section started again is the same entry.</li>
+<li><strong>The sections table</strong> holds what sampling does not give: <em>entries</em>, the exact number of times <code>profile::scoped</code> opened the name; <em>wall ms</em>, a stopwatch over the time the section ran; <em>sampled ms</em>, the time sampled under its row. The two agree for a section of a few milliseconds or more. A stretch of a millisecond or more with no check in it (native code no row names) that ends at a section&#x27;s start or end is charged there, on the side it ran: it is in the section when it ran in the section.</li>
+<li><strong><code>profile::count(&quot;name&quot;)</code></strong> adds 1 to the counter of that name and <code>profile::count(&quot;name&quot;, n)</code> adds <code>n</code>, an int (one below 1 adds nothing). A counter is exact: the same number every run.</li>
+</ul>
+<div class="tablewrap"><table><thead><tr><th>Case</th><th>What happens</th></tr></thead><tbody>
+<tr><td>Names</td><td>Any string or <code>utf8_string</code>; a literal costs least. A profile holds 4,096 section names and 4,096 counter names, and an <code>[other]</code> row takes the rest. A name longer than 256 bytes is cut there.</td></tr>
+<tr><td>Nesting</td><td>Sections nest, each under the one that was running when it opened. Stopping an outer section leaves an inner one on the stack.</td></tr>
+<tr><td>A coroutine</td><td>A section a coroutine opened is off the stack while the coroutine is suspended. Its stopwatch runs on through the wait, from <code>scoped</code> to the end of the scope: <code>stop()</code> before the <code>yield</code> and <code>start()</code> after it leave the wait out.</td></tr>
+<tr><td>A section that outlives its function</td><td>Returned or kept in a field, it keeps its stopwatch until it ends or is stopped, and is off the stack once the function that opened it has returned.</td></tr>
+<tr><td>A <a href="16-parallel.html">parallel loop</a></td><td>A body&#x27;s markers count on the worker that runs it, and the profile adds the workers up: the same entries and counts at any number of workers. A section&#x27;s wall time summed over workers is processor time. A section the body opened ends with the loop at the latest, and <code>stop()</code> and <code>start()</code> act on the thread that opened the section.</td></tr>
+<tr><td>Profiling switched during a section</td><td>A section opened before the host switched profiling on is not in the profile, and one still open when it switches off ends there.</td></tr>
+<tr><td>A wrong argument</td><td>An error, profiling or not: <code>profile::scoped expects a string name</code>, <code>profile::count expects an int for n</code>. Markers never change what a program does.</td></tr>
+<tr><td>The value</td><td>A <code>profile::section</code> is a builtin value, not a class. <code>==</code> says whether two values are one section; every section opened while the host is not profiling is the one inert section, which is also what <code>profile::section s;</code> and <code>profile::section()</code> hold. It is no <code>shared_ptr</code>, <code>weak_ptr</code> or base class (a copy already shares), no condition, and <code>to_json</code> writes it as <code>null</code>.</td></tr>
+<tr><td>A program&#x27;s own <code>namespace profile</code></td><td>Its declarations are found first, as in any library namespace.</td></tr>
+<tr><td>The interpreter</td><td>Entries and counters are counted; no clock is read, so the times are 0.</td></tr>
+</tbody></table></div>
+<p id="marker-cost"><strong>What a marker costs.</strong> A marker is a call of a host function whether the engine is profiling or not. With profiling off, a count costs a few tens of nanoseconds and a section about a hundred, its opening and its end together; <code>stop()</code> and <code>start()</code> cost about what a count does. A small function that holds a marker is called where it would otherwise be inlined. While profiling, a section also reads the clock at each of its edges. So put a section around work of a few microseconds or more, count what is hotter, and keep both out of an inner loop whose speed matters.</p>
+<h2 id="how-samples-are-taken">How samples are taken<a class="hlink" href="#how-samples-are-taken" aria-label="link">&#8203;</a></h2>
+<p>The VM already checks its execution budget once every 1024 loop back edges and call entries. While profiling, that check also reads how much script time has passed, and once a millisecond has, it takes a sample: one stack, which that time is charged to. Profiling costs a percent or two of the script&#x27;s time while it is on, and nothing when it is off.</p>
+<ul>
+<li>A sample is a moment, not a place. When one is due, the VM times the next 128 back edges, call entries and returns, and picks one of the stretches between them, a longer one more often. So a short function a loop calls a million times shows up as itself, and the straight code around the call stays the caller&#x27;s.</li>
+<li>After each sample, the next check falls at a different point, so a loop is not sampled at one place forever.</li>
+<li>Each call of a host function or a builtin is counted, and its time is read from a coarse clock the system keeps: exact to a tick for a long call, and over many short calls their time on average. It is not charged again to the script around it.</li>
+<li>Time a host spends between its calls into script is not the script&#x27;s and is not counted.</li>
+</ul>
+<h2 id="what-a-profile-cannot-show">What a profile cannot show<a class="hlink" href="#what-a-profile-cannot-show" aria-label="link">&#8203;</a></h2>
+<ul>
+<li><strong>Exact call counts of script functions.</strong> Counting every call would cost every call, profiling or not. The rows of host functions and builtins carry exact counts, and a <a href="#sections-and-counters">section&#x27;s entries and a counter</a> are exact where the script asks.</li>
+<li><strong>Lines inside a loop.</strong> The clock is read at the end of a loop&#x27;s round, at a call and at a return, so a loop that calls nothing reports its samples at its last statement, and a function that neither loops nor calls at its first line: the function and the loop are exact, the line is theirs.</li>
+<li><strong>Inlined functions.</strong> A small function the compiler inlines into its caller has no frame of its own while it runs, and its time is its caller&#x27;s.</li>
+<li><strong>The commonest builtins.</strong> The VM runs <code>push</code>, <code>pop</code>, <code>size</code>, <code>math::sqrt</code> and their like as instructions of its own: they have no row and no count, and their time is their line&#x27;s.</li>
+<li><strong>Time is wall time.</strong> A busy machine reads long, and the late column says how much of it arrived in gaps.</li>
+<li><strong>The interpreter.</strong> The interpreter backend accepts <code>--profile</code> and takes no samples; the profile says so, and holds the sections&#x27; entries and the counters alone. Profile on the VM, the default.</li>
+</ul>
+<h2 id="a-flame-graph">A flame graph: speedscope<a class="hlink" href="#a-flame-graph" aria-label="link">&#8203;</a></h2>
+<p><code>--profile=<em>file</em></code> writes the profile to a file instead, as a <a href="https://www.speedscope.app">speedscope</a> document: open the file in speedscope to see the call tree as a flame graph, with the same rows and times as the tables.</p>
+<div class="codeblock cb-plain"><span class="cb-label">shell</span><pre><code class="lang-plain">$ jaiscript --profile=balls.speedscope.json main.jai
+true 0 50020
+jaiscript: profile written to balls.speedscope.json (106 samples, 113.5 ms sampled)</code></pre></div>
+<h2 id="parallel-loops">Parallel loops<a class="hlink" href="#parallel-loops" aria-label="link">&#8203;</a></h2>
+<p>Each worker of a <a href="16-parallel.html">parallel loop</a> samples the chunks it runs. Its rows stand under the function that ran the loop and a <code>[parallel worker]</code> row; the time the calling thread waited for the others is <code>[parallel join]</code>. The times are summed over the threads, so a parallel program&#x27;s profile holds more time than the run took; the first line says how many threads sampled in how long.</p>
+<nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../guide/21-generics.html"><span>&larr; previous</span>Generics</a><a class="next" rel="next" href="../embedding/01-embedding-quickstart.html"><span>next &middot; embedding &rarr;</span>Embedding Quickstart</a></nav></article>
+</main>
+</div>
+<footer class="site-footer">
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
+</footer>
+<script src="../assets/search-index.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

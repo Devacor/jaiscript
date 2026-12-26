@@ -1,21 +1,26 @@
 // jaiscript_fuzz: differential fuzzer for the two JaiScript backends.
 //
 // Generates random-but-valid programs from a weighted grammar, runs each on
-// BOTH the tree-walking interpreter and the bytecode VM (or, with --vm-reference,
-// the optimized VM and the VM in reference mode), and reports any divergence in
-// results / printed output / error text / engine liveness.
+// the tree-walking interpreter, the bytecode VM and the VM in reference mode (or, with
+// --vm-reference, only the last two), and reports any divergence in results, every
+// program-scope variable after each segment, printed output and the errors a script
+// cannot catch, error text with its stack trace, and engine liveness, naming the side
+// the other two agree against.
 // Fully deterministic from the seed.
 //
 // jaiscript_fuzz --help prints every flag.
 
 #include "fuzz_census.hpp"
+#include "fuzz_error_census.hpp"
 #include "fuzz_generator.hpp"
 #include "fuzz_harness.hpp"
 #include "fuzz_jaibite.hpp"
 #include "fuzz_order_band.hpp"
 #include "fuzz_parallel_band.hpp"
+#include "fuzz_zoo.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <string>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -51,7 +57,7 @@ namespace {
 		bool use_suppressions = true;
 		bool proofs = true;
 		bool param_alias = true;
-		bool passes = true;
+		bool normalize = true;
 		bool vm_reference = false;   // the pair: the optimized vm against the reference vm
 		int lowering = 0;   // compare_program's: 0 each backend's default, 1 both boxed, 2 both lowered
 		mutable uint64_t lowered_locals = 0, lowered_programs = 0;   // the census: what the vm side lowered
@@ -62,6 +68,14 @@ namespace {
 		band_mode blocks = band_mode::sometimes;
 		band_mode local_alias_band = band_mode::sometimes;
 		band_mode regex_band = band_mode::sometimes;
+		band_mode compose = band_mode::sometimes;
+		int twins = 1;   // 0 none, 1 the twin each compose program drew, 2 every twin it admits
+		struct twin_tally { uint64_t ran = 0, agree = 0, differ = 0, not_neutral = 0, skip = 0; };
+		mutable std::map<std::string, twin_tally> twin_counts;
+		band_mode flags_band = band_mode::sometimes;
+		band_mode enum_band = band_mode::sometimes;
+		band_mode reload_band = band_mode::sometimes;
+		band_mode forms_band = band_mode::sometimes;
 		bool order = false;
 		bool order_args = false;
 		bool parallel = false;
@@ -69,6 +83,10 @@ namespace {
 		bool census = false;
 		bool rename = false;   // the metamorphic renaming oracle on top of the differential
 		std::string run_file; // triage: compare an on-disk program instead of a generated one
+		std::string emit_dir;   // the study's external differential: each seed's segments as runnable files
+		bool segment_errors = false;   // the error census: each band's segments that end in an error, by text
+		std::string census_out;   // the census as rows for a tool
+		std::string zoo_dir;      // the zoo corpus to check (source/tests/fuzz/zoo)
 		std::string exe_path;
 	};
 
@@ -89,17 +107,44 @@ namespace {
 		"   jaiscript_fuzz --isolate                spawn a --child process per seed (crash isolation:\n"
 		"                                           a VM crash doesn't kill the run)\n"
 		"   jaiscript_fuzz --no-suppressions        report known (suppressed) divergences too\n"
-		"   jaiscript_fuzz --vm-reference           the pair is the optimized vm against the vm in engine::vm_reference_mode (every\n"
-		"                                           optimization off): a divergence is a bug of an optimized lane (the everyday pair;\n"
-		"                                           every other flag composes with it, the switches applying to the optimized side)\n"
+		"   (default)                               three ways: the interpreter, the vm and the vm in engine::vm_reference_mode (every\n"
+		"                                           optimization off whatever the switches say); a divergence names the odd side\n"
+		"   jaiscript_fuzz --vm-reference           only the optimized vm against the reference vm (every other flag composes with it,\n"
+		"                                           the switches applying to the optimized side)\n"
+		"   jaiscript_fuzz --regvm                  every vm side runs its function bodies in register form, the reference vm too, how\n"
+		"                                           much of a callee a call takes in shaped by the seed\n"
+		"   jaiscript_fuzz --zoo DIR                check the zoo corpus (source/tests/fuzz/zoo): every row agrees three ways, meets its\n"
+		"                                           expectation, or fails the way its open entry (fuzz_zoo.hpp) says\n"
 		"   jaiscript_fuzz --no-proofs              run both backends with engine::type_proofs(false)\n"
+		"   jaiscript_fuzz --no-normalize           the vm compiles each body as written, not its normal form\n"
 		"   jaiscript_fuzz --no-param-alias         run both backends with engine::parameter_alias(false) and engine::local_alias(false)\n"
-		"   jaiscript_fuzz --local-alias-band       append the read-only local band (by-value locals beside writes of their sources) to\n"
-		"                                           every program (default: its own roll, ~35%); --no-local-alias-band never appends it\n"
-		"   jaiscript_fuzz --regex-band             append the regex band (generated patterns through every regex call on strings and\n"
+		"   jaiscript_fuzz --local-alias-band       append the read-only local band (by-value locals beside writes of their sources) and the\n"
+		"                                           map binding band (map bindings beside writes of their maps) to every program (default:\n"
+		"                                           their own rolls, ~35% and ~30%); --no-local-alias-band never appends them\n"
+		"   jaiscript_fuzz --compose-band           the compose band in every program (default: its own roll, ~40%; --no-compose-band never):\n"
+		"                                           one driver loop drawn over contexts x places x effects, the run's first segment, with\n"
+		"                                           twins that change only the spelling; --twins none|one|all (default one: the twin the\n"
+		"                                           program drew) runs them on the vm against the segment and counts every verdict; the\n"
+		"                                           bite twin (any program on the vm, each segment from the jaibite another engine made of\n"
+		"                                           it, its outcome and every chunk's manifest held to a fresh compile's) runs on one seed\n"
+		"                                           in eight, on every seed with --twins all\n"
+		"   jaiscript_fuzz --regex-band            append the regex band (generated patterns through every regex call on strings and\n"
 		"                                           utf8_strings, literal and built at run time) to every program (default: its own roll,\n"
 		"                                           ~25%); --no-regex-band never appends it\n"
-		"   jaiscript_fuzz --no-passes              run both backends with engine::ir_passes(false)\n"
+		"   jaiscript_fuzz --flags-band             append the flags band (enum_flags values through every slot kind, operator, method,\n"
+		"                                           walk and save) to every program (default: its own roll, ~20%); --no-flags-band never\n"
+		"                                           appends it\n"
+		"   jaiscript_fuzz --enum-band              append the enum band (plain enum values through every slot kind, both spellings of a\n"
+		"                                           value read by name, switch, conversions and display) to every program (default: its own\n"
+		"                                           roll, ~20%); --no-enum-band never appends it\n"
+		"   jaiscript_fuzz --reload-band            append the reload band (a module the program writes, edited mid-frame and reached by an\n"
+		"                                           import, a reentrant execute or execute_file, with live instances) to every program\n"
+		"                                           (default: its own roll, ~15%); --no-reload-band never appends it\n"
+		"   jaiscript_fuzz --forms-band             append the forms band (a kind of value from a source through one or two forms in a\n"
+		"                                           context, each held to the text its literal prints: a crash, an error or a wrong text\n"
+		"                                           every side shares is a finding), the text images (a string's calls against the same\n"
+		"                                           on a utf8_string of longer characters) and the switches to every program (default:\n"
+		"                                           their own rolls, ~25%, ~15% and ~15%); --no-forms-band never appends them\n"
 		"   jaiscript_fuzz --no-lowering            run both backends with engine::aggregate_lowering(false) (by default the interpreter\n"
 		"                                           runs boxed and the vm lowered, so every run is the lowering's differential)\n"
 		"   jaiscript_fuzz --lowered-interp         run both backends lowered (the interpreter's lowered tree against the vm's)\n"
@@ -109,11 +154,15 @@ namespace {
 		"                                           program (default: its own roll, ~25%); --no-math-band never prepends it\n"
 		"   jaiscript_fuzz --call-args-band         prepend the call-argument band (typed arrays read by index as the arguments of one kept call\n"
 		"                                           in a counted loop, two to four from different arrays, mixed with locals) to every program\n"
-		"                                           (default: its own roll, ~25%); --no-call-args-band never prepends it\n"
+		"                                           (default: its own roll, ~25%), and append the leaf band (small functions called from a loop, and\n"
+		"                                           what a caller that took them in leaves to their own code; its own roll, ~40%);\n"
+		"                                           --no-call-args-band never adds either\n"
 		"   jaiscript_fuzz --block-shapes           block shapes in every program (default: their own roll, ~50%): the main program's\n"
 		"                                           statements run inside a function among closable counted loops (typed locals, typed local\n"
 		"                                           and program-scope arrays at plain [i], branches, math intrinsics, nested loops, grafted and\n"
-		"                                           kept helper calls), and the math band gains a lowered-math loop; --no-block-shapes never\n"
+		"                                           kept helper calls), the math band gains a lowered-math loop, and the live-alias band is\n"
+		"                                           appended (a reference to an element live across a call that changes its table; default: its\n"
+		"                                           own roll, ~40%); --no-block-shapes never\n"
 		"   jaiscript_fuzz --parallel-band          data-parallel bodies run as the serial for and as parallel_for at 1, 3 and 8 workers on\n"
 		"                                           the interpreter, the vm and its reference mode: equal output, or a hazard body refused\n"
 		"                                           naming what it wrote (each seed an admitted and a hazard program; --dump prints both)\n"
@@ -121,16 +170,24 @@ namespace {
 		"                                           backends agree, the program agrees with its metamorphic variant (operands evaluated into\n"
 		"                                           locals left to right), and every run prints what the generator's spec model computes\n"
 		"   jaiscript_fuzz --order-args             with --order-band: call arguments read what a sibling argument's call writes too (the\n"
-		"                                           model captures each by-value argument where it is evaluated)\n"
+		"                                           model captures each by-value argument where it is evaluated), and the program ends with\n"
+		"                                           call places: element receivers and reference arguments beside an argument that inserts\n"
+		"                                           into, removes from or reorders their container (fuzz_order_places.hpp)\n"
 		"   jaiscript_fuzz --miss-every N           the vm side misses at every Nth plain cell instruction (a build with\n"
 		"                                           JAISCRIPT_MISS_INJECTION defined: the flush and the continuation contract at every position)\n"
 		"   jaiscript_fuzz --rename                 the metamorphic renaming oracle too: every generated name gains a suffix, and each\n"
 		"                                           backend's outcome (names restored) must equal its run of the original\n"
-		"   jaiscript_fuzz --census                the block census instead of the differential: per segment label (each band, the main\n"
+		"   jaiscript_fuzz --census                the register census instead of the differential: per segment label (each band, the main\n"
 		"                                           program, the reload; --order-band / --order-args for the ordering programs) the share of\n"
-		"                                           programs that compiled a closed loop, entered a block and entered a closed block, the refused\n"
-		"                                           loops by class and instruction, and in a JAISCRIPT_VM_COVERAGE build the executed operations\n"
-		"                                           in cells and the general form's reasons (vm side only; the band flags pick the segments)\n"
+		"                                           programs that made a register body, the bodies refused by reason, and in a\n"
+		"                                           JAISCRIPT_VM_COVERAGE build the operations the stack loop ran (vm side only; the band\n"
+		"                                           flags pick the segments)\n"
+		"   jaiscript_fuzz --census-out FILE        with --census: the census as rows for a tool (every cell counter per segment label; in a\n"
+		"                                           JAISCRIPT_VM_COVERAGE build the opcodes the stack loop ran)\n"
+		"   jaiscript_fuzz --emit DIR               each seed's segments as files a runner runs alone (the warn region opened, the last\n"
+		"                                           statement printed, imported units written; a reload segment is left out)\n"
+		"   jaiscript_fuzz --segment-errors         the error census: per band, the share of its segments that end in an error on the\n"
+		"                                           interpreter and the texts (a budget or memory-cap stop counted apart); runs nothing else\n"
 		"   jaiscript_fuzz --jaibite-mutate --iterations 10000\n"
 		"                                         isolated loader-only byte mutants, BOTH backends\n"
 		"                                         (0 accepted, 24 clean rejection, 20 finding, 23 hang)\n"
@@ -161,8 +218,9 @@ namespace {
 			else if (a == "--no-suppressions") { opt.use_suppressions = false; }
 			else if (a == "--no-proofs") { opt.proofs = false; }
 			else if (a == "--no-param-alias") { opt.param_alias = false; }
-			else if (a == "--no-passes") { opt.passes = false; }
+			else if (a == "--no-normalize") { opt.normalize = false; }
 			else if (a == "--vm-reference") { opt.vm_reference = true; }
+			else if (a == "--regvm") { jai::fuzz::g_register_vm = true; }
 			else if (a == "--no-lowering") { opt.lowering = 1; }
 			else if (a == "--lowered-interp") { opt.lowering = 2; }
 			else if (a == "--element-band") { opt.band = band_mode::always; }
@@ -177,12 +235,33 @@ namespace {
 			else if (a == "--local-alias-band") { opt.local_alias_band = band_mode::always; }
 			else if (a == "--no-local-alias-band") { opt.local_alias_band = band_mode::never; }
 			else if (a == "--regex-band") { opt.regex_band = band_mode::always; }
+			else if (a == "--compose-band") { opt.compose = band_mode::always; }
+			else if (a == "--no-compose-band") { opt.compose = band_mode::never; }
+			else if (a == "--twins") {
+				const char* v = next("--twins");
+				if (!v) return false;
+				const std::string w = v;
+				if (w != "none" && w != "one" && w != "all") { std::cerr << "--twins takes none, one or all\n"; return false; }
+				opt.twins = w == "none" ? 0 : w == "one" ? 1 : 2;
+			}
 			else if (a == "--no-regex-band") { opt.regex_band = band_mode::never; }
+			else if (a == "--flags-band") { opt.flags_band = band_mode::always; }
+			else if (a == "--no-flags-band") { opt.flags_band = band_mode::never; }
+			else if (a == "--enum-band") { opt.enum_band = band_mode::always; }
+			else if (a == "--no-enum-band") { opt.enum_band = band_mode::never; }
+			else if (a == "--reload-band") { opt.reload_band = band_mode::always; }
+			else if (a == "--no-reload-band") { opt.reload_band = band_mode::never; }
+			else if (a == "--forms-band") { opt.forms_band = band_mode::always; }
+			else if (a == "--no-forms-band") { opt.forms_band = band_mode::never; }
 			else if (a == "--order-band") { opt.order = true; }
 			else if (a == "--parallel-band") { opt.parallel = true; }
 			else if (a == "--order-args") { opt.order = true; opt.order_args = true; }
 			else if (a == "--miss-every") { const char* v = next("--miss-every"); if (!v) return false; opt.miss_every = static_cast<uint32_t>(std::stoul(v)); }
 			else if (a == "--run") { const char* v = next("--run"); if (!v) return false; opt.run_file = v; }
+			else if (a == "--emit") { const char* v = next("--emit"); if (!v) return false; opt.emit_dir = v; }
+			else if (a == "--segment-errors") { opt.segment_errors = true; }
+			else if (a == "--census-out") { const char* v = next("--census-out"); if (!v) return false; opt.census_out = v; }
+			else if (a == "--zoo") { const char* v = next("--zoo"); if (!v) return false; opt.zoo_dir = v; }
 			else if (a == "--help" || a == "-h") { print_usage(); std::exit(0); }
 			else { std::cerr << "unknown argument: " << a << "\n"; return false; }
 		}
@@ -225,10 +304,14 @@ namespace {
 	// Verdict for one seed. Returns the classification and (optionally) reports.
 	enum class verdict { agree, diverge_new, diverge_suppressed, budget_skip };
 
+	// the bite twin (check_bite) runs on every program with --twins all, else on one seed in eight
+	bool bite_twin_drawn(const options& opt, uint64_t seed) { return opt.twins == 2 || (opt.twins == 1 && seed % 8 == 5); }
+
 	verdict run_seed(const options& opt, uint64_t seed, bool verbose) {
-		program p = generate_program(seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band);
+		jai::fuzz::register_shape(seed);
+		program p = generate_program(seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band, opt.compose, opt.flags_band, opt.enum_band, opt.reload_band, opt.forms_band);
 		double budget_seconds = opt.timeout_ms / 1000.0;
-		compare_result cr = compare_program(p, budget_seconds, opt.proofs, opt.param_alias, opt.passes, opt.miss_every, opt.lowering, opt.vm_reference);
+		compare_result cr = compare_program(p, budget_seconds, opt.proofs, opt.param_alias, opt.miss_every, opt.lowering, opt.vm_reference, opt.normalize);
 		const run_outcome& optimized_vm = opt.vm_reference ? cr.interp : cr.vm;
 		opt.lowered_locals += optimized_vm.lowered_locals;
 		if (optimized_vm.lowered_locals) ++opt.lowered_programs;
@@ -248,22 +331,58 @@ namespace {
 			rc.budget_seconds = budget_seconds;
 			rc.proofs = opt.proofs;
 			rc.param_alias = opt.param_alias;
-			rc.passes = opt.passes;
 			rc.miss_every = opt.miss_every;
 			rc.lowering = opt.lowering == 0 ? -1 : opt.lowering == 2 ? 1 : 0;
 			std::string diff;
-			for (int side = 0; side < 2; ++side) {
-				rc.use_vm = opt.vm_reference || side == 1;
-				rc.vm_reference = opt.vm_reference && side == 1;
+			for (int side = 0; side < (cr.three_way ? 3 : 2); ++side) {
+				rc.use_vm = opt.vm_reference || side >= 1;
+				rc.vm_reference = (opt.vm_reference && side == 1) || side == 2;
 				const run_outcome r = run_program(q, rc);
 				if (r.budget_hit) { return verdict::budget_skip; }
-				const std::string d = rename_difference(side ? cr.vm : cr.interp, r);
-				if (!d.empty()) { diff += std::string("  [") + (side ? right_label(opt.vm_reference) : left_label(opt.vm_reference)) + "]\n" + d; }
+				const std::string d = rename_difference(side == 2 ? cr.ref : side ? cr.vm : cr.interp, r);
+				if (!d.empty()) { diff += std::string("  [") + (side == 2 ? "vm-ref" : side ? right_label(opt.vm_reference) : left_label(opt.vm_reference)) + "]\n" + d; }
 			}
 			if (!diff.empty()) {
 				std::cout << "\n=== RENAME DIVERGENCE seed " << seed << " ===\n" << diff;
 				write_corpus_entry(opt, p, &q, diff, std::string());
 				return verdict::diverge_new;
+			}
+		}
+		if (cr.kind == compare_result::agree && cr.three_way && opt.twins && !p.twins.empty()) {
+			// the compose band's twins: each must print what its segment prints (the drawn one, or every one with --twins all)
+			for (const auto& [name, text] : p.twins) {
+				if (opt.twins == 1 && name != p.twin_drawn) continue;
+				const twin_result tr = check_twin(p, cr, name, text, budget_seconds, opt.proofs, opt.param_alias, opt.lowering, opt.normalize);
+				auto& tally = opt.twin_counts[name];
+				++tally.ran;
+				if (tr.verdict == "agree") { ++tally.agree; continue; }
+				if (tr.verdict == "skip") { ++tally.skip; continue; }
+				(tr.verdict == "differ" ? tally.differ : tally.not_neutral) += 1;
+				program both = p;
+				both.segments.insert(both.segments.begin(), text);
+				const std::string supp = opt.use_suppressions ? match_suppression(both, tr.diff) : std::string();
+				std::cout << "\n=== TWIN DIVERGENCE seed " << seed << " (" << name << ")" << (supp.empty() ? "" : " [suppressed: " + supp + "]") << " ===\n" << tr.diff;
+				if (verbose) std::cout << "--- twin ---\n" << text << "\n";
+				program twin_program = p;
+				twin_program.segments = { text };
+				write_corpus_entry(opt, p, &twin_program, tr.diff, supp);
+				std::cout.flush();
+				return supp.empty() ? verdict::diverge_new : verdict::diverge_suppressed;
+			}
+		}
+		if (cr.kind == compare_result::agree && bite_twin_drawn(opt, seed)) {
+			const twin_result tr = check_bite(p, budget_seconds, opt.proofs, opt.param_alias, opt.lowering, opt.normalize);
+			auto& tally = opt.twin_counts["bite"];
+			++tally.ran;
+			if (tr.verdict == "agree") { ++tally.agree; }
+			else if (tr.verdict == "skip") { ++tally.skip; }
+			else {
+				++tally.differ;
+				const std::string supp = opt.use_suppressions ? match_suppression(p, tr.diff) : std::string();
+				std::cout << "\n=== TWIN DIVERGENCE seed " << seed << " (bite)" << (supp.empty() ? "" : " [suppressed: " + supp + "]") << " ===\n" << tr.diff;
+				write_corpus_entry(opt, p, nullptr, tr.diff, supp);
+				std::cout.flush();
+				return supp.empty() ? verdict::diverge_new : verdict::diverge_suppressed;
 			}
 		}
 		if (cr.kind == compare_result::agree) {
@@ -278,6 +397,22 @@ namespace {
 
 		std::string supp = opt.use_suppressions ? match_suppression(p, cr.diff) : std::string();
 
+		if (!supp.empty() && opt.twins == 2) {
+			// a known divergence leaves the vm against its own bite to compare: with --twins all the bite twin runs on it too
+			const twin_result tr = check_bite(p, budget_seconds, opt.proofs, opt.param_alias, opt.lowering, opt.normalize);
+			auto& tally = opt.twin_counts["bite"];
+			++tally.ran;
+			if (tr.verdict == "agree") { ++tally.agree; }
+			else if (tr.verdict == "skip") { ++tally.skip; }
+			else if (const std::string bite_supp = match_suppression(p, tr.diff); bite_supp.empty()) {
+				++tally.differ;
+				std::cout << "\n=== TWIN DIVERGENCE seed " << seed << " (bite, beside a known divergence: " << supp << ") ===\n" << tr.diff;
+				write_corpus_entry(opt, p, nullptr, tr.diff, std::string());
+				std::cout.flush();
+				return verdict::diverge_new;
+			}
+		}
+
 		std::cout << "\n=== DIVERGENCE seed " << seed << (supp.empty() ? "" : (" [suppressed: " + supp + "]")) << " ===\n";
 		std::cout << cr.diff;
 
@@ -290,13 +425,13 @@ namespace {
 			auto still = [&](const program& cand) {
 				// Any divergence keeps the reduction: drifting into a KNOWN shape is
 				// handled by re-matching suppressions on the minimized form below.
-				return compare_program(cand, budget_seconds, opt.proofs, opt.param_alias, opt.passes, opt.miss_every, opt.lowering, opt.vm_reference).kind == compare_result::diverge;
+				return compare_program(cand, budget_seconds, opt.proofs, opt.param_alias, opt.miss_every, opt.lowering, opt.vm_reference, opt.normalize).kind == compare_result::diverge;
 			};
 			minimized = minimize(p, still, stats);
 			have_min = true;
 			std::cout << "--- minimized (" << stats.reductions << " reductions, " << stats.checks << " checks) ---\n";
 			std::cout << minimized.joined() << "\n";
-			compare_result mc = compare_program(minimized, budget_seconds, opt.proofs, opt.param_alias, opt.passes, opt.miss_every, opt.lowering, opt.vm_reference);
+			compare_result mc = compare_program(minimized, budget_seconds, opt.proofs, opt.param_alias, opt.miss_every, opt.lowering, opt.vm_reference, opt.normalize);
 			std::cout << "--- minimized diff ---\n" << mc.diff;
 			// Some shapes only become recognizable after minimization (e.g. an
 			// eval-order divergence buried under printed-output noise): re-match
@@ -349,10 +484,11 @@ namespace {
 	// the ordering band's three oracles over one seed: the backends on the program and on its variant, the program against its
 	// variant on each backend, and every run against the model's output
 	verdict run_order_seed(const options& opt, uint64_t seed, bool verbose, order_stats& st) {
+		jai::fuzz::register_shape(seed);
 		const order::generated g = order::generate(seed, opt.order_args);
 		const double budget_seconds = opt.timeout_ms / 1000.0;
-		const compare_result a = compare_program(g.original, budget_seconds, opt.proofs, opt.param_alias, opt.passes, opt.miss_every, opt.lowering, opt.vm_reference);
-		const compare_result b = compare_program(g.variant, budget_seconds, opt.proofs, opt.param_alias, opt.passes, opt.miss_every, opt.lowering, opt.vm_reference);
+		const compare_result a = compare_program(g.original, budget_seconds, opt.proofs, opt.param_alias, opt.miss_every, opt.lowering, opt.vm_reference, opt.normalize);
+		const compare_result b = compare_program(g.variant, budget_seconds, opt.proofs, opt.param_alias, opt.miss_every, opt.lowering, opt.vm_reference, opt.normalize);
 		if (a.kind == compare_result::budget_skip || b.kind == compare_result::budget_skip) {
 			if (verbose) std::cout << "[seed " << seed << "] budget-skip\n";
 			return verdict::budget_skip;
@@ -440,7 +576,7 @@ namespace {
 		std::ifstream f(opt.run_file);
 		if (!f) { std::cerr << "cannot open " << opt.run_file << "\n"; return false; }
 		std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-		p.host_math_aliases = opt.order;
+		p.host_math_functions = opt.order;
 		const std::string marker = "// --- next execute() on same engine ---";
 		size_t pos = 0;
 		while (true) {
@@ -484,14 +620,13 @@ namespace {
 		}
 		for (uint64_t seed = begin; seed < end; ++seed) {
 			if ((seed - begin) % 500 == 0 && seed != begin) { std::cout << "[census] seed " << seed << "\n"; std::cout.flush(); }
-			program p = !opt.run_file.empty() ? from_file : opt.order ? order::generate(seed, opt.order_args).original : generate_program(seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band);
+			program p = !opt.run_file.empty() ? from_file : opt.order ? order::generate(seed, opt.order_args).original : generate_program(seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band, opt.compose, opt.flags_band, opt.enum_band, opt.reload_band, opt.forms_band);
 			if (opt.order && opt.run_file.empty()) p.labels = { opt.order_args ? "order-args" : "order" };
 			bool budget_hit = false;
-			for (const auto& f : census::measure(p, opt.timeout_ms / 1000.0, opt.proofs, opt.miss_every, &budget_hit)) {
+			for (const auto& f : census::measure(p, opt.timeout_ms / 1000.0, opt.proofs, &budget_hit)) {
 				if (opt.seed_given || !opt.run_file.empty()) {
-					std::cout << "[" << f.label << "] loops " << f.loops << " regions " << f.regions << " entries " << f.entries << " misses " << f.misses
-					          << (f.census ? " closed entered " + std::to_string(f.totals.closed_entered) + " ops " + std::to_string(f.totals.operations) + " cells " + std::to_string(f.totals.cells) : std::string());
-					for (const auto& o : f.open) std::cout << " | open: " << o;
+					std::cout << "[" << f.label << "] register bodies " << f.bodies << (f.census ? " stack operations " + std::to_string(f.totals.operations) : std::string());
+					for (const auto& why : f.refused) std::cout << " | refused: " << why;
 					std::cout << "\n";
 				}
 				auto it = std::find_if(bands.begin(), bands.end(), [&](const auto& b) { return b.first == f.label; });
@@ -499,8 +634,76 @@ namespace {
 				it->second.add(f, budget_hit);
 			}
 		}
-		std::cout << "===== block census: seeds " << begin << ".." << (end - 1) << (jai::engine::vm_coverage_available() ? " (coverage build)" : " (listing + counters; a JAISCRIPT_VM_COVERAGE build adds operations)") << " =====\n";
+		std::cout << "===== register census: seeds " << begin << ".." << (end - 1) << (jai::engine::vm_coverage_available() ? " (coverage build)" : " (listing + counters; a JAISCRIPT_VM_COVERAGE build adds the stack loop's operations)") << " =====\n";
 		std::cout << census::report(bands);
+		if (!opt.census_out.empty()) census::dump(bands, opt.census_out);
+		return 0;
+	}
+
+	// the zoo corpus, three ways: every row agrees, meets its expectation, or fails the way its open entry says
+	int run_zoo(const options& opt) {
+		const auto rows = zoo::load(opt.zoo_dir);
+		uint64_t ok = 0, open = 0, failed = 0;
+		for (const auto& r : rows) {
+			const zoo::verdict v = zoo::check(r);
+			if (!v.ok) { ++failed; std::cout << "[FAIL] " << r.name << "\n" << v.what << "\n"; }
+			else if (v.open) { ++open; std::cout << "[open] " << r.name << "  " << v.what << "\n"; }
+			else { ++ok; }
+			std::cout.flush();
+		}
+		std::cout << "zoo: " << rows.size() << " rows | agree " << ok << " | open " << open << " | FAIL " << failed << "\n";
+		return failed || rows.empty() ? 1 : 0;
+	}
+
+	int run_error_census(const options& opt, uint64_t begin, uint64_t end) {
+		std::map<std::string, error_census::band_errors> bands;
+		for (uint64_t seed = begin; seed < end; ++seed) {
+			const program p = generate_program(seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band, opt.compose, opt.flags_band, opt.enum_band, opt.reload_band, opt.forms_band);
+			error_census::tally(p, error_census::interpreter_run(p, opt.timeout_ms / 1000.0), bands);
+		}
+		std::cout << "===== error census: seeds " << begin << ".." << (end - 1) << " (interpreter) =====\n";
+		for (const auto& [label, b] : bands) {
+			char line[160];
+			std::snprintf(line, sizeof(line), "%-16s %6llu segments %6llu errors %5.1f%%  %llu stopped\n", label.c_str(), static_cast<unsigned long long>(b.segments),
+			              static_cast<unsigned long long>(b.errors), 100.0 * error_census::share(b), static_cast<unsigned long long>(b.stopped));
+			std::cout << line;
+			std::vector<std::pair<uint64_t, std::string>> texts;
+			for (const auto& [text, n] : b.texts) { texts.emplace_back(n, text); }
+			std::sort(texts.rbegin(), texts.rend());
+			for (size_t k = 0; k < texts.size() && k < 12; ++k) { std::cout << "      " << texts[k].first << "  " << texts[k].second << "  (seed " << b.first_seed.at(texts[k].second) << ")\n"; }
+		}
+		return 0;
+	}
+
+	// each seed's segments as files a runner runs alone: the warn region opened as the harness opens it, the segment's last
+	// statement printed (its result), the units it imports written; a reload segment needs its program's engine and is left out
+	int run_emit(const options& opt, uint64_t begin, uint64_t end) {
+		namespace fs = std::filesystem;
+		fs::create_directories(opt.emit_dir);
+		uint64_t files = 0, reloads = 0;
+		for (uint64_t seed = begin; seed < end; ++seed) {
+			const program p = generate_program(seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band, opt.compose, opt.flags_band, opt.enum_band, opt.reload_band, opt.forms_band);
+			write_program_files(p);
+			auto emit_one = [&](std::string text, size_t i, const std::string& label) {
+				while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
+				const size_t start = text.rfind('\n') == std::string::npos ? 0 : text.rfind('\n') + 1;
+				std::string last = text.substr(start);
+				if (!last.empty() && last.back() == ';' && last[0] != '}') text = text.substr(0, start) + "print(\"=>\", " + last.substr(0, last.size() - 1) + ");";
+				replace_all(text, reload_dir_token(), "current_script_dir() + \"/\"");   // a runner writes the reload band's module beside the file
+				std::string name = label;
+				for (char& c : name) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '~') c = '_';
+				std::ofstream(opt.emit_dir + "/s" + std::to_string(seed) + "_" + std::to_string(i) + "_" + name + ".jai", std::ios::binary) << (strict_label(label) ? "" : k_warn_region_prefix) << text << "\n";
+				++files;
+			};
+			for (size_t i = 0; i < p.segments.size(); ++i) {
+				const std::string label = census::segment_label(p, i);
+				if (label == "reload") { ++reloads; continue; }
+				emit_one(p.segments[i], i, label);
+			}
+			// with --twins all, each twin of the compose band's segment as a file of its own (label compose~<twin>)
+			if (opt.twins == 2) { for (const auto& [name, text] : p.twins) emit_one(text, 0, "compose~" + name); }
+		}
+		std::cout << "emitted " << files << " files from seeds " << begin << ".." << (end - 1) << " (" << reloads << " reload segments left out)\n";
 		return 0;
 	}
 
@@ -513,8 +716,9 @@ namespace {
 		if (!opt.use_suppressions) cmd += " --no-suppressions";
 		if (!opt.proofs) cmd += " --no-proofs";
 		if (!opt.param_alias) cmd += " --no-param-alias";
-		if (!opt.passes) cmd += " --no-passes";
+		if (!opt.normalize) cmd += " --no-normalize";
 		if (opt.vm_reference) cmd += " --vm-reference";
+		if (jai::fuzz::g_register_vm) cmd += " --regvm";
 		if (opt.lowering == 1) cmd += " --no-lowering";
 		if (opt.lowering == 2) cmd += " --lowered-interp";
 		if (opt.band == band_mode::always) cmd += " --element-band";
@@ -529,6 +733,17 @@ namespace {
 		if (opt.local_alias_band == band_mode::never) cmd += " --no-local-alias-band";
 		if (opt.regex_band == band_mode::always) cmd += " --regex-band";
 		if (opt.regex_band == band_mode::never) cmd += " --no-regex-band";
+		if (opt.compose == band_mode::always) cmd += " --compose-band";
+		if (opt.compose == band_mode::never) cmd += " --no-compose-band";
+		if (opt.twins != 1) cmd += opt.twins == 0 ? " --twins none" : " --twins all";
+		if (opt.flags_band == band_mode::always) cmd += " --flags-band";
+		if (opt.flags_band == band_mode::never) cmd += " --no-flags-band";
+		if (opt.enum_band == band_mode::always) cmd += " --enum-band";
+		if (opt.enum_band == band_mode::never) cmd += " --no-enum-band";
+		if (opt.reload_band == band_mode::always) cmd += " --reload-band";
+		if (opt.reload_band == band_mode::never) cmd += " --no-reload-band";
+		if (opt.forms_band == band_mode::always) cmd += " --forms-band";
+		if (opt.forms_band == band_mode::never) cmd += " --no-forms-band";
 		if (opt.rename) cmd += " --rename";
 		if (opt.order) cmd += opt.order_args ? " --order-args" : " --order-band";
 		if (opt.miss_every) cmd += " --miss-every " + std::to_string(opt.miss_every);
@@ -574,22 +789,28 @@ int main(int argc, char** argv) {
 	}
 
 	if (opt.dump) {
-		program p = generate_program(opt.seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band);
+		program p = generate_program(opt.seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band, opt.compose, opt.flags_band, opt.enum_band, opt.reload_band, opt.forms_band);
 		std::cout << p.joined();
 		return 0;
 	}
 
+	if (!opt.zoo_dir.empty()) return run_zoo(opt);
 	if (!opt.run_file.empty() && opt.census) return run_census(opt, 0, 1);
 
 	if (!opt.run_file.empty()) {
 		program p;
 		if (!read_program_file(opt, p)) return 2;
-		compare_result cr = compare_program(p, opt.timeout_ms / 1000.0, opt.proofs, opt.param_alias, opt.passes, opt.miss_every, opt.lowering, opt.vm_reference);
+		compare_result cr = compare_program(p, opt.timeout_ms / 1000.0, opt.proofs, opt.param_alias, opt.miss_every, opt.lowering, opt.vm_reference, opt.normalize);
+		if (cr.kind != compare_result::budget_skip && opt.twins == 2) {   // triage a bite twin's finding on the file, beside any divergence
+			const twin_result tr = check_bite(p, opt.timeout_ms / 1000.0, opt.proofs, opt.param_alias, opt.lowering, opt.normalize);
+			std::cout << "bite twin: " << tr.verdict << "\n" << tr.diff;
+		}
 		if (cr.kind == compare_result::diverge) {
 			std::cout << "DIVERGE\n" << cr.diff;
 			for (size_t i = 0; i < cr.interp.segment_results.size(); ++i)
 				std::cout << "segment " << i << " " << left_label(opt.vm_reference) << ": " << cr.interp.segment_results[i] << "\n"
-				          << "segment " << i << " " << right_label(opt.vm_reference) << ": " << cr.vm.segment_results[i] << "\n";
+				          << "segment " << i << " " << right_label(opt.vm_reference) << ": " << cr.vm.segment_results[i] << "\n"
+				          << (cr.three_way ? "segment " + std::to_string(i) + " vm-ref: " + cr.ref.segment_results[i] + "\n" : std::string());
 			return 1;
 		}
 		std::cout << (cr.kind == compare_result::budget_skip ? "BUDGET-SKIP\n" : "AGREE\n");
@@ -626,6 +847,8 @@ int main(int argc, char** argv) {
 	uint64_t end = opt.seed_given ? opt.seed + 1 : opt.seed_start + opt.iterations;
 	if (opt.parallel) { return run_parallel_band(begin, end, opt.seed_given); }
 	if (opt.census) return run_census(opt, begin, end);
+	if (!opt.emit_dir.empty()) return run_emit(opt, begin, end);
+	if (opt.segment_errors) return run_error_census(opt, begin, end);
 
 	if (opt.jaibite_mutate) {
 		uint64_t accepted = 0, rejected = 0, findings = 0, crashes = 0, hangs = 0;
@@ -649,7 +872,7 @@ int main(int argc, char** argv) {
 				          << "reproduce: jaiscript_fuzz --jaibite-mutate --seed " << seed
 				          << " --max-depth " << opt.max_depth << " --timeout-ms " << opt.timeout_ms
 				          << (opt.proofs ? "" : " --no-proofs")
-				          << (opt.param_alias ? "" : " --no-param-alias") << (opt.passes ? "" : " --no-passes")
+				          << (opt.param_alias ? "" : " --no-param-alias")
 				          << (opt.lowering == 1 ? " --no-lowering" : opt.lowering == 2 ? " --lowered-interp" : "") << "\n";
 				std::cout.flush();
 			}
@@ -671,11 +894,13 @@ int main(int argc, char** argv) {
 		{
 			// Parse-validity metric (jaibite throws on hard parse errors; recoverable
 			// ones synchronize silently, so this is a lower bound on brokenness only).
-			program p = opt.order ? order::generate(seed, opt.order_args).original : generate_program(seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band);
+			program p = opt.order ? order::generate(seed, opt.order_args).original : generate_program(seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band, opt.compose, opt.flags_band, opt.enum_band, opt.reload_band, opt.forms_band);
 			bool ok = true;
 			try {
 				auto probe = jai::engine::make();
-				for (const auto& s : p.segments) (void)probe->jaibite(jai::fuzz::k_warn_region_prefix + s);
+				for (size_t i = 0; i < p.segments.size(); ++i) {
+					(void)probe->jaibite((i < p.labels.size() && strict_label(p.labels[i]) ? "" : jai::fuzz::k_warn_region_prefix) + p.segments[i]);
+				}
 			} catch (...) { ok = false; }
 			if (ok) ++parse_valid;
 		}
@@ -690,6 +915,12 @@ int main(int argc, char** argv) {
 		if (opt.isolate) {
 			// Print BEFORE running so a child crash is attributable.
 			int code = run_isolated(opt, seed);
+			if (code == 0 && opt.twins == 1 && opt.compose != band_mode::never && !opt.order) {
+				// the child agreed, the twin it drew included
+				const program drawn = generate_program(seed, opt.max_depth, opt.band, opt.math_band, opt.call_args_band, opt.blocks, opt.local_alias_band, opt.regex_band, opt.compose, opt.flags_band, opt.enum_band, opt.reload_band, opt.forms_band);
+				if (!drawn.twins.empty()) { auto& tally = opt.twin_counts[drawn.twin_drawn]; ++tally.ran; ++tally.agree; }
+			}
+			if (code == 0 && opt.twins == 1 && !opt.order && bite_twin_drawn(opt, seed)) { auto& tally = opt.twin_counts["bite"]; ++tally.ran; ++tally.agree; }
 			switch (code) {
 				case 0: ++agree; break;
 				case 20: ++new_div; new_div_seeds.push_back(seed); break;
@@ -754,6 +985,14 @@ int main(int argc, char** argv) {
 		for (auto s : hang_seeds) std::cout << " " << s;
 	}
 	std::cout << "\n";
+	if (!opt.twin_counts.empty()) {
+		std::cout << "twins:         ";
+		for (const auto& [name, t] : opt.twin_counts) {
+			std::cout << " " << name << " " << t.agree << "/" << t.ran << (t.differ ? " differ " + std::to_string(t.differ) : std::string())
+			          << (t.not_neutral ? " NOT-NEUTRAL " + std::to_string(t.not_neutral) : std::string()) << (t.skip ? " skip " + std::to_string(t.skip) : std::string()) << " |";
+		}
+		std::cout << (opt.isolate ? " (isolated: a twin that differed counts in the divergences above)" : "") << "\n";
+	}
 	if (opt.order && !opt.isolate) {
 		std::cout << "order band:     programs " << ost.programs << " | backends agree " << ost.backends << " | metamorphic agree " << ost.metamorphic
 		          << " | model checked " << ost.model_checked << " (agree " << ost.model_agree << ", abstained " << ost.abstained << ")\n";

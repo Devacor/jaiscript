@@ -21,11 +21,18 @@ namespace jai::detail {
 		string_symbolizer* symbolizer;
 		std::function<void()> on_instance;
 		std::function<void(const lambda_expr&)> on_lambda;
+		std::function<void(expression*)> on_expression;   // every expression, ahead of its operands
+		std::function<void(expression_ptr&)> on_slot;     // every expression where it stands, ahead of all else: another may be put there
+		std::function<void(statement*)> on_statement;     // every statement, ahead of its parts
+		std::function<void()> on_block_end;               // behind a block's last statement
+		std::function<void(const variable_decl&)> on_variable;   // every variable declaration, ahead of its initializer
 		native_stack_mark stack;
 
 		void expr(const expression_ptr& e) const {
 			if (!e) return;
 			stack.guard(e->location);
+			if (on_slot) { on_slot(const_cast<expression_ptr&>(e)); }
+			if (on_expression) { on_expression(e.get()); }
 			switch (e->get_type()) {
 			case node_type::this_expr:
 			case node_type::super_expr:
@@ -105,6 +112,7 @@ namespace jai::detail {
 		void stmt(const statement_ptr& s) const {
 			if (!s) return;
 			stack.guard(s->location);
+			if (on_statement) { on_statement(s.get()); }
 			switch (s->get_type()) {
 			case node_type::function_decl: {
 				auto* value = static_cast<function_decl*>(s.get());
@@ -127,6 +135,7 @@ namespace jai::detail {
 				return;
 			case node_type::block_stmt:
 				for (const auto& d : static_cast<block_stmt*>(s.get())->declarations) stmt(d);
+				if (on_block_end) { on_block_end(); }
 				return;
 			case node_type::if_stmt: {
 				auto* is = static_cast<if_stmt*>(s.get());
@@ -190,6 +199,7 @@ namespace jai::detail {
 			}
 			case node_type::variable_decl: {
 				auto* vd = static_cast<variable_decl*>(s.get());
+				if (on_variable) { on_variable(*vd); }
 				if (on_declared) {
 					uint64_t id = vd->name_id != UINT64_MAX ? vd->name_id : symbolizer->intern(std::string(vd->name));
 					on_declared(id);
@@ -205,6 +215,9 @@ namespace jai::detail {
 				expr(dd->initializer);
 				return;
 			}
+			case node_type::include_decl:
+				expr(static_cast<include_decl*>(s.get())->path_expr);
+				return;
 			default:
 				return;
 			}
@@ -216,9 +229,9 @@ namespace jai::detail {
 		return !cap.by_reference && !cap.initializer && cap.name == "weak_this";
 	}
 
-	// The names a lambda's body reads from outside it, in first-use order (this_id for this/super): its own, the names its
-	// nested lambdas capture from outside them (a default capture admits its lambda's free names, a capture list its entries)
-	// and the enclosing locals the parser chained through it. Both backends capture from this one list.
+	// The names a lambda reads from outside it, in its body and in its parameters' defaults, in first-use order (this_id for
+	// this/super), and those the lambdas in it capture from outside it (a default capture admits its lambda's free names, a capture
+	// list its entries). The parser says of each use whether it is the frame's own. Both backends capture from this one list.
 	struct lambda_free_names {
 		std::vector<uint64_t> names;
 		bool uses_instance = false;
@@ -227,42 +240,45 @@ namespace jai::detail {
 	inline lambda_free_names free_names_of(const lambda_expr& lambda, string_symbolizer* symbolizer) {
 		lambda_free_names result;
 		const uint64_t this_id = symbolizer->get_this_id();
-		std::unordered_set<uint64_t> parameters;
-		for (const auto& p : lambda.parameters) {
-			parameters.insert(p.symbol_id != UINT64_MAX ? p.symbol_id : symbolizer->intern(p.name));
-		}
-		std::unordered_set<uint64_t> declared = parameters;
+		std::unordered_set<uint64_t> seen;
+		std::vector<uint64_t> own;   // the body's own functions and enums in scope, which take no slot
+		std::vector<size_t> blocks;  // how many of them stood where each open block began
+		auto note = [&](uint64_t id) {
+			if (std::find(own.begin(), own.end(), id) == own.end() && seen.insert(id).second) { result.names.push_back(id); }
+		};
 		body_walker walker;
 		walker.symbolizer = symbolizer;
-		walker.on_declared = [&declared](uint64_t id) { declared.insert(id); };
-		walker.stmt(lambda.body);
-		walker.on_declared = {};
-
-		std::unordered_set<uint64_t> seen;
-		auto note = [&](uint64_t id) {
-			if (!declared.count(id) && seen.insert(id).second) { result.names.push_back(id); }
+		walker.on_statement = [&](statement* s) {
+			if (s->get_type() == node_type::block_stmt) { blocks.push_back(own.size()); }
+			if (s->get_type() == node_type::function_decl) { own.push_back(static_cast<function_decl*>(s)->name_id); }
+			if (s->get_type() == node_type::enum_decl) { own.push_back(static_cast<enum_decl*>(s)->name_id); }
+		};
+		walker.on_block_end = [&]() { own.resize(blocks.back()); blocks.pop_back(); };
+		const expression* scope_name = nullptr;   // the name before :: names a namespace or a type, which a lambda never captures (C++)
+		walker.on_expression = [&](expression* e) {
+			if (e->get_type() == node_type::member_expr && static_cast<member_expr*>(e)->is_static) { scope_name = static_cast<member_expr*>(e)->object.get(); }
 		};
 		walker.on_identifier = [&](identifier_expr* ident) {
-			if (!ident->global_qualified) { note(ident->symbol_id); }
+			const name_binding& b = ident->binding;
+			if (b.slot_index == SIZE_MAX && !b.region_read && !b.global_qualified && ident != scope_name) { note(ident->symbol_id); }
 		};
 		walker.on_instance = [&]() { note(this_id); };
 		const bool holds_weak_this = std::any_of(lambda.captures.begin(), lambda.captures.end(), is_weak_this_capture);
 		walker.on_lambda = [&](const lambda_expr& nested) {
-			std::unordered_set<uint64_t> own;   // an init-capture is the nested lambda's own variable
+			std::unordered_set<uint64_t> held;   // an init-capture is the nested lambda's own variable, and what it takes from this frame is this one's
 			for (const auto& cap : nested.captures) {
 				const uint64_t id = cap.symbol_id != UINT64_MAX ? cap.symbol_id : symbolizer->intern(cap.name);
-				if (cap.initializer) { own.insert(id); } else { note(id); }
+				if (cap.initializer || cap.outer_slot != SIZE_MAX) { held.insert(id); } else { note(id); }
 				if (is_weak_this_capture(cap) && !holds_weak_this) { note(this_id); }   // made from this lambda's instance
 			}
 			if (nested.default_capture == lambda_expr::capture_default::none) { return; }
+			for (const auto& taken : nested.outer_slots) { held.insert(taken.first); }
 			for (uint64_t id : free_names_of(nested, symbolizer).names) {
-				if (!own.count(id)) { note(id); }
+				if (!held.count(id)) { note(id); }
 			}
 		};
+		for (const auto& p : lambda.parameters) { walker.expr(p.default_value); }
 		walker.stmt(lambda.body);
-		for (uint64_t id : lambda.chained_outer_names) {
-			if (!parameters.count(id) && seen.insert(id).second) { result.names.push_back(id); }
-		}
 		result.uses_instance = seen.count(this_id) != 0;
 		return result;
 	}

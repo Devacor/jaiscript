@@ -7,8 +7,8 @@
 #include <cstdint>
 #include <vector>
 
-// The image:: module's codecs (source/implementation/stdlib/image_*.cpp), free of the engine: decoders for PNG, JPEG and
-// GIF, encoders for PNG and JPEG, and the resampler, all over 8-bit RGBA. Every function reads untrusted bytes: a
+// The image:: module's codecs (source/implementation/stdlib/image_*.cpp), free of the engine: decoders for PNG, JPEG, GIF
+// and WebP, encoders for PNG and JPEG, and the resampler, all over 8-bit RGBA. Every function reads untrusted bytes: a
 // malformed file is a status, never a throw, a crash or an uninitialized pixel.
 
 namespace jai {
@@ -19,7 +19,7 @@ namespace image_codec {
 	inline constexpr uint64_t k_hard_max_pixels = uint64_t {1} << 28;
 	inline constexpr uint64_t k_default_max_input_bytes = uint64_t {64} << 20;
 
-	enum class format : uint8_t { none, jpeg, png, gif };
+	enum class format : uint8_t { none, jpeg, png, gif, webp };
 
 	enum class status : uint8_t {
 		ok,
@@ -56,12 +56,19 @@ namespace image_codec {
 		gif_no_image,
 		gif_bad_frame,
 		gif_bad_data,
+		webp_truncated,
+		webp_bad_container,
+		webp_no_image,
+		webp_bad_frame,
+		webp_bad_lossless,
+		webp_bad_lossy,
+		webp_bad_alpha,
 		status_count
 	};
 
 	// The catalogued text of a failure ("" for ok and budget, which the engine words)
 	const char* status_text(status a_status);
-	// "jpeg", "png" or "gif"
+	// "jpeg", "png", "gif" or "webp"
 	const char* format_name(format a_format);
 
 	struct limits {
@@ -114,18 +121,6 @@ namespace image_codec {
 			a_value = data_[at_++];
 			return true;
 		}
-		bool u16_be(uint16_t& a_value) {
-			if (remaining() < 2) { return false; }
-			a_value = static_cast<uint16_t>((data_[at_] << 8) | data_[at_ + 1]);
-			at_ += 2;
-			return true;
-		}
-		bool u16_le(uint16_t& a_value) {
-			if (remaining() < 2) { return false; }
-			a_value = static_cast<uint16_t>(data_[at_] | (data_[at_ + 1] << 8));
-			at_ += 2;
-			return true;
-		}
 		bool u32_be(uint32_t& a_value) {
 			if (remaining() < 4) { return false; }
 			a_value = (uint32_t {data_[at_]} << 24) | (uint32_t {data_[at_ + 1]} << 16) | (uint32_t {data_[at_ + 2]} << 8) | uint32_t {data_[at_ + 3]};
@@ -147,7 +142,8 @@ namespace image_codec {
 		size_t at_ = 0;
 	};
 
-	// The format a_data's first bytes name: JPEG FF D8 FF, the 8-byte PNG signature, GIF87a or GIF89a
+	// The format a_data's first bytes name: JPEG FF D8 FF, the 8-byte PNG signature, GIF87a or GIF89a, or RIFF with the form
+	// type WEBP
 	format sniff(const uint8_t* a_data, size_t a_size);
 
 	// The header alone: no pixel is decoded and nothing is allocated for one
@@ -191,6 +187,17 @@ namespace image_codec {
 	status decode_jpeg(const uint8_t* a_data, size_t a_size, const limits& a_limits, const work_hook& a_work, header& a_header, bitmap& a_bitmap);
 	status read_gif_header(const uint8_t* a_data, size_t a_size, const limits& a_limits, header& a_header);
 	status decode_gif(const uint8_t* a_data, size_t a_size, const limits& a_limits, const work_hook& a_work, header& a_header, bitmap& a_bitmap);
+	status read_webp_header(const uint8_t* a_data, size_t a_size, const limits& a_limits, header& a_header);
+	// The first frame of an animation, over a transparent canvas the size of the file's
+	status decode_webp(const uint8_t* a_data, size_t a_size, const limits& a_limits, const work_hook& a_work, header& a_header, bitmap& a_bitmap);
+
+	// The orientation (1 to 8) an EXIF block records (a TIFF header and IFD0, as JPEG's APP1 and WebP's EXIF chunk hold it);
+	// 1 when it records none
+	uint8_t exif_orientation(const uint8_t* a_tiff, size_t a_size);
+
+	// The pieces under WebP, named for their tests: a 'VP8 ' chunk's key frame size, and its pixels as opaque RGBA
+	status read_vp8_size(const uint8_t* a_data, size_t a_size, uint32_t& a_width, uint32_t& a_height);
+	status decode_vp8(const uint8_t* a_data, size_t a_size, const work_hook& a_work, bitmap& a_bitmap);
 
 	// The pieces under PNG, named for their tests
 	uint32_t crc32(const uint8_t* a_data, size_t a_size, uint32_t a_crc = 0);

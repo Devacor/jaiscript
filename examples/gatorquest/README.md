@@ -28,6 +28,9 @@ build/bin/jaiscript examples/gatorquest/scripts/gatorquest.jai
 
 ## Play
 
+It also plays in the browser, for one player: https://jaiscript.com/play/index.html#gatorquest (`browser.jai` is that page's
+start file).
+
 `play.bat` (Windows) and `play.sh` start the same command: each finds the runner in `build/bin` or beside itself.
 
 Use a UTF-8 terminal at least 100x30 (Windows Terminal is ideal); bigger is better (the view switches to 8-pixel tiles
@@ -100,7 +103,7 @@ The command line opens the same pages filled in, and the dedicated host has no s
 ```
 play.bat host [port N]                  # the host page (ENTER starts hosting)
 play.bat join 192.168.1.20 [port N]     # the join page with the address in (ENTER connects)
-jaiscript scripts/gatorquest.jai -- serve [port N] [bots K]     # a dedicated host with no screen
+jaiscript scripts/gatorquest.jai -- serve [port N] [address A] [bots K]     # a dedicated host with no screen
 ```
 
 The host runs the world; everyone else sends what they do (moves, attacks, spells, trades) and receives, ten times

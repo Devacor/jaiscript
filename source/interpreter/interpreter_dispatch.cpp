@@ -6,10 +6,13 @@ namespace jai {
 struct interpreter::binary_host {
     interpreter& in;
     bool joins_text = false;
+    script_value* given = nullptr;
     script_value make_int(script_int v) const noexcept { return in.make_value(v); }
     script_value make_float(script_float v) const noexcept { return in.make_value(v); }
     script_value make_bool(bool v) const noexcept { return in.make_value(v); }
     jai::engine* engine() const noexcept { return in.engine_; }
+    const detail::engine_operator_table* global_operators() const noexcept { return in.operator_table_; }
+    checked_result<script_value> table_operator_call(const script_value& taker, std::string_view name, const script_value& l, const script_value& r) { return in.table_operator_call(taker, name, l, r); }
     checked_result<script_value> concat(const script_value& l, const script_value& r) { return in.concat_with_methods(l, r); }
     std::optional<checked_result<script_value>> object_arithmetic(const script_value& l, const script_value& r, uint64_t id) { return detail::object_arithmetic_via_method(*this, l, r, id); }
     bool operator_takes(const script_value& l, const script_value& r, uint64_t id) {
@@ -25,22 +28,23 @@ struct interpreter::binary_host {
     std::optional<checked_result<bool>> object_spaceship_equality(const script_value& l, const script_value& r) { return detail::object_spaceship_equality_via_method(*this, l, r); }
     std::optional<checked_result<script_value>> object_reflected(const script_value& l, const script_value& r, uint64_t id) { return detail::object_reflected_via_method(*this, l, r, id); }
     const class_definition* operand_class(const script_value& v) const {
-        if (in.parallel_worker_) [[unlikely]] { return detail::operand_instance_class(v); }
+        if (in.parallel_worker_) [[unlikely]] { return detail::worker_operand_class(v); }
         return v.deref().is_object() ? in.resolve_member_target(v).class_def : nullptr;
     }
     uint64_t equality_id() const noexcept { return in.eq_method_id_; }
     bool defines_custom_equality(const script_value& v) const { return in.object_defines_custom_equality(v); }
     bool worker_equality_refused(const script_value& v) const { return in.object_defines_custom_equality(v) && !in.worker_operators_pinned(v, { in.eq_method_id_, in.ops_.spaceship }); }
+    bool truthy(const script_value& v) { return in.is_truthy(v); }
     bool unwinding() const noexcept { return in.is_unwinding_; }
     bool parallel_worker() const noexcept { return in.parallel_worker_; }
     size_t& equality_depth() noexcept { return in.structural_equality_depth_; }
     checked_result<script_value> spaceship_member(const script_value& a, const script_value& b, detail::order_walk* walk) {
         return detail::spaceship_operands(*this, in.ops_.spaceship, a, b, walk);
     }
-    checked_result<script_value> equal(const script_value& l, const script_value& r) { return in.binary_operator(token_type::equal_equal, l, r); }
+    checked_result<script_value> equal(const script_value& l, const script_value& r) { return in.binary_operator(token_type::equal_equal, l, r, given); }
     member_target resolve_member_target(const script_value& v) const { return in.resolve_member_target(v); }
     script_value operator_value(const member_target& target, uint64_t id) const { return in.operator_value(target, id); }
-    checked_result<script_value> operator_call(const script_value& self, const script_value& method, uint64_t id, std::vector<script_value> args) { return in.operator_call(self, method, id, std::move(args)); }
+    checked_result<script_value> operator_call(const script_value& self, const script_value& method, uint64_t id, std::vector<script_value>&& args) { return in.operator_call(self, method, id, std::move(args)); }
     bool worker_operators_pinned(const script_value& v, std::initializer_list<uint64_t> ids) const { return in.worker_operators_pinned(v, ids); }
     std::string_view worker_operator_refusal(const script_value& v, std::initializer_list<uint64_t> ids) const { return in.worker_operator_refusal(v, ids); }
     const detail::parallel_method_pin* worker_operator_pin(const script_value& v, uint64_t id) const { return in.worker_operator_pin(v, id); }
@@ -51,25 +55,22 @@ struct interpreter::binary_host {
     execution_backend& backend() noexcept { return in; }
 };
 
-checked_result<script_value> interpreter::evaluate_arithmetic(const script_value& left, token_type op, const script_value& right, int compound) {
-    binary_host h{*this};
+checked_result<script_value> interpreter::evaluate_arithmetic(const script_value& left, token_type op, const script_value& right, int compound, script_value* given) {
+    binary_host h{*this, false, given};
     return detail::evaluate_arithmetic(h, left, op, right, compound);
 }
 checked_result<script_value> interpreter::compound_value(token_type a_op, const script_value& a_current, const script_value& a_right, bool a_incdec,
                                                          bool a_text_slot) {
-    binary_host h{*this};
+    binary_host h{*this, false, const_cast<script_value*>(&a_right)};
     return detail::compound_value(h, a_op, a_current, a_right, a_incdec, a_text_slot);
 }
-std::optional<checked_result<script_value>> interpreter::object_compound_operand(const script_value& left, token_type op, const script_value& right) {
-    binary_host h{*this};
-    return detail::object_compound_operand(h, left, op, right);
-}
-std::optional<checked_result<script_value>> interpreter::object_compound_through_binary(const script_value& target, const script_value& right, uint64_t op_symbol_id) {
-    binary_host h{*this};
-    return detail::object_arithmetic_via_method(h, target, right, op_symbol_id);
+std::optional<checked_result<script_value>> interpreter::object_compound_operator_result(const script_value& target, const script_value& right, token_type op) {
+    binary_host h{*this, false, const_cast<script_value*>(&right)};
+    if (auto taken = detail::global_operator(h, target, op, right)) { return taken; }
+    return detail::object_arithmetic_via_method(h, target, right, detail::binary_operator_id(ops_, op));
 }
 std::optional<checked_result<script_value>> interpreter::object_operator_in_place(const script_value& target, uint64_t base_id, const script_value& right, detail::incdec_form form) {
-    binary_host h{*this};
+    binary_host h{*this, false, const_cast<script_value*>(&right)};
     return detail::object_operator_in_place(h, target, base_id, right, form);
 }
 std::optional<checked_result<script_value>> interpreter::object_unary_via_method(const script_value& operand, token_type op) {
@@ -95,8 +96,8 @@ checked_result<script_value> interpreter::join_text(const script_value& left, co
     return detail::binary_arithmetic<detail::arith_op::add>(h, ops_.plus, left, right);
 }
 
-checked_result<script_value> interpreter::binary_operator(token_type op, const script_value& left, const script_value& right) {
-    binary_host h{*this};
+checked_result<script_value> interpreter::binary_operator(token_type op, const script_value& left, const script_value& right, script_value* given) {
+    binary_host h{*this, false, given};
     switch (op) {
         case token_type::plus: return detail::binary_arithmetic<detail::arith_op::add>(h, ops_.plus, left, right);
         case token_type::minus: return detail::binary_arithmetic<detail::arith_op::sub>(h, ops_.minus, left, right);

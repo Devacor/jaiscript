@@ -14,21 +14,14 @@ std::string detail::type_name_key(std::string_view a_text) {
 }
 
 namespace {
-[[noreturn]] JAI_NOINLINE void throw_type_shape_not_prewarmed() {
-    throw runtime_error("parallel_transform: type shape was not pre-warmed at the region barrier (internal) - please report this body shape");
-}
-
-// While a parallel region runs the symbolizer is frozen: a worker's type name must already be interned (an insert would move
-// the tables the other workers read)
+// While a parallel region runs the symbolizer is frozen: a type name the barrier did not intern is held in the region's store until
+// the region closes (an insert would move the tables the other workers read)
 uint64_t type_name_id(string_symbolizer& symbolizer, const std::string& name) {
-    if (symbolizer.frozen()) [[unlikely]] {
-        if (auto id = symbolizer.find(name)) { return *id; }
-        throw_type_shape_not_prewarmed();
-    }
+    if (symbolizer.frozen()) [[unlikely]] { return symbolizer.intern_type_name_in_region(name); }
     return symbolizer.intern(name);
 }
 
-// a type without type parameters
+// a type without type parameters, or a reference, by its referent as a script spells it (var&, array<int>&)
 std::string leaf_canonical_name(const type_info& t) {
     switch (t.base_type) {
         case script_value_type::jai_int_type: return t.is_byte_element() || t.is_enum ? t.type_name : "int";
@@ -45,6 +38,7 @@ std::string leaf_canonical_name(const type_info& t) {
         case script_value_type::jai_char_type: return "char";
         case script_value_type::jai_null_type: return "void";
         case script_value_type::jai_any_type: return "any";
+        case script_value_type::jai_reference_type: return (t.element_type() ? t.element_type()->spelling() : std::string("auto")) + "&";
         case script_value_type::jai_object_type:
             return t.type_name;  // Use registered class name
         default:
@@ -257,6 +251,13 @@ type_info type_info::make_math(string_symbolizer& symbolizer, script_value_type 
     return info;
 }
 
+type_info type_info::make_profile_section(string_symbolizer& symbolizer) {
+    type_info info(script_value_type::jai_profile_section_type);
+    info.type_name = "profile::section";
+    info.id = type_name_id(symbolizer, info.canonical_name());
+    return info;
+}
+
 type_info type_info::make_bool(string_symbolizer& symbolizer) {
     type_info info(script_value_type::jai_bool_type);
     info.type_name = "bool";
@@ -312,6 +313,7 @@ type_info type_info::make_uint8(string_symbolizer& symbolizer) {
 type_info type_info::make_array(string_symbolizer& symbolizer, type_info_ptr element_type) {
     type_info info(script_value_type::jai_array_type);
     info.type_name = "array";
+    info.local_only = element_type && element_type->local_only;
     info.type_params.push_back(element_type);
     info.id = type_name_id(symbolizer, info.canonical_name());
     return info;
@@ -320,10 +322,33 @@ type_info type_info::make_array(string_symbolizer& symbolizer, type_info_ptr ele
 type_info type_info::make_map(string_symbolizer& symbolizer, type_info_ptr keyType, type_info_ptr valueType) {
     type_info info(script_value_type::jai_map_type);
     info.type_name = "map";
+    info.local_only = (keyType && keyType->local_only) || (valueType && valueType->local_only);
     info.type_params.push_back(keyType);
     info.type_params.push_back(valueType);
     info.id = type_name_id(symbolizer, info.canonical_name());
+    info.derive_map_key_facts();
     return info;
+}
+
+void type_info::derive_map_key_facts() {
+    const type_info* key = type_params.empty() ? nullptr : type_params[0].get();
+    const script_value_type k = key ? key->base_type : script_value_type::jai_any_type;
+    map_key_cannot_refuse = k == script_value_type::jai_any_type || k == script_value_type::jai_float_type || k == script_value_type::jai_bool_type ||
+                            k == script_value_type::jai_char_type || k == script_value_type::jai_string_type ||
+                            (k == script_value_type::jai_int_type && !key->is_enum && key->type_name == "int");   // an enum's int type bears its name
+    map_plain_value_type = map_key_cannot_refuse && type_params.size() > 1 ? type_params[1] : type_info_ptr{};
+    map_key_miss_index = 0xFF;   // the indices container_enforce.hpp asserts
+    if (base_type == script_value_type::jai_map_type && key && k != script_value_type::jai_any_type) {
+        switch (key->is_enum ? script_value_type::jai_invalid_type : k) {
+            case script_value_type::jai_int_type: map_key_miss_index = 1; break;
+            case script_value_type::jai_float_type: map_key_miss_index = 2; break;
+            case script_value_type::jai_string_type: map_key_miss_index = 3; break;
+            case script_value_type::jai_char_type: map_key_miss_index = 4; break;
+            case script_value_type::jai_bool_type: map_key_miss_index = 5; break;
+            case script_value_type::jai_utf8_string_type: map_key_miss_index = 16; break;
+            default: map_key_miss_index = 0xFE; break;
+        }
+    }
 }
 
 type_info type_info::make_object(string_symbolizer& symbolizer, std::string_view className) {
@@ -334,6 +359,7 @@ type_info type_info::make_object(string_symbolizer& symbolizer, std::string_view
 
 type_info type_info::make_weak_ptr(string_symbolizer& symbolizer, type_info_ptr pointee_type) {
     type_info info(script_value_type::jai_weak_ptr_type);
+    info.local_only = pointee_type && pointee_type->local_only;
     info.type_params.push_back(pointee_type);
     info.type_name = "weak_ptr";  // Keep generic name for lookups
     info.id = type_name_id(symbolizer, info.canonical_name());
@@ -342,6 +368,7 @@ type_info type_info::make_weak_ptr(string_symbolizer& symbolizer, type_info_ptr 
 
 type_info type_info::make_shared_ptr(string_symbolizer& symbolizer, type_info_ptr pointee_type) {
     type_info info(script_value_type::jai_shared_ptr_type);
+    info.local_only = pointee_type && pointee_type->local_only;
     info.type_params.push_back(pointee_type);
     // Use inner type's name for canonical name (matches parser behavior)
     info.type_name = pointee_type ? pointee_type->type_name : "shared_ptr";
@@ -351,6 +378,8 @@ type_info type_info::make_shared_ptr(string_symbolizer& symbolizer, type_info_pt
 
 type_info type_info::make_reference(string_symbolizer& symbolizer, type_info_ptr referenced_type) {
     type_info info(script_value_type::jai_reference_type);
+    info.local_only = referenced_type && referenced_type->local_only;
+    info.type_name = referenced_type ? referenced_type->type_name + "&" : "auto&";
     info.type_params.push_back(referenced_type);
     info.id = type_name_id(symbolizer, info.canonical_name());
     return info;
@@ -358,6 +387,7 @@ type_info type_info::make_reference(string_symbolizer& symbolizer, type_info_ptr
 
 type_info type_info::make_cpp_bound(string_symbolizer& symbolizer, type_info_ptr bound_type) {
     type_info info(script_value_type::jai_cpp_bound_type);
+    info.local_only = bound_type && bound_type->local_only;
     info.type_params.push_back(bound_type);
     info.id = type_name_id(symbolizer, info.canonical_name());
     return info;
@@ -372,6 +402,10 @@ type_info type_info::make_callable(string_symbolizer& symbolizer) {
 
 type_info type_info::make_function(string_symbolizer& symbolizer, type_info_ptr return_type, std::vector<type_info_ptr> arg_types) {
     type_info info(script_value_type::jai_function_type);
+    info.local_only = return_type && return_type->local_only;
+    for (const auto& arg : arg_types) {
+        if (arg && arg->local_only) { info.local_only = true; break; }
+    }
     info.type_params.push_back(return_type);
     info.type_params.insert(info.type_params.end(), arg_types.begin(), arg_types.end());
     info.id = type_name_id(symbolizer, info.canonical_name());
@@ -381,6 +415,7 @@ type_info type_info::make_function(string_symbolizer& symbolizer, type_info_ptr 
 type_info type_info::make_coroutine(string_symbolizer& symbolizer, type_info_ptr yield_type) {
     type_info info(script_value_type::jai_object_type);
     info.is_coroutine = true;
+    info.local_only = yield_type && yield_type->local_only;
     const bool dynamic = !yield_type || yield_type->base_type == script_value_type::jai_any_type;
     info.type_name = "coroutine<" + (dynamic ? std::string("var") : yield_type->canonical_name()) + ">";
     info.type_params.push_back(yield_type);
@@ -479,7 +514,10 @@ std::string type_info::to_string() const {
                 ss << "weak_ptr<unknown>";
             }
             return ss.str();
-            
+
+        case script_value_type::jai_profile_section_type:
+            return "profile::section";
+
         default:
             return "unknown";
     }
@@ -509,6 +547,29 @@ bool type_info::equals(const type_info& other) const {
         }
     }
     
+    return true;
+}
+
+// An enum_flags' value by text: {} for none, else its flags' names joined by '|' in any order, spaces around each
+bool type_info::flags_number_of(const std::vector<std::string>& names, const std::vector<int64_t>& numbers, std::string_view text, int64_t& number) noexcept {
+    const auto trimmed = [](std::string_view piece) {
+        while (!piece.empty() && piece.front() == ' ') { piece.remove_prefix(1); }
+        while (!piece.empty() && piece.back() == ' ') { piece.remove_suffix(1); }
+        return piece;
+    };
+    if (trimmed(text) == "{}") { number = 0; return true; }
+    int64_t result = 0;
+    for (;;) {
+        const size_t bar = text.find('|');
+        const std::string_view name = trimmed(text.substr(0, bar));
+        size_t i = 0;
+        while (i < names.size() && names[i] != name) { ++i; }
+        if (i == names.size()) { return false; }
+        result |= numbers[i];
+        if (bar == std::string_view::npos) { break; }
+        text.remove_prefix(bar + 1);
+    }
+    number = result;
     return true;
 }
 

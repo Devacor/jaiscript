@@ -49,6 +49,7 @@ namespace jai {
             case script_value_type::jai_weak_ptr_type: return "weak_ptr";
             case script_value_type::jai_any_type: return "any";
             case script_value_type::jai_invalid_type: return "invalid";
+            case script_value_type::jai_profile_section_type: return "profile::section";
             default: return math_type_name(type) ? math_type_name(type) : "unknown";
         }
     }
@@ -99,7 +100,7 @@ namespace jai {
         type_info* ptr = nullptr;
 
         type_info_ptr() = default;
-        type_info_ptr(type_info* p) : ptr(p) {}
+        JAI_FORCEINLINE type_info_ptr(type_info* p) : ptr(p) {}
         type_info_ptr(std::nullptr_t) : ptr(nullptr) {}
 
         type_info* operator->() const { return ptr; }
@@ -123,9 +124,15 @@ namespace jai {
         // An enum's types, set when its declaration runs (engine::note_enum): the interned object spelling of its name, which a
         // slot declares, and the int type its values are stamped with (a stamp of the first lands as the second: set_type_info)
         bool is_enum = false;
+        bool enum_flags = false;   // an enum_flags: its values are its flags' bits combined, enum_mask the bits it declares
         // coroutine<Y>, a coroutine handle's type: an object type named by its spelling whose one parameter is the type each yield
         // and the return convert to (engine::get_type_info_coroutine)
         bool is_coroutine = false;
+        // A type (or compound type wrapping one) that may only live in function locals (e.g. snapshot_scope)
+        bool local_only = false;
+        // a class's: a constructor that converts into it takes its argument by a T&, which binds what the argument names (C++). Never cleared: the
+        // constructor a conversion picks decides
+        bool converts_places = false;
         std::string type_name;  // For Object<T>, this would be the class name
         uint64_t id = 0;        // Interned canonical name for O(1) type comparison
 
@@ -139,13 +146,23 @@ namespace jai {
         // shared_ptr held by a var-DECLARED variable: '=' with a
         // handle rhs REBINDS unchecked across classes. Same name/id/element as the
         // plain spelling (every other read behaves identically); interned as a twin
-        // via engine::get_type_info_shared_ptr_dynamic. Excluded from equals().
+        // via engine::get_type_info_var. Excluded from equals().
         bool dynamic_pointee = false;
 
         // A typed container held by a var slot: the container keeps its element/key/value types (every element
         // boundary reads it), the slot stays dynamic ('=' takes any value). Same name/id/element as the plain spelling;
-        // interned as a twin via engine::get_type_info_array_dynamic/get_type_info_map_dynamic. Excluded from equals().
+        // interned as a twin via engine::get_type_info_var. Excluded from equals().
         bool dynamic_slot = false;
+
+        // On a map type: its key type is none, any, a float, a bool, a char, a string or the plain int, which no enum can be, so no
+        // key a read gives is refused (an enum-keyed map's reads take a key as its stores do). Derived from the key type wherever the
+        // map type is made or interned (derive_map_key_facts), so a type a cached bite names carries it as a parsed one does
+        bool map_key_cannot_refuse = false;
+        // the storage index (script_value::TYPEID_*) of a key a miss asks nothing of: 0xFF no key is asked (no key type), 0xFE every key is
+        // (an enum's, a key type no scalar index names)
+        uint8_t map_key_miss_index = 0xFF;
+        type_info_ptr map_plain_value_type;   // the value type where map_key_cannot_refuse holds, else null: a read's one load answers both
+        void derive_map_key_facts();
 
         // A reference whose DECLARED type is T (`int& r = v`, cast<int&>(v)): the T& twin a store through
         // it converts by T's table before the storage's own rules. Same name/id/element as the plain T&; interned via
@@ -163,13 +180,36 @@ namespace jai {
         type_info* cached_reference_type = nullptr;
         type_info* cached_declared_reference_type = nullptr;   // the declared_reference twin, the same way
 
-        // enum_value_type on both of an enum's types; enum_numbers in declaration order. Excluded from equals().
+        // The twin a var holds this type's values as (an enum's, a handle's, a typed container's), kept as cached_reference_type is, so a
+        // var store stamps with no lookup; note_enum sets it on each of an enum's types.
+        type_info* var_type = nullptr;
+
+        // enum_value_type on both of an enum's types; enum_numbers and enum_names in declaration order, a name beside its number. Excluded from equals().
         type_info* enum_value_type = nullptr;
         std::vector<int64_t> enum_numbers;
+        std::vector<std::string> enum_names;
+        int64_t enum_mask = 0;
         bool enum_holds(int64_t number) const {
+            if (enum_flags) { return (number & ~enum_mask) == 0; }
             for (int64_t held : enum_numbers) { if (held == number) { return true; } }
             return false;
         }
+        // on an enum's type: the name a number shows and saves as, the first declared with it; null when no name has it
+        const std::string* enum_name_of(int64_t number) const noexcept {
+            for (size_t i = 0; i < enum_names.size(); ++i) { if (enum_numbers[i] == number) { return &enum_names[i]; } }
+            return nullptr;
+        }
+        // on an enum's type: the number a declared name has, an enum_flags' also names joined by '|' and {} for none; false for text
+        // that names no value
+        bool enum_number_of(std::string_view name, int64_t& number) const noexcept {
+            if (enum_flags) { return flags_number_of(enum_names, enum_numbers, name, number); }
+            for (size_t i = 0; i < enum_names.size(); ++i) { if (enum_names[i] == name) { number = enum_numbers[i]; return true; } }
+            return false;
+        }
+        // an enum_flags' names joined by '|' (spaces around each) or {}, among names (a host enum's registration reads its own)
+        static bool flags_number_of(const std::vector<std::string>& names, const std::vector<int64_t>& numbers, std::string_view text, int64_t& number) noexcept;
+        // on an enum's type: whether an int's stamp is this enum's, a declared slot's or a var's (the int is one of its values)
+        bool enum_owns(const type_info* stamp) const noexcept { return stamp && stamp->is_enum && stamp->enum_value_type == enum_value_type; }
 
         // Constructors
         type_info(script_value_type type) : base_type(type) {}
@@ -197,6 +237,12 @@ namespace jai {
             default:
                 return true;
             }
+        }
+        // ...or hold one in an element, a key or a value
+        bool may_hold_instance() const {
+            if (base_type != script_value_type::jai_array_type && base_type != script_value_type::jai_map_type) { return may_own_instance(); }
+            for (const type_info_ptr& part : type_params) { if (!part || part->may_hold_instance()) { return true; } }
+            return type_params.empty();
         }
         // uint8 / int8: the one-byte element types of array<uint8> / array<int8> (a host's uint8_t stays a plain int)
         bool is_byte_element() const {
@@ -260,6 +306,8 @@ namespace jai {
         static type_info make_utf8_string(string_symbolizer& symbolizer);
 
         static type_info make_math(string_symbolizer& symbolizer, script_value_type kind);
+        // profile::section (profile::scoped's result)
+        static type_info make_profile_section(string_symbolizer& symbolizer);
 
         static type_info make_bool(string_symbolizer& symbolizer);
 

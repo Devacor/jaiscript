@@ -7,6 +7,7 @@
 #include <jaiscript/detail/parser.hpp>
 #include <jaiscript/detail/interpreter.hpp>
 #include <jaiscript/detail/null_member_diagnostic.hpp>
+#include <jaiscript/detail/profile_markers.hpp>
 #include <jaiscript/detail/uniquely_held.hpp>
 #include <jaiscript/detail/release_machine.hpp>
 #include <jaiscript/detail/enum_value.hpp>
@@ -20,6 +21,7 @@
 #include <jaiscript/detail/body_walker.hpp>   // nested-coroutine capture analysis
 #include <jaiscript/detail/math_intrinsics.hpp>   // math:: language intrinsics (shared kernel)
 #include <jaiscript/detail/aggregate_lowering.hpp>
+#include <jaiscript/detail/receiver_path.hpp>
 #include <jaiscript/detail/redeclaration.hpp>
 #include <jaiscript/detail/math_component_store.hpp>   // math-value component stores (vm parity)
 #include <jaiscript/detail/ref_lvalue.hpp>    // shared ref-param lvalue binding (vm parity)
@@ -38,6 +40,7 @@
 #include <jaiscript/detail/namespace_scope.hpp>  // a namespace's variable cells and the ns::x store target (shared with the vm)
 #include <jaiscript/detail/namespace_function.hpp>   // a namespace function's cell and body environment (shared with the vm)
 #include <jaiscript/detail/transient_read.hpp>
+#include <jaiscript/detail/run_record.hpp>
 #include <jaiscript/detail/binary_handlers.hpp>
 #include <jaiscript/detail/arg_capture.hpp>   // call arguments take their value when evaluated (vm parity)
 #include <jaiscript/detail/construction_kernel.hpp>
@@ -50,6 +53,7 @@
 #include <jaiscript/detail/ast_serializer.hpp>   // structural_node_key (hot-reload identity)
 #include <jaiscript/detail/typed_slot.hpp>   // the one typed-slot conversion table (vm parity)
 #include <jaiscript/detail/range_for_diagnostic.hpp>   // range-for texts (vm parity)
+#include <jaiscript/detail/element_access.hpp>   // the element kernels both backends run (subscript, element store, range-for element)
 #include <jaiscript/detail/map_entry_binding.hpp>
 #include <jaiscript/detail/float_text.hpp>
 #include <jaiscript/detail/regex_library.hpp>   // regex(literal) compiled at load (vm parity)
@@ -105,6 +109,67 @@ namespace {
         return script_value(storage);
     }
 
+    // A coroutine's frames end outside call_function's cleanup: their class-value locals leave as that cleanup has them (KEEP
+    // BYTE-PARALLEL with vm_backend::value_locals_leave)
+    void coroutine_locals_leave(const std::vector<call_frame>& frames) {
+        for (size_t f = frames.size(); f-- > 0;) {
+            for (size_t k = frames[f].locals.size(); k-- > 0;) { detail::value_local_leaves(frames[f].locals[k], false); }
+        }
+    }
+
+    // The slots of `slot`'s scope below it, the ones a cell it shares may be reached through; false for a reference's slot: what it
+    // names is another variable's (KEEP BYTE-PARALLEL with vm_backend.cpp's)
+    bool scope_slots_below(const script_defined_function& function, size_t slot, std::vector<script_value::scope_slot>& scope) {
+        std::vector<script_value::scope_slot> declared;
+        const auto note = [&declared](size_t at, bool reference) { if (at != SIZE_MAX) { declared.push_back({static_cast<uint32_t>(at), reference}); } };
+        const auto take = [&note](const auto& declarations) {
+            for (const auto& d : declarations) {
+                if (d->get_type() == node_type::variable_decl) {
+                    const auto* v = static_cast<const variable_decl*>(d.get());
+                    note(v->slot_index, v->is_static || (v->type && v->type->is_reference()));
+                } else if (d->get_type() == node_type::destructuring_decl) {
+                    for (size_t at : static_cast<const destructuring_decl*>(d.get())->slot_indices) { note(at, false); }
+                }
+            }
+        };
+        const auto own = [&declared, slot]() { return std::find_if(declared.begin(), declared.end(), [slot](const auto& d) { return d.slot == slot; }); };
+        for (const auto& p : function.parameters()) { note(p.slot_index, p.is_reference); }
+        take(function.body->declarations);
+        bool found = own() != declared.end();
+        if (!found) {   // a block's: a frame ends inside one only as a suspended coroutine or for a native exception
+            const auto look = [&](const auto& declarations) {
+                if (found) { return; }
+                declared.clear();
+                take(declarations);
+                found = own() != declared.end();
+            };
+            detail::body_walker walker;
+            walker.on_statement = [&look](statement* s) {
+                if (s->get_type() == node_type::block_stmt) { look(static_cast<const block_stmt*>(s)->declarations); }
+                if (s->get_type() != node_type::switch_stmt) { return; }
+                for (const auto& c : static_cast<const switch_stmt*>(s)->cases) { look(c->body); }
+                if (const auto& last = static_cast<const switch_stmt*>(s)->default_case) { look(last->body); }
+            };
+            walker.stmt(function.body);
+        }
+        if (!found) { return true; }   // a loop's or a handler's variable, alone in its scope
+        if (own()->reference) { return false; }
+        for (const auto& d : declared) { if (d.slot < slot) { scope.push_back(d); } }
+        return true;
+    }
+
+    // A frame's slot holding a reference takes its turn to die (KEEP BYTE-PARALLEL with vm_backend::kill_reference_slot)
+    void end_reference_slot(call_frame& frame, size_t slot, engine* eng) {
+        script_value* slots = frame.locals.data();
+        std::vector<script_value::scope_slot> scope;
+        if (script_value::is_shared_cell(slots[slot]) && detail::pass_value_ends(slots[slot]) &&
+            (!frame.function || scope_slots_below(*frame.function, slot, scope))) {
+            script_value::end_shared_slot(slots, slot, scope, eng);
+        } else {
+            script_value dying = std::move(slots[slot]);
+        }
+    }
+
     // A handle's backend_state is always interpreter-owned here: an engine's backend
     // is fixed before its first execute, so no other backend can have populated it.
     interpreter_coroutine_state& coroutine_state(coroutine_handle& handle, engine* a_engine) {
@@ -146,20 +211,20 @@ namespace {
         } \
     } while(0)
 
-namespace detail {
-// Hands a read chain's hold (detail::held_chain_root) to the operand about to be evaluated, and takes it back however the evaluation ends
-struct chain_root_handoff {
-    script_value*& hold;
-    chain_root_handoff(script_value*& a_hold, script_value* a_to) : hold(a_hold) { hold = a_to; }
-    ~chain_root_handoff() { hold = nullptr; }
-};
-} // namespace detail
+// The operand just evaluated, when the chain of the running store's target starts at it: only `value` and keep_result's hold count on it yet
+// (KEEP BYTE-PARALLEL with the vm's op_const_guard, b = 3)
+checked_result<void> interpreter::guard_stored_root(const expression* operand, const script_value& value) {
+    if (!running_store_ || operand != detail::held_chain_root(running_store_->target.get())) { return {}; }
+    return detail::temporary_part_store_guard(*running_store_, value, operand->result_kept && full_expression_ ? 2 : 1, engine_, string_symbolizer_);
+}
 
 void interpreter::init_builtin_methods() {
     builtin_method_registries registries;
     init_builtin_method_registries(string_symbolizer_, registries);
     array_methods_ = std::move(registries.array_methods);
     map_methods_ = std::move(registries.map_methods);
+    untyped_array_callbacks_ = std::move(registries.untyped_array_callbacks);
+    untyped_map_callbacks_ = std::move(registries.untyped_map_callbacks);
     string_methods_ = std::move(registries.string_methods);
     utf8_methods_ = std::move(registries.utf8_methods);
     string_mutator_ids_ = std::move(registries.string_mutator_ids);
@@ -242,6 +307,16 @@ interpreter::member_target interpreter::resolve_member_target(const script_value
 }
 
 // Helper for is_truthy() to check for to_bool() method on objects
+JAI_NOINLINE bool interpreter::refuse_truthiness(const script_value& value) {
+    if (!is_unwinding_ && !limits_->terminal_error) {   // KEEP BYTE-PARALLEL with vm_backend::refuse_truthiness
+        const std::string message = detail::truthiness_refusal_text(value);
+        active_exception_value_ = make_value(message);
+        current_exception_ = script_exception(message);
+        is_unwinding_ = true;
+    }
+    return false;
+}
+
 bool interpreter::object_to_bool_via_method(const script_value& value) {
     // KEEP BYTE-PARALLEL with vm_backend::object_to_bool_via_method (class to_bool memo) and
     // the typed-slot table's bool row (detail::convert_typed_slot_script_rows_impl)
@@ -250,7 +325,7 @@ bool interpreter::object_to_bool_via_method(const script_value& value) {
         if (oh->is_instance()) {
             if (auto* cd = oh->unchecked_instance()->get_class_definition();
                 cd && !cd->may_define_to_bool() && !cd->wrapped_object_has_layer(*oh->unchecked_instance())) {
-                return true;
+                return refuse_truthiness(value);
             }
         }
     }
@@ -271,7 +346,7 @@ bool interpreter::object_to_bool_via_method(const script_value& value) {
     }
     auto method_val = operator_value(target, method_id);
     if (method_val.is_null() || method_val.is_invalid() || !method_val.is_function()) {
-        return true;  // No to_bool() method - objects are truthy by default
+        return refuse_truthiness(value);   // no to_bool(): no bool conversion
     }
 
     auto result = operator_call(value, method_val, method_id, {});
@@ -322,6 +397,22 @@ checked_result<script_value> interpreter::map_transform(uint64_t a_member, scrip
 	auto found = map_methods_.find(a_member);
 	if (found == map_methods_.end()) { return checked_result<script_value>(make_error_code(runtime_error_code::member_not_found), "Unknown map transform"); }
 	return found->second(context, a_self, a_args);
+}
+
+// KEEP BYTE-PARALLEL with vm_backend::untyped_transform
+checked_result<script_value> interpreter::untyped_transform(bool a_map, uint64_t a_member, const type_info& a_declared, script_value& a_self, const std::vector<script_value>& a_args) {
+	const builtin_method_fn untyped = builtin_method_registries::untyped_callback(a_map ? untyped_map_callbacks_ : untyped_array_callbacks_, a_member);
+	if (!untyped) { return a_map ? map_transform(a_member, a_self, a_args) : array_transform(a_member, a_self, a_args); }
+	untyped_method_context context{builtin_ctx(), &a_declared};
+	context.copy_array_result = true;
+	if (!a_map && string_symbolizer_->get_string(a_member) == "sort") {   // array_transform's: the copy sorts
+		script_value result = a_self.clone();
+		context.copy_array_result = false;
+		auto answer = untyped(context, result, a_args);
+		if (!answer) { return answer.error_value(); }
+		return result;
+	}
+	return untyped(context, a_self, a_args);
 }
 
 checked_result<bool> interpreter::language_less(const script_value& a_left, const script_value& a_right) {
@@ -567,21 +658,31 @@ script_value interpreter::execute(const std::vector<declaration_ptr>& declaratio
         bool textual;
         std::shared_ptr<environment> saved_env;
         std::vector<call_frame> saved_call_stack;
+        detail::alias_slot_marks saved_alias_marks;   // keyed by depth: the nested run's frames stand at the in-flight run's depths
+        std::vector<const_note> saved_const_notes;    // likewise
+        decltype(interpreter::awaited_keys_) saved_awaited_keys;   // nodes, which their run frees
         script_valueStack saved_values;
         std::optional<script_value> saved_return;
         bool saved_has_return = false;
         detail::member_scope_ctx saved_member_scope{};
         unit_stamp saved_run_unit{};
+        const unit_stamp* saved_unit_override = nullptr;   // a coroutine's body's or a field initializer's: the nested run's code is its own unit's
         const ast_node* saved_top_level_node = nullptr;
 
         reentry_isolation(interpreter* interp, bool textual_run) : self(interp), reentrant(interp->is_executing()), textual(textual_run) {
             saved_run_unit = self->run_unit_;
             self->run_unit_ = self->string_symbolizer_->current_unit();   // the run's stamp: the derived unit of its top-level code
+            saved_awaited_keys.swap(self->awaited_keys_);
+            saved_const_notes.swap(self->const_notes_);
             if (reentrant) {
                 saved_top_level_node = self->top_level_node_;
+                saved_unit_override = std::exchange(self->unit_override_, nullptr);
                 saved_env = self->environment_;
                 saved_call_stack = std::move(self->call_stack_);
                 self->call_stack_.clear();
+                saved_alias_marks = std::move(self->alias_marks_);
+                self->alias_marks_ = {};
+                self->reentry_stacks_.push_back(&saved_call_stack);
                 saved_values = std::move(self->valueStack_);
                 self->valueStack_.clear();
                 saved_return = std::move(self->returnValue_);
@@ -599,16 +700,23 @@ script_value interpreter::execute(const std::vector<declaration_ptr>& declaratio
         }
         ~reentry_isolation() {
             self->run_unit_ = saved_run_unit;
+            self->returned_root_ = nullptr;
             if (reentrant) {
                 self->top_level_node_ = saved_top_level_node;
+                self->unit_override_ = saved_unit_override;
                 self->environment_ = std::move(saved_env);
+                self->reentry_stacks_.pop_back();
                 self->call_stack_ = std::move(saved_call_stack);
+                self->alias_marks_ = std::move(saved_alias_marks);
+                self->awaited_keys_ = std::move(saved_awaited_keys);
+                self->const_notes_ = std::move(saved_const_notes);
                 self->valueStack_ = std::move(saved_values);
                 self->returnValue_ = std::move(saved_return);
                 self->hasReturnValue_ = saved_has_return;
                 self->member_scope_ = saved_member_scope;
             } else {
                 self->top_level_node_ = nullptr;   // the run's statements are its caller's to free: an error raised after it stands in none
+                self->awaited_keys_.clear();
             }
             --self->execute_depth_;
         }
@@ -631,6 +739,9 @@ script_value interpreter::execute(const std::vector<declaration_ptr>& declaratio
         run_error_.reset();
         try {
             // std::cerr << "  About to visit declaration " << i << "\n";
+            if (decl && decl->get_type() == node_type::expression_decl && static_cast<expression_decl*>(decl)->implicit_return) {
+                returned_root_ = static_cast<expression_decl*>(decl)->expression.get();
+            }
             auto result = entry_result ? dispatch_decl(decl) : entry_result;
             if (!result) [[unlikely]] {
                 run_error_ = result.error_value();
@@ -649,8 +760,10 @@ script_value interpreter::execute(const std::vector<declaration_ptr>& declaratio
         } catch (const script_exception& e) {
             // Convert to interpreter exception state
             run_error_.reset();
-            active_exception_value_ = make_value(std::string(e.what()));
-            current_exception_ = e;
+            if (!resume_throw_from_host(e)) {
+                active_exception_value_ = make_value(std::string(e.what()));
+                current_exception_ = e;
+            }
             is_unwinding_ = true;
         } catch (const std::exception& e) {
             // a native exception a statement raises (a host error, an allocation failure) is the run's script exception, as on the vm
@@ -761,28 +874,22 @@ checked_result<void> interpreter::visit_literal_expr(literal_expr* expr) {
     return checked_result<void>();
 }
 
-// KEEP BYTE-PARALLEL with vm_backend::parallel_static_copy
-const script_value* interpreter::parallel_static_copy(class_definition* a_owner, uint64_t a_sym) const {
-    if (!parallel_worker_ || !parallel_method_pins_ || !a_owner) [[likely]] { return nullptr; }
-    return parallel_method_pins_->find_captured_static(a_owner, a_sym);
-}
-
 checked_result<void> interpreter::visit_identifier_expr(identifier_expr* expr) {
     // ::name - GLOBAL env only (locals, captures, member scope all skipped).
     // KEEP BYTE-PARALLEL with vm exec_load's global-only door.
-    if (expr->global_qualified) {
+    if (expr->binding.global_qualified) {
         if (script_value* g = program_scope()->get_value_ptr(expr->symbol_id)) {
-            push_value(g->deref());
+            push_value(g->deref_elements());
             return checked_result<void>();
         }
         return checked_result<void>(make_error_code(runtime_error_code::undefined_variable),
             environment_->undefined_text(expr->symbol_id), expr->symbol_id);
     }
     // a local or a parameter reads its frame slot
-    if (expr->slot_index != SIZE_MAX && !call_stack_.empty()) {
-        script_value* local = call_stack_.back().get_local(expr->slot_index);
+    if (expr->binding.slot_index != SIZE_MAX && !call_stack_.empty()) {
+        script_value* local = call_stack_.back().get_local(expr->binding.slot_index);
         if (local) {
-            push_value(local->deref());  // Automatically handles references
+            push_value(local->deref_elements());  // Automatically handles references
             return checked_result<void>();
         }
     }
@@ -815,11 +922,11 @@ checked_result<void> interpreter::visit_identifier_expr(identifier_expr* expr) {
     // method hits mint the same bound method the old post-walk fallback minted.
     if (member_scope_.active()) {
         if (script_value* own = detail::own_scope_lookup(environment_.get(), member_scope_.floor, expr->symbol_id)) {
-            push_value(own->deref());
+            push_value(own->deref_elements());
             return checked_result<void>();
         }
         auto member = detail::probe_member_scope(member_scope_.state, member_scope_.this_storage,
-                                                 member_scope_.statics, expr->symbol_id, /*want_methods*/ true);
+                                                 member_scope_.statics, expr->symbol_id, /*want_methods*/ true, parallel_method_pins_);
         if (member) {
             JAISCRIPT_TRY(detail::bare_member_access(member, expr->symbol_id, environment_->find_access_context()));
             if (member.what == detail::member_probe_hit::kind::method) {
@@ -830,15 +937,11 @@ checked_result<void> interpreter::visit_identifier_expr(identifier_expr* expr) {
                     push_value(std::move(member.method_value));   // static method: unbound callable
                 }
             } else if (member.what == detail::member_probe_hit::kind::cpp_property) {
-                auto read = detail::read_bare_cpp_property(*member_scope_.this_storage, member.instance,
-                                                           member.method_value, member.getter_id, expr->symbol_id);
+                auto read = detail::read_bare_cpp_property(*member_scope_.this_storage, member.instance, member.getter_id, expr->symbol_id, parallel_method_pins_, member.getter);
                 if (!read) {
                     return read.error_value();
                 }
                 push_value(std::move(read.value()));
-            } else if (const script_value* pinned = member.what == detail::member_probe_hit::kind::static_field
-                    ? parallel_static_copy(member.class_def, expr->symbol_id) : nullptr) [[unlikely]] {
-                push_value(*pinned);
             } else {
                 push_value(*member.value_ptr);
             }
@@ -846,7 +949,7 @@ checked_result<void> interpreter::visit_identifier_expr(identifier_expr* expr) {
         }
         if (script_value* beyond = member_scope_.floor ? member_scope_.floor->get_value_ptr(expr->symbol_id)
                                                        : environment_->get_value_ptr(expr->symbol_id)) {
-            push_value(beyond->deref());
+            push_env_read(beyond->deref_elements());
             return checked_result<void>();
         }
         if (identifier_callee_lookup_ && member_scope_.this_storage) {   // KEEP BYTE-PARALLEL with vm_backend::fused_ident_value
@@ -861,7 +964,7 @@ checked_result<void> interpreter::visit_identifier_expr(identifier_expr* expr) {
     // With lazy caching, environment_ will cache lookups automatically.
     // get_value_ptr IS get_ref's exact resolution ladder minus the error wrapper.
     if (script_value* env_val = environment_->get_value_ptr(expr->symbol_id)) {
-        push_value(env_val->deref());  // Automatically handles references
+        push_env_read(env_val->deref_elements());  // Automatically handles references
     } else {
 
         // Variable not found - check if it's a member of 'this' (pointer probe: no
@@ -878,8 +981,7 @@ checked_result<void> interpreter::visit_identifier_expr(identifier_expr* expr) {
 
                     // A hybrid's C++ property reads through its getter (never a placeholder cell)
                     if (uint64_t getter_id = detail::cpp_property_getter_id(instance.get(), name_id)) {
-                        auto read = detail::read_bare_cpp_property(this_val, instance.get(),
-                                                                   instance->get_method(getter_id, false), getter_id, name_id);
+                        auto read = detail::read_bare_cpp_property(this_val, instance.get(), getter_id, name_id, parallel_method_pins_);
                         if (!read) {
                             return read.error_value();
                         }
@@ -902,13 +1004,9 @@ checked_result<void> interpreter::visit_identifier_expr(identifier_expr* expr) {
                     }
 
                     // Check for static fields of the class
-                    if (class_definition* owner = detail::bare_static_owner(bare_declaring_class(), instance->get_class_definition(),
-                                                                            expr->symbol_id)) {
-                        if (const script_value* pinned = parallel_static_copy(owner, expr->symbol_id)) [[unlikely]] {
-                            push_value(*pinned);
-                            return checked_result<void>();
-                        }
-                        push_value(owner->get_static_field(expr->symbol_id));
+                    if (const script_value* cell = detail::bare_static_cell(bare_declaring_class(), instance->get_class_definition(),
+                                                                            expr->symbol_id, parallel_method_pins_)) {
+                        push_value(*cell);
                         return checked_result<void>();
                     }
                     if (identifier_callee_lookup_) {
@@ -926,9 +1024,57 @@ checked_result<void> interpreter::visit_identifier_expr(identifier_expr* expr) {
     return checked_result<void>();
 }
 
+// The left operand of L op R as the receiver of the operator's call, ahead of a right one with a call written in it: `left` is a value or a
+// view of an element, or what read_receiver_again reads it from once that ran (KEEP BYTE-PARALLEL with vm_compiler::compile_operands)
+template<bool Replaying>
+JAI_NOINLINE checked_result<void> interpreter::take_left_operand(binary_expr* expr, const replay_point* rs, script_value& left) {
+    const detail::receiver_path path(expr->left.get());
+    const bool element = detail::transient_read_marker::element_receiver(expr->left.get());
+    if (expr->op.type != token_type::left_bracket && !element && path.found_again()) {
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->left.get(), rs, 0), expr, rp_operand, 0, {});
+        const script_value value = pop_value();
+        if (is_unwinding_) { return {}; }
+        if (detail::operand_is_receiver(value)) {
+            path.keep(value, left, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_);
+        }
+        if (left.is_null()) { left = script_value(value.deref()); }
+        return {};
+    }
+    const expression* base = path.base();
+    std::vector<member_expr*> links;   // read over the element
+    for (; element && base->get_type() == node_type::member_expr; base = links.back()->object.get()) {
+        links.push_back(static_cast<member_expr*>(const_cast<expression*>(base)));
+    }
+    JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(const_cast<expression*>(base), rs, 0), expr, rp_operand, 0, {});
+    script_value value = pop_value();
+    JAISCRIPT_TRY(guard_stored_root(base, value));
+    for (; !links.empty() && !is_unwinding_; links.pop_back()) {
+        auto place = place_of_member(links.back(), value);
+        if (!place) { return place.error_value(); }
+        if (!place.value().is_reference()) {
+            JAISCRIPT_TRY(member_read_on(links.back(), std::move(value), false));
+            place.value() = pop_value();
+        }
+        value = std::move(place.value());
+    }
+    if (is_unwinding_) { return {}; }
+    script_value kept = make_value();
+    checked_result<void> outcome;
+    if (element && value.is_reference()) {
+        if (expr->op.type == token_type::left_bracket || detail::operand_is_receiver(value)) {   // any other is read below, while its reference holds the object it is a part of
+            script_value::bind_view(value);
+            kept = value;
+        }
+    } else if (!path.ahead(value, kept, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_,
+                           [&](const member_expr& link, const script_value& owner, script_value& out) { return read_path_member(link, owner, out, outcome); })) {
+        return outcome;
+    }
+    left = kept.is_null() || !(expr->op.type == token_type::left_bracket || detail::operand_is_receiver(value)) ? script_value(value.deref()) : std::move(kept);
+    return {};
+}
+
 template<bool Replaying>
 checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const replay_point* rs) {
-    script_value* const chain_root = std::exchange(chain_root_hold_, nullptr);
     std::optional<script_value> pre_fetched_left;
     // Replay: an operand evaluated before the yield is parked (left as partial[0])
     if constexpr (Replaying) {
@@ -944,7 +1090,8 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
         }
         script_value left = parked<Replaying>(rs, 0) ? *pre_fetched_left : pop_value();
 
-        bool leftTruthy = is_truthy(left);
+        const bool leftTruthy = is_truthy(left);
+        left = make_value(leftTruthy);   // the right operand may let go of what the left read, which dies there
 
         if (expr->op.type == token_type::ampersand_ampersand) {
             if (!leftTruthy) {
@@ -978,7 +1125,7 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
             if (is_unwinding_) { return {}; }
         }
         script_value left = parked<Replaying>(rs, 0) ? *pre_fetched_left : pop_value();
-        if (!left.is_null()) {
+        if (!detail::holds_nothing(left.deref())) {
             push_value(std::move(left));
             return {};
         }
@@ -997,33 +1144,53 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
     // Evaluate operands once and use them throughout (or use pre-fetched values)
     std::optional<script_value> left_raw_opt, left_opt, right_opt;
     const bool subscript = expr->op.type == token_type::left_bracket;
-    const bool left_links = subscript && detail::read_chain_link(expr->left.get());
+    const bool taken = expr->left_receiver && !expr->left_value;
+    const node_type kind = expr->left->get_type();
+    // a container that is a reference where it stands (an element a store writes into, a T& result) is looked at once the index ran, as op_index does
+    const bool looked_at_after = taken || (subscript && kind != node_type::identifier_expr && kind != node_type::member_expr);
 
     if (parked<Replaying>(rs, 0)) {
         left_raw_opt = *pre_fetched_left;   // evaluated before the yield, never re-run
+    } else if (taken) {
+        JAISCRIPT_TRY(take_left_operand<Replaying>(expr, rs, left_raw_opt.emplace(make_value())));
+        if (is_unwinding_) { push_value(make_value()); return {}; }
     } else {
-        {
-            detail::chain_root_handoff handoff{chain_root_hold_, left_links ? chain_root : nullptr};
-            JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->left.get(), rs, 0), expr, rp_operand, 0, {});
-        }
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->left.get(), rs, 0), expr, rp_operand, 0, {});
         if (is_unwinding_) { return {}; }   // the left operand raised: the right one never runs (the vm's order)
         left_raw_opt = pop_value();  // Keep raw value for subscript handling
+        JAISCRIPT_TRY(guard_stored_root(expr->left.get(), *left_raw_opt));
     }
-    if (chain_root && subscript && !left_links) { *chain_root = *left_raw_opt; }
-    left_opt = left_raw_opt->deref();  // Dereferenced version for most operations
+    if (!taken) {
+        left_opt = left_raw_opt->deref();  // Dereferenced version for most operations
+        if (subscript && detail::transient_read_marker::value_element(expr->left.get())) { left_raw_opt = *left_opt; }
+    }
 
-    JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->right.get(), rs, 1), expr, rp_operand, 1, (std::vector<script_value>{*left_raw_opt}));
+    JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(read_operand(*expr, expr->right), rs, 1), expr, rp_operand, 1, (std::vector<script_value>{*left_raw_opt}));
     // Check if we're unwinding due to an exception in the right expression
     if (is_unwinding_) {
         // Don't try to pop a value that wasn't pushed due to the exception
         return {};
     }
-    right_opt = pop_value().deref();  // Handle references safely
+    right_opt = pop_value();
+    detail::take_operand(*right_opt);  // Handle references safely
+    if (looked_at_after) {
+        if (taken && detail::receiver_path::waits(*left_raw_opt)) {
+            JAISCRIPT_TRY(read_receiver_again(expr->left.get(), *left_raw_opt));
+            if (is_unwinding_) { push_value(make_value()); return {}; }
+        }
+        if (const char* gone = detail::gone_reference_text(*left_raw_opt)) { return gone_reference_error(gone); }
+        left_opt = left_raw_opt->deref();
+    }
 
     // Extract values from optional (guaranteed to have values at this point)
     script_value& left_raw = *left_raw_opt;
     script_value& left = *left_opt;
-    script_value& right = *right_opt;
+    const script_value& right = right_opt->deref();
+    if (left.is_object() && detail::deferred_argument(*right_opt)) { script_value::bind_view(left_raw); }   // it follows its element too: the operator may let the container go that both stand in
+    if (detail::const_use_honored(engine_, expr) == detail::const_use_binary) [[unlikely]] {   // KEEP BYTE-PARALLEL with the vm's op_const_guard ahead of op_binary
+        JAISCRIPT_TRY(detail::const_binary_guard(expr, left, right, guard_frame(call_stack_.size()), detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()},
+                                                 environment_.get(), engine_, string_symbolizer_));
+    }
     
     // Check for custom operator functions first using cached symbol IDs (eliminates string construction)
     uint64_t op_symbol_id = 0;
@@ -1053,8 +1220,7 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
     // no environment probe on any operator path.
     if (op_symbol_id != 0 && operator_table_ && operator_table_->any()) {
         if (const script_value taker = operator_table_->overload(detail::binary_op_slot(expr->op.type), left, right); taker.is_function()) {
-            std::vector<script_value> args = {left, right};
-            auto result = call_value(taker.as_function(), args);
+            auto result = table_operator_call(taker, detail::comparison_name(expr->op.type) ? detail::comparison_name(expr->op.type) : detail::binary_op_name(expr->op.type), left, *right_opt);
             if (!result) {
                 // Function returned error - propagate it up
                 return result.error_value();
@@ -1076,7 +1242,17 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
             push_value(std::move(elem).value());
             return {};
         }
-        if (left.is_array()) {
+        if (left_raw.raw_storage_index() == script_value::TYPEID_REFERENCE && &left_raw.deref_elements() == &left_raw) [[unlikely]] {
+            const bool is_lvalue = detail::subscript_base_is_lvalue(is_lvalue_shaped_container(expr->left.get()), left_raw);
+            error_propagator refused;
+            JAISCRIPT_TRY((detail::untyped_referent_subscript<checked_result<void>>(left_raw, right, is_lvalue && want_lvalue_write, is_lvalue, string_symbolizer_, *limits_, engine_,
+                [this](auto&& entry) { push_value(std::forward<decltype(entry)>(entry)); },
+                [&refused](auto&&... error) -> checked_result<void> { if constexpr (sizeof...(error) == 0) { return refused; } else { return (error, ...); } },
+                [this, &refused](const type_info* map_tag, const script_value& key) {
+                    if (auto refusal = detail::map_key_refusal(string_symbolizer_, map_tag, key)) { refused = *refusal; return true; }
+                    return false;
+                })));
+        } else if (left.is_array()) {
             if (!right.is_int()) {
                 return checked_result<void>(make_error_code(runtime_error_code::invalid_index_type), "Array index must be an integer");
             }
@@ -1091,86 +1267,19 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
             }
 
             // An lvalue-shaped base allows modification, even if use_count == 1 (KEEP BYTE-PARALLEL with vm_backend::exec_index)
-            const bool is_lvalue = detail::subscript_base_is_lvalue(is_lvalue_shaped_expr(expr->left.get()), left_raw);
+            const bool is_lvalue = detail::subscript_base_is_lvalue(is_lvalue_shaped_container(expr->left.get()), left_raw);
 
-            if (is_lvalue) {
-                // Reallocation-safe reference to the element (container+index, not a raw
-                // pointer into the vector buffer): holding `arr[i]` as an lvalue across a
-                // push that reallocates would otherwise dangle.
-                auto array_type_info = left.get_type_info();
-                type_info_ptr element_type = array_type_info ? array_type_info->element_type() : nullptr;
-                script_value ref_value = script_value::make_element_reference(
-                    left.get_array_storage(), static_cast<size_t>(index), engine_, element_type);
-                push_value(std::move(ref_value));
-            } else if (node->is_typed()) {
-                push_value(node->get(static_cast<size_t>(index), engine_));   // raw buffer read
-            } else {
-                // True temporary (e.g., function return), read-only access
-                push_value(node->values()[index]);
-            }
+            detail::array_subscript_element(left, node, index, is_lvalue, engine_, [this](auto&& element) { push_value(std::forward<decltype(element)>(element)); });
         } else if (left.is_map()) {
-            // For maps, we need to handle both assignment and read access
-            // Try to get a mutable reference if possible
-            auto& map = const_cast<script_map&>(left.as_map());
-
-            const bool is_lvalue = detail::subscript_base_is_lvalue(is_lvalue_shaped_expr(expr->left.get()), left_raw);
-
-            if (is_lvalue && want_lvalue_write) {
-                // Assignment target (m[k] = v): auto-insert a slot so the
-                // assignment has somewhere to write through. The key is COPIED into
-                // the map; an engine-less key (a raw AST literal reaching here via the
-                // binary fast path) would poison the whole map for clone().
-                script_value key = right;
-                // Declared key type: keys never coerce, so the
-                // check runs BEFORE the auto-insert (KEEP BYTE-PARALLEL with the vm)
-                if (auto map_tag = left.get_type_info()) {
-                    if (type_info_ptr key_type = map_tag->key_type();
-                        key_type && key_type->base_type != script_value_type::jai_any_type &&
-                        key.deref().type() != detail::map_key_kind(*key_type)) {
-                        if (!detail::map_key_kind_admits(key.deref().type(), detail::map_key_kind(*key_type))) {
-                            return detail::element_type_error(string_symbolizer_, runtime_error_code::map_key_type_mismatch, "Cannot use '{0}' as a key of type '{1}'", key.deref(), key_type);
-                        }
-                        auto converted_key = detail::map_key_in_kind(key.deref(), detail::map_key_kind(*key_type), engine_);
-                        if (!converted_key) { return converted_key.error_value(); }
-                        key = std::move(converted_key.value());
-                    }
-                }
-                const size_t prior_map_size = map.size();
-                script_value& value_ref = map[key];
-                // engine::memory_cap: count NEW-entry growth (raised at the next back-edge)
-                if (map.size() != prior_map_size) {
-                    limits_->memory_charge_deferred(2 * sizeof(script_value) + (key.is_string() ? key.unchecked_as_string().size() : 0));
-                }
-
-                // Get value type constraint from the map's type_info for validation on assignment
-                auto map_type_info = left.get_type_info();
-                type_info_ptr value_type = map_type_info ? map_type_info->value_type() : nullptr;
-                // Map-entry mode: pins the map + re-resolves by key (temporaries/erase safe)
-                script_value ref_value = script_value::make_map_entry_reference(left.get_map_storage(), key, &value_ref, engine_, value_type);
-                push_value(std::move(ref_value));
-            } else if (is_lvalue) {
-                // lvalue-shaped but a READ (x = m[k], a compound's target, the inner m[k] of m[k][i] / m[k].field): a reference to
-                // the EXISTING entry so nested in-place mutation still works; a missing key raises and never grows the map
-                auto it = map.find(right);
-                if (it != map.end()) {
-                    script_value& value_ref = const_cast<script_value&>(it->second);
-                    auto map_type_info = left.get_type_info();
-                    type_info_ptr value_type = map_type_info ? map_type_info->value_type() : nullptr;
-                    push_value(script_value::make_map_entry_reference(left.get_map_storage(), right, &value_ref, engine_, value_type));
-                } else {
-                    return detail::map_key_missing_error(string_symbolizer_, left.type_info_raw(), right);
-                }
-            } else {
-                // This is a true temporary (e.g., function return), read-only access
-                auto it = map.find(right);
-                if (it != map.end()) {
-                    // Ensure the value has an engine ref before pushing
-                    script_value val = it->second;
-                    push_value(std::move(val));
-                } else {
-                    return detail::map_key_missing_error(string_symbolizer_, left.type_info_raw(), right);
-                }
-            }
+            const bool is_lvalue = detail::subscript_base_is_lvalue(is_lvalue_shaped_container(expr->left.get()), left_raw);
+            error_propagator refused;
+            JAISCRIPT_TRY((detail::map_subscript_entry<checked_result<void>>(left, right, is_lvalue && want_lvalue_write, is_lvalue, false, string_symbolizer_, *limits_, engine_,
+                [this](auto&& entry) { push_value(std::forward<decltype(entry)>(entry)); },
+                [&refused](auto&&... error) -> checked_result<void> { if constexpr (sizeof...(error) == 0) { return refused; } else { return (error, ...); } },
+                [this, &refused](const type_info* map_tag, const script_value& key) {
+                    if (auto refusal = detail::map_key_refusal(string_symbolizer_, map_tag, key)) { refused = *refusal; return true; }
+                    return false;
+                })));
         } else if (left.is_string()) {
             // s[i]: byte i as a char; a store target mints a STRING-ELEMENT reference
             // (detail/string_element.hpp; KEEP BYTE-PARALLEL with vm_backend::exec_index)
@@ -1213,13 +1322,16 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
             push_value(detail::utf8::char_value(text, static_cast<size_t>(index), engine_, cache));
         } else {
             if (left.is_object()) {
+                JAISCRIPT_TRY(detail::enforce_operator_access(detail::operand_instance_class(left), subscript_op_id_));
+                script_value& key = *right_opt;
+                if (detail::deferred_argument(key)) { JAISCRIPT_TRY(bind_operand(left, subscript_op_id_, key)); }
                 // a worker's operator[] runs through its region pin; anything else keeps the verdict (KEEP BYTE-PARALLEL with the vm)
                 if (parallel_worker_) [[unlikely]] {
                     const detail::parallel_method_pin* pin = worker_operator_pin(left, subscript_op_id_);
                     if (!pin) {
                         return checked_result<void>(make_error_code(runtime_error_code::unsupported_operation), worker_operator_refusal(left, { subscript_op_id_ }));
                     }
-                    auto result = detail::call_parallel_operator_pin(*this, *pin, subscript_op_id_, left, { right }, engine_);
+                    auto result = detail::call_parallel_operator_pin(*this, *pin, subscript_op_id_, left, { key }, engine_);
                     if (!result) {
                         return result.error_value();
                     }
@@ -1238,7 +1350,9 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
                     script_value method = instance->get_method(subscript_op_id_, false);
                     if (method.is_function()) {
                         const script_function& func = method.as_function();
-                        std::vector<script_value> args = {left, right};
+                        std::vector<script_value> args = {left};
+                        args.push_back(std::move(key));
+                        owned_args_scope owned{*this, &args};
                         auto result = call_value(func, args);
                         if (!result) {
                             return result.error_value();
@@ -1247,6 +1361,7 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
                             return checked_result<void>(make_error_code(runtime_error_code::invalid_assignment_target),
                                 detail::by_value_subscript_store_text);
                         }
+                        detail::anchor_to_receiver(result.value(), left);
                         push_value(std::move(result.value()));
                         return {};
                     }
@@ -1254,9 +1369,8 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
 
                 // Fall back to the global [] operator (flat table - no env probe)
                 if (operator_table_) {
-                    if (const script_value taker = operator_table_->overload(detail::op_slot::subscript, left, right); taker.is_function()) {
-                        std::vector<script_value> args = {left, right};
-                        auto result = call_value(taker.as_function(), args);
+                    if (const script_value taker = operator_table_->overload(detail::op_slot::subscript, left, key); taker.is_function()) {
+                        auto result = table_operator_call(taker, "[]", left, key);
                         if (!result) {
                             // Function returned error - propagate it up
                             return result.error_value();
@@ -1273,10 +1387,13 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
             return checked_result<void>(make_error_code(runtime_error_code::unsupported_operation),
                 "Subscript can only be used on arrays, maps, or types with [] operator");
         }
+        if (expr->returned_element && !is_unwinding_) {   // an operator[] returned above: it hands back what it names, which keeps nothing
+            detail::keep_returned_variable(valueStack_.top(), expr, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_);
+        }
         return {};
     }
 
-    auto result = expr->op.joins_text ? join_text(left, right) : binary_operator(expr->op.type, left, right);
+    auto result = expr->op.joins_text ? join_text(left, right) : binary_operator(expr->op.type, left, right, &*right_opt);
     if (!result) [[unlikely]] {
         return result.error_value();
     }
@@ -1285,7 +1402,7 @@ checked_result<void> interpreter::visit_binary_expr_t(binary_expr* expr, const r
 }
 template<bool Replaying>
 checked_result<void> interpreter::visit_unary_expr_t(unary_expr* expr, const replay_point* rs) {
-    if (expr->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(expr, expr->const_check)); }
+    if (expr->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(expr, expr->const_check, Replaying)); }
     // Generic path - evaluate operand and use existing logic
     JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->operand.get(), rs, 0), expr, rp_operand, 0, {});
     // Operand raised a script exception (e.g. ++obj.missing member read): propagate it
@@ -1370,7 +1487,7 @@ checked_result<void> interpreter::visit_unary_expr_t(unary_expr* expr, const rep
                 if (auto landed = user_unary(token_type::tilde)) { return std::move(*landed); }
                 return checked_result<void>(make_error_code(runtime_error_code::invalid_numeric_operand), "Bitwise NOT requires integer operand");
             }
-            push_value(make_value(~operand.unchecked_as_int()));
+            push_value(detail::complement(operand, engine_));   // KEEP BYTE-PARALLEL with vm_backend::exec_unary
             break;
             
         case token_type::plus_plus:
@@ -1399,12 +1516,14 @@ checked_result<void> interpreter::increment_variable(unary_expr* expr) {
             push_value(std::move(in_place->value()));
             return {};
         }
-        if (const uint8_t kind = identifier->declared_ref_kind && varPtr->is_reference() ? identifier->declared_ref_kind : detail::ref_declared_kind(*varPtr);
-            kind && kind != detail::ref_declared_current(*varPtr).raw_storage_index()) [[unlikely]] {   // `int& r` over another kind: the declared type's table
-            auto stepped = detail::ref_target_assign(*varPtr, make_value(static_cast<script_int>(1)), increment ? token_type::plus : token_type::minus,
-                true, expr->is_postfix, true, operator_table_, engine_, string_symbolizer_,
+        // `int& r` over another kind: the declared type's table; a reference to an enum's value: the store of the storage it names
+        if (const uint8_t kind = identifier->binding.declared_ref_kind && varPtr->is_reference() ? identifier->binding.declared_ref_kind : detail::ref_declared_kind(*varPtr);
+            (kind && kind != detail::ref_declared_current(*varPtr).raw_storage_index()) ||
+            (varPtr->is_reference() && detail::stamped_enum(detail::ref_declared_current(*varPtr)))) [[unlikely]] {
+            auto stepped = detail::ref_target_assign_named(*varPtr, make_value(static_cast<script_int>(1)), increment ? token_type::plus : token_type::minus,
+                true, expr->is_postfix, true, engine_, string_symbolizer_,
                 [this](const script_value& l, token_type o, const script_value& r) { return evaluate_arithmetic(l, o, r, detail::compound_index(o)); },
-                identifier->declared_ref);
+                identifier->binding.declared_ref, [identifier] { return std::string_view(identifier->name); });
             if (!stepped) { return stepped.error_value(); }
             push_value(std::move(stepped.value()));
             return {};
@@ -1416,18 +1535,17 @@ checked_result<void> interpreter::increment_variable(unary_expr* expr) {
         script_value old = expr->is_postfix ? detail::incdec_old_value(target, engine_) : make_value();
         if (target.raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
             target.assign_through(stepped);
-        } else if (target.raw_storage_index() == script_value::TYPEID_INT && stepped.raw_storage_index() == script_value::TYPEID_INT) {
-            target.unchecked_as_int_ref() = stepped.unchecked_as_int();
         } else if (target.raw_storage_index() == script_value::TYPEID_FLOAT) {
             target.unchecked_as_float_ref() = stepped.unchecked_as_float();
-        } else {
-            JAISCRIPT_TRY(compound_typed_store_back(target, stepped, identifier->name));
+        } else if (target.raw_storage_index() != script_value::TYPEID_INT || stepped.raw_storage_index() != script_value::TYPEID_INT ||
+                   !detail::land_int_result(target, stepped.unchecked_as_int(), engine_)) {
+            JAISCRIPT_TRY(compound_typed_store_back(target, stepped, identifier->name, false, detail::ref_names_var_storage(*varPtr)));
         }
         if (scratch_ref) [[unlikely]] { scratch_ref->commit_scratch(); }
         push_value(expr->is_postfix ? std::move(old) : std::move(stepped));
         return {};
     }
-    if (identifier->global_qualified) {
+    if (identifier->binding.global_qualified) {
         return checked_result<void>(make_error_code(runtime_error_code::undefined_variable),
             environment_->undefined_text(identifier->symbol_id), identifier->symbol_id);
     }
@@ -1446,7 +1564,7 @@ checked_result<void> interpreter::increment_variable(unary_expr* expr) {
     const uint64_t prop_setter = prop_getter ? detail::cpp_property_setter_id(instance.get(), identifier->symbol_id) : 0;
     script_value current = make_value();
     if (prop_getter) {
-        JAISCRIPT_TRY_ASSIGN(current, detail::read_bare_cpp_property(this_val, instance.get(), instance->get_method(prop_getter, false), prop_getter, identifier->symbol_id));
+        JAISCRIPT_TRY_ASSIGN(current, detail::read_bare_cpp_property(this_val, instance.get(), prop_getter, identifier->symbol_id, parallel_method_pins_));
     } else {
         current = instance->get_field(identifier->symbol_id);
     }
@@ -1458,7 +1576,7 @@ checked_result<void> interpreter::increment_variable(unary_expr* expr) {
     JAISCRIPT_TRY_ASSIGN(script_value stepped, detail::incdec_step(current, increment, engine_));
     script_value old = expr->is_postfix ? detail::incdec_old_value(current, engine_) : make_value();
     if (prop_setter) {
-        JAISCRIPT_TRY(detail::write_cpp_property(this_val, instance->get_class_definition(), prop_setter, stepped));
+        JAISCRIPT_TRY(detail::write_cpp_property(this_val, instance->get_class_definition(), prop_setter, stepped, identifier->symbol_id, parallel_method_pins_));
     } else {
         auto enforced = instance->field_store(identifier->symbol_id, stepped, [&] { return clone_for_assignment(stepped); });
         if (!enforced) {
@@ -1472,7 +1590,7 @@ checked_result<void> interpreter::increment_variable(unary_expr* expr) {
 
 checked_result<script_value> interpreter::assign_math_component(script_value& base, member_expr* memberExpr, const script_value& value) {
     return detail::math::assign_component(base, memberExpr, value,
-        [this](const identifier_expr* id) { return resolve_local_or_env(id->slot_index, id->symbol_id, id->global_qualified); },
+        [this](const identifier_expr* id) { return resolve_local_or_env(id->binding.slot_index, id->symbol_id, id->binding.global_qualified); },
         [this](const member_expr* m) {
             return detail::math::static_component_cell(m, *engine_, *environment_, *string_symbolizer_, environment_->find_access_context());
         },
@@ -1481,22 +1599,27 @@ checked_result<script_value> interpreter::assign_math_component(script_value& ba
 
 checked_result<void> interpreter::assign_member_value(const script_value& objectValue, member_expr* memberExpr, const script_value& value,
                                                       script_value* consumable) {
+    assert(!is_unwinding_);
     // A worker stores a field directly: the setter probe below copies a shared method value (a cross-worker count race), and a
     // backing field's enforce and set is what the auto-setter does on the worker's own instance; any other member store is refused
     if (parallel_worker_ && objectValue.raw_storage_index() == script_value::TYPEID_OBJECT) [[unlikely]] {
         auto& holder = const_cast<script_value&>(objectValue).unchecked_get_object_storage();
-        if (holder && holder->is_instance()) {
-            auto* inst = holder->unchecked_instance();
-            if (memberExpr->member_id != UINT64_MAX && detail::parallel_script_field(*inst, memberExpr->member_id)) {
-                auto enforced = inst->field_store(memberExpr->member_id, value, [&] { return clone_for_assignment(value); });
+        // a bare C++ holder (a C++ call's T& result, a copy of one) stores through its class's setter pins as an instance does
+        class_instance* inst = holder && holder->is_instance() ? holder->unchecked_instance() : nullptr;
+        const class_definition* cls = inst ? inst->get_class_definition() : holder ? detail::parallel_bare_host_class(objectValue) : nullptr;
+        if (inst || cls) {
+            if (cls) { JAISCRIPT_TRY(detail::enforce_member_access(cls, memberExpr->member_id, environment_->find_access_context())); }
+            if (inst && memberExpr->member_id != UINT64_MAX && detail::parallel_script_field(*inst, memberExpr->member_id, class_definition::k_user_setter)) {
+                auto enforced = inst->field_store(memberExpr->member_id, value, [&] { return detail::field_store_source(value, consumable); });
                 if (!enforced) {
                     return enforced.error_value();
                 }
                 inst->set_field_unchecked(memberExpr->member_id, std::move(enforced).value());
                 return {};
             }
-            if (const detail::parallel_method_pin* setter = memberExpr->member_id != UINT64_MAX && parallel_method_pins_
-                    ? parallel_method_pins_->find(inst->get_class_definition(), string_symbolizer_->get_setter_id_with_view(memberExpr->member_id).first) : nullptr) {
+            const uint64_t setter_id = memberExpr->member_id != UINT64_MAX ? string_symbolizer_->get_setter_id_with_view(memberExpr->member_id).first : UINT64_MAX;
+            if (cls && setter_id != UINT64_MAX) { JAISCRIPT_TRY(detail::enforce_accessor_access(cls, memberExpr->member_id, setter_id, environment_->find_access_context())); }
+            if (const detail::parallel_method_pin* setter = setter_id != UINT64_MAX && parallel_method_pins_ ? parallel_method_pins_->find(cls, setter_id) : nullptr) {
                 auto stored = detail::call_parallel_host_pin(*setter, objectValue, memberExpr->member_id, { value }, engine_, true);
                 if (!stored) { return stored.error_value(); }
                 return {};
@@ -1521,11 +1644,21 @@ checked_result<void> interpreter::assign_member_value(const script_value& object
                                                     environment_->find_access_context()));
     }
 
+    if (const uint32_t slot = target.plain_field_slot(member_id); slot != class_definition::k_no_field_slot) {
+        auto enforced = target.instance->field_store_at(slot, member_id, value, [&] { return detail::field_store_source(value, consumable); }, consumable);
+        if (!enforced) {
+            return enforced.error_value();
+        }
+        target.instance->field_slot_write(slot, std::move(enforced).value());
+        return {};
+    }
     auto [setter_id, _] = string_symbolizer_->get_setter_id_with_view(member_id);
-    script_value setter = target.user_accessor(setter_id);   // a synthesized setter takes the field rung
+    script_value setter = target.user_accessor(setter_id);
     if (!setter.is_null() && !setter.is_invalid() && setter.is_function()) {
+        if (target.class_def) { JAISCRIPT_TRY(detail::enforce_accessor_access(target.class_def, member_id, setter_id, environment_->find_access_context())); }
         const script_function& func = setter.as_function();
-        std::vector<script_value> args = {objectValue, clone_for_assignment(value)};
+        std::vector<script_value> args = {objectValue, detail::field_store_source(value, consumable)};
+        owned_args_scope owned{*this, &args};   // the store's own list: a temporary argument is the setter's parameter
         auto result = call_value(func, args);
         if (!result) {
             return result.error_value();
@@ -1533,7 +1666,7 @@ checked_result<void> interpreter::assign_member_value(const script_value& object
     } else if (target.has_field(member_id)) {
         // Direct field assignment (deep copy for value types, share for shared_ptr);
         // typed fields enforce like locals
-        auto enforced = target.instance->field_store(member_id, value, [&] { return clone_for_assignment(value); }, consumable);
+        auto enforced = target.instance->field_store(member_id, value, [&] { return detail::field_store_source(value, consumable); }, consumable);
         if (!enforced) {
             return enforced.error_value();
         }
@@ -1546,9 +1679,30 @@ checked_result<void> interpreter::assign_member_value(const script_value& object
 }
 
 // a node the checker stamped with a const verdict: KEEP BYTE-PARALLEL with the vm's op_error / op_const_guard
-checked_result<void> interpreter::const_guard_at(const ast_node* node, const const_site& site) {
-    return detail::const_guard(node, site, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()},
+checked_result<void> interpreter::const_guard_at(const ast_node* node, const const_site& site, bool resumed) {
+    if (const auto keys = detail::const_site_keys(node, site); !keys.empty()) {
+        for (const expression* key : keys) {
+            auto& waiting = awaited_keys_[key];
+            if (std::none_of(waiting.begin(), waiting.end(), [node](const awaited_key& w) { return w.node == node; })) { waiting.push_back({node, key == keys.back() && !site.by_arguments}); }
+        }
+        return {};
+    }
+    if (resumed || site.by_arguments) { return {}; }   // judged ahead of the yield, or by const_arguments_at
+    return detail::const_guard(node, site, guard_frame(call_stack_.size()), detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()},
                                environment_.get(), engine_, string_symbolizer_);
+}
+
+// a call its arguments decide, once they ran (KEEP BYTE-PARALLEL with the vm's op_const_guard, b = 6 and b = 7)
+checked_result<void> interpreter::const_arguments_at(const call_expr* call, const std::vector<script_value>& arguments, const script_value* callee) {
+    return detail::const_arguments_guard(call, callee, arguments.data(), guard_frame(call_stack_.size()), detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()},
+                                         environment_.get(), engine_, string_symbolizer_);
+}
+
+// a coroutine's body resumes at any depth: its frame's notes stay with it (KEEP BYTE-PARALLEL with vm_backend::guard_frame)
+detail::const_frame interpreter::guard_frame(size_t depth) {
+    auto* running = active_coroutine_ ? static_cast<interpreter_coroutine_state*>(active_coroutine_->backend_state()) : nullptr;
+    const bool body = running && running->function && depth != 0 && call_stack_[depth - 1].function == &*running->function;
+    return body ? detail::const_frame{running->const_notes, 0, &const_calls_} : detail::const_frame{const_notes_, depth, &const_calls_};
 }
 
 checked_result<void> interpreter::non_lvalue_target(const expression* target) {
@@ -1558,7 +1712,7 @@ checked_result<void> interpreter::non_lvalue_target(const expression* target) {
 
 // a op= b, ++ and -- on a named target: a local, a capture, a global or a field of this
 template<bool Replaying>
-checked_result<void> interpreter::assign_compound_identifier(assignment_expr* expr, const replay_point* rs) {
+checked_result<void> interpreter::assign_compound_identifier(assignment_expr* expr, const replay_point* rs, script_value& rightValue) {
     auto* identifier = static_cast<identifier_expr*>(expr->target.get());
 
     script_value* varPtr = variable_cell(identifier);
@@ -1570,24 +1724,22 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
         if (varPtr->is_reference()) {
             const auto* refHolder = varPtr->get_reference_holder();
             if (refHolder && (refHolder->container_element_type || refHolder->property_ref() || refHolder->component_element())) {
-                JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->value.get(), rs, 0), expr, rp_asg_rhs, 0, {});
+                JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(read_operand(*expr, expr->value), rs, 0), expr, rp_asg_rhs, 0, {});
                 if (is_unwinding_) {
                     push_value(make_value());
                     return {};
                 }
-                script_value rightValue = pop_value();
+                rightValue = pop_value();
                 if (auto in_place = compound_in_place(varPtr->deref(), expr, rightValue)) {
                     if (!*in_place) { return in_place->error_value(); }
                     push_value(std::move(in_place->value()));
                     return {};
                 }
                 const token_type op = detail::compound_base(expr->op.type);
-                const char* opName = detail::binary_op_name(op);
-                auto result = detail::ref_compound_store_constrained(*varPtr, rightValue, op, opName,
-                    operator_table_, engine_, string_symbolizer_,
-                    [this](const script_value& l, token_type o, const script_value& r) {
-                        return evaluate_arithmetic(l, o, r, detail::compound_index(o));
-                    }, identifier->declared_ref);
+                auto result = detail::ref_compound_store_constrained_named(*varPtr, rightValue, op, engine_, string_symbolizer_,
+                    [this, &rightValue](const script_value& l, token_type o, const script_value& r) {
+                        return evaluate_arithmetic(l, o, r, detail::compound_index(o), &rightValue);
+                    }, identifier->binding.declared_ref, [identifier] { return std::string_view(identifier->name); });
                 if (!result) {
                     return result.error_value();
                 }
@@ -1599,10 +1751,7 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
         // reference to a removed element raises when the store resolves, not before the right side's calls; KEEP
         // BYTE-PARALLEL with the VM's compound store, whose right value is already on the stack)
         const auto* target_holder = varPtr->is_reference() ? varPtr->get_reference_holder() : nullptr;
-        const uint8_t declared_kind = !target_holder ? uint8_t{0} : identifier->declared_ref_kind ? identifier->declared_ref_kind : detail::ref_declared_kind(*varPtr);
-        const bool deferred_target = target_holder != nullptr && (!target_holder->plain_cell() ||
-                                     (declared_kind && declared_kind != target_holder->cell()->raw_storage_index()));
-        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->value.get(), rs, 0), expr, rp_asg_rhs, 0, {});
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(read_operand(*expr, expr->value), rs, 0), expr, rp_asg_rhs, 0, {});
         if (is_unwinding_) {
             // The RHS raised: surface the ORIGINAL exception instead of running the
             // compound arithmetic on the placeholder, whose follow-on type error
@@ -1611,7 +1760,7 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
             push_value(make_value());
             return {};
         }
-        script_value rightValue = pop_value();
+        rightValue = pop_value();
         // a bound rhs decodes to a detached temporary
         if (rightValue.deref().raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
             script_value decoded = rightValue.deref().bound_decoded_temp();
@@ -1627,67 +1776,57 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
         // Type mismatch). The rest of the path runs against the binding read again HERE, where the language's
         // order puts the target's read (the right operand before the left, as for every compound assignment;
         // KEEP BYTE-PARALLEL with the VM's compound store, which reads the slot after the right side)
-        auto apply = [&](script_value& target, script_value_type leftType) -> checked_result<void> {
+        const auto slot = [&] { return detail::ref_checked_target(*variable_cell(identifier)); };
+        auto apply = [&](script_value& target, script_value_type leftType, bool var_storage) -> checked_result<void> {
+        auto store_back = [&](script_value promoted) -> checked_result<void> {
+            JAISCRIPT_TRY_ASSIGN(script_value* const at, slot());
+            return compound_typed_store_back(*at, std::move(promoted), identifier->name, target_holder != nullptr && identifier->binding.reference_declaration, var_storage);
+        };
+        auto push_stored = [&]() -> checked_result<void> {
+            JAISCRIPT_TRY_ASSIGN(script_value* const at, slot());
+            push_value(expression_result_needed_ ? clone_for_assignment(*at) : *at);
+            return {};
+        };
+        // every pair past the rows below: the shared arithmetic, a class's or the host's operator, or the compound's text
+        const auto general = [&]() -> checked_result<void> {
+            const token_type op = detail::compound_base(expr->op.type);
+            JAISCRIPT_TRY_ASSIGN(script_value result, evaluate_arithmetic(target, op, rightValue.deref(), detail::compound_index(op), &rightValue));
+            if (is_unwinding_) { push_value(make_value()); return {}; }
+            JAISCRIPT_TRY_ASSIGN(script_value* const at, slot());
+            if (at->raw_storage_index() == script_value::TYPEID_CPP_BOUND) { at->assign_through(std::move(result)); }
+            else { JAISCRIPT_TRY(store_back(std::move(result))); }
+            return push_stored();
+        };
         if (expr->incdec_desugar) {   // a desugared ++/-- steps like the named form (increment_variable)
             JAISCRIPT_TRY_ASSIGN(script_value stepped, detail::incdec_step(target, expr->op.type == token_type::plus_equal, engine_));
             if (target.raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
                 target.assign_through(stepped);
             } else {
-                JAISCRIPT_TRY(compound_typed_store_back(target, std::move(stepped), identifier->name));
+                JAISCRIPT_TRY(store_back(std::move(stepped)));
             }
             push_value(expression_result_needed_ ? target.clone() : target);
             return {};
         }
-        // Check for custom operators first (rare path; flat table, no env probe)
-        if (has_custom_numeric_ops_) [[unlikely]] {
-            detail::op_slot op_slot = detail::op_slot::none;
-            switch (expr->op.type) {
-                case token_type::plus_equal: op_slot = detail::op_slot::plus; break;
-                case token_type::minus_equal: op_slot = detail::op_slot::minus; break;
-                case token_type::star_equal: op_slot = detail::op_slot::star; break;
-                default: if (detail::compound_is_bitwise(expr->op.type)) { op_slot = detail::binary_op_slot(detail::compound_base(expr->op.type)); } break;
-            }
-            if (operator_table_) {
-                if (const script_value taker = operator_table_->overload(op_slot, target, rightValue); taker.is_function()) {
-                    std::vector<script_value> args = {target.clone(), rightValue};
-                    auto result = call_value(taker.as_function(), args);
-                    if (!result) {
-                        return result.error_value();
-                    }
-                    target = std::move(result.value());
-                    push_value(expression_result_needed_ ? target.clone() : target);
-                    return {};
-                }
-            }
-        }
-
         // Check for custom arithmetic operators on class instances
-        if (leftType == script_value_type::jai_object_type) {
+        if (leftType == script_value_type::jai_object_type || leftType == script_value_type::jai_shared_ptr_type) {
             uint64_t op_symbol_id = 0;
             op_symbol_id = compound_op_symbol(expr->op.type);
             if (op_symbol_id != 0) {
-                auto custom_outcome = object_compound_through_binary(target, rightValue, op_symbol_id);
+                auto custom_outcome = object_compound_operator_result(script_value(target), rightValue, detail::compound_base(expr->op.type));
                 if (custom_outcome.has_value() && !*custom_outcome) { return custom_outcome->error_value(); }
-                std::optional<script_value> custom_result;
-                if (custom_outcome.has_value()) { custom_result = std::move(custom_outcome->value()); }
-                if (custom_result.has_value()) {
-                    JAISCRIPT_TRY(detail::compound_slot_store(target, std::move(custom_result.value()), engine_));
-                    push_value(expression_result_needed_ ? target.clone() : target);
-                    return {};
+                if (is_unwinding_) { push_value(make_value()); return {}; }   // the operator threw: nothing is stored (KEEP BYTE-PARALLEL with the VM's compound store)
+                if (custom_outcome.has_value()) {
+                    JAISCRIPT_TRY(detail::compound_slot_store(std::move(custom_outcome->value()), engine_, var_storage, slot,
+                        [&](const type_info_ptr& tag, script_value value) { return converted_for_variable(var_storage ? type_info_ptr{} : tag, std::move(value), identifier->name); }));
+                    if (is_unwinding_) { push_value(make_value()); return {}; }
+                    return push_stored();
                 }
             }
         }
 
         // &= |= ^= <<= >>=: the binary operator's kernel, stored back through the slot's own table
         // (KEEP BYTE-PARALLEL with the VM exec_compound_store)
-        if (detail::compound_is_bitwise(expr->op.type)) [[unlikely]] {
-            const token_type baseOp = detail::compound_base(expr->op.type);
-            JAISCRIPT_TRY_ASSIGN(script_value promoted, evaluate_arithmetic(target, baseOp, derefRight, detail::compound_index(baseOp)));
-            if (target.raw_storage_index() == script_value::TYPEID_CPP_BOUND) { target.assign_through(std::move(promoted)); }
-            else { JAISCRIPT_TRY(compound_typed_store_back(target, std::move(promoted), identifier->name)); }
-            push_value(expression_result_needed_ ? target.clone() : target);
-            return {};
-        }
+        if (detail::compound_is_bitwise(expr->op.type)) [[unlikely]] { return general(); }
 
         // + - * / % on numbers and += on text, in place where the kind holds; a bound variable stores back through
         // assign_through. A zero divisor raises before the operands' kinds are read, an overflow names the compound, and
@@ -1698,22 +1837,17 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
         const token_type baseOp = detail::compound_base(op);
         const size_t rightIdx = derefRight.raw_storage_index();
         const bool zero_divisor = (op == token_type::slash_equal || op == token_type::percent_equal) && detail::math::integer_zero_divisor(target, derefRight);
-        if (bound && op == token_type::percent_equal) { return checked_result<void>(make_error_code(runtime_error_code::unknown_operator)); }
+        if (bound && op == token_type::percent_equal) { return general(); }
         if (!bound) {
-            if (op == token_type::plus_equal && detail::compound_plus_text(target, derefRight) == detail::compound_text::mismatch) {
+            if (op == token_type::plus_equal && detail::compound_plus_text(target, derefRight) == detail::compound_text::mismatch && !detail::compound_text_joins(target, derefRight, engine_)) {
                 return detail::compound_mismatch(0, target, derefRight, engine_);   // one '+=' table for every destination
             }
             const size_t leftIdx = target.raw_storage_index();
-            const bool general = detail::char_operands_promote(leftIdx, rightIdx) || detail::utf8_operands(leftIdx, rightIdx) || detail::math::owns_arithmetic(leftIdx, rightIdx);
-            if (!general && op == token_type::percent_equal && zero_divisor) {
+            const bool promoted = detail::char_operands_promote(leftIdx, rightIdx) || detail::utf8_operands(leftIdx, rightIdx) || detail::math::owns_arithmetic(leftIdx, rightIdx);
+            if (!promoted && op == token_type::percent_equal && zero_divisor) {
                 return checked_result<void>(make_error_code(runtime_error_code::modulo_by_zero), "Modulo by zero");
             }
-            if (general || op == token_type::percent_equal) [[unlikely]] {
-                JAISCRIPT_TRY_ASSIGN(script_value promoted, evaluate_arithmetic(target, baseOp, derefRight, detail::compound_index(baseOp)));
-                JAISCRIPT_TRY(compound_typed_store_back(target, std::move(promoted), identifier->name));
-                push_value(expression_result_needed_ ? target.clone() : target);
-                return {};
-            }
+            if (promoted || op == token_type::percent_equal) [[unlikely]] { return general(); }
         }
         if (op == token_type::slash_equal && zero_divisor) { return checked_result<void>(make_error_code(runtime_error_code::division_by_zero)); }
         // a bound target is read by its kind (the storage is the binding); a script value by its storage (a typed null reads none)
@@ -1721,21 +1855,25 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
                              : target.is_string() ? script_value::TYPEID_STRING : script_value::TYPEID_NULL;
         const size_t index = detail::compound_index(baseOp);
         if (op == token_type::plus_equal && leftIdx == script_value::TYPEID_STRING && rightIdx == script_value::TYPEID_STRING) {
-            // engine::memory_cap chokepoint: deny the append before it exists
-            if (!limits_->memory_charge(derefRight.unchecked_as_string().size())) [[unlikely]] { return detail::raise_memory_cap(*limits_); }
+            // engine::memory_cap: a concatenation compares the count first
+            if (limits_->memory_tripped()) [[unlikely]] { return detail::raise_memory_cap(*limits_); }
             target.unchecked_as_string_ref(engine_) += derefRight.unchecked_as_string();
+            detail::memory_note_text(*limits_, target);
         } else if (!bound && op == token_type::plus_equal && leftIdx == script_value::TYPEID_STRING && rightIdx == script_value::TYPEID_CHAR) {
             // string += char appends the char as text (a char is a text unit; string += int stays an error)
-            if (!limits_->memory_charge(sizeof(script_value) + target.unchecked_as_string().size() + 1)) [[unlikely]] { return detail::raise_memory_cap(*limits_); }
+            if (limits_->memory_tripped()) [[unlikely]] { return detail::raise_memory_cap(*limits_); }
             target.unchecked_as_string_ref(engine_).push_back(derefRight.unchecked_as_char());
+            detail::memory_note_text(*limits_, target);
         } else if (!detail::numeric_storage(leftIdx) || !detail::numeric_storage(rightIdx)) {
-            return detail::compound_mismatch(index, target, derefRight, engine_);
+            return general();
         } else if (leftIdx == script_value::TYPEID_INT && rightIdx == script_value::TYPEID_INT) {
             constexpr const char* overflow_text[] = { "Integer overflow in '+='", "Integer overflow in '-='", "Integer overflow in '*='", "Integer overflow in '/='" };
             script_int out;
             if (detail::int_arith(baseOp, target.unchecked_as_int(), derefRight.unchecked_as_int(), out) != detail::scalar_fault::none) { return int_overflow_v(overflow_text[index]); }
             if (bound) { target.assign_through(make_value(out)); }
-            else { target.unchecked_as_int_ref() = out; }
+            else if (!detail::land_int_result(target, out, engine_)) [[unlikely]] {   // a slot declared an enum: its type refuses the int (KEEP BYTE-PARALLEL with the VM exec_compound_store)
+                JAISCRIPT_TRY(store_back(make_value(out)));
+            }
         } else {
             const script_float a = leftIdx == script_value::TYPEID_INT ? static_cast<script_float>(target.unchecked_as_int()) : target.unchecked_as_float();
             const script_float b = rightIdx == script_value::TYPEID_INT ? static_cast<script_float>(derefRight.unchecked_as_int()) : derefRight.unchecked_as_float();
@@ -1743,21 +1881,16 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
             (void)detail::float_arith(baseOp, a, b, out);   // faultless: a zero divisor is IEEE
             if (bound) { target.assign_through(make_value(out)); }
             else if (leftIdx == script_value::TYPEID_FLOAT) { target.unchecked_as_float_ref() = out; }
-            else { JAISCRIPT_TRY(compound_typed_store_back(target, make_value(out), identifier->name)); }
+            else { JAISCRIPT_TRY(store_back(make_value(out))); }
         }
-        push_value(expression_result_needed_ ? target.clone() : target);
-        return {};
+        return push_stored();
         };
         varPtr = variable_cell(identifier);
         if (!varPtr) [[unlikely]] {
             return checked_result<void>(make_error_code(runtime_error_code::undefined_variable), environment_->undefined_text(identifier->symbol_id), identifier->symbol_id);
         }
-        if (deferred_target) {
-            // the target's reference is read here, after the right side: a removed element or map entry is the
-            // language's error at this point (the checked twin of deref, so the error takes the ordinary flow)
-            auto alive = detail::ref_checked_deref(*varPtr);
-            if (!alive) [[unlikely]] { return alive.error_value(); }
-        }
+        // the target's reference is read here, after the right side: a removed element or map entry is the language's error at this point
+        JAISCRIPT_TRY(slot());
         if (auto in_place = compound_in_place(varPtr->deref(), expr, rightValue)) {
             if (!*in_place) { return in_place->error_value(); }
             push_value(std::move(in_place->value()));
@@ -1765,34 +1898,33 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
         }
         // `int& r` over storage of another kind, or a result leaving T's kind: the declared type's table (KEEP
         // BYTE-PARALLEL with the vm's compound store)
-        if (const uint8_t kind = !varPtr->is_reference() ? uint8_t{0} : identifier->declared_ref_kind ? identifier->declared_ref_kind : detail::ref_declared_kind(*varPtr);
+        if (const uint8_t kind = !varPtr->is_reference() ? uint8_t{0} : identifier->binding.declared_ref_kind ? identifier->binding.declared_ref_kind : detail::ref_declared_kind(*varPtr);
             kind && !detail::ref_declared_compound_keeps(kind, detail::ref_declared_current(*varPtr), derefRight, detail::compound_base(expr->op.type))) [[unlikely]] {
             const token_type op = detail::compound_base(expr->op.type);
-            auto result = detail::ref_compound_store_constrained(*varPtr, rightValue, op, detail::binary_op_name(op),
-                operator_table_, engine_, string_symbolizer_,
-                [this](const script_value& l, token_type o, const script_value& r) {
-                    return evaluate_arithmetic(l, o, r, detail::compound_index(o));
-                }, identifier->declared_ref);
+            auto result = detail::ref_compound_store_constrained_named(*varPtr, rightValue, op, engine_, string_symbolizer_,
+                [this, &rightValue](const script_value& l, token_type o, const script_value& r) {
+                    return evaluate_arithmetic(l, o, r, detail::compound_index(o), &rightValue);
+                }, identifier->binding.declared_ref, [identifier] { return std::string_view(identifier->name); });
             if (!result) {
                 return result.error_value();
             }
             push_value(std::move(result.value()));
             return {};
         }
-        return apply(varPtr->deref(), varPtr->deref().type());
+        return apply(varPtr->deref(), varPtr->deref().type(), detail::ref_names_var_storage(*varPtr));
     } else {
         // VM parity (C++17 sequencing): the rhs of a compound assignment is
         // evaluated BEFORE the target resolves, so rhs errors and side effects
         // (e.g. an undefined rhs identifier) surface first
-        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->value.get(), rs, 0), expr, rp_asg_rhs, 0, {});
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(read_operand(*expr, expr->value), rs, 0), expr, rp_asg_rhs, 0, {});
         if (is_unwinding_) {
             push_value(make_value());
             return {};
         }
-        script_value rightValue = pop_value();
+        rightValue = pop_value();
 
         // ::name targets never reach the implicit this.member fallback
-        if (identifier->global_qualified) {
+        if (identifier->binding.global_qualified) {
             return checked_result<void>(make_error_code(runtime_error_code::undefined_variable),
                 environment_->undefined_text(identifier->symbol_id), identifier->symbol_id);
         }
@@ -1821,8 +1953,7 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
         const uint64_t prop_setter = prop_getter ? detail::cpp_property_setter_id(instance.get(), identifier->symbol_id) : 0;
         script_value currentValue = make_value();
         if (prop_getter) {
-            JAISCRIPT_TRY_ASSIGN(currentValue, detail::read_bare_cpp_property(this_val, instance.get(),
-                instance->get_method(prop_getter, false), prop_getter, identifier->symbol_id));
+            JAISCRIPT_TRY_ASSIGN(currentValue, detail::read_bare_cpp_property(this_val, instance.get(), prop_getter, identifier->symbol_id, parallel_method_pins_));
         } else {
             currentValue = instance->get_field(identifier->symbol_id);
         }
@@ -1836,13 +1967,17 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
         if (!expr->incdec_desugar && currentValue.is_object()) {
             const uint64_t op_symbol_id = compound_op_symbol(expr->op.type);
             if (op_symbol_id != 0) {
-                auto custom_outcome = object_compound_through_binary(currentValue, rightValue, op_symbol_id);
+                auto custom_outcome = object_compound_operator_result(currentValue, rightValue, detail::compound_base(expr->op.type));
                 if (custom_outcome.has_value() && !*custom_outcome) { return custom_outcome->error_value(); }
+                if (is_unwinding_) { push_value(make_value()); return {}; }   // KEEP BYTE-PARALLEL with the VM's this-field compound
                 std::optional<script_value> custom_result;
                 if (custom_outcome.has_value()) { custom_result = std::move(custom_outcome->value()); }
+                if (custom_result.has_value() && currentValue.is_shared_ptr_type()) {
+                    JAISCRIPT_TRY(detail::compound_into_slot_object(prop_getter ? currentValue : instance->get_field(identifier->symbol_id), custom_result, engine_));
+                }
                 if (custom_result.has_value()) {
                     if (prop_setter) {
-                        JAISCRIPT_TRY(detail::write_cpp_property(this_val, instance->get_class_definition(), prop_setter, custom_result.value()));
+                        JAISCRIPT_TRY(detail::write_cpp_property(this_val, instance->get_class_definition(), prop_setter, custom_result.value(), identifier->symbol_id, parallel_method_pins_));
                     } else {
                         auto enforced = instance->field_store(identifier->symbol_id, custom_result.value(), [&] { return clone_for_assignment(custom_result.value()); });
                         if (!enforced) {
@@ -1857,14 +1992,14 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
         }
 
         JAISCRIPT_TRY_ASSIGN(script_value resultValue, compound_value(detail::compound_base(expr->op.type), currentValue, rightValue, expr->incdec_desugar));
+        if (is_unwinding_) { push_value(make_value()); return {}; }
 
         // Store the enforced (declared-type converted) value; a consumed expression's
         // value is the stored one, read back through a property getter
         if (prop_setter) {
-            JAISCRIPT_TRY(detail::write_cpp_property(this_val, instance->get_class_definition(), prop_setter, resultValue));
+            JAISCRIPT_TRY(detail::write_cpp_property(this_val, instance->get_class_definition(), prop_setter, resultValue, identifier->symbol_id, parallel_method_pins_));
             if (expression_result_needed_) {
-                JAISCRIPT_TRY_ASSIGN(resultValue, detail::read_bare_cpp_property(this_val, instance.get(),
-                    instance->get_method(prop_getter, false), prop_getter, identifier->symbol_id));
+                JAISCRIPT_TRY_ASSIGN(resultValue, detail::read_bare_cpp_property(this_val, instance.get(), prop_getter, identifier->symbol_id, parallel_method_pins_));
             }
         } else {
             auto enforced = instance->field_store(identifier->symbol_id, resultValue, [&] { return clone_for_assignment(resultValue); });
@@ -1879,21 +2014,24 @@ checked_result<void> interpreter::assign_compound_identifier(assignment_expr* ex
     return {};
 }
 
+// An operand evaluated before the yield: the replay's frame gives it back once, so a temporary keeps one holder
+template <class Replay> static script_value take_parked(const Replay* rs) { return std::move(const_cast<Replay*>(rs)->partial[0]); }
+
 // a op= b on a member or a static, the receiver evaluated once
 template<bool Replaying>
-checked_result<void> interpreter::assign_compound_member(assignment_expr* expr, const replay_point* rs) {
+checked_result<void> interpreter::assign_compound_member(assignment_expr* expr, const replay_point* rs, script_value& rightValue) {
     auto* memberExpr = static_cast<member_expr*>(expr->target.get());
     // C::s op= v writes back through the shared static-store kernel (vm parity)
-    auto store_static_target = [&](const script_value& result) -> checked_result<script_value> {
+    auto store_static_target = [&](const script_value& result, script_value* consumable) -> checked_result<script_value> {
         if (auto ns_target = detail::resolve_namespace_store(*engine_, memberExpr, *string_symbolizer_)) {
-            return store_namespace_cell(*ns_target, memberExpr, clone_for_assignment(result));
+            return store_namespace_cell(*ns_target, memberExpr, result, consumable);
         }
         auto cls = detail::resolve_static_store_class(memberExpr, *environment_, *string_symbolizer_,
                                                       environment_->find_access_context());
         if (!cls) {
             return cls.error_value();
         }
-        auto stored = detail::store_static_member(*cls.value(), memberExpr->member_id, result, [&] { return clone_for_assignment(result); });
+        auto stored = detail::store_static_member(*cls.value(), memberExpr->member_id, result, [&] { return detail::field_store_source(result, consumable); });
         if (!stored) {
             return stored.error_value();
         }
@@ -1904,24 +2042,20 @@ checked_result<void> interpreter::assign_compound_member(assignment_expr* expr, 
     // receiver is evaluated ONCE and held raw (a reference receiver re-resolves by mode at the store)
     // across the read and the store-back; a :: target has no receiver (replay: rhs 0, receiver 1,
     // partial {rhs}). KEEP BYTE-PARALLEL with the vm's value-first member compound.
-    script_value rightValue;
     script_value objectValue;
     script_value currentValue;
     script_value postfix_old;
     if (parked<Replaying>(rs, 0)) {
-        rightValue = rs->partial[0];
+        rightValue = take_parked(rs);
     } else {
-        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->value.get(), rs, 0), expr, rp_asg_member_compound, 0, {});
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(read_operand(*expr, expr->value), rs, 0), expr, rp_asg_member_compound, 0, {});
         if (is_unwinding_) {
             // RHS raised: surface the original exception, never touch the target
             push_value(make_value());
             return {};
         }
         rightValue = pop_value();
-        if (rightValue.is_reference()) {   // an element or map read: its value, taken now (KEEP BYTE-PARALLEL with the vm's member compound)
-            script_value derefed = rightValue.deref();
-            rightValue = std::move(derefed);
-        }
+        detail::take_operand(rightValue);   // KEEP BYTE-PARALLEL with the vm's member compound
     }
     if (memberExpr->is_static) {
         JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(memberExpr, rs, 1), expr, rp_asg_member_compound, 1, (std::vector<script_value>{rightValue}));
@@ -1940,29 +2074,63 @@ checked_result<void> interpreter::assign_compound_member(assignment_expr* expr, 
         push_value(make_value());
         return {};
     }
-    postfix_old = expr->postfix_old_result ? currentValue : make_value();
+    detail::take_operand(rightValue, &currentValue);
+    if (!memberExpr->is_static && currentValue.is_object() && detail::class_temporary_compound_store(memberExpr, objectValue, currentValue, engine_, string_symbolizer_)) { return detail::class_temporary_member_error(); }
+    // a value the getter made (KEEP BYTE-PARALLEL with vm_backend::exec_member_compound)
+    const bool given = !memberExpr->is_static && detail::sole_class_value(currentValue, 1);
+    if (given && detail::property_takes_no_store(objectValue.deref(), memberExpr->member_id, string_symbolizer_)) {
+        JAISCRIPT_TRY(assign_member_value(objectValue.deref(), memberExpr, currentValue));
+        push_value(make_value());
+        return {};
+    }
     if (auto in_place = compound_in_place(currentValue, expr, rightValue)) {
         if (!*in_place) { return in_place->error_value(); }
+        if (given && !is_unwinding_) {
+            script_value result = in_place->value().deref();
+            JAISCRIPT_TRY(assign_member_value(objectValue.deref(), memberExpr, currentValue));
+            push_value(is_unwinding_ ? make_value() : std::move(result));
+            return {};
+        }
         push_value(std::move(in_place->value()));
         return {};
     }
+    postfix_old = expr->postfix_old_result ? currentValue : make_value();
 
     // a op= b through the binary operator on class instances
     if (!expr->incdec_desugar && currentValue.is_object()) {
         const uint64_t op_symbol_id = compound_op_symbol(expr->op.type);
         if (op_symbol_id != 0) {
-            auto custom_outcome = object_compound_through_binary(currentValue, rightValue, op_symbol_id);
+            const expression* place = memberExpr->is_static ? nullptr : memberExpr->object.get();
+            if (detail::transient_read_marker::element_receiver(place)) { script_value::bind_view(objectValue); }
+            if (const auto* name = place && place->get_type() == node_type::identifier_expr ? static_cast<const identifier_expr*>(place) : nullptr; name && name->binding.reference_declaration) {
+                if (const script_value* cell = resolve_local_or_env(name->binding.slot_index, name->symbol_id, name->binding.global_qualified); cell && cell->is_reference()) { objectValue = *cell; }
+            }
+            auto custom_outcome = object_compound_operator_result(currentValue, rightValue, detail::compound_base(expr->op.type));
             if (custom_outcome.has_value() && !*custom_outcome) { return custom_outcome->error_value(); }
+            if (is_unwinding_) { push_value(make_value()); return {}; }   // KEEP BYTE-PARALLEL with the VM's member compound
             std::optional<script_value> custom_result;
             if (custom_outcome.has_value()) { custom_result = std::move(custom_outcome->value()); }
+            if (custom_result.has_value() && currentValue.is_shared_ptr_type()) {
+                script_value now = currentValue;
+                if (memberExpr->is_static) {
+                    if (auto cell = detail::math::static_component_cell(memberExpr, *engine_, *environment_, *string_symbolizer_, environment_->find_access_context()); cell && cell.value()) { now = cell.value()->deref(); }
+                } else if (const script_value* field = detail::plain_field_cell(objectValue, memberExpr->member_id, string_symbolizer_->get_getter_id_with_view(memberExpr->member_id).first)) {
+                    now = *field;
+                }
+                JAISCRIPT_TRY(detail::compound_into_slot_object(std::move(now), custom_result, engine_));
+                if (!memberExpr->is_static && detail::same_handle_object(currentValue, *custom_result) && detail::property_without_setter(objectValue.deref(), memberExpr->member_id, string_symbolizer_)) {
+                    push_value(std::move(*custom_result));   // the object the getter's handle names took the result
+                    return {};
+                }
+            }
             if (custom_result.has_value()) {
                 if (memberExpr->is_static) {
                     script_value stored_static;
-                    JAISCRIPT_TRY_ASSIGN(stored_static, store_static_target(custom_result.value()));
+                    JAISCRIPT_TRY_ASSIGN(stored_static, store_static_target(custom_result.value(), &custom_result.value()));
                     push_value(expression_result_needed_ ? clone_for_assignment(stored_static) : std::move(custom_result.value()));
                     return {};
                 }
-                // Assign the result back to the property
+                currentValue = make_value();   // the operator's receiver is done with ahead of the store, as in x = x op v
                 script_value target_obj = objectValue.deref();
                 if (target_obj.is_object()) {
                     JAISCRIPT_TRY(assign_member_value(target_obj, memberExpr, custom_result.value()));
@@ -1976,7 +2144,7 @@ checked_result<void> interpreter::assign_compound_member(assignment_expr* expr, 
                         if (!is_unwinding_) { script_value got = pop_value(); push_value(clone_for_assignment(got.deref())); }
                         return {};
                     }
-                    push_value(std::move(custom_result.value()));
+                    push_value(expression_result_needed_ ? std::move(custom_result.value()) : make_value());   // unused, it dies ahead of the receiver
                     return {};
                 }
             }
@@ -1984,10 +2152,11 @@ checked_result<void> interpreter::assign_compound_member(assignment_expr* expr, 
     }
 
     JAISCRIPT_TRY_ASSIGN(script_value resultValue, compound_value(detail::compound_base(expr->op.type), currentValue, rightValue, expr->incdec_desugar));
+    if (is_unwinding_) { push_value(make_value()); return {}; }
 
     if (memberExpr->is_static) {
         script_value stored_static;
-        JAISCRIPT_TRY_ASSIGN(stored_static, store_static_target(resultValue));
+        JAISCRIPT_TRY_ASSIGN(stored_static, store_static_target(resultValue, nullptr));
         push_value(expr->postfix_old_result ? std::move(postfix_old)
                    : expression_result_needed_ ? clone_for_assignment(stored_static) : std::move(resultValue));
         return {};
@@ -2034,24 +2203,24 @@ checked_result<void> interpreter::assign_compound_member(assignment_expr* expr, 
 
 // a op= b on any other lvalue (a subscript, an element of a call's result): through the reference its read minted
 template<bool Replaying>
-checked_result<void> interpreter::assign_compound_element(assignment_expr* expr, const replay_point* rs) {
+checked_result<void> interpreter::assign_compound_element(assignment_expr* expr, const replay_point* rs, script_value& rightValue) {
     // General compound assignment for any expression
     // This handles subscripts, function calls that return references, etc.
 
     // C++17: the right-hand side is sequenced before the target: the value first, then the
     // subscript's container and index and the element's read (replay: rhs 0, target 1, partial {rhs}). KEEP
     // BYTE-PARALLEL with the vm's value-first index compound.
-    script_value rightValue;
     if (parked<Replaying>(rs, 0)) {
-        rightValue = rs->partial[0];
+        rightValue = take_parked(rs);
     } else {
-        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->value.get(), rs, 0), expr, rp_asg_general, 0, {});
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(read_operand(*expr, expr->value), rs, 0), expr, rp_asg_general, 0, {});
         if (is_unwinding_) {
             // RHS raised: surface the original exception, never touch the target
             push_value(make_value());
             return {};
         }
         rightValue = pop_value();
+        detail::take_operand(rightValue);   // KEEP BYTE-PARALLEL with the vm's index compound
     }
     string_target_context_ = expr->target->get_type() == node_type::binary_expr &&
                              static_cast<binary_expr*>(expr->target.get())->op.type == token_type::left_bracket;
@@ -2063,6 +2232,10 @@ checked_result<void> interpreter::assign_compound_element(assignment_expr* expr,
         push_value(make_value());
         return {};
     }
+    detail::take_operand(rightValue, &currentValue);
+    const bool stored = currentValue.is_reference();   // else an element of a container no storage holds (KEEP BYTE-PARALLEL with vm_backend::exec_index_compound)
+    if (!stored && detail::sole_class_value(currentValue, 1)) { return checked_result<void>(make_error_code(runtime_error_code::invalid_assignment_target), detail::temporary_element_text); }
+    if (currentValue.is_object()) { script_value::bind_view(currentValue); }   // it follows its element while the operator runs, as `auto& r = a[i];` does
     if (auto in_place = compound_in_place(currentValue, expr, rightValue)) {
         if (!*in_place) { return in_place->error_value(); }
         push_value(std::move(in_place->value()));
@@ -2070,34 +2243,19 @@ checked_result<void> interpreter::assign_compound_element(assignment_expr* expr,
     }
     script_value postfix_old = expr->postfix_old_result ? script_value(currentValue.deref()) : make_value();
     script_value resultValue = make_value();
-    // a global operator answers first (the flat table; KEEP BYTE-PARALLEL with vm_backend::exec_index_compound); ++ and --
-    // step numbers only
-    bool by_global_operator = false;
-    const detail::op_slot compound_slot = detail::binary_op_slot(detail::compound_base(expr->op.type));
-    if (operator_table_ && !expr->incdec_desugar && operator_table_->entry(compound_slot)) {
-        if (const script_value taker = operator_table_->overload(compound_slot, currentValue, rightValue); taker.is_function()) {
-            auto result = call_value(taker.as_function(), {currentValue, rightValue});
-            if (!result) {
-                return result.error_value();
-            }
-            resultValue = std::move(result.value());
-            by_global_operator = true;
-        }
+    // a bound rhs decodes before the zero divisor's check, which comes ahead of the operands' kinds
+    if (rightValue.raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
+        rightValue = rightValue.bound_decoded_temp();
     }
-    if (!by_global_operator) {
-        // a bound rhs decodes before the zero divisor's check, which comes ahead of the operands' kinds
-        if (rightValue.raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
-            rightValue = rightValue.bound_decoded_temp();
-        }
-        if ((expr->op.type == token_type::slash_equal || expr->op.type == token_type::percent_equal) && detail::math::integer_zero_divisor(currentValue, rightValue)) {
-            return expr->op.type == token_type::slash_equal ? checked_result<void>(make_error_code(runtime_error_code::division_by_zero), "Division by zero")
-                                                           : checked_result<void>(make_error_code(runtime_error_code::modulo_by_zero), "Modulo by zero");
-        }
-        const bool text_slot = currentValue.is_reference() && currentValue.get_reference_holder() && currentValue.get_reference_holder()->string_element();
-        JAISCRIPT_TRY_ASSIGN(resultValue, compound_value(detail::compound_base(expr->op.type), currentValue, rightValue, expr->incdec_desugar, text_slot));
+    if ((expr->op.type == token_type::slash_equal || expr->op.type == token_type::percent_equal) && detail::math::integer_zero_divisor(currentValue, rightValue)) {
+        return expr->op.type == token_type::slash_equal ? checked_result<void>(make_error_code(runtime_error_code::division_by_zero), "Division by zero")
+                                                       : checked_result<void>(make_error_code(runtime_error_code::modulo_by_zero), "Modulo by zero");
     }
+    const bool text_slot = currentValue.is_reference() && currentValue.get_reference_holder() && currentValue.get_reference_holder()->string_element();
+    JAISCRIPT_TRY_ASSIGN(resultValue, compound_value(detail::compound_base(expr->op.type), currentValue, rightValue, expr->incdec_desugar, text_slot));
+    if (is_unwinding_) { push_value(make_value()); return {}; }   // KEEP BYTE-PARALLEL with vm_backend::exec_index_compound
 
-    if (currentValue.is_reference()) {
+    if (stored) {
         // The target read minted the element reference: store through it, never
         // re-evaluate the subscript (its side effects, and any yield, ran once)
         JAISCRIPT_TRY(store_through_subscript_reference(currentValue, std::move(resultValue)));
@@ -2105,21 +2263,24 @@ checked_result<void> interpreter::assign_compound_element(assignment_expr* expr,
             valueStack_.discard();
             push_value(std::move(postfix_old));
         }
+    } else if (detail::same_handle_object(currentValue, resultValue)) {   // the object a handle there names took the operator's result
+        push_value(std::move(resultValue));
     } else {
         // No lvalue came back (rvalue base, string subscript, missing map key): the
         // vm's exec_index_compound position and text (KEEP BYTE-PARALLEL)
-        return checked_result<void>(make_error_code(runtime_error_code::invalid_assignment_target), "Cannot assign to rvalue expression");
+        return checked_result<void>(make_error_code(runtime_error_code::invalid_assignment_target), detail::temporary_element_text);
     }
     return {};
 }
 
 // x = v on a named target: its frame slot, an environment cell, a member of this or a static
 checked_result<void> interpreter::assign_identifier(assignment_expr* expr, script_value value) {
+    assert(!is_unwinding_);   // a destructor runs with the flag parked, a catch variable binds after it clears
     auto* identifier = static_cast<identifier_expr*>(expr->target.get());
 
     // a local or a parameter stores into its frame slot
-    if (identifier->slot_index != SIZE_MAX && !call_stack_.empty()) {
-        script_value* frameLocal = call_stack_.back().get_local(identifier->slot_index);
+    if (identifier->binding.slot_index != SIZE_MAX && !call_stack_.empty()) {
+        script_value* frameLocal = call_stack_.back().get_local(identifier->binding.slot_index);
         if (frameLocal) {
             // A cell in the slot IS the variable's storage when the name is the
             // value decl itself (escape-boxed local): write the cell with the same
@@ -2129,14 +2290,17 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
             bool store_through = false;
             if (frameLocal->is_reference()) {
                 auto* holder = frameLocal->get_reference_holder();
-                if (holder && holder->has_cell && identifier->names_value_decl) {
+                if (holder && holder->has_cell && !identifier->binding.reference_declaration) {
                     storage = holder->cell();
                 } else {
                     store_through = true;
                 }
             }
             if (store_through) {
-                JAISCRIPT_TRY(detail::ref_store_through(*frameLocal, value, engine_, string_symbolizer_, identifier->declared_ref_kind ? identifier->declared_ref : nullptr, identifier->declared_ref_kind, identifier->name));
+                JAISCRIPT_TRY(detail::ref_store_through(*frameLocal, value, engine_, string_symbolizer_, identifier->binding.declared_ref_kind ? identifier->binding.declared_ref : nullptr, identifier->binding.declared_ref_kind, identifier->name));
+                if (expression_result_needed_ && !is_unwinding_) {   // KEEP BYTE-PARALLEL with vm_backend::push_reference_store_result
+                    JAISCRIPT_TRY_ASSIGN(value, detail::ref_stored_copy(*call_stack_.back().get_local(identifier->binding.slot_index)));
+                }
             } else {
                 // Slot locals enforce their locked type like the environment path does
                 // (same-type fast guard keeps the hot store path call-free)
@@ -2144,7 +2308,7 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
                 if (detail::slot_value_assign_candidate(*storage) && (!slot_type || slot_type->base_type != script_value_type::jai_object_type)) {
                     const type_info* held_tag = storage->type_info_raw();
                     const bool declared_var = held_tag && held_tag->base_type == script_value_type::jai_shared_ptr_type && !held_tag->dynamic_pointee &&
-                                              identifier->names_var_decl;
+                                              identifier->binding.var_declaration;
                     if (auto stored = detail::slot_value_assign(*storage, value, engine_, declared_var)) {   // the held object decides (KEEP BYTE-PARALLEL with vm_backend::held_object_store)
                         if (!*stored) { return stored->error_value(); }
                         if (stored->value() == detail::value_store::assigned) {
@@ -2153,7 +2317,7 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
                             script_value rebound = clone_for_assignment(value);
                             detail::var_stamp(rebound, nullptr, engine_);
                             *storage = std::move(rebound);
-                            push_value(std::move(value));
+                            push_value(expression_result_needed_ ? clone_for_assignment(*storage) : std::move(value));
                         }
                         return {};
                     }
@@ -2167,7 +2331,8 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
                     }
                 }
                 JAISCRIPT_TRY_ASSIGN(value, converted_for_variable(slot_type, std::move(value), identifier->name));
-                if (detail::uniquely_held(value)) {   // a prvalue is the stored object (KEEP BYTE-PARALLEL with vm_backend::store_popped_value)
+                if (is_unwinding_) { push_value(make_value()); return {}; }   // the conversion threw: the slot keeps its value (KEEP BYTE-PARALLEL with the VM's slot store)
+                if (detail::read_made_value(value, expr->value.get())) {   // a prvalue is the stored object (KEEP BYTE-PARALLEL with vm_backend::store_popped_value)
                     *storage = std::move(value);
                     push_value(expression_result_needed_ ? clone_for_assignment(*storage) : script_value(*storage));
                     return {};
@@ -2175,17 +2340,26 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
                 // Direct assignment to call frame local (or its cell); the
                 // kernel deep-copies values and shares shared_ptr handles
                 *storage = clone_for_assignment(value);
+                if (expression_result_needed_) {   // the expression's value is the variable's, copied: never the source's own storage
+                    push_value(clone_for_assignment(*storage));
+                    return {};
+                }
             }
             push_value(std::move(value));
             return {};
         }
     }
 
+    // a temporary is the store's to take, and so is a container out of one; an instance read out of one is copied, as an lvalue is
+    // (KEEP BYTE-PARALLEL with vm_backend::store_popped_value_full)
+    script_value* const taken = !is_lvalue_expression(expr->value.get()) || detail::container_moves_in(value) ? &value : nullptr;
+    const auto store_source = [&] { return detail::variable_store_source(value, taken, false, nullptr); };
+
     // Member scope: a member (field, static, or method - shadowing is by NAME)
     // outranks everything past the function's own scopes, so an env hit that
     // could only be a global must yield to the member-store kernel below.
     bool member_wins = false;
-    if (!identifier->global_qualified && member_scope_.active() &&
+    if (!identifier->binding.global_qualified && member_scope_.active() &&
         !detail::own_scope_lookup(environment_.get(), member_scope_.floor, identifier->symbol_id)) {
         const auto store_member = detail::probe_member_scope(member_scope_.state, member_scope_.this_storage,
                                                              member_scope_.statics, identifier->symbol_id, /*want_methods*/ false);
@@ -2198,7 +2372,7 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
     }
 
     // ::name resolves and stores against the GLOBAL env only
-    environment* ident_env = identifier->global_qualified
+    environment* ident_env = identifier->binding.global_qualified
         ? program_scope() : environment_.get();
 
     // Get the current value to check if it's a reference (environment path)
@@ -2211,7 +2385,7 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
             // inner and run the full assignment semantics on it; anything else
             // stores through
             auto* holder = currentVal->get_reference_holder();
-            if (holder && holder->has_cell && identifier->names_value_decl) {
+            if (holder && holder->has_cell && !identifier->binding.reference_declaration) {
                 currentVal = holder->cell();
                 boxed_cell = true;
             } else {
@@ -2232,7 +2406,7 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
         const bool handle_rows = store_through || (currentVal && (currentVal->is_cpp_bound() || currentVal->is_weak_ptr() ||
             (currentVal->get_type_info() && currentVal->get_type_info()->base_type == script_value_type::jai_shared_ptr_type)));
         std::optional<script_value> host_result;
-        if (handle_rows && !expression_result_needed_) { host_result = value; }
+        if (handle_rows && !expression_result_needed_ && !(store_through && detail::ref_store_takes(*currentVal, value))) { host_result = value; }   // a taken source is the store's alone
         script_value* const stored_cell = boxed_cell ? currentVal : nullptr;
         auto push_stored = [&]() {
             if (host_result) { push_value(std::move(*host_result)); return; }
@@ -2240,8 +2414,10 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
             push_value(stored ? clone_for_assignment(stored->deref()) : make_value());
         };
         if (store_through) {
-            // This is a reference - assign through it (deep copy the value)
-            JAISCRIPT_TRY(detail::ref_store_through(*currentVal, value, engine_, string_symbolizer_, identifier->declared_ref_kind ? identifier->declared_ref : nullptr, identifier->declared_ref_kind, identifier->name));
+            // a reference: the store's rules are the referent's (a temporary container moves in, anything else is copied)
+            const bool host_takes_stored = !expression_result_needed_ && !host_result;
+            JAISCRIPT_TRY(detail::ref_store_through(*currentVal, value, engine_, string_symbolizer_, identifier->binding.declared_ref_kind ? identifier->binding.declared_ref : nullptr, identifier->binding.declared_ref_kind, identifier->name));
+            if (host_takes_stored) { host_result = std::move(value); }
         } else if (currentVal && currentVal->is_cpp_bound()) {
             // This is a C++ bound value - use assign_through
             currentVal->assign_through(value);
@@ -2260,7 +2436,7 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
                         script_value rebound = clone_for_assignment(value);
                         detail::var_stamp(rebound, nullptr, engine_);
                         JAISCRIPT_TRY(store_back(std::move(rebound)));
-                        push_result(std::move(value));
+                        push_result(expression_result_needed_ ? clone_for_assignment(*(stored_cell ? stored_cell : ident_env->get_value_ptr(identifier->symbol_id))) : std::move(value));
                     } else {
                         push_result(expression_result_needed_ ? clone_for_assignment(*currentVal) : std::move(value));
                     }
@@ -2274,20 +2450,24 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
                     push_result(expression_result_needed_ ? clone_for_assignment(*currentVal) : std::move(value));   // the expression's value is the destination's; a discarded one drops the source
                     return {};
                 }
+                // a handle's object or a lent host object: the conversion takes or copies it, a lent one the class admits copies, once
+                // (KEEP BYTE-PARALLEL with vm_backend::store_held_object_into_class_variable)
+                if (detail::object_held_elsewhere(value)) {
+                    JAISCRIPT_TRY_ASSIGN(value, converted_for_variable(target_type, std::move(value), identifier->name));
+                    if (is_unwinding_) { push_value(make_value()); return {}; }
+                    if (detail::borrows_host_object(value)) { value = clone_for_assignment(value); }
+                    JAISCRIPT_TRY(store_back(std::move(value)));
+                    const script_value* stored = stored_cell ? stored_cell : ident_env->get_value_ptr(identifier->symbol_id);
+                    push_result(!stored ? make_value() : expression_result_needed_ ? clone_for_assignment(*stored) : script_value(*stored));
+                    return {};
+                }
             }
             JAISCRIPT_TRY_ASSIGN(value, converted_for_variable(target_type, std::move(value), identifier->name));
-            // an lvalue right-hand side is copied (the kernel deep-copies values and shares handles), a temporary moves in
-            if (is_lvalue_expression(expr->value.get())) {
-                JAISCRIPT_TRY(store_back(clone_for_assignment(value)));
-                push_result(std::move(value));
-            } else if (boxed_cell) {
-                JAISCRIPT_TRY(store_back(std::move(value)));
-                push_result(*currentVal);   // the cell inner IS the stored value
-            } else {
-                JAISCRIPT_TRY(ident_env->assign(identifier->symbol_id, std::move(value)));
-                script_value* stored = ident_env->get_value_ptr(identifier->symbol_id);
-                push_result(stored ? *stored : make_value());   // shallow: the stored value, as C++ yields the lvalue
-            }
+            if (is_unwinding_) { push_value(make_value()); return {}; }   // KEEP BYTE-PARALLEL with the VM's environment store
+            // the expression's value is the variable's, copied when consumed (never the source's or the variable's own storage)
+            JAISCRIPT_TRY(store_back(store_source()));
+            const script_value* stored = stored_cell ? stored_cell : ident_env->get_value_ptr(identifier->symbol_id);
+            push_result(!stored ? make_value() : expression_result_needed_ ? clone_for_assignment(*stored) : script_value(*stored));
             return {};
         }
         if (handle_rows) {
@@ -2295,7 +2475,7 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
         }
     } else {
         // ::name targets never reach members - a global miss is an error
-        if (identifier->global_qualified) {
+        if (identifier->binding.global_qualified) {
             return checked_result<void>(make_error_code(runtime_error_code::undefined_variable),
                 environment_->undefined_text(identifier->symbol_id), identifier->symbol_id);
         }
@@ -2303,9 +2483,6 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
         // Try static_method_environment's assign (which handles static fields)
         // or instance method's 'this' field assignment
         bool assigned_to_member = false;
-
-        // Determine if RHS is lvalue (needs clone) or temporary (can move)
-        const bool is_lvalue_read = is_lvalue_expression(expr->value.get());
 
         script_value* this_ptr = environment_->get_value_ptr(string_symbolizer_->get_this_id());
         if (this_ptr) {
@@ -2320,7 +2497,7 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
                         // A hybrid's C++ property stores through its setter, exactly like
                         // this.name = v (a same-named script field shadows it)
                         if (uint64_t setter_id = detail::cpp_property_setter_id(instance.get(), identifier->symbol_id)) {
-                            JAISCRIPT_TRY(detail::write_cpp_property(this_val, instance->get_class_definition(), setter_id, value));
+                            JAISCRIPT_TRY(detail::write_cpp_property(this_val, instance->get_class_definition(), setter_id, value, identifier->symbol_id, parallel_method_pins_));
                             assigned_to_member = true;
                         }
                         // Not a C++ property or no setter - use regular field assignment
@@ -2332,20 +2509,12 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
                             if (value.raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
                                 value = value.detached_for_store();
                             }
-                            if (is_lvalue_read) {
-                                auto enforced = instance->field_store(identifier->symbol_id, value, [&] { return clone_for_assignment(value); });
-                                if (!enforced) {
-                                    return enforced.error_value();
-                                }
-                                instance->set_field_unchecked(identifier->symbol_id, enforced.value());
-                            } else {
-                                auto enforced = instance->field_store(identifier->symbol_id, value, [&] { return std::move(value); }, &value);
-                                if (!enforced) {
-                                    return enforced.error_value();
-                                }
-                                instance->set_field_unchecked(identifier->symbol_id, enforced.value());
-                                value = instance->get_field(identifier->symbol_id);  // Shallow copy for return
+                            auto enforced = instance->field_store(identifier->symbol_id, value, store_source, taken);
+                            if (!enforced) {
+                                return enforced.error_value();
                             }
+                            instance->set_field_unchecked(identifier->symbol_id, enforced.value());
+                            value = expression_result_needed_ ? clone_for_assignment(instance->get_field(identifier->symbol_id)) : instance->get_field(identifier->symbol_id);   // the stored value is the expression's
                             assigned_to_member = true;
                         }
                     }
@@ -2358,19 +2527,11 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
                             if (value.raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
                                 value = value.detached_for_store();
                             }
-                            if (is_lvalue_read) {
-                                auto stored = detail::store_static_member(*class_def, identifier->symbol_id, value, [&] { return clone_for_assignment(value); });
-                                if (!stored) {
-                                    return stored.error_value();
-                                }
-                                if (expression_result_needed_) { value = clone_for_assignment(stored.value()); }   // the stored value is the expression's
-                            } else {
-                                auto stored = detail::store_static_member(*class_def, identifier->symbol_id, value, [&] { return std::move(value); });
-                                if (!stored) {
-                                    return stored.error_value();
-                                }
-                                value = std::move(stored.value());
+                            auto stored = detail::store_static_member(*class_def, identifier->symbol_id, value, store_source);
+                            if (!stored) {
+                                return stored.error_value();
                             }
+                            value = expression_result_needed_ ? clone_for_assignment(stored.value()) : std::move(stored.value());
                             assigned_to_member = true;
                         }
                     }
@@ -2388,35 +2549,23 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
             if (value.raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
                 value = value.detached_for_store();
             }
-            if (is_lvalue_read) {
-                auto stored = detail::store_static_member(*static_owner, identifier->symbol_id, value, [&] { return clone_for_assignment(value); });
-                if (!stored) {
-                    return stored.error_value();
-                }
-                if (expression_result_needed_) { value = clone_for_assignment(stored.value()); }   // the stored value is the expression's
-            } else {
-                auto stored = detail::store_static_member(*static_owner, identifier->symbol_id, value, [&] { return std::move(value); });
-                if (!stored) {
-                    return stored.error_value();
-                }
-                value = std::move(stored.value());
+            auto stored = detail::store_static_member(*static_owner, identifier->symbol_id, value, store_source);
+            if (!stored) {
+                return stored.error_value();
             }
+            value = expression_result_needed_ ? clone_for_assignment(stored.value()) : std::move(stored.value());
             assigned_to_member = true;
         }
 
         if (!assigned_to_member) {
+            assert(!is_unwinding_);
             // Use environment->assign() which will:
             // - For static_method_environment: check static fields, then return error if not found
             // - For method_environment: check 'this' fields, then define locally if not found
             // - For regular environment: return error if variable doesn't exist
-            if (is_lvalue_read) {
-                JAISCRIPT_TRY(environment_->assign(identifier->symbol_id, clone_for_assignment(value)));
-            } else {
-                JAISCRIPT_TRY(environment_->assign(identifier->symbol_id, std::move(value)));
-                // Get back the stored value for the return (shallow copy)
-                script_value* stored = environment_->get_value_ptr(identifier->symbol_id);
-                value = stored ? *stored : make_value();  // Shallow copy, not clone
-            }
+            JAISCRIPT_TRY(environment_->assign(identifier->symbol_id, store_source()));
+            script_value* stored = environment_->get_value_ptr(identifier->symbol_id);
+            value = !stored ? make_value() : expression_result_needed_ ? clone_for_assignment(*stored) : script_value(*stored);
         }
         push_value(std::move(value));
     }
@@ -2425,7 +2574,7 @@ checked_result<void> interpreter::assign_identifier(assignment_expr* expr, scrip
 
 template<bool Replaying>
 checked_result<void> interpreter::visit_assignment_expr_t(assignment_expr* expr, const replay_point* rs) {
-    if (expr->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(expr, expr->const_check)); }
+    if (expr->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(expr, expr->const_check, Replaying)); }
     // Non-lvalue targets fail before ANY evaluation (the vm rejects them at compile time)
     const node_type target_kind = expr->target->get_type();
     const bool through_reference = target_kind != node_type::identifier_expr && target_kind != node_type::member_expr &&
@@ -2438,24 +2587,25 @@ checked_result<void> interpreter::visit_assignment_expr_t(assignment_expr* expr,
     // Only the statement's own root discards its value; a nested assignment's stored value is consumed
     struct result_needed_scope { bool& flag; bool saved; ~result_needed_scope() { flag = saved; } } result_needed{ expression_result_needed_, expression_result_needed_ };
     expression_result_needed_ = expr != unconsumed_root_;
+    struct running_store_scope { const assignment_expr*& store; const assignment_expr* outer; ~running_store_scope() { store = outer; } } running_store{ running_store_, std::exchange(running_store_, expr) };
+    // a compound's value a statement drops dies ahead of the right-hand temporary (C++: temporaries die in the reverse of their making; KEEP
+    // BYTE-PARALLEL with vm_backend::push_compound_value)
+    const bool dropped = !expression_result_needed_ && expr != returned_root_ && expr->op.type != token_type::equal;
+    script_value rightValue;
 
     if (through_reference) [[unlikely]] {
         // cast<T&>(e), f() returning T&, a conditional of lvalues, an assignment, a prefix ++/--: the right-hand side first
         // (C++17), then the reference, then the store (detail::ref_target_assign; KEEP BYTE-PARALLEL with
         // vm_backend::exec_ref_target_store)
-        script_value rightValue;
         if (parked<Replaying>(rs, 0)) {
-            rightValue = rs->partial[0];
+            rightValue = take_parked(rs);
         } else {
-            JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->value.get(), rs, 0), expr, rp_asg_general, 0, {});
+            JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(read_operand(*expr, expr->value), rs, 0), expr, rp_asg_general, 0, {});
             if (is_unwinding_) {
                 return {};
             }
             rightValue = pop_value();
-            if (rightValue.is_reference()) {
-                script_value derefed = rightValue.deref();
-                rightValue = std::move(derefed);
-            }
+            detail::take_operand(rightValue);
         }
         JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->target.get(), rs, 1), expr, rp_asg_general, 1, (std::vector<script_value>{rightValue}));
         script_value target_ref = pop_value();
@@ -2469,33 +2619,35 @@ checked_result<void> interpreter::visit_assignment_expr_t(assignment_expr* expr,
         const token_type op = expr->op.type == token_type::equal ? token_type::equal : detail::compound_base(expr->op.type);
         if (op != token_type::equal) {
             if (auto current = detail::ref_checked_deref(target_ref); current) {
+                detail::take_operand(rightValue, &current.value());
                 if (auto in_place = compound_in_place(current.value(), expr, rightValue)) {
                     if (!*in_place) { return in_place->error_value(); }
-                    push_value(expr->yields_reference ? std::move(target_ref) : std::move(in_place->value()));
+                    push_value(dropped ? make_value() : expr->yields_reference ? std::move(target_ref) : std::move(in_place->value()));
                     return {};
                 }
             }
         }
-        auto stored = detail::ref_target_assign(target_ref, rightValue, op, expr->incdec_desugar, expr->postfix_old_result,
-            expression_result_needed_ && !expr->yields_reference, operator_table_, engine_, string_symbolizer_,
-            [this](const script_value& l, token_type o, const script_value& r) {
-                return evaluate_arithmetic(l, o, r, detail::compound_index(o));
+        auto stored = detail::ref_target_assign(target_ref, std::move(rightValue), op, expr->incdec_desugar, expr->postfix_old_result,
+            expression_result_needed_ && !expr->yields_reference, engine_, string_symbolizer_,
+            [this, &rightValue](const script_value& l, token_type o, const script_value& r) {
+                return evaluate_arithmetic(l, o, r, detail::compound_index(o), &rightValue);
             });
         if (!stored) {
             return stored.error_value();
         }
-        push_value(expr->yields_reference ? std::move(target_ref) : std::move(stored.value()));
+        push_value(dropped ? make_value() : expr->yields_reference ? std::move(target_ref) : std::move(stored.value()));
         return {};
     }
 
     if (expr->op.type != token_type::equal) {
-        if (expr->target->get_type() == node_type::identifier_expr) {
-            return assign_compound_identifier<Replaying>(expr, rs);
+        auto done = target_kind == node_type::identifier_expr ? assign_compound_identifier<Replaying>(expr, rs, rightValue)
+                    : target_kind == node_type::member_expr ? assign_compound_member<Replaying>(expr, rs, rightValue)
+                    : assign_compound_element<Replaying>(expr, rs, rightValue);
+        if (done && dropped && !is_unwinding_) {
+            pop_value();
+            push_value(make_value());
         }
-        if (expr->target->get_type() == node_type::member_expr) {
-            return assign_compound_member<Replaying>(expr, rs);
-        }
-        return assign_compound_element<Replaying>(expr, rs);
+        return done;
     } else {
 
         script_value value;
@@ -2523,6 +2675,7 @@ checked_result<void> interpreter::visit_assignment_expr_t(assignment_expr* expr,
         }
 
         if (expr->target->get_type() == node_type::identifier_expr) {
+            if (expr->first_is_var) { detail::var_stamp(value, nullptr, engine_); }   // an unset auto takes the value's tag (KEEP BYTE-PARALLEL with vm_backend::exec_const_guard)
             return assign_identifier(expr, std::move(value));
         }
         if (expr->target->get_type() == node_type::member_expr) {
@@ -2531,7 +2684,7 @@ checked_result<void> interpreter::visit_assignment_expr_t(assignment_expr* expr,
             // field-store table over the static's declared type (vm parity)
             if (memberExpr->is_static) {
                 if (auto ns_target = detail::resolve_namespace_store(*engine_, memberExpr, *string_symbolizer_)) {
-                    auto stored = store_namespace_cell(*ns_target, memberExpr, clone_for_assignment(value));
+                    auto stored = store_namespace_cell(*ns_target, memberExpr, value, &value);
                     if (!stored) {
                         return stored.error_value();
                     }
@@ -2545,7 +2698,7 @@ checked_result<void> interpreter::visit_assignment_expr_t(assignment_expr* expr,
                 }
                 // The rhs is the one evaluated at the top of this branch: re-dispatching it
                 // here ran every side effect twice (and fired a yield twice)
-                auto stored = detail::store_static_member(*cls.value(), memberExpr->member_id, value, [&] { return clone_for_assignment(value); });
+                auto stored = detail::store_static_member(*cls.value(), memberExpr->member_id, value, [&] { return detail::field_store_source(value, &value); });
                 if (!stored) {
                     return stored.error_value();
                 }
@@ -2594,8 +2747,8 @@ checked_result<void> interpreter::visit_assignment_expr_t(assignment_expr* expr,
                 push_value(make_value());
                 return {};
             }
-            if (expression_result_needed_ &&
-                detail::member_reads_back(dereferenced, memberExpr->member_id, string_symbolizer_->get_getter_id_with_view(memberExpr->member_id).first, engine_)) {
+            if (expression_result_needed_ && (value.raw_storage_index() == script_value::TYPEID_NULL ||
+                detail::member_reads_back(dereferenced, memberExpr->member_id, string_symbolizer_->get_getter_id_with_view(memberExpr->member_id).first, engine_))) {
                 JAISCRIPT_TRY(member_read_on(memberExpr, dereferenced, false));   // the stored value, through a user _get_
                 if (!is_unwinding_) { script_value got = pop_value(); push_value(clone_for_assignment(got.deref())); }
                 return {};
@@ -2629,7 +2782,7 @@ checked_result<void> interpreter::visit_assignment_expr_t(assignment_expr* expr,
                 } else {
                     // Not a reference - this means the subscript expression didn't
                     // return an lvalue (e.g., trying to assign to a function call result)
-                    return checked_result<void>(make_error_code(runtime_error_code::invalid_assignment_target), "Cannot assign to rvalue expression");
+                    return checked_result<void>(make_error_code(runtime_error_code::invalid_assignment_target), detail::temporary_element_text);
                 }
             } else {
                 return non_lvalue_target(expr->target.get());
@@ -2641,53 +2794,11 @@ checked_result<void> interpreter::visit_assignment_expr_t(assignment_expr* expr,
     return {};
 }
 
-// Store through the reference a subscript target read minted. Mode-based re-resolution
-// (never a cached address): realloc/erase between mint and write can't corrupt the heap.
-// TYPED elements: scratch target + buffer commit (KEEP BYTE-PARALLEL with
-// vm_backend::exec_index_assign). Leaves the assigned value on the stack.
+// Store through the reference a subscript target read minted (detail::store_element), the vm's exec_index_assign. Leaves the assigned value on the stack.
 checked_result<void> interpreter::store_through_subscript_reference(script_value& target_ref, script_value value) {
-    auto refHolder = target_ref.get_reference_holder();
-    if (refHolder && refHolder->string_element()) {
-        JAISCRIPT_TRY(detail::store_string_element(*refHolder, value, engine_));
-        push_value(expression_result_needed_ ? clone_for_assignment(value.deref()) : std::move(value));
-        return {};
-    }
-    const bool typed_element = refHolder && refHolder->typed_element();
-    script_value* target_ptr;
-    if (typed_element) {
-        if (refHolder->container_index >= refHolder->container->size()) {
-            return checked_result<void>(make_error_code(runtime_error_code::invalid_reference), refHolder->view_state != 0 ? refHolder->element_gone_text() : "Invalid reference in assignment");
-        }
-        target_ptr = const_cast<script_value*>(&refHolder->materialize_typed_element(engine_));
-    } else {
-        target_ptr = refHolder->resolve_target();
-        if (!target_ptr) {
-            return checked_result<void>(make_error_code(runtime_error_code::invalid_reference), refHolder->field_gone() ? refHolder->field_gone_text() : "Invalid reference in assignment");
-        }
-    }
-
-    // Validate element type if this is a container subscript reference
-    type_info_ptr element_type = refHolder->container_element_type;
-    // a class element keeps its object: the copy assignment (KEEP BYTE-PARALLEL with vm_backend::exec_index_assign)
-    const auto in_place = detail::element_copy_assign(*target_ptr, value, element_type, engine_);
-    if (in_place && !*in_place) { return *in_place; }
-    if (in_place) {
-    } else if (element_type) {
-        if (!detail::container_element_compatible(value, element_type, engine_)) {
-            return detail::element_type_error(string_symbolizer_, runtime_error_code::array_element_type_mismatch, "Cannot assign '{0}' to element of type '{1}'", value, element_type);
-        }
-        // Convert element if needed (e.g., int -> float for array<float>)
-        auto converted = detail::convert_container_element_taking(engine_, value, element_type);
-        if (!converted) { return converted.error_value(); }
-        *target_ptr = std::move(converted.value());
-    } else {
-        // No element type constraint - values deep-copy, shared_ptr handles share
-        *target_ptr = detail::take_for_assignment(value);
-    }
-    if (typed_element) {
-        refHolder->container->set(refHolder->container_index, *target_ptr);
-    }
-    push_value(expression_result_needed_ ? clone_for_assignment(*target_ptr) : std::move(value));   // a copy of the stored element is the expression's value  // Assignment expressions return the assigned value
+    assert(!is_unwinding_);
+    if (error_propagator refused; !detail::store_element(target_ref, value, expression_result_needed_, string_symbolizer_, engine_, refused)) { return refused; }
+    push_value(std::move(value));
     return {};
 }
 
@@ -2700,15 +2811,21 @@ script_value interpreter::string_element_pin(script_value& base_raw, const expre
         return base_raw;
     }
     if (base_expr->get_type() == node_type::identifier_expr) {
-        if (script_value* cell = string_receiver_cell(static_cast<const identifier_expr*>(base_expr))) {
-            return share_boxed_slot(*cell);
+        const auto* ident = static_cast<const identifier_expr*>(base_expr);
+        if (script_value* cell = string_receiver_cell(ident)) {
+            return ident->binding.global_qualified ? share_boxed_slot(*cell) : bare_name_reference(ident->symbol_id, *cell);
         }
         return make_value();
+    }
+    if (base_expr->get_type() == node_type::member_expr && static_cast<const member_expr*>(base_expr)->is_static) {
+        const auto cell = detail::static_member_lvalue(*engine_, static_cast<const member_expr*>(base_expr), *environment_, *string_symbolizer_,
+                                                       environment_->find_access_context());
+        return cell && *cell ? share_boxed_slot(*cell->value()) : make_value();
     }
     if (detail::is_member_final_ref_lvalue(base_expr)) {
         auto resolved = detail::resolve_ref_lvalue(base_expr,
             detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()},
-            environment_.get(), engine_, string_symbolizer_);
+            environment_.get(), engine_, string_symbolizer_, class_definition::k_user_getter);
         if (resolved && resolved.value().is_reference()) {
             return std::move(resolved.value());
         }
@@ -2839,7 +2956,11 @@ checked_result<void> interpreter::visit_block_stmt(block_stmt* stmt) {
 
 template<bool Replaying>
 checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
-    if (decl->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(decl, decl->const_check)); }
+    if (detail::landed_later(*decl)) {   // a store may land it, which finds no slot past the frame's end
+        call_stack_.back().set_local(decl->slot_index, make_value());
+        return {};
+    }
+    if (decl->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(decl, decl->const_check, Replaying)); }
     // a same-unit re-run of a program-scope declaration written without an initializer keeps the variable, an inline
     // declaration adopts the variable it finds (the vm's op_decl_keep)
     if ((decl->default_initialized || decl->is_inline) && decl->slot_index == SIZE_MAX) [[unlikely]] {
@@ -2851,51 +2972,66 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
             }
             if (verdict == environment::inline_verdict::adopt) { return {}; }
         } else if (!environment_->get_parent()) {
-            if (const script_value* cell = environment_->same_unit_cell(decl->name_id); cell && detail::redeclaration_keeps_value(*decl, *cell)) { return {}; }
+            if (const script_value* cell = environment_->same_unit_cell(decl->name_id); cell && detail::redeclaration_keeps_value(*decl, *cell) &&
+                detail::engine_access::const_cell(*engine_, cell) == decl->is_const) {   // vm parity: op_decl_keep
+                return {};
+            }
         }
     }
     // Helper to store value in slot (local) or environment (global)
     auto define_variable = [&](script_value value) -> checked_result<void> {
+        if (is_unwinding_) [[unlikely]] { return {}; }   // a conversion ahead of the definition threw: the declaration declares nothing
+        if (decl->default_initialized && decl->slot_index == SIZE_MAX && !parallel_worker_) [[unlikely]] {   // KEEP BYTE-PARALLEL with the vm's define_decl_value
+            if (auto kept = detail::redeclared_value_kept(*decl, environment_->in_place_cell(decl->name_id), engine_)) { value = std::move(*kept); }
+        }
         // Escape-marked declarations box into a cell (reference_holder cell mode):
         // reference binding then shares the handle. Reference values pass through
         // untouched (ref decls alias; a cell never wraps a reference).
         if (decl->ref_escaping && !value.is_reference()) {
             value = script_value::make_cell_reference(std::move(value), engine_);
         }
-        if (decl->type && value.is_reference()) { JAISCRIPT_TRY(detail::bind_handle_object(value, decl->type.get(), engine_)); }   // KEEP BYTE-PARALLEL with the vm's define_ref_decl_value
+        bool viewed = false;
+        if (decl->type && (value.is_reference() || decl->type->is_reference())) { JAISCRIPT_TRY_ASSIGN(viewed, detail::bind_handle_object(value, decl->type.get(), engine_)); }   // KEEP BYTE-PARALLEL with the vm's define_ref_decl_value
         if (value.is_reference() && detail::reference_decl_checks_admission(*decl)) [[unlikely]] {
             if (auto rejected = detail::reference_decl_rejection(*decl, value, engine_)) {
                 // a const T& over another type's lvalue binds a T made from it (KEEP BYTE-PARALLEL with the vm's define_ref_decl_value)
                 if (!decl->is_const) { return *rejected; }
-                auto held = detail::const_reference_temporary(*decl, script_value(value.deref()), engine_, [&](script_value v, const type_info_ptr& t) {
+                auto held = detail::const_reference_temporary(*decl, detail::const_reference_source(value, viewed, decl->type.get(), engine_), engine_, [&](script_value v, const type_info_ptr& t) {
                     return enforce_type_compatibility(std::move(v), t, decl->name, detail::slot_kind::declaration);
                 });
                 if (!held) { return *rejected; }
                 value = std::move(held.value());
             }
         }
-        // `int& r = e`: a reference whose value reaches another binding (or that no slot holds) carries its declared type; a
-        // slot-resident one is decided at its stores from the name (identifier_expr::declared_ref)
+        if (is_unwinding_) [[unlikely]] { return {}; }   // the temporary's conversion threw: the declaration declares nothing
+        // `int& r = e`: the reference carries its declared type, so every use judges what the slot holds now
         if (decl->type && decl->type->is_reference() && value.is_reference() && !decl->declared_ref_storage_enforced &&
-            (decl->ref_escaping || decl->slot_index == SIZE_MAX || call_stack_.empty())) {
+            detail::declared_ref_kind(decl->type->element_type().get())) {
             detail::ref_declare(value, decl->type->element_type().get(), engine_);
         }
         if (value.is_reference()) { script_value::bind_view(value); }   // KEEP BYTE-PARALLEL with the vm's define_ref_decl_value
         if (decl->slot_index != SIZE_MAX && !call_stack_.empty()) {
-            if (decl->ref_escaping && !parallel_worker_) [[unlikely]] {
-                // a loop's next iteration drops the cell the last one shared: checked for a cycle once the slot lets go
-                detail::shared_cell_release replaced{engine_};
-                if (const script_value* old = call_stack_.back().get_local(decl->slot_index)) { script_value::gather_shared_cells(old, 1, replaced.cells); }
-                call_stack_.back().set_local(decl->slot_index, std::move(value));
-                return {};
+            if (decl->ref_escaping && call_stack_.back().get_local(decl->slot_index)) [[unlikely]] {   // the last iteration's variable ends
+                end_reference_slot(call_stack_.back(), decl->slot_index, engine_);
             }
             // Local variable with slot - use O(1) slot-based storage
             call_stack_.back().set_local(decl->slot_index, std::move(value));
         } else {
             // Global variable or no slot assigned - use environment
+            const bool redeclared = !parallel_worker_ && environment_->is_program_scope() && environment_->get_own_value_ptr(decl->name_id) != nullptr;   // vm parity: define_decl_value
+            const type_info* after = redeclared ? detail::declared_after(*decl, value) : nullptr;
+            const type_info* retyped = redeclared ? detail::retyped_from(environment_->in_place_cell(decl->name_id), after) : nullptr;
+            if (retyped) [[unlikely]] {
+                JAISCRIPT_TRY(detail::engine_access::refuse_retype(*engine_, decl->name_id, name_binding::origin_program, string_symbolizer_->get_string(decl->name_id), retyped, after));
+            }
+            const detail::declared_constness constness(*engine_, *environment_, decl->name_id, detail::declared_const(*decl, guard_frame(call_stack_.size())));   // vm parity: define_decl_value
+            JAISCRIPT_TRY(constness.before_store());
             if (!environment_->define_variable(decl->name_id, std::move(value))) [[unlikely]] { return detail::inline_redefinition(*string_symbolizer_, decl->name_id, decl); }
             if (decl->is_inline) [[unlikely]] { environment_->share(decl->name_id); }
-            if (environment_->is_program_scope()) { engine_->mark_const_cell(environment_->get_env_var_ptr(decl->name_id), decl->is_const); }
+            auto judged = constness.after_store();
+            if (redeclared) { engine_->bump_definition_epoch(); }
+            if (retyped) [[unlikely]] { detail::engine_access::note_retyped(*engine_, decl->name_id, name_binding::origin_program, retyped, after); }
+            JAISCRIPT_TRY(judged);
         }
         return {};
     };
@@ -3002,8 +3138,8 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
                     JAISCRIPT_TRY(define_variable(std::move(value)));
                     return {};
                 }
-                // Typed shared_ptr declarations enforce their pointee class (handle admission: a typed source by its
-                // static pointee, a var-held one by its object's class; detail::shared_handle_admits)
+                // Typed shared_ptr declarations enforce their pointee class (handle admission: the declared pointee, else the class of
+                // the object the handle holds; detail::shared_handle_admits)
                 // (KEEP BYTE-PARALLEL with vm_backend::exec_decl_var)
                 if (!detail::shared_handle_admits(value, decl->type, engine_)) {
                     return checked_result<void>(make_error_code(runtime_error_code::type_mismatch),
@@ -3022,6 +3158,10 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
         // Check if initializer is an identifier (can take reference)
         if (decl->initializer->get_type() == node_type::identifier_expr) {
             auto* identExpr = static_cast<identifier_expr*>(decl->initializer.get());
+            if (detail::const_use_honored(engine_, identExpr) != 0) {   // KEEP BYTE-PARALLEL with the vm's compile_variable_decl_value
+                JAISCRIPT_TRY(dispatch_expr(identExpr));
+                (void)pop_value();
+            }
             // Get the target variable's address
             uint64_t targetSymbolId = string_symbolizer_->intern(identExpr->name);
 
@@ -3031,11 +3171,11 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
             // "undefined variable" for every slot-resident local. Env storage is
             // pointer-stable (unordered_map); slots are stable within the frame and
             // the share below boxes into an escape-legal cell immediately.
-            script_value* targetPtr = resolve_local_or_env(identExpr->slot_index, targetSymbolId, identExpr->global_qualified);
+            script_value* targetPtr = resolve_local_or_env(identExpr->binding.slot_index, targetSymbolId, identExpr->binding.global_qualified);
             if (!targetPtr) {
                 // A hybrid's bare C++ property: the member itself / its accessors
                 // (KEEP BYTE-PARALLEL with the vm's exec_decl_ref_ident)
-                if (auto minted = bind_bare_cpp_property_ref(targetSymbolId, identExpr->global_qualified)) {
+                if (auto minted = bind_bare_cpp_property_ref(targetSymbolId, identExpr->binding.global_qualified)) {
                     if (!*minted) {
                         return minted->error_value();
                     }
@@ -3057,7 +3197,8 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
             } else {
                 // Box the variable's storage into a cell and alias it (escape-legal:
                 // the ref keeps the cell alive after the env dies)
-                JAISCRIPT_TRY(define_variable(share_boxed_slot(*targetPtr)));
+                JAISCRIPT_TRY(define_variable(identExpr->binding.global_qualified ? share_boxed_slot(*targetPtr)
+                                                                          : bare_name_reference(targetSymbolId, *targetPtr)));
             }
         } else {
             // C::s and ns::x are lvalues: the reference binds their storage (KEEP BYTE-PARALLEL with the vm's exec_decl_ref_value)
@@ -3077,7 +3218,18 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
             JAISCRIPT_TRY_ROOT(decl, decl->initializer.get());
             script_value result = pop_value();
             if (is_unwinding_) { return {}; }   // a raising initializer (missing member) wins over the declared-type check; the vm's run loop sees the flag before exec_decl_var
-            
+            // the name keeps the part of a temporary it binds, and the rest dies ahead of the binding (KEEP BYTE-PARALLEL with the vm's compile_variable_decl_value)
+            const bool into_temporary = decl->is_const && detail::names_into_temporary(decl->initializer.get(), [](const call_expr&) { return false; });
+            script_value part_named;
+            if (into_temporary && decl->reference_converts) {   // the T is made of the part's value while the part's reference and the temporary live
+                part_named = result;
+                result = part_named.deref();
+            } else if (into_temporary) {
+                script_value part = detail::part_of_temporary(result, engine_);
+                full_expression_->release();
+                result = detail::outlive_temporary(std::move(result), std::move(part), engine_);
+            }
+
             // If the result is a reference, alias it (share the holder)
             if (result.is_reference()) {
                 auto aliased = decl_ref_alias(result, engine_);
@@ -3096,7 +3248,7 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
                 // KEEP BYTE-PARALLEL with the vm's exec_decl_ref_value
                 auto resolved = detail::resolve_ref_lvalue(decl->initializer.get(),
                     detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()},
-                    environment_.get(), engine_, string_symbolizer_);
+                    environment_.get(), engine_, string_symbolizer_, detail::declared_name_accessors(*decl));
                 if (!resolved && resolved.error() != make_error_code(runtime_error_code::invalid_reference)) {
                     return resolved.error_value();
                 }
@@ -3106,6 +3258,10 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
                         return aliased.error_value();
                     }
                     JAISCRIPT_TRY(define_variable(std::move(aliased.value())));
+                } else if (result.is_non_owning_object()) {
+                    // a C++ member the kernel left to the evaluated read (a parallel body's member read): the bound object itself, as the
+                    // vm's exec_decl_ref_value binds it (KEEP BYTE-PARALLEL)
+                    JAISCRIPT_TRY(define_variable(script_value::make_referent_reference(result, engine_)));
                 } else {
                     auto part = declared_component_reference(decl, &result);
                     if (!part) {
@@ -3147,11 +3303,13 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
             // Only copy if initializing from an lvalue (existing object); temporaries
             // move. The kernel deep-copies values and shares shared_ptr handles; a proven
             // read-only local binds the object itself (KEEP BYTE-PARALLEL with vm_backend::exec_decl_var)
-            if ((reference_init || is_lvalue_expression(decl->initializer.get())) && !detail::slot_converts_object(value, decl->type.get())) {
+            if (detail::initialization_copies(value, reference_init, decl->initializer.get()) && !detail::slot_converts_object(value, decl->type.get())) {
                 if (decl->alias_home && detail::local_alias_binds(*engine_, *decl, value, !engine_->parallel_region_active())) {
                     if (!parallel_worker_) { engine_->note_local_alias_bind(); }
+                    if (!call_stack_.empty()) { alias_marks_.note(call_stack_.back(), call_stack_.size() - 1, nullptr, decl->slot_index); }
                 } else {
                     value = clone_for_assignment(value);
+                    if (is_unwinding_) [[unlikely]] { return {}; }   // a copy constructor threw: nothing is declared (KEEP BYTE-PARALLEL with vm_backend::exec_decl_var_full)
                 }
             }
             // else: Initializing from a temporary - use move semantics (no copy)
@@ -3198,18 +3356,11 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
                 }
 
                 if (requires_homogeneity) {
-                    JAISCRIPT_TRY(detail::validate_container_homogeneous(value, arity_count_ids_, *string_symbolizer_));
-                    // A uniform primitive literal infers the element type and takes its
-                    // representation (KEEP BYTE-PARALLEL with vm_backend::exec_decl_var)
-                    if (value.is_array()) {
-                        if (type_info_ptr inferred = detail::infer_uniform_array_type(value, engine_)) {
-                            effective_decl_type = inferred;
-                        }
-                    }
-                }
-                // Map twin: `auto` key/value slots infer from a uniform literal; mixed keys
-                // raise (KEEP BYTE-PARALLEL with vm_backend::exec_decl_var)
-                if (value.is_map()) {
+                    // every depth of an auto literal deduces one type and takes its representation (KEEP BYTE-PARALLEL with vm_backend::exec_decl_var)
+                    auto inferred = detail::deduce_auto_container(value, decl->type.get(), decl->auto_literal_exact ? &decl->auto_literal_type : nullptr, engine_, arity_count_ids_, *string_symbolizer_);
+                    if (!inferred) { return inferred.error_value(); }
+                    if (inferred.value()) { effective_decl_type = inferred.value(); }
+                } else if (value.is_map()) {   // map<auto, V>: the keys (KEEP BYTE-PARALLEL with vm_backend::exec_decl_var)
                     int mixed_part = 0;
                     if (type_info_ptr inferred = detail::infer_uniform_map_type(value, decl->type, engine_, mixed_part)) {
                         effective_decl_type = inferred;
@@ -3237,6 +3388,7 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
                 if (!enforced) {
                     return enforced.error_value();
                 }
+                if (is_unwinding_) [[unlikely]] { return {}; }   // a converting constructor or to_X() threw: nothing is declared (KEEP BYTE-PARALLEL with vm_backend::exec_decl_var_full)
                 value = std::move(enforced.value());
             }
             // Set declared type - this locks the variable's type. Exception: a 'var' decl
@@ -3265,6 +3417,7 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
         // First assignment will lock the type
 
         // Define in slot (local) or environment (global)
+        assert(!is_unwinding_);
         JAISCRIPT_TRY(define_variable(std::move(value)));
         // After move, value is in moved-from state, so don't access it
     }
@@ -3277,7 +3430,8 @@ checked_result<void> interpreter::visit_variable_decl_t(variable_decl* decl) {
 // A namespace variable's store (ns::x = v, op=, ++): the scope's cell takes the value under the same typed
 // enforcement an environment variable gets, a reference-declared variable stores through, a host-registered
 // entry is read-only. KEEP BYTE-PARALLEL with vm_backend::store_namespace_cell.
-checked_result<script_value> interpreter::store_namespace_cell(const detail::namespace_store_target& target, const member_expr* member, script_value incoming) {
+checked_result<script_value> interpreter::store_namespace_cell(const detail::namespace_store_target& target, const member_expr* member, const script_value& value,
+                                                               script_value* consumable) {
     if (target.missing) {
         return detail::namespace_member_missing(*environment_, member, *string_symbolizer_);
     }
@@ -3291,30 +3445,33 @@ checked_result<script_value> interpreter::store_namespace_cell(const detail::nam
         if (holder && holder->has_cell) {
             storage = holder->cell();
         } else {
+            script_value incoming = detail::variable_store_source(value, consumable, true, nullptr);
             JAISCRIPT_TRY(detail::ref_store_through(*storage, incoming, engine_, string_symbolizer_));
-            return incoming;
+            return detail::ref_checked_deref(*storage);   // the value as the referent holds it
         }
     }
     type_info_ptr slot_type = storage->get_type_info();
-    if (slot_type && slot_type->base_type == script_value_type::jai_object_type) {
-        if (auto assigned = detail::user_assign_operator(*storage, incoming, engine_)) {
-            if (!*assigned) { return assigned->error_value(); }
-            return clone_for_assignment(*storage);   // the operator wrote the held instance
-        }
+    if (auto assigned = detail::namespace_held_assign(*storage, value, engine_, consumable)) {
+        if (!*assigned) { return assigned->error_value(); }
+        return *storage;   // a consumed store copies it
     }
+    script_value incoming = detail::variable_store_source(value, consumable, false, slot_type.get());
     if (slot_type && (slot_type->base_type != incoming.type() || detail::enum_store(incoming, *slot_type) ||
                       slot_type->base_type == script_value_type::jai_object_type ||
                       slot_type->base_type == script_value_type::jai_array_type ||
                       slot_type->base_type == script_value_type::jai_map_type ||
-                      detail::handle_store_is_judged(*slot_type, incoming))) {
+                      detail::same_kind_store_is_judged(*slot_type, incoming))) {
         auto enforced = enforce_type_compatibility(std::move(incoming), slot_type, member->member);
         if (!enforced) {
             return enforced.error_value();
         }
+        if (is_unwinding_) { return *storage; }   // the conversion threw: the variable keeps its value
         incoming = std::move(enforced.value());
         detail::keep_handle_slot_type(incoming, slot_type);
         if (detail::var_slot(slot_type.get())) { detail::var_stamp(incoming, slot_type, engine_); }
     }
+    detail::declared_stamp(incoming, slot_type);
+    assert(!is_unwinding_);
     *storage = std::move(incoming);
     return *storage;
 }
@@ -3331,22 +3488,23 @@ checked_result<script_value> interpreter::converted_for_variable(const type_info
         if (tag->base_type == script_value_type::jai_weak_ptr_type) {
             return script_value::make_empty_weak_ptr(tag, engine_);
         }
-        value.set_type_info(tag);
+        if (tag->dynamic_pointee) { detail::var_stamp(value, nullptr, engine_); } else { value.set_type_info(tag); }   // a var's handle leaves it nothing
         return value;
     }
     if (tag->base_type == script_value_type::jai_shared_ptr_type && tag->dynamic_pointee && value.get_type_info() &&
         value.get_type_info()->base_type == script_value_type::jai_shared_ptr_type) {
         if (value.get_type_info()->element_type() && !value.get_type_info()->dynamic_pointee) {
-            value.set_type_info(engine_->get_type_info_shared_ptr_dynamic(value.get_type_info()->element_type().get()));
+            value.set_type_info(detail::var_twin(value.get_type_info().get(), *engine_));
         }
         return value;
     }
     if (!detail::var_slot(tag.get()) && !handle_slot && detail::same_type_payload(value, tag.get())) {
+        detail::declared_stamp(value, tag);
         return value;
     }
     JAISCRIPT_TRY_ASSIGN(value, enforce_type_compatibility(std::move(value), tag, name));
     detail::keep_handle_slot_type(value, tag);
-    if (detail::var_slot(tag.get())) { detail::var_stamp(value, tag, engine_); }
+    if (detail::var_slot(tag.get())) { detail::var_stamp(value, tag, engine_); } else { detail::declared_stamp(value, tag); }
     return value;
 }
 
@@ -3354,7 +3512,8 @@ checked_result<script_value> interpreter::enforce_type_compatibility(
     script_value value,
     type_info_ptr target_type,
     std::string_view var_name,
-    detail::slot_kind kind
+    detail::slot_kind kind,
+    bool by_reference
 ) {
     // nullptr target (auto x;) locks to the source type; any (var x) takes anything
     if (!target_type || detail::var_slot(target_type.get())) {
@@ -3376,7 +3535,7 @@ checked_result<script_value> interpreter::enforce_type_compatibility(
         }
     }
     // the value is this call's own: a temporary nothing else holds is a converting constructor's parameter
-    auto outcome = detail::convert_for_typed_slot(value, target_type, engine_, detail::uniquely_held(value) ? &value : nullptr);
+    auto outcome = detail::convert_for_typed_slot(value, target_type, engine_, detail::uniquely_held(value) ? &value : nullptr, kind);
     if (!outcome) {
         return outcome.error_value();
     }
@@ -3406,30 +3565,34 @@ checked_result<script_value> interpreter::enforce_type_compatibility(
                 (target_type->base_type != script_value_type::jai_shared_ptr_type || detail::shared_handle_admits(value, target_type, engine_))) {
                 return std::move(value);
             }
-            if (detail::weak_slot_takes_shared(value, target_type, engine_)) {
+            if (detail::weak_slot_takes_handle(value, target_type, engine_)) {
                 return script_value::make_weak_ptr(value, engine_);
             }
             [[fallthrough]];
         default:
-            return detail::typed_slot_rejection(value, *target_type, detail::slot_site{kind, var_name, {}}, engine_);
+            return detail::typed_slot_rejection(value, *target_type, detail::slot_site{kind, var_name, {}, by_reference}, engine_);
     }
 }
 
 // Compound store-back: locked targets convert the promoted result like '=' does; var
 // targets keep the promoted result and re-tag it 'any' so the variable stays dynamic.
+// var_storage (detail::ref_names_var_storage): the value's own type locks nothing.
 // KEEP BYTE-PARALLEL with vm_backend::compound_typed_store_back.
-checked_result<void> interpreter::compound_typed_store_back(script_value& target, script_value promoted, std::string_view var_name) {
+checked_result<void> interpreter::compound_typed_store_back(script_value& target, script_value promoted, std::string_view var_name, bool by_reference, bool var_storage) {
     type_info_ptr tag = target.get_type_info();
     if (tag && !detail::var_slot(tag.get())) {
-        auto enforced = enforce_type_compatibility(std::move(promoted), tag, var_name);
-        if (!enforced) {
-            return enforced.error_value();
+        if (!var_storage) {
+            auto enforced = enforce_type_compatibility(std::move(promoted), tag, var_name, detail::slot_kind::assignment, by_reference);
+            if (!enforced) {
+                return enforced.error_value();
+            }
+            promoted = std::move(enforced.value());
+            promoted.set_type_info(tag);
         }
-        promoted = std::move(enforced.value());
-        promoted.set_type_info(tag);
     } else if (tag) {
         detail::var_stamp(promoted, tag, engine_);
     }
+    assert(!is_unwinding_);
     target = std::move(promoted);
     return {};
 }
@@ -3437,11 +3600,16 @@ checked_result<void> interpreter::compound_typed_store_back(script_value& target
 // Helper to convert value to string, checking for to_string() method on objects
 // Class operators on a parallel worker: dispatched only through the region's pin of the operator. KEEP BYTE-PARALLEL with the vm's twins
 const detail::parallel_method_pin* interpreter::worker_operator_pin(const script_value& v, uint64_t id) const {
-    const class_definition* cd = detail::operand_instance_class(v);
+    const class_definition* cd = detail::worker_operand_class(v);
     return parallel_method_pins_ && cd ? parallel_method_pins_->find_operator(cd, id) : nullptr;
 }
+// KEEP BYTE-PARALLEL with vm_backend::called_pin
+const detail::parallel_method_pin* interpreter::called_pin(const class_definition* cd, uint64_t id) const {
+    const detail::parallel_method_pin* const pin = parallel_method_pins_ && cd ? parallel_method_pins_->find(cd, id) : nullptr;
+    return pin && pin->asks && !detail::member_access_allowed(cd, id, environment_->find_access_context()) ? nullptr : pin;
+}
 bool interpreter::worker_operators_pinned(const script_value& v, std::initializer_list<uint64_t> ids) const {
-    const class_definition* cd = detail::operand_instance_class(v);
+    const class_definition* cd = detail::worker_operand_class(v);
     if (!cd) { return true; }
     for (const uint64_t id : ids) {
         if (cd->defines_method(id) && !(parallel_method_pins_ && parallel_method_pins_->find_operator(cd, id))) { return false; }
@@ -3449,14 +3617,27 @@ bool interpreter::worker_operators_pinned(const script_value& v, std::initialize
     return true;
 }
 std::string_view interpreter::worker_operator_refusal(const script_value& v, std::initializer_list<uint64_t> ids) const {
-    return detail::parallel_operator_refusal(parallel_method_pins_, detail::operand_instance_class(v), ids);
+    return detail::parallel_operator_refusal(parallel_method_pins_, detail::worker_operand_class(v), ids);
 }
 script_value interpreter::operator_value(const member_target& target, uint64_t id) const {
     if (!parallel_worker_) { return target.method(id); }
     const detail::parallel_method_pin* pin = parallel_method_pins_ && target.class_def ? parallel_method_pins_->find_operator(target.class_def, id) : nullptr;
     return pin ? pin->method_value : script_value::make_invalid(nullptr);
 }
-checked_result<script_value> interpreter::operator_call(const script_value& self, const script_value& method_val, uint64_t id, std::vector<script_value> args) {
+// KEEP BYTE-PARALLEL with vm_backend::auto_parameter_is_var
+bool interpreter::auto_parameter_is_var(const parameter& param, size_t i, size_t argc, const std::vector<expression_ptr>* written) const {
+    if (i >= argc) { return param.default_value->static_unknown; }
+    if (written && i < written->size()) { return (*written)[i]->static_unknown; }
+    return (parallel_worker_ || execute_depth_ != 0 || call_stack_.size() > 1) && !host_calls_from(current_call_depth_ - 1);
+}
+bool interpreter::auto_argument_is_var(const std::vector<script_value>& args, size_t i) const {
+    const std::vector<expression_ptr>* written = pending_call_ctx_ && detail::same_arguments(pending_call_ctx_->values, args) ? pending_call_ctx_->arg_exprs : nullptr;
+    return written && i < written->size() ? (*written)[i]->static_unknown : is_executing() && !host_calls_from(current_call_depth_);
+}
+checked_result<script_value> interpreter::operator_call(const script_value& self, const script_value& method_val, uint64_t id, std::vector<script_value>&& args) {
+    owned_args_scope owned{*this, &args};
+    JAISCRIPT_TRY(detail::enforce_operator_access(detail::operand_instance_class(self), id));
+    if (!args.empty() && detail::deferred_argument(args[0])) { JAISCRIPT_TRY(bind_operand(self, id, args[0])); }
     if (!parallel_worker_) { return call_value(create_bound_method(self, method_val).as_function(), args); }
     const detail::parallel_method_pin* pin = worker_operator_pin(self, id);
     if (!pin) { return checked_result<script_value>(make_error_code(runtime_error_code::unsupported_operation), worker_operator_refusal(self, { id })); }
@@ -3514,8 +3695,8 @@ checked_result<script_value> interpreter::concat_with_methods(const script_value
     if (!right_text) { return right_text.error_value(); }
     script_string joined = std::move(left_text.value());
     joined += right_text.value();
-    // engine::memory_cap chokepoint: deny the concat result before it exists
-    if (!limits_->memory_charge(sizeof(script_value) + joined.size())) [[unlikely]] {
+    // engine::memory_cap: a concatenation compares the count first
+    if (limits_->memory_tripped()) [[unlikely]] {
         return detail::raise_memory_cap(*limits_);
     }
     return make_value(std::move(joined));
@@ -3524,61 +3705,387 @@ checked_result<script_value> interpreter::concat_with_methods(const script_value
 
 namespace {
 
+// a call's pending call context for as long as the call runs: the previous one comes back however the call leaves, a host exception
+// that is no std::exception included
+struct pending_call_scope {
+    const detail::call_site_context*& slot;
+    const detail::call_site_context* previous;
+    pending_call_scope(const detail::call_site_context*& a_slot, const detail::call_site_context* a_pending) : slot(a_slot), previous(a_slot) { slot = a_pending; }
+    ~pending_call_scope() { slot = previous; }
+};
+
 // a bare identifier callee in an instance method's own frame that the member ladder may answer with a method of the receiver
 identifier_expr* sibling_method_callee(expression* callee, const detail::member_scope_ctx& scope) {
     if (callee->get_type() != node_type::identifier_expr) return nullptr;
     if (scope.state != detail::member_scope_state::instance || !scope.this_storage) return nullptr;
     auto* ident = static_cast<identifier_expr*>(callee);
-    return ident->global_qualified || ident->slot_index != SIZE_MAX ? nullptr : ident;
+    return ident->binding.global_qualified || ident->binding.slot_index != SIZE_MAX ? nullptr : ident;
 }
 
 }  // namespace
 
+// A reference parameter's argument that names nothing any more raises at the call, the callee not entered: a reference the
+// argument's evaluation took, or a name whose variable is a reference a later argument could reach (KEEP BYTE-PARALLEL with the vm,
+// whose binders read each reference parameter's argument at the call). These stay out of line: visit_call_expr_t's frame is paid
+// at every level of a script recursion
+JAI_NOINLINE const char* interpreter::taken_argument_gone(const std::vector<expression_ptr>& written, const std::vector<uint8_t>& captures, const std::vector<script_value>& args,
+                                                          const script_value* callee, const class_definition* method_class, uint64_t member_id,
+                                                          const std::vector<parameter>* parameters) {
+    for (size_t i = 0; i < args.size(); ++i) {
+        const script_value* taken = detail::taken_reference(args[i]);
+        if (!taken && i < captures.size() && captures[i] != 0 && i < written.size() && written[i]->get_type() == node_type::identifier_expr) {
+            const auto* name = static_cast<const identifier_expr*>(written[i].get());
+            const script_value* cell = name->binding.reference_declaration ? resolve_local_or_env(name->binding.slot_index, name->symbol_id, name->binding.global_qualified) : nullptr;
+            if (cell && cell->is_reference()) {
+                const detail::arg_binding binding = parameters ? detail::parameters_binding(*parameters, i)
+                    : method_class ? detail::method_binding(method_class, member_id, i, args.size())
+                    : callee ? detail::callee_binding(*callee, i, false, args.size()) : detail::arg_binding::opaque;
+                if (detail::binds_reference(binding)) { taken = cell; }
+            }
+        }
+        if (const char* gone = taken ? detail::gone_reference_text(*taken) : nullptr) { return gone; }
+    }
+    return nullptr;
+}
+
+JAI_NOINLINE checked_result<void> interpreter::gone_reference_error(const char* text) {
+    return checked_result<void>(make_error_code(runtime_error_code::invalid_reference), text);
+}
+
+// The callee as the call invokes it: null for obj?.method() on a null obj, which yields null; a value that is no function answers
+// through its call operator or raises
+JAI_NOINLINE checked_result<script_value> interpreter::callable_or_null(call_expr* expr, const script_value& callee) {
+    if (callee.is_function()) { return script_value(callee.deref()); }   // out of an element or an entry, which an argument may assign
+    if (std::exchange(null_receiver_, false)) { return callee; }
+    if (script_value call_operator = call_operator_of(callee); call_operator.is_function()) { return call_operator; }
+    const script_value& callee_value = callee.deref();
+    auto callee_target = resolve_member_target(callee_value);
+    auto text = not_callable_diagnostic(callee_name_symbol(expr->callee.get()), callee_value.type(),
+                                        callee_value.type() == script_value_type::jai_profile_section_type ? engine_->get_type_info_profile_section()->id : base_type_ids_[callee_value.type()],
+                                        callee_target.class_def ? std::string_view(callee_target.class_def->get_name()) : std::string_view{},
+                                        callee_target.class_def ? callee_target.class_def->get_type_id() : 0);
+    return checked_result<script_value>(make_error_code(runtime_error_code::not_a_function), text.message, text.sym0, text.sym1);
+}
+
+// A taken receiver's member that its class answers with a getter is read once, at the call: the vm's probe runs no getter
+JAI_NOINLINE bool interpreter::taken_member_waits(member_expr* expr, const script_value& receiver) {
+    auto target = resolve_member_target(receiver.deref());
+    if (!target || !target.class_def || !target.class_def->has_property_getters()) { return false; }
+    if (expr->getter_id == UINT64_MAX) { expr->getter_id = string_symbolizer_->get_getter_id_with_view(expr->member_id).first; }
+    const script_value getter = target.method(expr->getter_id);
+    return !getter.is_null() && !getter.is_invalid() && getter.is_function();
+}
+
+// recv.m(args) ahead of an argument that may run user code (member_expr::receiver_taken). A function a field holds is taken in the receiver's
+// place, whatever the arguments then do to either. Any other member is resolved first for its errors alone, and again at the call on what the receiver is then: an element's or a T& result's reference is a view of its element while the arguments
+// run, a handle is held, and any other receiver is read again from its variable or what its path holds (detail::receiver_path). Whichever it
+// is stands in the callee's place of a parked call (KEEP BYTE-PARALLEL with the vm's capture_form_receiver and its call)
+template<bool Replaying>
+JAI_NOINLINE checked_result<void> interpreter::visit_taken_receiver_call(call_expr* expr, member_expr* member, const replay_point* rs) {
+    script_value receiver;
+    auto* name = member->object->get_type() == node_type::identifier_expr ? static_cast<identifier_expr*>(member->object.get()) : nullptr;
+    script_value* cell = name ? string_receiver_cell(name) : nullptr;
+    if (parked<Replaying>(rs, 0)) {
+        receiver = rs->partial[0];
+    } else if (cell && string_cell_method(member, *cell)) {
+        receiver = script_value::make_invalid(engine_);   // it has the method: nothing to look up ahead of the arguments
+    } else {
+        member_callee_lookup_ = true;
+        takes_receiver_ = true;
+        auto callee_result = eval_child<Replaying>(expr->callee.get(), rs, 0);
+        member_callee_lookup_ = false;
+        takes_receiver_ = false;
+        receiver = std::exchange(taken_receiver_, make_value());
+        if (!callee_result) [[unlikely]] {
+            if (is_yield_signal(callee_result)) park_operands(expr, rp_call_generic, 0, {});
+            return callee_result.error_value();
+        }
+        script_value callee = pop_value();
+        if (is_unwinding_) {
+            push_value(make_value());
+            return {};
+        }
+        if (!callee.is_invalid()) {   // a callee still to read is judged where the call reads it
+            auto callable = callable_or_null(expr, callee);
+            if (!callable) { return callable.error_value(); }
+            if (callable.value().is_null()) {
+                push_value(make_value());
+                return {};
+            }
+            if (receiver.is_null() && !detail::is_weak_handle(receiver)) { receiver = std::move(callable.value()); }   // a field's: member_read_on let the receiver go
+        }
+    }
+    const detail::receiver_path path(member->object.get());
+    const bool waits = detail::receiver_path::waits(receiver), takes_function = receiver.is_function();
+    reverse_destroyed_values arguments;
+    arguments.reserve(expr->arguments.size());
+    if constexpr (Replaying) { if (rs && rs->index >= 1) arguments.assign(rs->partial.begin() + 1, rs->partial.end()); }
+    for (size_t ai = arguments.size(); ai < expr->arguments.size(); ++ai) {
+        const auto& argExpr = expr->arguments[ai];
+        try {
+            JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(argExpr.get(), rs, ai + 1), expr, rp_call_generic, ai + 1, parked_with_head(receiver, arguments));
+            arguments.emplace_back(pop_value());
+            if (is_unwinding_) {
+                push_value(make_value());
+                return {};
+            }
+            if (auto taken = capture_call_argument(engine_, expr->arg_captures, ai, arguments.back(),
+                                                   [&] { return takes_function ? detail::callee_binding(receiver, ai, false, expr->arguments.size()) : detail::taken_receiver_binding(
+                                                             waits ? path.now(receiver, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_) : receiver,
+                                                             member->member_id, ai, expr->arguments.size()); },
+                                                   [&](script_value& out) { return mint_argument_place(argExpr.get(), out); }); !taken) {
+                return taken.error_value();
+            }
+        } catch (const std::runtime_error& e) {
+            return raise_native_exception(e);
+        }
+    }
+    if (expr->const_check.by_arguments) [[unlikely]] { JAISCRIPT_TRY(const_arguments_at(expr, arguments)); }
+    if (waits) {
+        cell = name ? string_receiver_cell(name) : nullptr;
+        if (const builtin_method* method = cell ? string_cell_method(member, *cell) : nullptr) { return call_string_variable(member, *method, *cell, arguments); }
+        JAISCRIPT_TRY(read_receiver_again(member->object.get(), receiver));
+        if (is_unwinding_) {
+            push_value(make_value());
+            return {};
+        }
+    }
+    if (takes_function) { return call_with_arguments(expr, receiver, arguments); }
+    if (const char* gone = detail::gone_reference_text(receiver)) { return gone_reference_error(gone); }
+    return call_member_now(expr, member, receiver, arguments);
+}
+
+// The receiver's member of the name as the call is made, called with the evaluated arguments
+JAI_NOINLINE checked_result<void> interpreter::call_member_now(call_expr* expr, member_expr* member, const script_value& receiver, std::vector<script_value>& arguments) {
+    JAISCRIPT_TRY(member_read_on(member, receiver, true));
+    script_value callee = pop_value();
+    if (is_unwinding_) {
+        push_value(make_value());
+        return {};
+    }
+    auto callable = callable_or_null(expr, callee);
+    if (!callable) { return callable.error_value(); }
+    if (callable.value().is_null()) {
+        push_value(make_value());
+        return {};
+    }
+    detail::settle_arguments(arguments, callable.value());
+    return call_with_arguments(expr, callable.value(), arguments);
+}
+
+// The callee of a call whose arguments changed a class: a method or a static is looked up when the call is made (KEEP BYTE-PARALLEL with
+// vm_backend::callee_at_call). A null callee is a method of this frame's receiver
+JAI_NOINLINE checked_result<void> interpreter::callee_at_call(call_expr* expr, script_value& callee) {
+    expression* const written = expr->callee.get();
+    if (written->get_type() == node_type::member_expr) {
+        auto* const member = static_cast<member_expr*>(written);
+        const auto* const fixed = callee.is_function() ? callee.as_function().target<script_static_method_dispatch>() : nullptr;
+        if (member->is_static ? !fixed || fixed->name_id != member->member_id : member->object->get_type() != node_type::super_expr) { return {}; }
+        member_callee_lookup_ = true;
+        auto found = dispatch_expr(written);
+        member_callee_lookup_ = false;
+        if (!found) { return found; }
+        callee = pop_value();
+    } else {
+        auto* const name = written->get_type() == node_type::identifier_expr ? static_cast<identifier_expr*>(written) : nullptr;
+        if (!name || name->binding.global_qualified || name->binding.slot_index != SIZE_MAX) { return {}; }
+        auto found = detail::bare_callee_now(callee, name->symbol_id, member_scope_, environment_.get(), environment_->find_access_context(),
+                                             [this](const script_value& receiver, const script_value& method) { return create_bound_method(receiver, method); });
+        if (!found) { return found.error_value(); }
+        if (!found.value()) { raise_no_member(resolve_member_target(*member_scope_.this_storage).class_name(), name->name, name->location); }
+    }
+    if (is_unwinding_) { return {}; }
+    auto callable = callable_or_null(expr, callee);
+    if (!callable) { return callable.error_value(); }
+    callee = std::move(callable.value());
+    return {};
+}
+
+// A member read of detail::receiver_path: false once it failed or unwinds
+bool interpreter::read_path_member(const member_expr& link, const script_value& owner, script_value& out, checked_result<void>& outcome) {
+    outcome = member_read_on(const_cast<member_expr*>(&link), owner, false);
+    if (outcome) { out = pop_value(); }
+    return outcome && !is_unwinding_;
+}
+
+// `receiver`, what the call reads its receiver from, becomes what that holds once the arguments ran
+checked_result<void> interpreter::read_receiver_again(expression* object, script_value& receiver) {
+    const script_value kept = std::exchange(receiver, make_value());
+    const detail::receiver_path path(object);
+    if (kept.is_invalid() && !path.may_be_gone()) {
+        JAISCRIPT_TRY(dispatch_expr(const_cast<expression*>(path.base())));
+        receiver = pop_value();
+    }
+    checked_result<void> outcome;
+    if (!is_unwinding_) {
+        path.at_call(kept, receiver, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_,
+                     [&](const member_expr& link, const script_value& owner, script_value& out) { return read_path_member(link, owner, out, outcome); });
+    }
+    return outcome;
+}
+
+// The builtin of the string the cell holds that the member names, if it names one
+const builtin_method* interpreter::string_cell_method(const member_expr* member, const script_value& cell) const {
+    const bool utf8 = cell.is_utf8_string();
+    if (!utf8 && !cell.is_string()) { return nullptr; }
+    const auto& table = utf8 ? utf8_methods_ : string_methods_;
+    const auto method = table.find(member->member_id);
+    return method != table.end() ? &method->second : nullptr;
+}
+
+// A string builtin on the variable's own cell, which a mutator writes in place
+checked_result<void> interpreter::call_string_variable(member_expr* member, const builtin_method& method, script_value& cell, std::vector<script_value>& arguments) {
+    if (!member->call_result_discarded && string_mutator_ids_.count(member->member_id)) [[unlikely]] {
+        return detail::in_place_result_error(string_symbolizer_, member, in_place_.string.at(member->member_id)).error_value();
+    }
+    // Resolve through references (ref decls/cells): string builtins read
+    // self's storage RAW, and in-place mutation must land in the target; a
+    // scratch-backed alias (typed element, C++ property) writes back after
+    // (KEEP BYTE-PARALLEL with vm_backend::exec_call_method)
+    script_value& var_ref = cell.deref();
+    detail::deref_builtin_args_in_place(arguments);
+    auto result = method(builtin_ctx(), var_ref, arguments);
+    if (!result) { return result.error_value(); }
+    if (auto* scratch_ref = cell.scratch_ref_holder()) [[unlikely]] {
+        // the scratch holds what the buffer or the property holds unless the method is one of the registry's mutators
+        if (string_mutator_ids_.count(member->member_id)) { scratch_ref->commit_scratch(); }
+    }
+    push_value(std::move(result.value()));
+    return {};
+}
+
+// The callee entered with its evaluated arguments, its result pushed
+JAI_NOINLINE checked_result<void> interpreter::call_with_arguments(call_expr* expr, const script_value& callee, std::vector<script_value>& arguments) {
+    if (const char* gone = taken_argument_gone(expr->arguments, expr->arg_captures, arguments, &callee)) { return gone_reference_error(gone); }
+
+    // Call the function - now returns checked_result instead of throwing. C++ callables
+    // may still throw (conversion failures, game-side exceptions) - convert those to
+    // script exceptions here so nothing propagates raw through the interpreter.
+    // The call-site context rides a single save/restored pointer: the next call_function
+    // entered consumes it to bind reference parameters against the caller's variables
+    // (the arg expressions outlive the call - they live in this frame).
+    // A plain script-function thunk enters this backend's call machinery directly (vm invoke_callee's twin); any other callee
+    // runs through its trampoline, which enters engine::calling_backend (a parallel chunk's own backend)
+    const script_function* callee_func = &callee.as_function();
+    const auto* callee_thunk = callee_func->target<script_callable_thunk>();
+    if (callee_thunk && callee_thunk->eng == engine_ && callee_thunk->payload.kind == script_callable::kind_type::overload_set &&
+        callee_thunk->payload.overloads()) {
+        // the member these arguments select (KEEP BYTE-PARALLEL with vm_backend::invoke_callee)
+        auto picked = detail::select_overload_member(*callee_thunk->payload.overloads(), arguments.data(), arguments.size(), engine_);
+        if (!picked) { return picked.error_value(); }
+        callee_func = &picked.value()->as_function();
+        callee_thunk = callee_func->target<script_callable_thunk>();
+    }
+    const script_function& func = *callee_func;
+    const bool direct_script_call = callee_thunk && callee_thunk->eng == engine_ &&
+        callee_thunk->payload.kind == script_callable::kind_type::function && callee_thunk->payload.fn;
+    detail::call_site_context ctx{&expr->arguments, &arguments, expr};
+    std::optional<checked_result<script_value>> callOutcome;
+    try {
+        const pending_call_scope pending{pending_call_ctx_, expr->arguments.empty() ? pending_call_ctx_ : &ctx};
+        if (direct_script_call) {
+            callOutcome.emplace(call_function(*callee_thunk->payload.fn, arguments));
+        } else if (arguments.size() == 1 && engine_->sleep_callee(&func)) {
+            callOutcome.emplace(engine_->sleep_builtin(arguments[0]));   // the builtin in place (vm op_sleep's twin)
+        } else if (const engine::format_literal_row* literal = expr->literal_format_call() ? engine_->format_literal_for(&func) : nullptr) {
+            callOutcome.emplace(call_value(literal->literal.unchecked_as_function(), arguments));   // its format string (vm op_format_call's twin)
+        } else {
+            callOutcome.emplace(call_value(func, arguments));
+        }
+    } catch (const std::exception& e) {
+        return raise_native_exception(e);
+    }
+    checked_result<script_value>& result_checked = *callOutcome;
+
+    // Check if function call succeeded
+    if (!result_checked) {
+        // Function returned an error via checked_result - propagate it
+        return result_checked.error_value();
+    }
+
+    // Push successful result onto the stack
+    push_value(std::move(result_checked.value()));
+    return {};
+}
+
+// Out of the call's own frame, which every script call nests (KEEP BYTE-PARALLEL with vm_backend::exec_math; parity by the shared kernel)
+template<bool Replaying>
+checked_result<void> interpreter::visit_math_call(call_expr* expr, detail::math_fn fn, const replay_point* rs) {
+    if (fn == detail::math_fn::words_) {   // its place runs no other code, so no yield parks inside it
+        JAISCRIPT_TRY(eval_child<Replaying>(expr->arguments[0].get(), rs, 0));
+        const script_value value = pop_value();
+        if (is_unwinding_) { push_value(make_value()); return {}; }
+        const auto code = static_cast<uint32_t>(static_cast<const literal_expr*>(expr->arguments[1].get())->value.unchecked_as_int());
+        const size_t first = static_cast<const identifier_expr*>(expr->arguments[2].get())->binding.slot_index;
+        push_value(script_value(detail::land_words(value.deref(), code, [&](size_t k, script_value word) { call_stack_.back().set_local(first + k, std::move(word)); }, engine_), engine_));
+        return {};
+    }
+    const size_t argc = expr->arguments.size();
+    // the operands leave the value stack as they are evaluated: a later operand's call runs statements, which
+    // drop what the stack holds at their boundaries
+    std::optional<script_value> margs[8];
+    size_t math_start = 0;
+    if constexpr (Replaying) {
+        // args evaluated before the yield are restored in order, never re-run
+        if (rs) { for (const auto& v : rs->partial) margs[math_start++].emplace(v); }
+    }
+    for (size_t ai = math_start; ai < argc; ++ai) {
+        auto stacked = [&]() {   // the args already evaluated, in evaluation order (cold: park only)
+            std::vector<script_value> done;
+            for (size_t k = 0; k < ai; ++k) done.push_back(*margs[k]);
+            return done;
+        };
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->arguments[ai].get(), rs, ai), expr, rp_call_math, ai, stacked());
+        margs[ai].emplace(pop_value());
+        if (is_unwinding_) {
+            push_value(make_value());
+            return {};
+        }
+        capture_call_argument(engine_, expr->arg_captures, ai, *margs[ai], [] { return detail::arg_binding::opaque; });
+    }
+    const script_value* argp[8] = {};
+    for (size_t i = 0; i < argc; ++i) {
+        argp[i] = &margs[i]->deref();
+    }
+    auto result = detail::eval_math_intrinsic(fn, argp, argc, engine_);
+    if (!result) {
+        return result.error_value();
+    }
+    push_value(std::move(result.value()));
+    return {};
+}
+
 template<bool Replaying>
 checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const replay_point* rs) {
-    if (expr->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(expr, expr->const_check)); }
+    if (expr->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(expr, expr->const_check, Replaying)); }
+    // super::m() of a pure method (the registry's stamp): its arguments run, and it yields the result type's default (KEEP BYTE-PARALLEL
+    // with vm_compiler::compile_expression)
+    if (expr->pure_super) [[unlikely]] {
+        for (size_t i = 0; i < expr->arguments.size(); ++i) {
+            JAISCRIPT_TRY(eval_child<Replaying>(expr->arguments[i].get(), rs, i));
+            pop_value();
+        }
+        if (expr->pure_default) { return eval_child<Replaying>(expr->pure_default.get(), rs, expr->arguments.size()); }
+        push_value(script_value(std::monostate{}, engine_));
+        return {};
+    }
+    if (expr->stores_argument) [[unlikely]] {   // KEEP BYTE-PARALLEL with vm_compiler::compile_expression
+        auto [held, first] = operand_places_.try_emplace(expr->arguments[0].get());
+        if (first) { held->second = {expr->arguments[0], detail::class_operand(*engine_, expr->arguments[0], true)}; }
+        JAISCRIPT_TRY(eval_child<Replaying>(held->second.second.get(), rs, 0));
+        const script_value place = pop_value();
+        if (is_unwinding_) { push_value(make_value()); return {}; }
+        JAISCRIPT_TRY_ASSIGN(script_value stored, detail::stored_by_place(place, std::string(static_cast<const identifier_expr&>(*expr->callee).name), engine_));
+        push_value(std::move(stored));
+        return {};
+    }
     // math:: language intrinsics (detail/math_intrinsics.hpp): evaluate args, one
-    // shared-kernel call - no namespace lookup, no call machinery (KEEP BYTE-PARALLEL
-    // with vm_backend::exec_math; parity by the shared kernel).
+    // shared-kernel call - no namespace lookup, no call machinery
     if (expr->callee->get_type() == node_type::member_expr) {
         auto* member_callee = static_cast<member_expr*>(expr->callee.get());
         if (member_callee->is_static) {
             const detail::math_fn fn = detail::math_intrinsic_for_call(member_callee);
-            if (fn != detail::math_fn::none && expr->arguments.size() <= 8) {
-                const size_t argc = expr->arguments.size();
-                // the operands leave the value stack as they are evaluated: a later operand's call runs statements, which
-                // drop what the stack holds at their boundaries
-                std::optional<script_value> margs[8];
-                size_t math_start = 0;
-                if constexpr (Replaying) {
-                    // args evaluated before the yield are restored in order, never re-run
-                    if (rs) { for (const auto& v : rs->partial) margs[math_start++].emplace(v); }
-                }
-                for (size_t ai = math_start; ai < argc; ++ai) {
-                    auto stacked = [&]() {   // the args already evaluated, in evaluation order (cold: park only)
-                        std::vector<script_value> done;
-                        for (size_t k = 0; k < ai; ++k) done.push_back(*margs[k]);
-                        return done;
-                    };
-                    JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->arguments[ai].get(), rs, ai), expr, rp_call_math, ai, stacked());
-                    margs[ai].emplace(pop_value());
-                    if (is_unwinding_) {
-                        push_value(make_value());
-                        return {};
-                    }
-                    capture_call_argument(engine_, expr->arg_captures, ai, *margs[ai], [] { return detail::arg_binding::opaque; });
-                }
-                const script_value* argp[8] = {};
-                for (size_t i = 0; i < argc; ++i) {
-                    argp[i] = &margs[i]->deref();
-                }
-                auto result = detail::eval_math_intrinsic(fn, argp, argc, engine_);
-                if (!result) {
-                    return result.error_value();
-                }
-                push_value(std::move(result.value()));
-                return {};
-            }
+            if (fn != detail::math_fn::none && expr->arguments.size() <= 8) { return visit_math_call<Replaying>(expr, fn, rs); }
         }
     }
 
@@ -3635,74 +4142,15 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
         }
     }
 
-    // Identifier-receiver string builtins mutate the VARIABLE in place: the receiver
-    // resolves through the identifier ladder (locals -> members -> globals, ::global)
-    // and the builtin lands on that cell.
+    // recv.m(args) on a variable that holds a string, or anything but a handle ahead of an argument that may run user code: made on what the
+    // variable holds once the arguments ran
     if (expr->callee->get_type() == node_type::member_expr) {
         auto* member = static_cast<member_expr*>(expr->callee.get());
         if (!member->is_static && member->object->get_type() == node_type::identifier_expr) {
-            auto* ident = static_cast<identifier_expr*>(member->object.get());
-            script_value* recv_cell = string_receiver_cell(ident);
-            const bool recv_utf8 = recv_cell && recv_cell->is_utf8_string();
-            if (recv_cell && (recv_utf8 || recv_cell->is_string())) {
-                const auto& table = recv_utf8 ? utf8_methods_ : string_methods_;
-                auto methodIt = table.find(member->member_id);
-                if (methodIt != table.end()) {
-                    // C++17 [expr.call]: the receiver resolves before the arguments. An
-                    // argument that runs code may rebind or retype the variable, so the
-                    // cell is re-resolved after them; a cell that no longer holds a string
-                    // runs the builtin on the pre-args value (KEEP BYTE-PARALLEL with
-                    // vm_backend::exec_call_method's post-args probe + stack-copy fallback)
-                    std::optional<script_value> pre_args;
-                    for (const auto& arg : expr->arguments) {
-                        const auto arg_type = arg->get_type();
-                        if (arg_type != node_type::literal_expr && arg_type != node_type::identifier_expr &&
-                            arg_type != node_type::this_expr) {
-                            pre_args.emplace(recv_cell->deref());
-                            break;
-                        }
-                    }
-                    std::vector<script_value> arguments;
-                    arguments.reserve(expr->arguments.size());
-                    if constexpr (Replaying) { if (rs) arguments = rs->partial; }
-                    for (size_t ai = arguments.size(); ai < expr->arguments.size(); ++ai) {
-                        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->arguments[ai].get(), rs, ai), expr, rp_call_string, ai, arguments);
-                        arguments.emplace_back(pop_value());
-                        if (is_unwinding_) {
-                            push_value(make_value());
-                            return {};
-                        }
-                        capture_call_argument(engine_, expr->arg_captures, ai, arguments.back(), [] { return detail::arg_binding::opaque; });
-                    }
-                    if (pre_args) {
-                        recv_cell = string_receiver_cell(ident);
-                        if (recv_cell && (recv_utf8 ? recv_cell->is_utf8_string() : recv_cell->is_string())) {
-                            pre_args.reset();   // a live copy would only make the write gate copy the node
-                        } else {
-                            recv_cell = &*pre_args;
-                        }
-                    }
-
-                    if (!member->call_result_discarded && string_mutator_ids_.count(member->member_id)) [[unlikely]] {
-                        return detail::in_place_result_error(string_symbolizer_, member, in_place_.string.at(member->member_id)).error_value();
-                    }
-                    // Resolve through references (ref decls/cells): string builtins read
-                    // self's storage RAW, and in-place mutation must land in the target; a
-                    // scratch-backed alias (typed element, C++ property) writes back after
-                    // (KEEP BYTE-PARALLEL with vm_backend::exec_call_method)
-                    script_value& var_ref = recv_cell->deref();
-                    detail::deref_builtin_args_in_place(arguments);
-                    auto result = methodIt->second(builtin_ctx(), var_ref, arguments);
-                    if (!result) {
-                        return result.error_value();
-                    }
-                    if (auto* scratch_ref = recv_cell->scratch_ref_holder()) [[unlikely]] {
-                        // a typed element's scratch holds what the buffer holds unless the method is one of the registry's mutators
-                        if (string_mutator_ids_.count(member->member_id) || !scratch_ref->typed_element()) { scratch_ref->commit_scratch(); }
-                    }
-                    push_value(std::move(result.value()));
-                    return {};
-                }
+            script_value* held = rs ? nullptr : string_receiver_cell(static_cast<identifier_expr*>(member->object.get()));
+            if (rs ? rs->phase == rp_call_generic && (member->receiver_taken || (parked<Replaying>(rs, 0) && rs->partial[0].is_invalid()))
+                   : (held && string_cell_method(member, *held)) || (member->receiver_taken && !(held && detail::is_handle(*held)))) {
+                return visit_taken_receiver_call<Replaying>(expr, member, rs);
             }
         }
     }
@@ -3737,31 +4185,33 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
             std::shared_ptr<class_definition> cls_pin;
             std::shared_ptr<function_decl> parallel_pin_decl;
             class_definition* cls_raw = nullptr;
-            bool ic_route = false;   // entry_epoch is the class's at the gate: an argument that reloads it refetches the dispatcher
+            bool ic_route = false;   // entry_epoch is the class's at the gate: an argument that changes it has the method looked up again
             uint64_t entry_epoch = 0;
 
             if (member && objectValue.is_object()) {
                 auto holder = objectValue.get_object_holder();
-                if (holder && holder->type_id() != coroutine_handle_type_id_) {
+                const bool handle_reset = parallel_worker_ && member->member_id == handle_reset_id_ && detail::handle_reset_applies(objectValue, handle_reset_id_);   // member_read_on's
+                if (holder && holder->type_id() != coroutine_handle_type_id_ && !handle_reset) {
                     class_instance* inst_raw = nullptr;
                     if (holder->is_instance()) {
                         inst_raw = holder->unchecked_instance();
                         cls_raw = inst_raw->get_class_definition();
+                    } else if (parallel_worker_) [[unlikely]] {
+                        cls_raw = detail::parallel_bare_host_class(objectValue);   // a C++ call's T& result meets the wall as an instance does
                     }
                     // Worker method wall → admission verdict (parallel-method-admission
                     // rule): barrier-admitted methods dispatch through pinned
                     // worker-private state (fresh dispatcher value, pre-resolved overload —
                     // no shared count, cache, or IC is ever touched); anything unpinned
                     // keeps the wall error (detail::parallel_method_not_admitted).
-                    const detail::parallel_method_pin* worker_pin = (parallel_worker_ && cls_raw && parallel_method_pins_)
-                        ? parallel_method_pins_->find(cls_raw, member->member_id) : nullptr;
+                    const detail::parallel_method_pin* worker_pin = parallel_worker_ ? called_pin(cls_raw, member->member_id) : nullptr;
                     if (parallel_worker_ && cls_raw && !worker_pin) [[unlikely]] {
-                        return detail::parallel_method_not_admitted(member->member_id);
+                        return detail::parallel_method_not_admitted(parallel_method_pins_, cls_raw, member->member_id, environment_->find_access_context());
                     }
                     if (worker_pin && !worker_pin->resolved) [[unlikely]] {
-                        std::vector<script_value> arguments;
+                        reverse_destroyed_values arguments;
                         arguments.reserve(expr->arguments.size());
-                        if constexpr (Replaying) { if (rs) arguments = rs->partial; }
+                        if constexpr (Replaying) { if (rs) arguments.assign(rs->partial.begin(), rs->partial.end()); }
                         for (size_t ai = arguments.size(); ai < expr->arguments.size(); ++ai) {
                             const auto& argExpr = expr->arguments[ai];
                             JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(argExpr.get(), rs, ai), expr, rp_call_direct, ai, arguments);
@@ -3776,7 +4226,11 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
                                 return taken.error_value();
                             }
                         }
-                        auto called = detail::call_parallel_host_pin(*worker_pin, objectValue, member_id, std::move(arguments), engine_);
+                        if (expr->const_check.by_arguments) { JAISCRIPT_TRY(const_arguments_at(expr, arguments)); }
+                        if (const char* gone = taken_argument_gone(expr->arguments, expr->arg_captures, arguments, nullptr, cls_raw, member_id)) { return gone_reference_error(gone); }
+                        detail::call_site_context ctx{&expr->arguments, &arguments, expr};
+                        const pending_call_scope pending{pending_call_ctx_, arguments.empty() ? pending_call_ctx_ : &ctx};
+                        auto called = detail::call_parallel_host_pin(*worker_pin, objectValue, member_id, arguments, engine_);
                         if (!called) { return called.error_value(); }
                         push_value(std::move(called.value()));
                         return {};
@@ -3851,7 +4305,7 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
                 if (parallel_worker_) [[unlikely]] {
                     // a worker's bare sibling call enters the region's pin of the method (the site's cache is the engine's); KEEP
                     // BYTE-PARALLEL with vm_backend::worker_park_sibling
-                    const detail::parallel_method_pin* pin = cls_raw && parallel_method_pins_ ? parallel_method_pins_->find(cls_raw, member_id) : nullptr;
+                    const detail::parallel_method_pin* pin = called_pin(cls_raw, member_id);
                     const script_method_dispatch* pd = pin && pin->resolved && pin->method_value.is_function() ? pin->method_value.as_function().target<script_method_dispatch>() : nullptr;
                     const bool own = !inst_raw || inst_raw->has_field(member_id) || detail::own_scope_lookup(environment_.get(), member_scope_.floor, member_id);
                     if (pd && !own) {
@@ -3862,7 +4316,7 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
                     } else if (!own) {
                         const script_value* bound = cls_raw->method_ptr(member_id);
                         if (bound && bound->is_function() && bound->as_function().target<script_method_dispatch>()) {
-                            return detail::parallel_method_not_admitted(member_id);
+                            return detail::parallel_method_not_admitted(parallel_method_pins_, cls_raw, member_id, environment_->find_access_context());
                         }
                     }
                 } else if (cls_raw && !cls_raw->chain_has_nonpublic()) {
@@ -3880,13 +4334,14 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
                 }
             }
 
-            if (dispatch) {
+            const bool resumed = rs && rs->phase == rp_call_direct;   // its method was there ahead of the yield
+            if (dispatch || resumed) {
                 // Evaluate arguments (same order/unwind semantics as the generic loop)
-                std::vector<script_value> arguments;
+                reverse_destroyed_values arguments;
                 arguments.reserve(expr->arguments.size());
                 // Replay: the receiver and method resolution above are pure (identifier/this
                 // receiver), so they re-run; the args evaluated before the yield are parked
-                if constexpr (Replaying) { if (rs) arguments = rs->partial; }
+                if constexpr (Replaying) { if (rs) arguments.assign(rs->partial.begin(), rs->partial.end()); }
                 for (size_t ai = arguments.size(); ai < expr->arguments.size(); ++ai) {
                     const auto& argExpr = expr->arguments[ai];
                     try {
@@ -3898,13 +4353,28 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
                         }
                         if (auto taken = capture_call_argument(engine_, expr->arg_captures, ai, arguments.back(), [&] {
                                 return parallel_pin_decl ? detail::parameters_binding(parallel_pin_decl->parameters, ai)
-                                                         : detail::method_binding(cls_pin.get(), dispatch->name_id, ai, expr->arguments.size());
+                                                         : !dispatch ? detail::arg_binding::opaque : detail::method_binding(cls_pin.get(), dispatch->name_id, ai, expr->arguments.size());
                             }, [&](script_value& out) { return mint_argument_place(argExpr.get(), out); }); !taken) {
                             return taken.error_value();
                         }
                     } catch (const std::runtime_error& e) {
                         return raise_native_exception(e);
                     }
+                }
+                if (expr->const_check.by_arguments) [[unlikely]] { JAISCRIPT_TRY(const_arguments_at(expr, arguments)); }
+                if (!dispatch || (ic_route && entry_epoch != cls_raw->method_epoch())) {   // the class changed under the arguments
+                    if (member) { return call_member_now(expr, member, objectValue, arguments); }
+                    script_value callee = make_value();
+                    JAISCRIPT_TRY(callee_at_call(expr, callee));
+                    if (is_unwinding_) {
+                        push_value(make_value());
+                        return {};
+                    }
+                    return call_with_arguments(expr, callee, arguments);
+                }
+                if (const char* gone = taken_argument_gone(expr->arguments, expr->arg_captures, arguments, nullptr, cls_pin.get(), dispatch->name_id,
+                                                           parallel_pin_decl ? &parallel_pin_decl->parameters : nullptr)) {
+                    return gone_reference_error(gone);
                 }
 
                 function_decl* direct_ast = nullptr;
@@ -3915,22 +4385,6 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
                     direct_ast = resolved_pin.get();
                 }
                 if (!direct_ast) {
-                    if (ic_route && entry_epoch != cls_raw->method_epoch()) {
-                        // Class changed under the arguments: refetch the live dispatcher
-                        auto target = resolve_member_target(objectValue);
-                        script_value method_val = target ? target.method(member_id)
-                                                         : script_value::make_invalid(engine_);
-                        const script_method_dispatch* d = method_val.is_function()
-                            ? method_val.as_function().target<script_method_dispatch>() : nullptr;
-                        if (!d || d->eng != engine_) {
-                            raise_no_member(target.class_name(), member ? std::string_view(member->member) : std::string_view(sibling->name), expr->callee->location);
-                            push_value(make_value());
-                            return {};
-                        }
-                        dispatch = d;
-                        def_env = d->definition_env;
-                        cls_pin = d->cls;
-                    }
                     // Slow resolution: exactly what the dispatcher would do, with the
                     // dispatcher's identical error object on failure (and no second
                     // evaluation of side-effecting arguments)
@@ -3948,12 +4402,18 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
                         payload.more().cls = cls_pin;
                         payload.more().definition_env = def_env;
                         payload.more().this_obj = objectValue;
-                        auto coro_result = execute_callable(payload, arguments);
-                        if (!coro_result) {
-                            return coro_result.error_value();
+                        detail::call_site_context ctx{&expr->arguments, &arguments, expr};
+                        const pending_call_scope pending{pending_call_ctx_, expr->arguments.empty() ? pending_call_ctx_ : &ctx};
+                        try {
+                            auto coro_result = execute_callable(payload, arguments);
+                            if (!coro_result) {
+                                return coro_result.error_value();
+                            }
+                            push_value(std::move(coro_result.value()));
+                            return {};
+                        } catch (const std::exception& e) {   // an argument's copy constructor raised
+                            return raise_native_exception(e);
                         }
-                        push_value(std::move(coro_result.value()));
-                        return {};
                     }
                     if (resolved_pin->body) {
                         direct_ast = resolved_pin.get();
@@ -3969,17 +4429,14 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
                         direct_ast->local_count);
                     script_func.unit = direct_ast->unit;
                     method_call_override mctx{&def_env, &objectValue, cls_pin.get()};
-                    detail::call_site_context ctx{&expr->arguments, &arguments};
-                    const detail::call_site_context* saved_ctx = pending_call_ctx_;
-                    pending_call_ctx_ = expr->arguments.empty() ? saved_ctx : &ctx;
+                    detail::call_site_context ctx{&expr->arguments, &arguments, expr};
                     std::optional<checked_result<script_value>> callOutcome;
                     try {
+                        const pending_call_scope pending{pending_call_ctx_, expr->arguments.empty() ? pending_call_ctx_ : &ctx};
                         callOutcome.emplace(call_function(script_func, arguments, &mctx));
                     } catch (const std::exception& e) {
-                        pending_call_ctx_ = saved_ctx;
                         return raise_native_exception(e);
                     }
-                    pending_call_ctx_ = saved_ctx;
                     checked_result<script_value>& result_checked = *callOutcome;
                     if (!result_checked) {
                         return result_checked.error_value();
@@ -4005,6 +4462,10 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
         }
     }
 
+    if (expr->callee->get_type() == node_type::member_expr && static_cast<member_expr*>(expr->callee.get())->receiver_taken) {
+        return visit_taken_receiver_call<Replaying>(expr, static_cast<member_expr*>(expr->callee.get()), rs);
+    }
+
     // Evaluate the callee expression (a member callee's lookup errors take the call shape).
     // Replay: partial[0] is the callee resolved BEFORE the yield - the parked callee is the
     // one invoked, exactly like the vm's pending_callee (callee_first_rebind_in_args).
@@ -4027,32 +4488,18 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
             return {};
         }
     }
-
-    // Handle null-safe method calls: obj?.method() returns null if obj was null
-    if (callee.is_null() && expr->callee->get_type() == node_type::member_expr) {
-        auto* member = static_cast<member_expr*>(expr->callee.get());
-        if (member->null_safe) {
-            push_value(make_value());  // push null
-            return {};
-        }
+    auto callable = callable_or_null(expr, callee);
+    if (!callable) { return callable.error_value(); }
+    callee = std::move(callable.value());
+    if (callee.is_null()) {   // obj?.method() on a null obj
+        push_value(make_value());
+        return {};
     }
 
-    // Check if the callee is a function
-    if (!callee.is_function()) {
-        if (script_value call_operator = call_operator_of(callee); call_operator.is_function()) {
-            callee = std::move(call_operator);
-        } else {
-            const script_value& callee_value = callee.deref();
-            auto callee_target = resolve_member_target(callee_value);
-            auto text = not_callable_diagnostic(callee_name_symbol(expr->callee.get()), callee_value.type(), base_type_ids_[callee_value.type()],
-                                                callee_target.class_def ? std::string_view(callee_target.class_def->get_name()) : std::string_view{},
-                                                callee_target.class_def ? callee_target.class_def->get_type_id() : 0);
-            return checked_result<void>(make_error_code(runtime_error_code::not_a_function), text.message, text.sym0, text.sym1);
-        }
-    }
-    
+    const uint64_t& classes = *detail::engine_access::layout_generation(*engine_);
+    const uint64_t probed_under = parked<Replaying>(rs, 0) ? UINT64_MAX : classes;   // a class may have changed while the call was suspended
     // Use a local vector for arguments to avoid issues with nested calls
-    std::vector<script_value> arguments;
+    reverse_destroyed_values arguments;
     arguments.reserve(expr->arguments.size());
     // Replay ordinals: 0 is the callee, argument i is i+1 (partial[0] is the parked callee)
     if constexpr (Replaying) { if (rs && rs->index >= 1) arguments.assign(rs->partial.begin() + 1, rs->partial.end()); }
@@ -4076,58 +4523,35 @@ checked_result<void> interpreter::visit_call_expr_t(call_expr* expr, const repla
             return raise_native_exception(e);
         }
     }
-
-    // Call the function - now returns checked_result instead of throwing. C++ callables
-    // may still throw (conversion failures, game-side exceptions) - convert those to
-    // script exceptions here so nothing propagates raw through the interpreter.
-    // The call-site context rides a single save/restored pointer: the next call_function
-    // entered consumes it to bind reference parameters against the caller's variables
-    // (the arg expressions outlive the call - they live in this frame).
-    // A plain script-function thunk enters this backend's call machinery directly (vm invoke_callee's twin); any other callee
-    // runs through its trampoline, which enters engine::calling_backend (a parallel chunk's own backend)
-    const script_function* callee_func = &callee.as_function();
-    const auto* callee_thunk = callee_func->target<script_callable_thunk>();
-    if (callee_thunk && callee_thunk->eng == engine_ && callee_thunk->payload.kind == script_callable::kind_type::overload_set &&
-        callee_thunk->payload.overloads()) {
-        // the member these arguments select (KEEP BYTE-PARALLEL with vm_backend::invoke_callee)
-        auto picked = detail::select_overload_member(*callee_thunk->payload.overloads(), arguments.data(), arguments.size(), engine_);
-        if (!picked) { return picked.error_value(); }
-        callee_func = &picked.value()->as_function();
-        callee_thunk = callee_func->target<script_callable_thunk>();
-    }
-    const script_function& func = *callee_func;
-    const bool direct_script_call = callee_thunk && callee_thunk->eng == engine_ &&
-        callee_thunk->payload.kind == script_callable::kind_type::function && callee_thunk->payload.fn;
-    detail::call_site_context ctx{&expr->arguments, &arguments};
-    const detail::call_site_context* saved_ctx = pending_call_ctx_;
-    pending_call_ctx_ = expr->arguments.empty() ? saved_ctx : &ctx;
-    std::optional<checked_result<script_value>> callOutcome;
-    try {
-        if (direct_script_call) {
-            callOutcome.emplace(call_function(*callee_thunk->payload.fn, arguments));
-        } else if (arguments.size() == 1 && engine_->sleep_callee(&func)) {
-            callOutcome.emplace(engine_->sleep_builtin(arguments[0]));   // the builtin in place (vm op_sleep's twin)
-        } else if (const engine::format_literal_row* literal = expr->literal_format_call() ? engine_->format_literal_for(&func) : nullptr) {
-            callOutcome.emplace(call_value(literal->literal.unchecked_as_function(), arguments));   // its format string (vm op_format_call's twin)
-        } else {
-            callOutcome.emplace(call_value(func, arguments));
+    if (expr->const_check.by_arguments) [[unlikely]] { JAISCRIPT_TRY(const_arguments_at(expr, arguments, expr->callee->get_type() == node_type::binary_expr ? &callee : nullptr)); }
+    if (classes != probed_under && !parallel_worker_) {
+        JAISCRIPT_TRY(callee_at_call(expr, callee));
+        if (is_unwinding_) {
+            push_value(make_value());
+            return {};
         }
-    } catch (const std::exception& e) {
-        pending_call_ctx_ = saved_ctx;
-        return raise_native_exception(e);
     }
-    pending_call_ctx_ = saved_ctx;
-    checked_result<script_value>& result_checked = *callOutcome;
+    return call_with_arguments(expr, callee, arguments);
+}
 
-    // Check if function call succeeded
-    if (!result_checked) {
-        // Function returned an error via checked_result - propagate it
-        return result_checked.error_value();
+// The member of an evaluated object as a reference, where it has storage (KEEP BYTE-PARALLEL with vm_backend::exec_get_member's place_read)
+JAI_NOINLINE checked_result<script_value> interpreter::place_of_member(member_expr* expr, const script_value& object) {
+    if (!detail::read_chain_link(expr->object.get())) {   // a returned chain's first member: over what the chain starts at
+        if (auto named = named_storage_reference(expr); named && *named) { return std::move(*named); }
     }
-
-    // Push successful result onto the stack
-    push_value(std::move(result_checked.value()));
-    return {};
+    script_value part = detail::math::evaluated_component_reference(object, expr, engine_);
+    const detail::caller_frame_view caller{call_stack_.empty() ? nullptr : &call_stack_.back()};
+    if (!part.is_reference()) {
+        size_t kept = 0;
+        if (full_expression_) { kept = std::count_if(full_expression_->kept.begin(), full_expression_->kept.end(), [&](const script_value& k) { return detail::keeps_object(k, object); }); }
+        auto field = detail::evaluated_member_reference(object, expr, caller, environment_.get(), engine_, string_symbolizer_, kept);
+        if (!field) { return field; }
+        part = std::move(field.value());
+    }
+    if (expr->place_read & member_expr::place_read_returned) {
+        detail::keep_returned_variable(part, expr, caller, environment_.get(), engine_, string_symbolizer_);
+    }
+    return part;
 }
 
 template<bool Replaying>
@@ -4135,20 +4559,28 @@ checked_result<void> interpreter::visit_member_expr_t(member_expr* expr, const r
     // Consumed at entry: a nested receiver's own member reads are accesses
     const bool as_callee = member_callee_lookup_;
     member_callee_lookup_ = false;
-    script_value* const chain_root = std::exchange(chain_root_hold_, nullptr);
+    const bool takes_receiver = std::exchange(takes_receiver_, false);   // consumed with it
     // A structured binding's half reads the loop variable's entry cursor; without one (the container was not a map) it is the
     // member read it is spelled as (KEEP BYTE-PARALLEL with vm_backend::exec_iter_entry)
     if (expr->entry_half) [[unlikely]] {
         const auto* loop_var = static_cast<const identifier_expr*>(expr->object.get());
-        if (const script_value* cell = resolve_local_or_env(loop_var->slot_index, loop_var->symbol_id)) {
+        if (const script_value* cell = resolve_local_or_env(loop_var->binding.slot_index, loop_var->symbol_id)) {
             if (auto half = detail::map_entry_half(*cell, expr->entry_half, engine_)) {
-                push_value(std::move(*half));
+                if (!*half) [[unlikely]] { return half->error_value(); }
+                push_value(std::move(half->value()));
                 return {};
             }
         }
     }
     // Check if this is a static member access (::)
     if (expr->is_static) {
+        if (parallel_method_pins_) [[unlikely]] {   // KEEP BYTE-PARALLEL with vm_backend::static_member_value
+            if (const auto* pinned = detail::region_static_entry(*parallel_method_pins_, expr, *string_symbolizer_)) {
+                if (pinned->access_class) { JAISCRIPT_TRY(detail::enforce_member_access(pinned->access_class, expr->member_id, environment_->find_access_context())); }
+                push_value(pinned->value.deref_elements());
+                return {};
+            }
+        }
         // For static access, the object should be an identifier (class or namespace name)
         identifier_expr* ident_expr = nullptr;
         if (expr->object->get_type() == node_type::identifier_expr) {
@@ -4163,12 +4595,6 @@ checked_result<void> interpreter::visit_member_expr_t(member_expr* expr, const r
             // Simple case: just an identifier
             name = ident_expr->name;
             name_id = ident_expr->symbol_id;
-            if (parallel_worker_ && parallel_method_pins_ && name_id != UINT64_MAX) [[unlikely]] {
-                if (const script_value* pinned = parallel_method_pins_->find_static(name_id, expr->member_id)) {
-                    push_value(*pinned);
-                    return {};
-                }
-            }
 
             // Cache symbol ID if not already done
             if (name_id == UINT64_MAX) {
@@ -4197,12 +4623,6 @@ checked_result<void> interpreter::visit_member_expr_t(member_expr* expr, const r
                 return checked_result<void>(make_error_code(jai::runtime_error_code::type_mismatch));  // [ErrorText] Invalid namespace path
             }
             name_id = string_symbolizer_->intern(name);
-            if (parallel_worker_ && parallel_method_pins_) [[unlikely]] {   // KEEP BYTE-PARALLEL with vm_backend::static_member_value
-                if (const script_value* pinned = parallel_method_pins_->find_static(name_id, expr->member_id)) {
-                    push_value(*pinned);
-                    return {};
-                }
-            }
         } else {
             // Static member access requires an identifier or namespace path
             return checked_result<void>(make_error_code(jai::runtime_error_code::type_mismatch));  // [ErrorText] Type error
@@ -4213,37 +4633,6 @@ checked_result<void> interpreter::visit_member_expr_t(member_expr* expr, const r
         auto& namespaces = engine_->script_namespaces();
         auto ns_it = namespaces.find(name_id);
         bool is_namespace = (ns_it != namespaces.end());
-
-        // PRIORITY 1.5: Special case for namespace::class::static_member
-        // ONLY if name is NOT a namespace itself
-        // For "my::nested::cat::meow()", name would be "my::nested::cat" which is NOT a namespace
-        // We need to detect this pattern and split it into namespace="my::nested" and class="cat"
-        if (const size_t last_colon = is_namespace ? std::string::npos : class_qualifier_cut(name); last_colon != std::string::npos) {
-            std::string potential_ns = name.substr(0, last_colon);
-            std::string potential_class = name.substr(last_colon + 2);
-
-            uint64_t ns_id = string_symbolizer_->intern(potential_ns);
-            uint64_t class_id = string_symbolizer_->intern(potential_class);
-
-            auto ns_check = namespaces.find(ns_id);
-            if (ns_check != namespaces.end()) {
-                auto class_check = ns_check->second->classes.find(class_id);
-                if (class_check != ns_check->second->classes.end()) {
-                    // Found! This is namespace::class, and we're accessing a static member
-                    auto class_def = class_check->second;
-
-                    // Try to get the static method (use pre-computed member_id from parser)
-                    script_value static_method = class_def->static_method_in_chain(expr->member_id);
-                    if (!static_method.is_null()) {
-                        push_value(std::move(static_method));
-                        return {};
-                    }
-
-                    // Method not found - might be trying to access the class constructor
-                    // Fall through to handle namespace::class access
-                }
-            }
-        }
 
         // PRIORITY 2: Handle namespace members
         if (is_namespace) {
@@ -4285,26 +4674,33 @@ checked_result<void> interpreter::visit_member_expr_t(member_expr* expr, const r
             if (engine_->script_namespaces().count(name_id)) {   // a namespace without that member: name the member, not the class fallback
                 return checked_result<void>(make_error_code(runtime_error_code::undefined_variable), "Undefined variable '{0}::{1}'", name_id, expr->member_id);
             }
-            if (ident_expr && engine_->is_enum_name(name_id)) {   // KEEP BYTE-PARALLEL with the vm
+            if (ident_expr) {   // KEEP BYTE-PARALLEL with the vm
                 // ::E::v names the program scope's enum where a namespace declares an E of its own
-                environment& scope = ident_expr->global_qualified ? *engine_->get_global_environment() : *environment_;
-                if (auto enum_var = scope.get(name_id); enum_var && enum_var.value().deref().is_map()) {
-                    auto value = detail::enum_scoped_value(enum_var.value().deref().as_map(), name_id, expr->member, expr->member_id, engine_);
+                environment& scope = ident_expr->binding.global_qualified ? *engine_->get_global_environment() : *environment_;
+                if (const script_value* table = detail::scoped_enum_cell(scope, name_id)) {
+                    auto value = detail::enum_scoped_value(table->deref().as_map(), name_id, expr->member, expr->member_id, engine_);
                     if (!value) { return value.error_value(); }
                     push_value(std::move(value.value()));
                     return {};
                 }
+                if (auto value = detail::enum_type_value(*engine_, name_id, expr->member, expr->member_id)) {
+                    if (!*value) { return value->error_value(); }
+                    push_value(std::move(value->value()));
+                    return {};
+                }
             }
             if (!ident_expr) {   // ns::E::v, a namespace's enum
-                if (const script_value* table = detail::namespace_enum_cell(*engine_, name, *string_symbolizer_)) {
-                    auto value = detail::enum_scoped_value(table->deref().as_map(), name_id, expr->member, expr->member_id, engine_);
+                const auto table = detail::qualified_enum_cell(*engine_, name, *string_symbolizer_, environment_->find_access_context());
+                if (!table) { return table.error_value(); }
+                if (table.value()) {
+                    auto value = detail::enum_scoped_value(table.value()->deref().as_map(), name_id, expr->member, expr->member_id, engine_);
                     if (!value) { return value.error_value(); }
                     push_value(std::move(value.value()));
                     return {};
                 }
             }
             // no namespace and no class of that name: the class is what `C::m` names (undefined names)
-            return checked_result<void>(make_error_code(runtime_error_code::class_not_found), "Class '{0}' not found", name_id);
+            return checked_result<void>(make_error_code(runtime_error_code::class_not_found), environment_->undefined_text(class_var_id, "Class '{0}' not found"), name_id);
         }
         script_value class_var = std::move(class_var_result.value());
 
@@ -4359,35 +4755,60 @@ checked_result<void> interpreter::visit_member_expr_t(member_expr* expr, const r
             return {};
         }
 
+        if (auto nested = detail::nested_class_value(*engine_, *class_def, expr->member_id, expr->member, environment_->find_access_context())) {   // KEEP BYTE-PARALLEL with the VM
+            if (!*nested) { return nested->error_value(); }
+            push_value(std::move(nested->value()));
+            return {};
+        }
+
         return checked_result<void>(make_error_code(runtime_error_code::static_member_not_found),
             "class {0} has no static member '{1}'", name_id, expr->member_id);
     }
 
-    std::optional<script_value> held_root;
-    const bool object_links = detail::read_chain_link(expr->object.get());
-    {
-        script_value* hold = chain_root ? chain_root : (detail::held_chain_root(expr) ? &held_root.emplace(make_value()) : nullptr);
-        detail::chain_root_handoff handoff{chain_root_hold_, object_links ? hold : nullptr};
-        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->object.get(), rs, 0), expr, rp_operand, 0, {});
+    const bool element = takes_receiver && detail::transient_read_marker::element_receiver(expr->object.get());
+    if (takes_receiver && !element) [[unlikely]] {
+        const detail::receiver_path path(expr->object.get(), expr);
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(const_cast<expression*>(path.base()), rs, 0), expr, rp_operand, 0, {});
+        script_value value = pop_value();
+        script_value kept = make_value();
+        checked_result<void> outcome;
+        if (is_unwinding_ || !path.ahead(value, kept, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_,
+                                         [&](const member_expr& link, const script_value& owner, script_value& out) { return read_path_member(link, owner, out, outcome); })) {
+            if (outcome) { push_value(make_value()); }
+            return outcome;
+        }
+        taken_receiver_ = kept.is_null() ? value : std::move(kept);
+        if (taken_member_waits(expr, value)) {
+            push_value(script_value::make_invalid(engine_));   // no callee yet
+            return {};
+        }
+        return member_read_on(expr, std::move(value), as_callee);
     }
+
+    JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->object.get(), rs, 0), expr, rp_operand, 0, {});
     script_value objectValue = pop_value();
-    if (chain_root && !object_links) {
-        *chain_root = objectValue;
-    }
     if (is_unwinding_) {
         push_value(make_value());
         return {};
     }
+    JAISCRIPT_TRY(guard_stored_root(expr->object.get(), objectValue));
     if (expr->place_read) [[unlikely]] {
-        // KEEP BYTE-PARALLEL with vm_backend::exec_get_member
-        script_value part = detail::math::evaluated_component_reference(objectValue, expr, engine_);
-        if (!part.is_reference()) {
-            auto field = detail::evaluated_member_reference(objectValue, expr, environment_.get(), engine_, string_symbolizer_);
-            if (!field) { return field.error_value(); }
-            part = std::move(field.value());
+        auto part = place_of_member(expr, objectValue);
+        if (!part) { return part.error_value(); }
+        if (part.value().is_reference()) {
+            push_value(std::move(part.value()));
+            return {};
         }
-        if (part.is_reference()) {
-            push_value(std::move(part));
+    }
+    if (element) [[unlikely]] {
+        script_value::bind_view(objectValue);
+        script_value kept = make_value();
+        if (!objectValue.is_reference()) {
+            (void)detail::receiver_path(expr->object.get()).ahead(objectValue, kept, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_, [](const member_expr&, const script_value&, script_value&) { return true; });
+        }
+        taken_receiver_ = kept.is_null() ? objectValue : std::move(kept);
+        if (taken_member_waits(expr, objectValue)) {
+            push_value(script_value::make_invalid(engine_));   // no callee yet
             return {};
         }
     }
@@ -4447,6 +4868,7 @@ checked_result<void> interpreter::method_value_error(const member_expr* expr, co
     else if (v.is_array()) { owner = "array"; }
     else if (v.is_map()) { owner = "map"; }
     else if (v.is_object() && v.get_object_holder() && v.get_object_holder()->type_id() == coroutine_handle_type_id_) { owner = "coroutine"; }
+    else if (const type_info* flags = detail::flags_type_of(v)) { owner = flags->type_name; }
     else {
         value_type = false;
         auto target = resolve_member_target(v);
@@ -4474,12 +4896,12 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
     // A handle's reset() writes null into the receiver LVALUE (C++ `p.reset()`; detail/string_mutator_receiver.hpp); a class
     // that declares reset() keeps its method (KEEP BYTE-PARALLEL with vm_backend::exec_call_method's handle reset)
     if (as_callee && expr->member_id == handle_reset_id_ && !is_super_access && detail::handle_reset_applies(objectValue.deref(), handle_reset_id_)) {
+        const bool weak_receiver = detail::is_weak_handle(objectValue.deref());
         detail::string_mutator_binding binding = detail::bind_string_mutator_receiver(objectValue, expr->object.get(),
             detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()},
             environment_.get(), engine_, string_symbolizer_);
         const identifier_expr* ident = expr->object->get_type() == node_type::identifier_expr
             ? static_cast<const identifier_expr*>(expr->object.get()) : nullptr;
-        const bool weak_receiver = objectValue.deref().raw_storage_index() == script_value::TYPEID_WEAK_PTR;
         script_value receiver = objectValue.deref();
         script_function boundMethod = [this, binding = std::move(binding), ident, weak_receiver, receiver](const std::vector<script_value>& args) mutable -> checked_result<script_value> {
             if (!args.empty() && (weak_receiver || args.size() > 1)) {
@@ -4531,11 +4953,22 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
         return {};
     }
 
-    // Dereference if needed - subscript access returns references
-    objectValue = objectValue.deref();
+    // Dereference if needed - subscript access returns references; a declared container reference over an untyped container is the
+    // container, under the declared type for an array method that stores an element
+    const type_info* declared_at_call = nullptr;   // a method bound with the declared type (KEEP BYTE-PARALLEL with vm_backend::builtin_receiver)
+    if (objectValue.raw_storage_index() == script_value::TYPEID_REFERENCE && &objectValue.deref_elements() == &objectValue) [[unlikely]] {
+        const type_info& declared = detail::untyped_referent_declared(objectValue);
+        if (detail::untyped_bound_method(declared, expr->member)) { declared_at_call = &declared; }
+        objectValue = detail::untyped_referent_receiver(objectValue, expr->member, engine_, [&] {
+            return detail::registry_names(declared.base_type == script_value_type::jai_map_type ? map_methods_ : array_methods_, *string_symbolizer_, expr->member);
+        });
+    } else {
+        objectValue = objectValue.deref();
+    }
 
     // Handle null-safe member access (?.)
-    if (expr->null_safe && objectValue.is_null()) {
+    if (expr->null_safe && objectValue.is_null() && !detail::is_weak_handle(objectValue)) {
+        null_receiver_ = as_callee;
         push_value(make_value());  // push null
         return {};
     }
@@ -4578,17 +5011,22 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
             return checked_result<void>(make_error_code(runtime_error_code::type_mismatch));  // [ErrorText] Type error
         }
 
-        // Get the class definition and its parent
-        auto class_def = instance->get_class_definition();
-        if (!class_def) {
-            // Class definition not found for super:: access
+        if (!instance->get_class_definition()) {
             return checked_result<void>(make_error_code(runtime_error_code::type_mismatch));  // [ErrorText] Type error
         }
 
-        auto parent_def = class_def->get_parent();
+        // the parent of the class whose code runs, whatever class the receiver has (KEEP BYTE-PARALLEL with vm_backend::super_parent)
+        const class_definition* written_in = environment_->find_access_context();
+        auto parent_def = written_in ? written_in->get_parent() : nullptr;
         if (!parent_def) {
             // super:: used in class with no parent
             return checked_result<void>(make_error_code(runtime_error_code::type_mismatch));  // [ErrorText] Type error
+        }
+        if (parallel_worker_) [[unlikely]] {   // the base's method the barrier pinned (KEEP BYTE-PARALLEL with vm_backend::exec_probe_member)
+            const detail::parallel_method_pin* pin = as_callee && parallel_method_pins_ ? parallel_method_pins_->find_base(parent_def.get(), expr->member_id) : nullptr;
+            if (!pin) { return detail::parallel_method_not_admitted(parallel_method_pins_, nullptr, expr->member_id); }
+            push_value(create_bound_method(objectValue, pin->method_value));
+            return {};
         }
 
         if (parent_def->chain_has_nonpublic()) [[unlikely]] {
@@ -4614,9 +5052,9 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
     if (parallel_worker_ && objectValue.parallel_object_borrow()) [[unlikely]] {
         // a shared object: a script field as the worker's own copy, a host member on its view (KEEP BYTE-PARALLEL with
         // vm_backend::member_access_value)
-        if (as_callee) { JAISCRIPT_TRY(detail::parallel_borrow_call(objectValue, expr->member_id, parallel_method_pins_)); }
+        if (as_callee) { JAISCRIPT_TRY(detail::parallel_borrow_call(objectValue, expr->member_id, parallel_method_pins_, environment_->find_access_context())); }
         if (!as_callee) {
-            if (auto field = detail::parallel_borrow_field(objectValue, expr->member_id)) {
+            if (auto field = detail::parallel_borrow_field(objectValue, *expr, environment_->find_access_context())) {
                 if (!*field) { return field->error_value(); }
                 push_value(std::move(field->value()));
                 return {};
@@ -4628,26 +5066,29 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
     }
     if (parallel_worker_ && objectValue.raw_storage_index() == script_value::TYPEID_OBJECT) [[unlikely]] {
         auto& holder = objectValue.unchecked_get_object_storage();
-        if (holder && holder->is_instance()) {
-            auto* inst = holder->unchecked_instance();
-            const class_definition* cls = inst->get_class_definition();
-            if (script_value* field = detail::parallel_script_field(*inst, expr->member_id)) {
+        // a bare C++ holder (a C++ call's T& result, a copy of one) reads its members through its class's pins as an instance does
+        class_instance* inst = holder && holder->is_instance() ? holder->unchecked_instance() : nullptr;
+        const class_definition* cls = inst ? inst->get_class_definition() : holder ? detail::parallel_bare_host_class(objectValue) : nullptr;
+        if (inst || cls) {
+            if (cls && !as_callee) { JAISCRIPT_TRY(detail::enforce_member_access(cls, expr->member_id, environment_->find_access_context())); }
+            if (script_value* field = inst ? detail::parallel_script_field(*inst, expr->member_id, class_definition::k_user_getter) : nullptr) {
                 push_value(field->is_reference() ? field->deref() : *field);
                 return {};
             }
             // a call on a receiver the call's fast entry does not take (a member chain) enters the method's pin, else meets the
             // call's wall (KEEP BYTE-PARALLEL with vm_backend::exec_probe_member)
             if (as_callee) {
-                const detail::parallel_method_pin* pin = parallel_method_pins_ ? parallel_method_pins_->find(cls, expr->member_id) : nullptr;
-                if (!pin) { return detail::parallel_method_not_admitted(expr->member_id); }
+                const detail::parallel_method_pin* pin = called_pin(cls, expr->member_id);
+                if (!pin) { return detail::parallel_method_not_admitted(parallel_method_pins_, cls, expr->member_id, environment_->find_access_context()); }
                 push_value(pin->resolved ? create_bound_method(objectValue, pin->method_value) : detail::parallel_bound_pin(*pin, objectValue, expr->member_id, engine_));
                 return {};
             }
-            if (const detail::parallel_method_pin* getter = !as_callee && parallel_method_pins_
-                    ? parallel_method_pins_->find(cls, string_symbolizer_->get_getter_id_with_view(expr->member_id).first) : nullptr) {
+            const uint64_t getter_id = string_symbolizer_->get_getter_id_with_view(expr->member_id).first;
+            if (cls) { JAISCRIPT_TRY(detail::enforce_accessor_access(cls, expr->member_id, getter_id, environment_->find_access_context())); }
+            if (const detail::parallel_method_pin* getter = parallel_method_pins_ ? parallel_method_pins_->find(cls, getter_id) : nullptr) {
                 auto read = detail::call_parallel_host_pin(*getter, objectValue, expr->member_id, {}, engine_, true);
                 if (!read) { return read.error_value(); }
-                push_value(std::move(read.value()));
+                push_value(detail::parallel_property_place(*expr, objectValue, *cls, std::move(read.value()), *parallel_method_pins_, *engine_));
                 return {};
             }
             return checked_result<void>(make_error_code(runtime_error_code::unsupported_operation),
@@ -4760,8 +5201,16 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
             if (!as_callee) { return method_value_error(expr, objectValue, false); }
             const builtin_method& method = methodIt->second;
 
-            // Create a wrapper function that captures the array value by moving it
-            script_function boundMethod = [ctx = builtin_ctx(), capturedValue = std::move(objectValue), method](const std::vector<script_value>& args) mutable -> checked_result<script_value> {
+            // Create a wrapper function that captures the array value by moving it; the callee of this call, so the list it
+            // runs with is the call's own
+            builtin_method_context owning = builtin_ctx();
+            owning.args_owned = true;
+            if (declared_at_call) [[unlikely]] {
+                push_value(detail::bind_untyped_referent_method(*declared_at_call, expr->member, owning, std::move(objectValue), method,
+                                                                builtin_method_registries::untyped_callback(untyped_array_callbacks_, expr->member_id), engine_));
+                return {};
+            }
+            script_function boundMethod = [ctx = owning, capturedValue = std::move(objectValue), method](const std::vector<script_value>& args) mutable -> checked_result<script_value> {
                 std::vector<script_value> scratch;
                 return method(ctx, capturedValue, detail::deref_builtin_args(args, scratch));
             };
@@ -4783,11 +5232,16 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
     // Handle map methods
     if (objectValue.is_map()) {
         auto methodIt = map_methods_.find(expr->member_id);
-        if (methodIt != map_methods_.end()) {
+        if (methodIt != map_methods_.end() && (as_callee || !detail::enum_table_declares(objectValue, expr->member))) {
             // Found the method in the registry
             if (!as_callee) { return method_value_error(expr, objectValue, false); }
             const builtin_method& method = methodIt->second;
 
+            if (declared_at_call) [[unlikely]] {
+                push_value(detail::bind_untyped_referent_method(*declared_at_call, expr->member, builtin_ctx(), std::move(objectValue), method,
+                                                                builtin_method_registries::untyped_callback(untyped_map_callbacks_, expr->member_id), engine_));
+                return {};
+            }
             // Create a wrapper function that captures the map value by moving it
             script_function boundMethod = [ctx = builtin_ctx(), capturedValue = std::move(objectValue), method](const std::vector<script_value>& args) mutable -> checked_result<script_value> {
                 std::vector<script_value> scratch;
@@ -4816,7 +5270,8 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
     }
 
     // Handle weak_ptr methods
-    if (objectValue.is_weak_ptr()) {
+    if (detail::is_weak_handle(objectValue)) {
+        if (objectValue.is_null()) { objectValue = script_value::make_empty_weak_ptr(objectValue.get_type_info(), engine_); }   // never given an object: an empty one
         auto methodIt = weak_ptr_methods_.find(expr->member_id);
         if (methodIt != weak_ptr_methods_.end()) {
             // Found the method in the registry
@@ -4875,11 +5330,29 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
     // No unwrapping needed - just access the object_holder directly
 
     if (!objectValue.is_object()) {
+        if (objectValue.raw_storage_index() == script_value::TYPEID_PROFILE_SECTION) {   // KEEP BYTE-PARALLEL with vm_backend::profile_section_member
+            const builtin_method* method = detail::profile_section_method(*engine_, expr->member_id);
+            if (!method) { return checked_result<void>(make_error_code(runtime_error_code::member_not_found), profile_section_no_member, expr->member_id); }
+            if (!as_callee) { return method_value_error(expr, objectValue, false); }
+            script_function bound = [ctx = builtin_ctx(), self = std::move(objectValue), method](const std::vector<script_value>& args) mutable -> checked_result<script_value> {
+                std::vector<script_value> scratch;
+                return (*method)(ctx, self, detail::deref_builtin_args(args, scratch));
+            };
+            push_value(script_value::make_function(bound, engine_));
+            return {};
+        }
         if (expr->on_caught) [[unlikely]] {   // a thrown scalar read through its catch variable (KEEP BYTE-PARALLEL with vm_backend::member_access_value)
             if (auto error_member = engine_->caught_error_member(objectValue, expr->member_id, true)) {
                 push_value(std::move(*error_member));
                 return {};
             }
+        }
+        if (const type_info* flags = detail::flags_type_of(objectValue)) [[unlikely]] {   // KEEP BYTE-PARALLEL with vm_backend::member_access_value
+            const detail::flags_method method = detail::flags_method_of(expr->member);
+            if (method == detail::flags_method::none) { return checked_result<void>(make_error_code(runtime_error_code::member_not_found), scalar_member_message, flags->enum_value_type->id, expr->member_id); }
+            if (!as_callee) { return method_value_error(expr, objectValue, false); }
+            push_value(detail::flags_bound_method(method, objectValue, engine_));
+            return {};
         }
         if (objectValue.is_null()) {
             return checked_result<void>(make_error_code(runtime_error_code::member_access_on_null), null_member_message(expr->object.get(), as_callee), detail::listed_member_id(*string_symbolizer_, expr->member_id), null_member_receiver_symbol(expr->object.get()));
@@ -4907,8 +5380,14 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
     // Use pre-computed member_id from parser
     uint64_t member_id = expr->member_id;
 
-    // The nearest USER _get_ in the chain (script or C++) wins over the field; the synthesized
-    // accessor is skipped - its body IS the field rung below (KEEP BYTE-PARALLEL with the vm's
+    // A plain field is its slot (KEEP BYTE-PARALLEL with the vm's member_access_value)
+    if (const script_value* field = target.plain_field(member_id)) {
+        if (as_callee) { taken_receiver_ = make_value(); }
+        push_value(*field);
+        return {};
+    }
+
+    // The nearest user _get_ in the chain (script or C++) wins over the field (KEEP BYTE-PARALLEL with the vm's
     // member_access_value). getter_id is cached on the node.
     if (target.class_def && target.class_def->has_property_getters()) {
         try {
@@ -4920,12 +5399,16 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
             }
             script_value getter = target.user_accessor(getter_id);
             if (!getter.is_null() && !getter.is_invalid() && getter.is_function()) {
+                JAISCRIPT_TRY(detail::enforce_accessor_access(target.class_def, member_id, getter_id, environment_->find_access_context()));
                 // The shared read (retired-layer report, receiver pin): the bare-name
                 // rung of detail/member_scope.hpp runs the identical kernel
                 auto result = detail::read_cpp_property(objectValue, target.class_def, target.instance.get(),
                                                         getter, getter_id);
                 if (!result) {
                     return result.error_value();
+                }
+                if (running_store_ && detail::store_goes_through(running_store_->target.get(), expr)) {
+                    JAISCRIPT_TRY(detail::getter_part_store_guard(*running_store_, expr, expr->getter_id, *target.class_def, result.value(), engine_, string_symbolizer_));
                 }
                 push_value(std::move(result.value()));
                 return {};
@@ -4938,6 +5421,7 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
 
     // Check if it's a field (script class fields without getters, or C++ fields)
     if (target.has_field(member_id)) {
+        if (as_callee) { taken_receiver_ = make_value(); }
         push_value(target.get_field(member_id));
         return {};
     }
@@ -4986,10 +5470,34 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
     return {};
 }
 
-checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
+template<bool Replaying>
+checked_result<void> interpreter::visit_lambda_expr_t(lambda_expr* expr, const replay_point* rs) {
+    if (expr->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(expr, expr->const_check, Replaying)); }
+    // The init-captures [x = e] first, in capture order, each evaluated here in the enclosing scope into the lambda's own x (a temporary
+    // moves, as C++ initializes it); then the lambda is made (the vm compiles them ahead of its op_closure)
+    std::vector<script_value> initialized;
+    size_t first = 0;
+    if constexpr (Replaying) {
+        if (rs) { initialized = rs->partial; first = rs->index; }
+    }
+    for (size_t i = first; i < expr->captures.size(); ++i) {
+        expression* initializer = expr->captures[i].initializer.get();
+        if (!initializer) { continue; }
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(initializer, rs, i), expr, rp_operand, i, initialized);
+        script_value init = pop_value();
+        if (is_unwinding_) {
+            push_value(make_value());
+            return {};
+        }
+        const bool takes = !init.is_reference() && detail::source_skips_copy(source_class(initializer), init);
+        script_value own = takes ? detail::take_for_assignment(init) : clone_for_assignment(init.deref());
+        if (initializer->static_unknown) { detail::var_stamp(own, nullptr, engine_); }   // the lambda's x is `auto x = e`
+        initialized.push_back(std::move(own));
+    }
 
-    // Capture current environment for closure
+    // Capture current environment for closure (a namespace's top-level code: the unit's view, KEEP BYTE-PARALLEL with the vm)
     auto closure_env = environment_;
+    if (namespace_top_level_ && engine_) [[unlikely]] { closure_env = detail::closure_scope_of(*engine_, environment_, current_unit()); }
 
     // Check if we need a capture environment
     bool has_explicit_captures = !expr->captures.empty();
@@ -5022,74 +5530,30 @@ checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
             "Lambda capture list does not capture 'this'; use [this], [=] or [&]");
     }
 
-    // Outer locals carry the enclosing frame's slot numbering, so each one copies into the capture environment and its node
-    // falls back to the env lookup; outer-ness is by symbol, since both frames number their slots from 0
+    // The enclosing frame's locals the lambda reads (lambda_expr::outer_slots): each one copies into the capture environment, and the
+    // body reads it there
     struct outer_slot_ref {
-        identifier_expr* node;
         uint64_t symbol_id;
         size_t outer_slot;
     };
     std::vector<outer_slot_ref> outer_slot_refs;
-    std::unordered_set<uint64_t> outer_slots_captured;
-
-    if (!call_stack_.empty() && expr->outer_slot_plan_built) {
-        // Later creations from this AST replay the first creation's plan: its body identifiers are already patched
+    if (!call_stack_.empty()) {
         const size_t outer_slot_count = call_stack_.back().local_count();
-        for (const auto& [sym, slot] : expr->outer_slot_plan) {
-            if (slot < outer_slot_count && outer_slots_captured.insert(sym).second) {
-                outer_slot_refs.push_back({nullptr, sym, slot});
-            }
+        for (const auto& [sym, slot] : expr->outer_slots) {
+            if (slot < outer_slot_count) { outer_slot_refs.push_back({sym, slot}); }
         }
-    } else if (!call_stack_.empty()) {
-        const size_t outer_slot_count = call_stack_.back().local_count();
-        std::unordered_set<uint64_t> lambda_declared;
-        for (const auto& p : expr->parameters) {
-            if (p.symbol_id == UINT64_MAX) {
-                p.symbol_id = string_symbolizer_->intern(p.name);
-            }
-            lambda_declared.insert(p.symbol_id);
-        }
-        std::vector<identifier_expr*> outer_slot_candidates;
-        detail::body_walker walker;
-        walker.symbolizer = string_symbolizer_;
-        walker.on_declared = [&lambda_declared](uint64_t id) { lambda_declared.insert(id); };
-        walker.on_identifier = [&](identifier_expr* ident) {
-            if (ident->slot_index != SIZE_MAX && ident->slot_index < outer_slot_count) {
-                outer_slot_candidates.push_back(ident);
-            }
-        };
-        walker.stmt(expr->body);
-
-        // Classify: anything the lambda itself declares resolves in its own frame;
-        // every other slot-carrying identifier references the outer frame.
-        for (auto* ident : outer_slot_candidates) {
-            if (lambda_declared.count(ident->symbol_id)) continue;
-            if (outer_slots_captured.insert(ident->symbol_id).second) {
-                outer_slot_refs.push_back({ident, ident->symbol_id, ident->slot_index});
-            } else {
-                // Same symbol, different node — patch now (firsts are patched after capture)
-                ident->slot_index = SIZE_MAX;
-            }
-        }
-
-        for (const auto& [sym, slot] : expr->chained_outer_slots) {
-            if (slot < outer_slot_count && outer_slots_captured.insert(sym).second) {
-                outer_slot_refs.push_back({nullptr, sym, slot});
-            }
-        }
-
-        // Persist the plan so later closure creations from this AST (whose identifier
-        // slots are patched below) can replay the same captures.
-        expr->outer_slot_plan.reserve(outer_slot_refs.size());
-        for (const auto& ref : outer_slot_refs) {
-            expr->outer_slot_plan.emplace_back(ref.symbol_id, ref.outer_slot);
-        }
-        expr->outer_slot_plan_built = true;
     }
 
-    // A capture list names everything the lambda captures, checked at the node's first creation (KEEP BYTE-PARALLEL with
-    // vm_backend::exec_closure): the parser already rejected an unlisted frame local, this is the environment and member half
-    if (!has_default_capture && !expr->capture_list_verified) {
+    // A capture list names everything the lambda captures, checked at the node's first creation, or at a receiver class's first (KEEP
+    // BYTE-PARALLEL with vm_backend::exec_closure): the parser already rejected an unlisted frame local, this is the environment and
+    // member half
+    auto receiver_key = [&]() {
+        detail::capture_check_key key{nullptr, *detail::engine_access::class_definition_epoch_counter(*engine_), *detail::engine_access::layout_generation(*engine_)};
+        if (detail::capture_check_reads_receiver(member_scope_)) { key.receiver = detail::capture_check_receiver_class(member_scope_.this_storage); }
+        return key;
+    };
+    if (!has_default_capture && !expr->capture_list_verified &&
+        !(expr->capture_list_receiver && detail::capture_check_kept_for(*expr, receiver_key()))) {
         auto listed = [&](uint64_t id) {
             return std::any_of(expr->captures.begin(), expr->captures.end(), [id](const auto& c) { return c.symbol_id == id; });
         };
@@ -5099,21 +5563,28 @@ checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
                     "Lambda capture list does not capture enclosing local '{0}'; name it or use [=] or [&]", ref.symbol_id);
             }
         }
+        bool receiver_read = false;
         for (uint64_t id : free_names) {
             if (id == this_id || listed(id)) { continue; }
+            receiver_read = receiver_read || detail::capture_check_reads_receiver(member_scope_);
             auto source = detail::resolve_capture_source(nullptr, environment_.get(), member_scope_, id);
             if (source.global || source.what == detail::capture_source::kind::miss) { continue; }
+            if (source.what == detail::capture_source::kind::member && source.class_static) { expr->names_class_static = true; continue; }
             if (captures_this && (source.what == detail::capture_source::kind::member ||
                 source.what == detail::capture_source::kind::cpp_property || source.what == detail::capture_source::kind::shadow)) { continue; }
             return checked_result<void>(make_error_code(runtime_error_code::capture_undefined_variable),
                 "Lambda capture list does not capture enclosing name '{0}'; name it, or use [this], [=] or [&]", id);
         }
-        if (!engine_->parallel_region_active()) { expr->capture_list_verified = true; }
+        if (!engine_->parallel_region_active()) {
+            if (!receiver_read) { expr->capture_list_verified = true; }
+            else { detail::keep_capture_check(*expr, receiver_key()); }
+        }
     }
     // A closure's parent is its program scope (a namespace keeps its live variables), never the creating frame
     const environment* program_scope_raw = detail::program_scope_of(closure_env.get());
+    const bool shares_statics = !has_default_capture && expr->names_class_static;   // its bare statics' cells, shared
     const bool needs_capture_env = has_explicit_captures || !outer_slot_refs.empty() || (has_default_capture && !free_names.empty()) ||
-        (program_scope_raw && program_scope_raw->parent_raw());
+        (program_scope_raw && program_scope_raw->parent_raw()) || shares_statics;
     std::shared_ptr<environment> final_closure_env;
 
     if (needs_capture_env) {
@@ -5180,7 +5651,12 @@ checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
         }
         
         // Process explicit captures
+        size_t next_initialized = 0;
         for (const auto& capture : expr->captures) {
+            if (capture.initializer) {
+                captureEnv->define(capture.symbol_id, std::move(initialized[next_initialized++]));
+                continue;
+            }
             script_value* slot_val = nullptr;
             if (!call_stack_.empty()) {
                 if (capture.outer_slot != SIZE_MAX && capture.outer_slot < call_stack_.back().local_count()) {
@@ -5223,18 +5699,6 @@ checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
                 }
                 continue;
             }
-            // An init-capture [x = e]: e evaluated here, in the enclosing scope, into the lambda's own x (a temporary moves, as C++ initializes it)
-            if (capture.initializer) {
-                JAISCRIPT_TRY(dispatch_expr(capture.initializer.get()));
-                script_value init = pop_value();
-                if (is_unwinding_) {
-                    push_value(make_value());
-                    return {};
-                }
-                const bool takes = !init.is_reference() && detail::source_skips_copy(source_class(capture.initializer.get()), init);
-                captureEnv->define(capture.symbol_id, takes ? detail::take_for_assignment(init) : clone_for_assignment(init.deref()));
-                continue;
-            }
             // The capture source in the runtime's order (detail/capture_ladder.hpp): the
             // outer frame's slot, the function's own scopes, then the env chain - a member
             // shadows the chain and is not a capturable variable
@@ -5253,16 +5717,21 @@ checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
             }
         }
 
-        // Materialise outer-frame locals into the capture env and patch their
-        // slot_index to SIZE_MAX so every subsequent call resolves via the env
-        // (O(1) hash lookup) rather than the wrong call-frame slot.
+        if (shares_statics) {
+            // a static field named bare: the static's one cell, which a later store to the static writes (KEEP BYTE-PARALLEL with the vm)
+            for (uint64_t var_id : free_names) {
+                if (var_id == this_id || captureEnv->get_own_value_ptr(var_id)) { continue; }
+                const auto src = detail::resolve_capture_source(nullptr, environment_.get(), member_scope_, var_id);
+                if (src.what == detail::capture_source::kind::member && src.class_static && src.cell) { captureEnv->define(var_id, share_boxed_slot(*src.cell)); }
+            }
+        }
+
+        // Materialise outer-frame locals into the capture env, where the body reads them
         if (!call_stack_.empty()) {
             for (auto& ref : outer_slot_refs) {
                 // Skip if already captured explicitly / by default-capture above - OWN
                 // storage only, a same-named global behind the parent is not a capture
-                // (ref.node is null when replaying a stored plan — already patched then)
                 if (captureEnv->get_own_value_ptr(ref.symbol_id)) {
-                    if (ref.node) { ref.node->slot_index = SIZE_MAX; }
                     continue;
                 }
                 script_value* slot_val = call_stack_.back().get_local(ref.outer_slot);
@@ -5276,8 +5745,6 @@ checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
                         captureEnv->define(ref.symbol_id, detail::clone_for_capture(slot_val->deref()));
                     }
                 }
-                // Patch the AST node so future lookups go through the env path
-                if (ref.node) { ref.node->slot_index = SIZE_MAX; }
             }
         }
 
@@ -5292,9 +5759,8 @@ checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
             }
             script_value this_obj = std::move(this_result.value());
 
-            // the captured this scopes the body, parented on the environment the lambda was defined in
-            auto method_env = method_environment(closure_env, this_obj);
-            method_env->define(this_id, this_obj);
+            // the captured this scopes the body, parented on the program scope as the captures are: the creating scope ends before an escaping closure does
+            auto method_env = method_environment(captureEnv->get_parent(), std::move(this_obj), const_cast<class_definition*>(closure_env->find_access_context()));
 
             // The other captures sit in an environment in front of the instance scope - the capture env's OWN storage only,
             // never a global behind its parent - so a call sees them ahead of the members, as a lambda's own names
@@ -5314,6 +5780,9 @@ checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
 
             final_closure_env = carrier ? carrier : method_env;
         } else {
+            // its calls stand under the program scope: the class the lambda is written in rides its captures (KEEP BYTE-PARALLEL
+            // with vm_backend::exec_closure)
+            captureEnv->set_access_context(const_cast<class_definition*>(closure_env->find_access_context()));
             final_closure_env = captureEnv;
         }
     } else {
@@ -5334,6 +5803,9 @@ checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) {
         needs_capture_env ? final_closure_env : nullptr, expr->local_count);
     lambdaFunc->unit = current_unit();
     lambdaFunc->saved_source = expr->saved_source;
+    lambdaFunc->access_class = const_cast<class_definition*>(closure_env->find_access_context());
+    // a capture-free lambda outside class code reads only the program's names, which the read-only proof resolves
+    lambdaFunc->alias_candidate = !needs_capture_env && !lambdaFunc->access_class;
 
     // Create a script_function wrapper resolving the live backend at call time.
     // Named thunk (not an anonymous lambda) so callers can recover the payload via
@@ -5352,13 +5824,8 @@ template<bool Replaying>
 checked_result<void> interpreter::visit_new_expr_t(new_expr* expr, const replay_point* rs) {
     // A new expression is a call boundary too: preserve its source expressions for reference parameters.
     auto invoke_constructor = [&](const script_function& function, const std::vector<script_value>& args) {
-        detail::call_site_context ctx{&expr->arguments, &args};
-        struct restore_context {
-            const detail::call_site_context*& slot;
-            const detail::call_site_context* previous;
-            ~restore_context() { slot = previous; }
-        } restore{pending_call_ctx_, pending_call_ctx_};
-        pending_call_ctx_ = &ctx;
+        detail::call_site_context ctx{&expr->arguments, &args, expr};
+        const pending_call_scope pending{pending_call_ctx_, &ctx};
         return call_value(function, args);
     };
 
@@ -5366,6 +5833,11 @@ checked_result<void> interpreter::visit_new_expr_t(new_expr* expr, const replay_
     // The new_expr contains a type and arguments
 
     // std::cerr << "DEBUG: visit_new_expr called for type: " << (expr->type ? expr->type->type_name : "NULL") << std::endl;
+
+    if (is_unwinding_) {   // an operand ahead of it raised: nothing is constructed (a call's rule)
+        push_value(make_value());
+        return {};
+    }
 
     if (!expr->type) {
         // New expression missing type information
@@ -5484,7 +5956,8 @@ checked_result<void> interpreter::visit_new_expr_t(new_expr* expr, const replay_
                     auto eng = engine_;
                     if (eng) {
                         auto actual_def = eng->get_class_definition(actual_class);
-                        if (!actual_def || !actual_def->is_subtype_of(expected_class)) {
+                        // the handle's declared pointee, else the object it holds (KEEP BYTE-PARALLEL with vm_backend)
+                        if ((!actual_def || !actual_def->is_subtype_of(expected_class)) && !detail::handle_holds_class(obj, expected_class, eng)) {
                             uint64_t expected_id = expected_type->id;
                             uint64_t actual_id = obj_type_info->element_type()
                                 ? obj_type_info->element_type()->id
@@ -5535,7 +6008,7 @@ checked_result<void> interpreter::visit_new_expr_t(new_expr* expr, const replay_
 
             script_value constructorFunc = std::move(ctor_result.value());
             const script_function& func = constructorFunc.as_function();
-            detail::handle_construction_scope handle_scope(engine_, expr->type.get());   // KEEP BYTE-PARALLEL with vm_backend::exec_new
+            detail::handle_construction_scope handle_scope(handle_construction_, expr->type.get());   // KEEP BYTE-PARALLEL with vm_backend::exec_new
             auto result = call_value(func, {});  // Call with no args
             if (!result) {
                 return result.error_value();
@@ -5559,8 +6032,8 @@ checked_result<void> interpreter::visit_new_expr_t(new_expr* expr, const replay_
         std::string innerTypeName = inner_type->type_name;
 
         // Evaluate all arguments
-        std::vector<script_value> args;
-        if constexpr (Replaying) { if (rs) args = rs->partial; }
+        reverse_destroyed_values args;
+        if constexpr (Replaying) { if (rs) args.assign(rs->partial.begin(), rs->partial.end()); }
         for (size_t ai = args.size(); ai < expr->arguments.size(); ++ai) {
             JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->arguments[ai].get(), rs, ai), expr, rp_new_shared, ai, args);
             args.push_back(pop_value());
@@ -5585,7 +6058,8 @@ checked_result<void> interpreter::visit_new_expr_t(new_expr* expr, const replay_
 
         script_value constructorFunc = std::move(ctor_result.value());
         const script_function& func = constructorFunc.as_function();
-        detail::handle_construction_scope handle_scope(engine_, expr->type.get());   // KEEP BYTE-PARALLEL with vm_backend::exec_new
+        if (const char* gone = taken_argument_gone(expr->arguments, expr->arg_captures, args, &constructorFunc)) { return gone_reference_error(gone); }
+        detail::handle_construction_scope handle_scope(handle_construction_, expr->type.get());   // KEEP BYTE-PARALLEL with vm_backend::exec_new
         auto result = invoke_constructor(func, args);
         if (!result) {
             return result.error_value();
@@ -5603,8 +6077,8 @@ checked_result<void> interpreter::visit_new_expr_t(new_expr* expr, const replay_
     std::string className = expr->type->type_name;
 
     // Evaluate all arguments
-    std::vector<script_value> args;
-    if constexpr (Replaying) { if (rs) args = rs->partial; }
+    reverse_destroyed_values args;
+    if constexpr (Replaying) { if (rs) args.assign(rs->partial.begin(), rs->partial.end()); }
     for (size_t ai = args.size(); ai < expr->arguments.size(); ++ai) {
         JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->arguments[ai].get(), rs, ai), expr, rp_new_class, ai, args);
         args.push_back(pop_value());
@@ -5626,6 +6100,7 @@ checked_result<void> interpreter::visit_new_expr_t(new_expr* expr, const replay_
     if (ctor_result && ctor_result.value().is_function()) {
         script_value constructorFunc = std::move(ctor_result.value());
         const script_function& func = constructorFunc.as_function();
+        if (const char* gone = taken_argument_gone(expr->arguments, expr->arg_captures, args, &constructorFunc)) { return gone_reference_error(gone); }
         auto result = invoke_constructor(func, args);
         if (!result) {
             // Function returned error - propagate it up
@@ -5635,6 +6110,10 @@ checked_result<void> interpreter::visit_new_expr_t(new_expr* expr, const replay_
         return {};
     }
 
+    if (const script_value* const own = detail::enum_initializer(*expr->type, args)) {
+        push_value(*own);
+        return {};
+    }
     const detail::error_text text = detail::no_constructor_text(engine_, *expr->type);
     return checked_result<void>(make_error_code(runtime_error_code::undefined_variable), text.format, text.id);
 }
@@ -5654,7 +6133,8 @@ checked_result<void> interpreter::visit_ternary_expr_t(ternary_expr* expr, const
     }
 
     // Evaluate only the selected branch (short-circuit evaluation)
-    if (is_truthy(conditionValue)) {
+    conditionValue = make_value(is_truthy(conditionValue));   // the branch may let go of what the condition read, which dies there
+    if (conditionValue.unchecked_as_bool()) {
         JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->then_expression.get(), rs, 1), expr, rp_operand, 1, (std::vector<script_value>{conditionValue}));
     } else {
         JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->else_expression.get(), rs, 1), expr, rp_operand, 1, (std::vector<script_value>{conditionValue}));
@@ -5692,16 +6172,22 @@ checked_result<void> interpreter::visit_array_literal_expr_t(array_literal_expr*
     for (size_t ei = element_start; ei < expr->elements.size(); ++ei) {
         JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->elements[ei].get(), rs, ei), expr, rp_operand, ei, (std::vector<script_value>{arrayValue}));
         script_value elem = pop_value();
-        const bool copy = elem.is_reference() || is_lvalue_shaped_expr(expr->elements[ei].get());   // an existing object: the literal holds its own copy
-        if (elem.is_reference()) [[unlikely]] {
+        const bool was_reference = elem.is_reference();
+        if (was_reference) [[unlikely]] {
             script_value derefed = elem.deref();
             elem = std::move(derefed);
         }
         if (elem.raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
             elem = elem.detached_for_store();
         }
-        if (copy) { elem = clone_for_assignment(elem); }
+        if (detail::initialization_copies(elem, was_reference, expr->elements[ei].get())) {   // an existing object: the literal holds its own copy
+            // a copy that runs a copy constructor waits in a cell for the build, once every element was evaluated
+            elem = detail::copy_runs_copy_constructor(elem) ? script_value::make_cell_reference(std::move(elem), engine_) : clone_for_assignment(elem);
+        }
         array.push_back(std::move(elem));
+    }
+    for (script_value& elem : array) {
+        if (elem.is_reference()) [[unlikely]] { script_value copied = clone_for_assignment(elem.deref()); elem = std::move(copied); }
     }
 
     push_value(std::move(arrayValue));
@@ -5715,21 +6201,21 @@ checked_result<void> interpreter::visit_map_literal_expr_t(map_literal_expr* exp
     // The type will be set by the variable declaration if one exists (e.g., map<string,int> m = {...})
     type_info_ptr keyType = nullptr;    // No constraint - allows any key type
     type_info_ptr valueType = nullptr;  // No constraint - allows any value type
-    script_value mapValue = script_value::make_map(keyType, valueType, engine_);
-    // Replay: the map under construction rides the frame as partial[0]; a suspended value
+    // the entries wait in order (key, value) and the map is built once every entry was evaluated: a copy that runs a copy constructor
+    // waits in a cell until then (KEEP BYTE-PARALLEL with vm_backend::exec_map)
+    script_value pendingValue = script_value::make_array(nullptr, engine_);
+    // Replay: the entries evaluated so far ride the frame as partial[0]; a suspended value
     // expression also parks its evaluated key as partial[1] (ordinals: 2i key, 2i+1 value)
     size_t entry_start = 0;
     std::optional<script_value> parked_key;
     if constexpr (Replaying) {
         if (rs) {
-            mapValue = rs->partial[0];
+            pendingValue = rs->partial[0];
             entry_start = rs->index / 2;
             if (rs->index % 2 == 1) parked_key = rs->partial[1];
         }
     }
-
-    // Get the internal map to populate
-    auto& map = const_cast<script_map&>(mapValue.as_map());
+    auto& pending = const_cast<std::vector<script_value>&>(pendingValue.as_array());
 
     // Evaluate each key-value pair and add to map
     for (size_t ei = entry_start; ei < expr->entries.size(); ++ei) {
@@ -5738,25 +6224,24 @@ checked_result<void> interpreter::visit_map_literal_expr_t(map_literal_expr* exp
         bool key_parked = false;
         if constexpr (Replaying) { key_parked = parked_key.has_value() && ei == entry_start; }
         if (!key_parked) {
-            JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(entry.first.get(), rs, 2 * ei), expr, rp_operand, 2 * ei, (std::vector<script_value>{mapValue}));
+            JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(entry.first.get(), rs, 2 * ei), expr, rp_operand, 2 * ei, (std::vector<script_value>{pendingValue}));
         }
         script_value key = key_parked ? std::move(*parked_key) : pop_value();
 
         // Evaluate value
-        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(entry.second.get(), rs, 2 * ei + 1), expr, rp_operand, 2 * ei + 1, (std::vector<script_value>{mapValue, key}));
+        JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(entry.second.get(), rs, 2 * ei + 1), expr, rp_operand, 2 * ei + 1, (std::vector<script_value>{pendingValue, key}));
         script_value value = pop_value();
-        const bool copy_key = key.is_reference() || is_lvalue_shaped_expr(entry.first.get());   // existing objects: the literal holds its own copies
-        const bool copy_value = value.is_reference() || is_lvalue_shaped_expr(entry.second.get());
+        const bool key_was_reference = key.is_reference(), value_was_reference = value.is_reference();
 
         // All-detach rule: literal construction is a store boundary -
         // bound primitives snapshot, and reference-wrapper reads normalize to VALUES
         // like assignment (see the array-literal twin for the argument; KEEP
         // BYTE-PARALLEL with vm_backend::exec_map)
-        if (key.is_reference()) [[unlikely]] {
+        if (key_was_reference) [[unlikely]] {
             script_value derefed = key.deref();
             key = std::move(derefed);
         }
-        if (value.is_reference()) [[unlikely]] {
+        if (value_was_reference) [[unlikely]] {
             script_value derefed = value.deref();
             value = std::move(derefed);
         }
@@ -5766,12 +6251,22 @@ checked_result<void> interpreter::visit_map_literal_expr_t(map_literal_expr* exp
         if (value.raw_storage_index() == script_value::TYPEID_CPP_BOUND) [[unlikely]] {
             value = value.detached_for_store();
         }
-        if (copy_key) { key = clone_for_assignment(key); }
-        if (copy_value) { value = clone_for_assignment(value); }
-
-        // Insert into map
-        map.insert_or_assign(std::move(key), std::move(value));
+        if (detail::initialization_copies(key, key_was_reference, entry.first.get())) {   // existing objects: the literal holds its own copies
+            key = detail::copy_runs_copy_constructor(key) ? script_value::make_cell_reference(std::move(key), engine_) : clone_for_assignment(key);
+        }
+        if (detail::initialization_copies(value, value_was_reference, entry.second.get())) {
+            value = detail::copy_runs_copy_constructor(value) ? script_value::make_cell_reference(std::move(value), engine_) : clone_for_assignment(value);
+        }
+        pending.push_back(std::move(key));
+        pending.push_back(std::move(value));
     }
+
+    script_value mapValue = script_value::make_map(keyType, valueType, engine_);
+    auto& map = const_cast<script_map&>(mapValue.as_map());
+    for (script_value& part : pending) {
+        if (part.is_reference()) [[unlikely]] { script_value copied = clone_for_assignment(part.deref()); part = std::move(copied); }
+    }
+    for (size_t i = 0; i + 1 < pending.size(); i += 2) { map.insert_or_assign(std::move(pending[i]), std::move(pending[i + 1])); }
 
     push_value(std::move(mapValue));
     return {};
@@ -5823,16 +6318,16 @@ checked_result<void> interpreter::visit_super_expr(super_expr* expr) {
 // convert through the assignment table. KEEP BYTE-PARALLEL with vm_backend::exec_cast.
 template<bool Replaying>
 checked_result<void> interpreter::visit_cast_expr_t(cast_expr* expr, const replay_point* rs) {
-    if (expr->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(expr, expr->const_check)); }
+    if (expr->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(expr, expr->const_check, Replaying)); }
     script_value operand;
     switch (detail::cast_operand_mode_of(expr)) {
         case detail::cast_operand_mode::identifier: {
             // The ref-decl identifier arm: slot-first, then env
             auto* ident = static_cast<identifier_expr*>(expr->operand.get());
             const uint64_t targetSymbolId = string_symbolizer_->intern(ident->name);
-            script_value* targetPtr = resolve_local_or_env(ident->slot_index, targetSymbolId, ident->global_qualified);
+            script_value* targetPtr = resolve_local_or_env(ident->binding.slot_index, targetSymbolId, ident->binding.global_qualified);
             if (!targetPtr) {
-                auto minted = bind_bare_cpp_property_ref(targetSymbolId, ident->global_qualified);
+                auto minted = bind_bare_cpp_property_ref(targetSymbolId, ident->binding.global_qualified);
                 if (!minted) {
                     JAISCRIPT_TRY(bare_reference_access(targetSymbolId));
                     if (auto method = bare_method_reference_error(ident)) { return *method; }
@@ -5851,7 +6346,7 @@ checked_result<void> interpreter::visit_cast_expr_t(cast_expr* expr, const repla
                 }
                 operand = std::move(aliased.value());
             } else {
-                operand = share_boxed_slot(*targetPtr);
+                operand = ident->binding.global_qualified ? share_boxed_slot(*targetPtr) : bare_name_reference(targetSymbolId, *targetPtr);
             }
             break;
         }
@@ -5895,17 +6390,19 @@ checked_result<void> interpreter::visit_cast_expr_t(cast_expr* expr, const repla
             break;
     }
 
+    if (expr->binding_ref && !expr->called_beside.empty() &&
+        detail::binding_arm_is_value(*expr, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_)) {   // KEEP BYTE-PARALLEL with the vm's exec_cast
+        push_value(operand.is_reference() ? script_value(operand.deref()) : std::move(operand));
+        return {};
+    }
     if (expr->implicit_ref) {
         if (expr->binding_ref && !operand.is_reference()) {   // the arm's storage when it names one, else its value (KEEP BYTE-PARALLEL with the vm's exec_cast)
             if (auto storage = named_storage_reference(expr->operand.get()); storage && *storage) { operand = std::move(storage->value()); }
-            if (!operand.is_reference()) {
-                push_value(std::move(operand));
-                return {};
-            }
         }
-        if (!operand.is_reference()) {
+        if (!operand.is_reference() && !expr->binding_ref) {
             return non_lvalue_target(expr->operand.get());
         }
+        if (expr->placed) { detail::hold_operand(engine_, operand, expr->placed.get()); }
         push_value(std::move(operand));
         return {};
     }
@@ -5914,9 +6411,17 @@ checked_result<void> interpreter::visit_cast_expr_t(cast_expr* expr, const repla
         return {};
     }
     if (expr->by_reference) {
+        if (running_store_ && !operand.is_reference() && detail::chain_cast(running_store_->target.get()) == expr) [[unlikely]] {   // KEEP BYTE-PARALLEL with the vm's exec_cast
+            JAISCRIPT_TRY(detail::cast_store_guard(*running_store_, *expr, operand, engine_, string_symbolizer_));
+        }
+        const bool handed_over = expr->hands_over && !operand.is_reference() && !detail::cast_names_storage(*expr, operand);   // KEEP BYTE-PARALLEL with the vm's exec_cast
         auto out = detail::cast_reference(detail::cast_pin_temporary(std::move(operand), engine_), *expr, engine_, string_symbolizer_);
         if (!out) {
             return out.error_value();
+        }
+        if (handed_over) {
+            push_value(out.value().deref());
+            return {};
         }
         detail::ref_declare(out.value(), expr->target.get(), engine_);
         push_value(std::move(out.value()));
@@ -5933,7 +6438,7 @@ checked_result<void> interpreter::visit_cast_expr_t(cast_expr* expr, const repla
             script_value copy = clone_for_assignment(operand);
             operand = std::move(copy);
         }
-        if (!detail::return_conv_identity(detail::classify_return_conv(expr->target.get()), operand)) {
+        if (!detail::return_conv_identity(detail::classify_return_conv(expr->target.get()), operand, expr->target.get())) {
             auto converted = try_convert_for_parameter(operand, expr->target,
                 detail::slot_site{detail::slot_kind::return_value, {}, expr->return_of}, detail::uniquely_held(operand) ? &operand : nullptr);
             if (!converted) {
@@ -5946,6 +6451,23 @@ checked_result<void> interpreter::visit_cast_expr_t(cast_expr* expr, const repla
             operand = std::move(converted.value());
         }
         push_value(std::move(operand));
+        return {};
+    }
+    if (detail::cast_constructs(operand, *expr, engine_)) {   // KEEP BYTE-PARALLEL with the vm's exec_cast
+        request_explicit_conversion();
+        auto made = enforce_type_compatibility(operand, expr->target, "cast");
+        (void)take_explicit_conversion_request();
+        if (!made) {
+            if (made.error() == make_error_code(runtime_error_code::invalid_numeric_operand)) { return made.error_value(); }
+            return detail::cast_error<void>(operand, *expr, string_symbolizer_);
+        }
+        if (is_unwinding_) [[unlikely]] {
+            push_value(make_value());
+            return {};
+        }
+        script_value out = std::move(made.value());
+        out.set_type_info(expr->target);
+        push_value(std::move(out));
         return {};
     }
     if (detail::cast_target_is_class(*expr->target)) {
@@ -5965,6 +6487,10 @@ checked_result<void> interpreter::visit_cast_expr_t(cast_expr* expr, const repla
         converted.set_type_info(expr->target);
         push_value(std::move(converted));
         return {};
+    }
+    if (detail::cast_reads_through_weak(operand, *expr->target)) {   // KEEP BYTE-PARALLEL with the vm's exec_cast
+        script_value locked = detail::locked_weak_handle(operand.deref(), engine_);
+        operand = std::move(locked);
     }
     if (detail::cast_truncation_applies(operand, *expr->target)) {
         auto out = detail::cast_truncated(operand, *expr->target, engine_);
@@ -5988,11 +6514,13 @@ checked_result<void> interpreter::visit_cast_expr_t(cast_expr* expr, const repla
         push_value(std::move(converted));
         return {};
     }
-    if (lvalue_source) {
+    if (lvalue_source && !detail::slot_converts_object(operand, expr->target.get())) {   // an object's to_X() reads it where it stands
         script_value copy = clone_for_assignment(operand);
         operand = std::move(copy);
     }
+    request_explicit_conversion();   // KEEP BYTE-PARALLEL with the vm's cast
     auto enforced = enforce_type_compatibility(operand, expr->target, "cast");
+    (void)take_explicit_conversion_request();
     if (!enforced) {
 		if (enforced.error() == make_error_code(runtime_error_code::invalid_numeric_operand)) {
 			return enforced.error_value();
@@ -6031,11 +6559,14 @@ checked_result<void> interpreter::visit_throw_expr_t(throw_expr* expr, const rep
         if (!current_exception_) {
             return checked_result<void>(make_error_code(runtime_error_code::invalid_operation), detail::bare_throw_text);
         }
-        // Keep the existing active_exception_value_, and the stack its handler bound: the error goes on from where it was raised
-        if (!handled_errors_.empty() && handled_errors_.back()->caught()) {
+        // Keep the existing active_exception_value_, and the stack the innermost handler that bound its error bound: the error goes on
+        // from where it was raised
+        for (size_t r = handled_errors_.size(); r-- > 0;) {
+            if (!handled_errors_[r]->caught()) { continue; }
             debug_raised([&] { return std::string(current_exception_->what()); }, try_depth_ > 0);
-            captured_trace_ = engine_->caught_error_trace(*handled_errors_.back()->caught());
+            captured_trace_ = engine_->caught_error_trace(*handled_errors_[r]->caught());
             trace_captured_ = !captured_trace_.empty();
+            break;
         }
     }
 
@@ -6058,7 +6589,7 @@ checked_result<void> interpreter::visit_yield_expr_t(yield_expr* expr, const rep
         JAISCRIPT_TRY_OPERAND(eval_child<Replaying>(expr->value.get(), rs, 0), expr, rp_operand, 0, {});
         if (is_unwinding_) { return {}; }   // the operand threw: nothing is yielded, the throw leaves the coroutine
         value = pop_value();
-        detail::materialize_return_value(value, detail::yield_operand_is_lvalue(expr->value.get()));   // KEEP BYTE-PARALLEL with the vm's op_yield
+        detail::materialize_yield_value(value, detail::classify_return_operand(expr->value.get()));   // KEEP BYTE-PARALLEL with the vm's op_yield
         // A yield hands out the declared type like a return (the return's table and identity lanes, the yield's text).
         // KEEP BYTE-PARALLEL with the vm's exec_yield_convert.
         if (!call_stack_.empty()) {
@@ -6066,7 +6597,7 @@ checked_result<void> interpreter::visit_yield_expr_t(yield_expr* expr, const rep
                 const auto conv = detail::return_conv_of(*fn);
                 if (conv != detail::return_conv::none && conv != detail::return_conv::ref) {
                     if (value.is_reference()) { value = value.deref(); }
-                    if (!detail::return_conv_identity(conv, value)) {
+                    if (!detail::return_conv_identity(conv, value, fn->return_type.get())) {
                         auto converted = try_convert_for_parameter(value, fn->return_type,
                             detail::slot_site{detail::slot_kind::yield_value, {}, fn->name}, detail::uniquely_held(value) ? &value : nullptr);
                         if (!converted) { return converted.error_value(); }
@@ -6108,6 +6639,7 @@ checked_result<void> interpreter::visit_if_stmt(if_stmt* stmt) {
     }
 
     if (!resuming) {
+        const full_expression whole(*this, stmt->condition.get());
         // Evaluate the condition
         auto cond_result = resume_cond ? replay_expression(stmt->condition.get())
                                        : dispatch_expr(stmt->condition.get());
@@ -6123,6 +6655,7 @@ checked_result<void> interpreter::visit_if_stmt(if_stmt* stmt) {
         }
 
         is_true = is_truthy(conditionValue);
+        if (is_unwinding_) { return {}; }   // the value refused to be a condition, or its to_bool() raised
     }
 
     // Execute appropriate branch based on truthiness. On yield the branch owns the frames;
@@ -6159,12 +6692,14 @@ checked_result<void> interpreter::visit_while_stmt(while_stmt* stmt) {
 
     while (true) {
         if (execution_limit_exhausted()) [[unlikely]] {
+            note_running_statement(stmt);   // an overrun at the back edge names the loop, as the vm's does
             return execution_limit_failure();
         }
 
         if (skip_first_condition) {
             skip_first_condition = false;  // Only skip once
         } else {
+            const full_expression whole(*this, stmt->condition.get());
             note_running_statement(stmt);
             auto cond_result = replay_condition ? replay_expression(stmt->condition.get())
                                                 : dispatch_expr(stmt->condition.get());
@@ -6229,20 +6764,28 @@ checked_result<void> interpreter::visit_while_stmt(while_stmt* stmt) {
     return {};
 }
 
+void interpreter::kill_local_slot(size_t slot_index) {
+    script_value* slot = slot_index != SIZE_MAX ? call_stack_.back().get_local(slot_index) : nullptr;
+    if (!slot) { return; }
+    if (slot->is_reference()) [[unlikely]] {
+        end_reference_slot(call_stack_.back(), slot_index, engine_);
+        return;
+    }
+    script_value dying = std::move(*slot);
+    if (!parallel_worker_ && !detail::value_local_alias(alias_marks_, call_stack_.back(), nullptr, slot_index)) { detail::value_local_leaves(dying, false); }
+}
+
 void interpreter::kill_scope_slot(const statement* decl) {
+    if (decl && decl->get_type() == node_type::destructuring_decl) {   // each name is a local of the block, last declared first (KEEP BYTE-PARALLEL with vm_compiler::note_kill_decl)
+        const auto* d = static_cast<const destructuring_decl*>(decl);
+        for (size_t i = std::min(d->names.size(), d->slot_indices.size()); i-- > 0;) { kill_local_slot(d->slot_indices[i]); }
+        return;
+    }
     if (!decl || decl->get_type() != node_type::variable_decl) { return; }
     const auto* v = static_cast<const variable_decl*>(decl);
     if (v->slot_index == SIZE_MAX || v->is_static) { return; }
-    if (v->type && !v->type->may_own_instance() && !v->owning_reference()) { return; }
-    if (script_value* slot = call_stack_.back().get_local(v->slot_index)) {
-        if (slot->is_reference() && !parallel_worker_) [[unlikely]] {   // a cell a lambda shared: checked for a cycle once the slot lets go
-            detail::shared_cell_release killed{engine_};
-            script_value::gather_shared_cells(slot, 1, killed.cells);
-            script_value dying = std::move(*slot);
-            return;
-        }
-        script_value dying = std::move(*slot);
-    }
+    if (v->type && !v->type->may_own_instance() && !v->type->is_reference()) { return; }
+    kill_local_slot(v->slot_index);
 }
 
 // The initializer's variables die after the loop (KEEP BYTE-PARALLEL with vm_compiler::compile_for)
@@ -6264,12 +6807,7 @@ void interpreter::fresh_loop_binding(const for_stmt* stmt) {
         if (script_value* at = environment_->get_env_var_ptr(decl->name_id)) { *at = std::move(*next); }
         return;
     }
-    if (parallel_worker_) {
-        call_stack_.back().set_local(decl->slot_index, std::move(*next));
-        return;
-    }
-    detail::shared_cell_release replaced{engine_};
-    if (const script_value* old = call_stack_.back().get_local(decl->slot_index)) { script_value::gather_shared_cells(old, 1, replaced.cells); }
+    end_reference_slot(call_stack_.back(), decl->slot_index, engine_);
     call_stack_.back().set_local(decl->slot_index, std::move(*next));
 }
 
@@ -6309,8 +6847,8 @@ checked_result<void> interpreter::run_for_stmt(for_stmt* stmt) {
             if (debug_hook_) [[unlikely]] { debug_quiet_node_ = stmt->initializer.get(); }
             auto result = dispatch_decl(stmt->initializer.get());
             if (!result || is_unwinding_) {   // a throw out of the initializer: no condition, body or update runs
-                end_scope(loop_env);
                 environment_ = previous;
+                end_scope(loop_env);
                 return result;
             }
             if (hasYieldRequest_) [[unlikely]] {
@@ -6350,6 +6888,7 @@ checked_result<void> interpreter::run_for_stmt(for_stmt* stmt) {
     auto eval_condition = [&]() -> bool {
         if (!stmt->condition) return true;  // No condition = infinite loop
 
+        const full_expression whole(*this, stmt->condition.get());
         note_running_statement(stmt);
         auto result = replay_condition ? replay_expression(stmt->condition.get())
                                        : dispatch_expr(stmt->condition.get());
@@ -6380,14 +6919,18 @@ checked_result<void> interpreter::run_for_stmt(for_stmt* stmt) {
     auto eval_update = [&]() {
         if (stmt->fresh_binding && !replay_update) { fresh_loop_binding(stmt); }
         if (!stmt->update) return;
+        const full_expression whole(*this, stmt->update.get());
+        note_running_statement(stmt);   // the update is written in the header: a raise there stands at the for statement
 
         struct updating_scope {
             std::vector<std::pair<size_t, const for_stmt*>>& loops;
             ~updating_scope() { loops.pop_back(); }
         } updating{updating_loops_};
         updating_loops_.emplace_back(call_stack_.size(), stmt);
+        const expression* prev = std::exchange(unconsumed_root_, stmt->update.get());
         auto result = replay_update ? replay_expression(stmt->update.get())
                                     : dispatch_expr(stmt->update.get());
+        unconsumed_root_ = prev;
         replay_update = false;
         if (!result) {
             if (is_yield_signal(result)) {
@@ -6424,6 +6967,7 @@ checked_result<void> interpreter::run_for_stmt(for_stmt* stmt) {
     // Native C++ for-loop structure
     while (true) {
         if (execution_limit_exhausted()) [[unlikely]] {
+            note_running_statement(stmt);   // an overrun at the back edge names the loop, as the vm's does
             if (owns_scope) {
                 end_scope(environment_);
             }
@@ -6509,6 +7053,9 @@ checked_result<void> interpreter::visit_parallel_for_stmt(parallel_for_stmt* stm
     // The containers evaluate in the enclosing scope on this thread, left to right like the
     // declarators; the region kernel owns everything else (admission, element proof, capture
     // provisioning, fork-join).
+    for (const auto& loop : stmt->const_loops) {
+        if (loop && loop->const_check) { JAISCRIPT_TRY(const_guard_at(loop.get(), loop->const_check, false)); }
+    }
     std::vector<script_value> containers;
     containers.reserve(stmt->arity());
     JAISCRIPT_TRY(dispatch_expr(stmt->container.get()));
@@ -6522,13 +7069,15 @@ checked_result<void> interpreter::visit_parallel_for_stmt(parallel_for_stmt* stm
     const std::function<const script_value*(size_t)> read_frame_slot = [this](size_t slot) -> const script_value* {
         return call_stack_.empty() ? nullptr : call_stack_.back().get_local(slot);
     };
-    return detail::run_parallel_for(*engine_, stmt, containers, environment_, read_frame_slot);
+    return detail::run_parallel_for(*engine_, stmt, containers,
+        detail::name_standpoint{environment_, member_scope_, environment_->find_access_context(), &stmt->frame_captures, &read_frame_slot,
+                                detail::const_loops_walked(*stmt, guard_frame(call_stack_.size()))});
 }
 
-// A by-value loop variable dies with its iteration: the next element's binding replaces it, the last one dies here (KEEP
-// BYTE-PARALLEL with vm_compiler::compile_range_for)
 checked_result<void> interpreter::visit_range_for_stmt(range_for_stmt* stmt) {
-    if (stmt->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(stmt, stmt->const_check)); }
+    if (stmt->const_check) [[unlikely]] {
+        JAISCRIPT_TRY(const_guard_at(stmt, stmt->const_check, active_coroutine_ && coroutine_state(*active_coroutine_, engine_).peek_continuation(stmt)));
+    }
     return run_range_for_stmt(stmt);
 }
 
@@ -6538,6 +7087,7 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
     // (which would re-mint an inner coroutine or restart the sequence).
     bool replaying = false;          // mid-iteration: the loop variable is already bound
     bool have_container = false;     // the evaluated container rides the frame
+    const type_info* untyped_declared = nullptr;   // a declared container reference over an untyped container: its declared type
     bool replay_container = false;
     size_t resume_index = 0;
     script_value container = make_value();
@@ -6575,23 +7125,28 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
         // mutation lands in the original. Temp-copy discipline as everywhere.
         // (KEEP BYTE-PARALLEL with vm_backend::exec_iter_init)
         if (container.is_reference()) [[unlikely]] {
+            if (&container.deref_elements() == &container) { untyped_declared = &detail::untyped_referent_declared(container); }
             script_value derefed = container.deref();
             container = std::move(derefed);
+        }
+        // KEEP BYTE-PARALLEL with vm_backend::exec_iter_init
+        if (const type_info* walked = detail::enum_walked(detail::range_name(*stmt->container), container)) [[unlikely]] {
+            container = detail::enum_walk(*walked, stmt->binds_map_entry, engine_, container);
         }
     }
 
     // Determine if we can use slot-based access (inside a function with an assigned slot)
     const bool use_slot = stmt->variable_slot_index != SIZE_MAX && !call_stack_.empty();
-    // The last by-value loop variable dies on every exit but a yield, before the range (C++ ends the variable's scope inside the
-    // range's): declared after `container`, this guard runs first
+    // The last pass's variable dies on every exit but a yield, before the range (C++ ends the variable's scope inside the range's):
+    // declared after `container`, this guard runs first. A reference goes too, so no element cursor outlives the loop (a later parallel
+    // region over the same array must not see a live reference the program can no longer name). KEEP BYTE-PARALLEL with
+    // vm_compiler::compile_range_for's kill and vm_backend::release_iter_slots
     struct loop_variable_release {
-        interpreter* self; size_t slot; bool armed;
+        interpreter* self; size_t slot;
         ~loop_variable_release() {
-            if (!armed || self->hasYieldRequest_ || self->call_stack_.empty()) { return; }
-            if (script_value* held = self->call_stack_.back().get_local(slot)) { script_value dying = std::move(*held); }
+            if (!self->hasYieldRequest_ && !self->call_stack_.empty()) { self->kill_local_slot(slot); }
         }
-    } release_loop_variable{this, stmt->variable_slot_index,
-                            use_slot && !stmt->is_reference && (!stmt->element_type || stmt->element_type->may_own_instance())};
+    } release_loop_variable{this, use_slot ? stmt->variable_slot_index : SIZE_MAX};
     // The body can move the frame's locals (a declaration at a new slot, a callee's frame): the loop variable's pointer is
     // re-resolved before each write (a use-after-free write otherwise)
     auto loop_variable = [&]() -> script_value* {
@@ -6607,19 +7162,18 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
         }
         return result;
     };
-    // The loop variable's reference dies with the loop: a slotted by-reference loop clears
-    // its slot on every exit but a yield, so no element cursor outlives the loop (a later
-    // parallel region over the same array must not see a live reference the program can no
-    // longer name). KEEP BYTE-PARALLEL with vm_backend::release_iter_slots
-    struct slot_reference_release {
-        interpreter* self; size_t slot; bool armed;
-        ~slot_reference_release() {
-            if (!armed || self->hasYieldRequest_ || self->call_stack_.empty()) { return; }
-            if (script_value* cell = self->call_stack_.back().get_local(slot); cell && cell->is_reference()) {
-                *cell = self->make_value();
-            }
+    // A pass's variable ends with its pass, before the range is asked for its next element, which what the destructor runs may change
+    // (KEEP BYTE-PARALLEL with vm_backend::iter_end_pass); a resumed pass keeps its own
+    std::shared_ptr<class_definition> pair_class;
+    auto end_pass = [&]() {
+        script_value* last = replaying ? nullptr : use_slot ? call_stack_.back().get_local(stmt->variable_slot_index) : environment_->get_own_value_ptr(stmt->variable_name_id);
+        if (!last || !detail::pass_value_ends(*last)) { return; }
+        note_running_statement(stmt);
+        if (!detail::empty_map_entry_pair(last, pair_class.get())) {
+            if (use_slot) { kill_local_slot(stmt->variable_slot_index); }
+            else { script_value dying = std::move(*last); }
         }
-    } release_loop_reference{this, stmt->variable_slot_index, use_slot && (stmt->is_reference || stmt->binds_map_entry)};
+    };
 
     // Create a new scope for the loop variable
     push_scope();
@@ -6652,12 +7206,12 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
             // same array (arrays are shared strong_ptr storage) and shrink it
             // (clear/pop/erase). Trusting the cached array_size would index past
             // the end with unchecked operator[] -> OOB read / crash.
-            for (size_t i = resume_index; i < array_storage->size(); ++i) {
+            for (size_t i = resume_index; !is_unwinding_ && i < array_storage->size(); end_pass(), ++i) {
+                note_running_statement(stmt);   // the element's fetch and bind (a coroutine's next(), a conversion), and an overrun at the back edge, stand at the range-for's head, as the vm's ITER_NEXT
                 if (execution_limit_exhausted()) [[unlikely]] {
                     pop_scope();
                     return execution_limit_failure();
                 }
-
                 const bool resume_body = replaying;
                 loop_var_ptr = loop_variable();
                 if (replaying) {
@@ -6671,41 +7225,39 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
                     // The ref carries the container's declared element
                     // type — for (auto& x : intArr) x = "s" errors like intArr[i] = "s";
                     // var (any-tagged) containers stay unconstrained.
-                    type_info_ptr element_constraint = nullptr;
-                    if (auto tag = container.get_type_info(); tag && tag->base_type == script_value_type::jai_array_type) {
-                        type_info_ptr et = tag->element_type();
-                        if (et && et->base_type != script_value_type::jai_any_type &&
-                            et->base_type != script_value_type::jai_null_type) {
-                            element_constraint = et;
-                        }
-                    }
+                    const type_info_ptr element_constraint = untyped_declared ? detail::declared_element_type(*untyped_declared) : detail::range_element_constraint(container);
+                    if (untyped_declared) [[unlikely]] { detail::hold_declared_element(*untyped_declared, array_storage->get(i, engine_), engine_); }
                     // Cursor (frame-slot loops only, like the vm twin - top-level loops keep the
                     // per-iteration mint so destructor timing stays byte-parallel): the previous
                     // iteration's holder, when nothing retained it, moves to slot i
-                    if (auto* cursor = use_slot ? loop_var_ptr->element_cursor_holder() : nullptr;
-                        cursor && cursor->container.get() == array_storage.get() &&
-                        cursor->container_element_type == element_constraint) {
-                        cursor->repoint_element(i);
-                    } else {
-                        *loop_var_ptr = script_value::make_element_reference(array_storage, i, engine_, element_constraint);
-                        script_value::bind_view(*loop_var_ptr);
+                    if (!use_slot || !loop_var_ptr->repoint_element_cursor(array_storage.get(), element_constraint.get(), i)) {
+                        *loop_var_ptr = detail::range_element_reference(array_storage, i, element_constraint, engine_);
                     }
+                    if (untyped_declared) [[unlikely]] { detail::declare_untyped_element_reference(*loop_var_ptr, element_constraint, engine_); }
                     if (stmt->element_type) {   // a T& binds an element holding a T (KEEP BYTE-PARALLEL with vm exec_iter_next)
-                        auto bound = detail::range_for_bind(*loop_var_ptr, stmt->element_type, true, stmt->variable_name, engine_);
+                        auto bound = detail::range_for_bind(*loop_var_ptr, stmt->element_type, true, stmt->variable_name, engine_, stmt->is_const);
                         if (!bound) { pop_scope(); return bound.error_value(); }
+                        *loop_var_ptr = std::move(bound.value());   // the reference as declared (the vm lands it at the mint)
+                    }
+                    if (untyped_declared && stmt->binds_map_entry) [[unlikely]] {   // KEEP BYTE-PARALLEL with vm_backend::iter_next_untyped
+                        auto pair = detail::untyped_element_pair(std::move(*loop_var_ptr), *untyped_declared, true, engine_);
+                        if (!pair) { pop_scope(); return pair.error_value(); }
+                        *loop_var_ptr = std::move(pair.value());
                     }
                 } else {
                     // Copy binding: values deep-copy per iteration, shared_ptr
                     // elements share (for (auto e : registry) e.hurt() mutates)
-                    script_value element = array_storage->kind() == script_array::kind_t::obj
-                        ? clone_for_assignment(array_storage->get(i, engine_))   // object slots deep-copy like boxed elements
-                        : array_storage->is_typed()
-                        ? array_storage->get(i, engine_)   // raw buffer read
-                        : clone_for_assignment(array_storage->values()[i]);
+                    script_value element = untyped_declared ? detail::untyped_range_element(*untyped_declared, array_storage, i, false, stmt->element_type.get(), engine_)
+                                                            : detail::range_element_copy(*array_storage, i, stmt->element_type.get(), engine_);
                     if (stmt->element_type) {   // T x : takes each element as T x = element; would
                         auto bound = detail::range_for_bind(std::move(element), stmt->element_type, false, stmt->variable_name, engine_);
                         if (!bound) { pop_scope(); return bound.error_value(); }
                         element = std::move(bound.value());
+                    }
+                    if (untyped_declared && stmt->binds_map_entry) [[unlikely]] {
+                        auto pair = detail::untyped_element_pair(std::move(element), *untyped_declared, false, engine_);
+                        if (!pair) { pop_scope(); return pair.error_value(); }
+                        element = std::move(pair.value());
                     }
                     *loop_var_ptr = std::move(element);
                 }
@@ -6782,7 +7334,8 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
             }
 
             // Live size each iteration: the body can alias and shrink the shared string
-            for (size_t i = resume_index; i < text_size(); ++i) {
+            for (size_t i = resume_index; !is_unwinding_ && i < text_size(); end_pass(), ++i) {
+                note_running_statement(stmt);
                 if (execution_limit_exhausted()) [[unlikely]] {
                     pop_scope();
                     return execution_limit_failure();
@@ -6844,11 +7397,10 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
         // vm_backend::iter_next_map_entry; detail/map_entry_binding.hpp)
         auto& map_storage = container.get_map_storage();
         const type_info* map_tag = container.get_type_info();
-        const type_info_ptr map_value_type = map_tag ? map_tag->value_type() : nullptr;
+        const type_info_ptr map_value_type = untyped_declared ? detail::declared_element_type(*untyped_declared) : map_tag ? map_tag->value_type() : nullptr;
 
         if (!map_storage->empty()) {
-            std::shared_ptr<class_definition> pair_class;
-            if (!stmt->binds_map_entry) {
+            if (!stmt->binds_map_entry || untyped_declared) {   // an untyped map's binding reads the pair, whose value is declared
                 pair_class = detail::map_entry_pair_class(*engine_);
                 if (!pair_class) {
                     pop_scope();
@@ -6875,10 +7427,11 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
             }
 
             size_t entry_index = 0;
-            for (auto it = map_storage->begin(); it != map_storage->end(); ++it, ++entry_index) {
+            for (auto it = map_storage->begin(); !is_unwinding_ && it != map_storage->end(); end_pass(), ++it, ++entry_index) {
                 if (entry_index < resume_index) {
                     continue;   // fast-forward to the suspended entry
                 }
+                note_running_statement(stmt);
                 if (execution_limit_exhausted()) [[unlikely]] {
                     pop_scope();
                     return execution_limit_failure();
@@ -6890,18 +7443,24 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
                     // First replayed iteration: the loop variable is already restored;
                     // the body dispatch below fast-forwards to the yield point
                     replaying = false;
-                } else if (stmt->binds_map_entry) {
+                } else if (stmt->binds_map_entry && !untyped_declared) {
                     const auto& entry = *it;
-                    if (!detail::reaim_map_entry_cursor(loop_var_ptr, map_storage, entry.first, map_value_type)) {
+                    if (!detail::reaim_map_entry_cursor(loop_var_ptr, map_storage, entry.first, &entry.second, map_value_type)) {
                         *loop_var_ptr = script_value::make_map_entry_reference(map_storage, entry.first, &entry.second, engine_, map_value_type);
+                        if (untyped_declared) [[unlikely]] { detail::declare_untyped_element_reference(*loop_var_ptr, map_value_type, engine_); }
                         script_value::bind_view(*loop_var_ptr);
                     }
                 } else {
+                    if (untyped_declared) [[unlikely]] { detail::hold_declared_entry(*untyped_declared, it->first, it->second, engine_); }
                     script_value first = make_value();
                     script_value second = make_value();
                     detail::map_entry_pair_halves(map_storage, *it, stmt->is_reference, map_value_type, engine_, first, second);
+                    if (untyped_declared) [[unlikely]] { detail::declare_untyped_element_reference(second, map_value_type, engine_); }
                     if (!detail::reuse_map_entry_pair(loop_var_ptr, pair_class.get(), first, second)) {
-                        *loop_var_ptr = detail::mint_map_entry_pair(pair_class, std::move(first), std::move(second), engine_);
+                        auto bound = detail::range_for_bind_entry(detail::mint_map_entry_pair(pair_class, std::move(first), std::move(second), engine_),
+                                                                  stmt->element_type, stmt->is_reference, stmt->variable_name, engine_, stmt->is_const);
+                        if (!bound) { pop_scope(); return bound.error_value(); }
+                        *loop_var_ptr = std::move(bound.value());
                     }
                 }
 
@@ -6963,7 +7522,8 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
                 loop_var_ptr = environment_->get_value_ptr(stmt->variable_name_id);
             }
 
-            while (replaying || !handle->done()) {
+            for (; !is_unwinding_ && (replaying || !handle->done()); end_pass()) {
+                note_running_statement(stmt);
                 const bool resume_body = replaying;
                 loop_var_ptr = loop_variable();
                 if (replaying) {
@@ -7025,31 +7585,41 @@ checked_result<void> interpreter::run_range_for_stmt(range_for_stmt* stmt) {
     return {};
 }
 
-// The storage a T& producer (a `-> T&` return, a reference parameter's default) binds when its operand names it: a variable
-// (its slot or environment cell, boxed on demand, or a hybrid's bare C++ property) or an owner-pinned lvalue chain. nullopt:
-// the operand names no storage. KEEP BYTE-PARALLEL with the vm's exec_ref_return_bind / exec_ref_return_lvalue
+// KEEP in step with the VM's normal form (vm_normalize.cpp)
+expression* interpreter::read_operand(const expression& operation, const expression_ptr& operand) {
+    if (!detail::binds_operand(*engine_, operation) && !detail::operand_is_argument(*engine_, operation)) { return operand.get(); }
+    auto [held, first] = operand_places_.try_emplace(operand.get());
+    if (first) { held->second = {operand, detail::operand_place(*engine_, operand)}; }
+    return held->second.second ? held->second.second.get() : operand.get();
+}
+checked_result<void> interpreter::bind_operand(const script_value& self, uint64_t id, script_value& operand) {
+    return detail::bind_operand(operand, self, id, guard_frame(call_stack_.size()), detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_, !parallel_worker_);
+}
+
+checked_result<void> interpreter::bind_table_operand(const script_value& taker, std::string_view name, script_value& operand) {
+    return detail::bind_table_operand(operand, taker, name, guard_frame(call_stack_.size()), detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, environment_.get(), engine_, string_symbolizer_);
+}
+// A registered operator's call, its right operand bound as a call's argument is. KEEP BYTE-PARALLEL with the vm's
+checked_result<script_value> interpreter::table_operator_call(const script_value& taker, std::string_view name, const script_value& left, const script_value& operand) {
+    std::vector<script_value> args = {left, operand};
+    if (detail::deferred_argument(operand)) { JAISCRIPT_TRY(bind_table_operand(taker, name, args[1])); }
+    return call_value(taker.as_function(), args);
+}
+
+// The storage a name (its slot or environment cell, boxed on demand, or a hybrid's bare C++ property) or a chain to a member names. nullopt:
+// it names none. KEEP BYTE-PARALLEL with the vm's exec_ref_return_bind / named_storage_reference
 std::optional<checked_result<script_value>> interpreter::named_storage_reference(expression* value) {
     if (value->get_type() == node_type::identifier_expr) {
         auto* ident = static_cast<identifier_expr*>(value);
-        script_value* storage = nullptr;
-        if (ident->global_qualified) {
-            // ::name - GLOBAL env only (slots, captures, member scope all skipped)
-            storage = program_scope()->get_value_ptr(ident->symbol_id);
-        } else {
-            if (ident->slot_index != SIZE_MAX && !call_stack_.empty()) {
-                storage = call_stack_.back().get_local(ident->slot_index);
-            }
-            if (!storage) {
-                storage = environment_->get_value_ptr(ident->symbol_id);
-            }
+        if (script_value* storage = resolve_local_or_env(ident->binding.slot_index, ident->symbol_id, ident->binding.global_qualified)) {
+            return checked_result<script_value>(ident->binding.global_qualified ? share_boxed_slot(*storage) : bare_name_reference(ident->symbol_id, *storage));
         }
-        if (storage) { return checked_result<script_value>(share_boxed_slot(*storage)); }
-        if (auto minted = bind_bare_cpp_property_ref(ident->symbol_id, ident->global_qualified)) { return minted; }
+        if (auto minted = bind_bare_cpp_property_ref(ident->symbol_id, ident->binding.global_qualified)) { return minted; }
         if (auto method = bare_method_reference_error(ident)) { return checked_result<script_value>(method->error_value()); }
         return checked_result<script_value>(make_error_code(runtime_error_code::undefined_variable),
             environment_->undefined_text(ident->symbol_id, "Cannot take reference of undefined variable"), ident->symbol_id);
     }
-    if (!detail::is_ref_bindable_lvalue(value)) { return std::nullopt; }
+    if (!detail::is_member_final_ref_lvalue(value)) { return std::nullopt; }
     auto resolved = detail::resolve_ref_lvalue(value, detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()},
         environment_.get(), engine_, string_symbolizer_);
     if (resolved) { return std::move(resolved); }
@@ -7072,14 +7642,15 @@ std::optional<checked_result<script_value>> interpreter::static_storage_referenc
 
 template<bool Replaying>
 checked_result<void> interpreter::visit_return_stmt_t(return_stmt* stmt) {
-    if (stmt->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(stmt, stmt->const_check)); }
+    if (stmt->const_check) [[unlikely]] { JAISCRIPT_TRY(const_guard_at(stmt, stmt->const_check, Replaying)); }
     std::optional<script_value> out;
     if (stmt->value) {
         if (stmt->binds_reference) {
             // Ref-return producer: bind the operand as a reference instead of
             // evaluating a copy. KEEP semantics parallel with the vm's
             // exec_ref_return_bind/exec_ref_return_lvalue.
-            if (auto bound = named_storage_reference(stmt->value.get())) {
+            if (stmt->value->get_type() == node_type::identifier_expr) {
+                auto bound = named_storage_reference(stmt->value.get());
                 if (!*bound) { return bound->error_value(); }
                 out.emplace(std::move(bound->value()));
             } else if (stmt->value->get_type() == node_type::member_expr && static_cast<const member_expr*>(stmt->value.get())->is_static) {
@@ -7119,11 +7690,11 @@ checked_result<void> interpreter::visit_return_stmt_t(return_stmt* stmt) {
     if (!detail::return_value_plain(*out) && !stmt->binds_reference && !call_stack_.empty()) {
         uint8_t operand_class = stmt->return_operand_class;
         if (operand_class == detail::return_operand_unclassified) {
-            operand_class = source_class(stmt->value.get());
+            operand_class = detail::classify_returned(stmt->value.get(), [this](const call_expr& call) { return detail::call_returns_class_value(call, *engine_); });
             if (operand_class == detail::return_operand_ident && call_stack_.back().function) {
                 const auto* ident = static_cast<const identifier_expr*>(stmt->value.get());
                 for (const auto& p : call_stack_.back().function->parameters()) {
-                    if (!p.is_reference && p.slot_index == ident->slot_index && (!p.type || p.type->may_own_instance())) { operand_class = detail::return_operand_parameter; break; }
+                    if (!p.is_reference && p.slot_index == ident->binding.slot_index && (!p.type || p.type->may_own_instance())) { operand_class = detail::return_operand_parameter; break; }
                 }
             }
             stmt->return_operand_class = operand_class;
@@ -7133,16 +7704,18 @@ checked_result<void> interpreter::visit_return_stmt_t(return_stmt* stmt) {
         if (operand_class == detail::return_operand_ident ||
             (operand_class == detail::return_operand_parameter && !detail::move_runs_copy_constructor(*out))) {
             auto* ident = static_cast<identifier_expr*>(stmt->value.get());
-            if (!ident->global_qualified && ident->slot_index != SIZE_MAX) {
-                if (script_value* payload = detail::return_own_slot_payload(call_stack_.back().get_local(ident->slot_index), *out)) {
+            if (ident->binding.slot_index != SIZE_MAX) {
+                if (script_value* payload = detail::return_own_slot_payload(call_stack_.back().get_local(ident->binding.slot_index), *out)) {
                     *payload = make_value();
                     moved = true;
+                    detail::value_local_leaves(*out, true);   // the object outlives its local
                 }
             }
         }
         if (!moved) {
             const script_defined_function* fn = call_stack_.back().function;
             detail::materialize_return_value(*out, detail::return_operand_copies(operand_class, *out), fn ? fn->return_type.get() : nullptr);
+            if (is_unwinding_) [[unlikely]] { return {}; }   // the copy threw: the return never completes
         }
     }
 
@@ -7163,7 +7736,7 @@ checked_result<void> interpreter::visit_return_stmt_t(return_stmt* stmt) {
                     *out = out->deref();
                 }
                 // A storage-matching primitive is the identity
-                if (!detail::return_conv_identity(conv, *out)) {
+                if (!detail::return_conv_identity(conv, *out, fn->return_type.get())) {
                     auto converted = try_convert_for_parameter(*out, fn->return_type,
                         detail::slot_site{detail::slot_kind::return_value, {}, fn->name}, detail::uniquely_held(*out) ? &*out : nullptr);
                     if (!converted) {
@@ -7178,6 +7751,8 @@ checked_result<void> interpreter::visit_return_stmt_t(return_stmt* stmt) {
         }
     }
 
+    full_expression_->release();   // the return's own expression ends ahead of the jump: a destructor that throws stops it (KEEP BYTE-PARALLEL with vm_compiler::compile_return)
+    if (is_unwinding_) [[unlikely]] { return {}; }
     returnValue_ = std::move(*out);
     hasReturnValue_ = true;
     return {};
@@ -7237,9 +7812,11 @@ checked_result<void> interpreter::visit_try_stmt(try_stmt* stmt) {
             try_result = dispatch_stmt(stmt->try_block.get());
         } catch (const std::exception& e) {
             while (valueStack_.size() > try_stack_mark) { (void)valueStack_.pop(); }
-            if (auto* se = dynamic_cast<const script_exception*>(&e)) { current_exception_ = *se; }
-            else { current_exception_ = script_exception(detail::native_exception_text(e)); detail::engine_access::set_exception_kind(*current_exception_, error_kind::host); }
-            active_exception_value_ = make_value(std::string(detail::native_exception_text(e)));
+            if (!resume_throw_from_host(e)) {
+                if (auto* se = dynamic_cast<const script_exception*>(&e)) { current_exception_ = *se; }
+                else { current_exception_ = script_exception(detail::native_exception_text(e)); detail::engine_access::set_exception_kind(*current_exception_, error_kind::host); }
+                active_exception_value_ = make_value(std::string(detail::native_exception_text(e)));
+            }
             is_unwinding_ = true;
         }
     }
@@ -7331,6 +7908,11 @@ checked_result<void> interpreter::visit_try_stmt(try_stmt* stmt) {
                 catch_env_pushed = true;
             }
         }
+        if (!caught_scope) {   // an unnamed handler keeps its exception too
+            caught_scope.emplace();
+            handled_errors_.push_back(&*caught_scope);
+        }
+        caught_scope->keep_handled(current_exception_, active_exception_value_);
 
         // Execute catch block
         auto catch_result = resuming_catch ? dispatch_stmt_resuming(stmt->catch_block.get())
@@ -7356,6 +7938,10 @@ checked_result<void> interpreter::visit_try_stmt(try_stmt* stmt) {
                 coroutine_state(*active_coroutine_, engine_).push_replay(stmt, rp_catch, 0, {}, nullptr,
                     active_exception_value_ ? *active_exception_value_ : make_value());
             }
+            // the caught value is the parked handler's alone: the code the suspension returns to, and a try it runs on the resume
+            // ahead of this one, hold no copy that would outlive the handler
+            current_exception_ = saved_exception;
+            active_exception_value_ = saved_exception_value;
             current_catch_var_id_ = saved_catch_var_id;
             return {};
         }
@@ -7396,22 +7982,23 @@ checked_result<void> interpreter::visit_switch_stmt(switch_stmt* stmt) {
     // Coroutine resume: re-enter the matched body (or the suspended condition / case value)
     // instead of re-evaluating the condition and the case values (each runs once)
     uint32_t resume_phase = rp_none;
-    size_t resume_case = 0;
+    size_t resume_index = 0;
     script_value switch_value;
-    std::shared_ptr<environment> resumed_case_env;
+    std::shared_ptr<environment> resumed_body_env;
     if (active_coroutine_) {
         auto& coro_state = coroutine_state(*active_coroutine_, engine_);
         if (auto* cont = coro_state.peek_continuation(stmt)) {
             resume_phase = cont->phase;
-            resume_case = cont->index;
+            resume_index = cont->index;
             if (!cont->partial.empty()) switch_value = cont->partial[0];
-            resumed_case_env = cont->saved_env;
+            resumed_body_env = cont->saved_env;
             coro_state.pop_continuation();
         }
     }
 
     // Evaluate the switch condition
     if (resume_phase == rp_none || resume_phase == rp_cond) {
+        const full_expression whole(*this, stmt->condition.get());
         auto cond_result = resume_phase == rp_cond ? replay_expression(stmt->condition.get())
                                                    : dispatch_expr(stmt->condition.get());
         if (!cond_result) [[unlikely]] {
@@ -7423,174 +8010,77 @@ checked_result<void> interpreter::visit_switch_stmt(switch_stmt* stmt) {
         resume_phase = rp_none;
     }
 
-    // Save and set switch state
-    bool old_in_switch = in_switch_;
-    bool old_should_fallthrough = should_fallthrough_;
-    in_switch_ = true;
-    should_fallthrough_ = false;
-
-    {
-        bool matched = false;
-        bool executed_case = false;
-
-        // Check each case. A resume into a case body enters it directly: neither the
-        // condition nor any case value is evaluated a second time.
-        const bool resuming_body = resume_phase == rp_case_body;
-        const size_t case_start = (resume_phase == rp_default_body) ? stmt->cases.size()
-                                : (resume_phase == rp_none) ? 0 : resume_case;
-        for (size_t case_idx = case_start; case_idx < stmt->cases.size(); ++case_idx) {
-            const auto& case_stmt = stmt->cases[case_idx];
-            bool case_matches = false;
-            if (resuming_body && case_idx == resume_case) {
-                case_matches = true;   // the suspended case: straight back into its body
-            } else {
-                // Evaluate case value
-                auto result = (resume_phase == rp_case_value && case_idx == resume_case)
-                    ? replay_expression(case_stmt->value.get())
-                    : dispatch_expr(case_stmt->value.get());
-                if (!result) {
-                    in_switch_ = old_in_switch;
-                    should_fallthrough_ = old_should_fallthrough;
-                    if (is_yield_signal(result)) {
-                        park_operands(stmt, rp_case_value, case_idx, {switch_value});
-                        return {};
-                    }
-                    return result;
-                }
-                script_value case_value = pop_value();
-                if (is_unwinding_) {   // the case value threw: it is compared with nothing
-                    in_switch_ = old_in_switch;
-                    should_fallthrough_ = old_should_fallthrough;
-                    return {};
-                }
-
-                // A case matches when the language's == holds (KEEP BYTE-PARALLEL with vm_backend::exec_case_eq)
-                auto equal = language_equal(switch_value, case_value);
-                if (!equal) {
-                    in_switch_ = old_in_switch;
-                    should_fallthrough_ = old_should_fallthrough;
-                    return equal.error_value();
-                }
-                case_matches = equal.value();
-            }
-
-            // Execute case if it matches OR if we're falling through from a previous case
-            if (case_matches || (executed_case && should_fallthrough_)) {
-                matched = true;
-                executed_case = true;
-
-                // Reset fallthrough flag for this case (will be set again if case contains fallthrough statement)
-                should_fallthrough_ = false;
-
-                // Create a new scope for the case body (like an if statement); a resume
-                // re-enters the scope its suspension parked
-                auto previous = environment_;
-                auto case_env = (resuming_body && case_idx == resume_case && resumed_case_env)
-                    ? resumed_case_env : block_environment(environment_);
-                environment_ = case_env;
-
-                try {
-                    // Execute case body
-                    auto case_result = dispatch_stmt(case_stmt.get());
-                    if (!case_result) {
-                        end_scope(case_env);
-                        environment_ = previous;
-                        in_switch_ = old_in_switch;
-                        should_fallthrough_ = old_should_fallthrough;
-                        return case_result;
-                    }
-
-                    // Release the case scope (runs case-local destructors) and restore.
-                    // On yield the scope must survive for coroutine resume — skip the release.
-                    if (hasYieldRequest_) {
-                        if (active_coroutine_) {
-                            coroutine_state(*active_coroutine_, engine_).push_replay(stmt, rp_case_body, case_idx, {switch_value}, case_env);
-                        }
-                        environment_ = previous;
-                        in_switch_ = old_in_switch;
-                        should_fallthrough_ = old_should_fallthrough;
-                        return {};
-                    }
-                    end_scope(case_env);
-                    environment_ = previous;
-
-                    // An explicit `break;` inside a case terminates the switch
-                    // (break-by-default already does this), so consume the request
-                    // here — it must NOT leak to an enclosing loop. A `continue;`
-                    // (and return/unwind) is left set so it propagates outward.
-                    if (hasBreakRequest_) {
-                        hasBreakRequest_ = false;
-                        break;  // Terminate the switch
-                    }
-
-                    // Propagate continue/return/unwind out of the switch immediately.
-                    if (hasContinueRequest_ || hasReturnValue_ || is_unwinding_) {
-                        break;
-                    }
-
-                    // Check if we should continue to next case (implicit break by default)
-                    if (!should_fallthrough_) {
-                        break;  // Stop executing further cases
-                    }
-                    // If should_fallthrough_ is true, continue to next iteration
-                } catch (...) {
-                    // Release and restore environment before re-throwing
-                    end_scope(case_env);
-                    environment_ = previous;
-                    throw;
-                }
-            }
+    struct switch_state_scope {
+        interpreter& self;
+        bool in_switch;
+        bool should_fallthrough;
+        ~switch_state_scope() {
+            self.in_switch_ = in_switch;
+            self.should_fallthrough_ = should_fallthrough;
         }
+    } state_scope{*this, in_switch_, should_fallthrough_};
+    in_switch_ = true;
 
-        // Execute default if no case matched OR if we're falling through from the last case
-        if ((!matched || (executed_case && should_fallthrough_)) && stmt->default_case) {
-            // Create a new scope for the default body
-            auto previous = environment_;
-            auto default_env = (resume_phase == rp_default_body && resumed_case_env)
-                ? resumed_case_env : block_environment(environment_);
-            environment_ = default_env;
-
-            try {
-                auto default_result = dispatch_stmt(stmt->default_case.get());
-                if (!default_result) {
-                    end_scope(default_env);
-                    environment_ = previous;
-                    in_switch_ = old_in_switch;
-                    should_fallthrough_ = old_should_fallthrough;
-                    return default_result;
-                }
-
-                // Release the default scope (runs its destructors) and restore.
-                // On yield the scope must survive for coroutine resume — skip the release.
-                if (hasYieldRequest_) {
-                    if (active_coroutine_) {
-                        coroutine_state(*active_coroutine_, engine_).push_replay(stmt, rp_default_body, 0, {switch_value}, default_env);
-                    }
-                    environment_ = previous;
-                    in_switch_ = old_in_switch;
-                    should_fallthrough_ = old_should_fallthrough;
+    // The body to enter: the first case's whose value equals the subject, else default's (body_count: none). A resume into a body enters it:
+    // neither the condition nor any case value is evaluated a second time
+    size_t entered = resume_index;
+    if (resume_phase != rp_case_body) {
+        entered = stmt->default_case ? stmt->default_at : stmt->body_count();
+        for (size_t case_idx = resume_phase == rp_case_value ? resume_index : 0; case_idx < stmt->cases.size(); ++case_idx) {
+            const expression_ptr& value = stmt->cases[case_idx]->value;
+            const full_expression whole(*this, value.get());
+            auto result = resume_phase == rp_case_value && case_idx == resume_index ? replay_expression(value.get()) : dispatch_expr(value.get());
+            if (!result) {
+                if (is_yield_signal(result)) {
+                    park_operands(stmt, rp_case_value, case_idx, {switch_value});
                     return {};
                 }
-                end_scope(default_env);
-                environment_ = previous;
-
-                // Consume an explicit `break;` in default so it does not leak to
-                // an enclosing loop (continue/return/unwind still propagate).
-                if (hasBreakRequest_) {
-                    hasBreakRequest_ = false;
-                }
-            } catch (...) {
-                // Release and restore environment before re-throwing
-                end_scope(default_env);
-                environment_ = previous;
-                throw;
+                return result;
+            }
+            script_value case_value = pop_value();
+            if (is_unwinding_) { return {}; }   // the case value threw: it is compared with nothing
+            // A case matches when the language's == holds (KEEP BYTE-PARALLEL with vm_backend::exec_case_eq)
+            auto equal = language_equal(switch_value, case_value);
+            if (!equal) { return equal.error_value(); }
+            if (equal.value()) {
+                entered = stmt->body_of_case(case_idx);
+                break;
             }
         }
     }
 
-    // Restore switch state
-    in_switch_ = old_in_switch;
-    should_fallthrough_ = old_should_fallthrough;
+    // The bodies from there in the order written, while each falls through into the next: no label's value is read once one has matched
+    for (size_t body = entered; body < stmt->body_count(); ++body) {
+        should_fallthrough_ = false;   // set again by a fallthrough the body runs
+        auto previous = environment_;
+        auto body_env = resumed_body_env ? std::exchange(resumed_body_env, nullptr) : block_environment(environment_);
+        environment_ = body_env;
+        try {
+            statement* label = stmt->is_default(body) ? static_cast<statement*>(stmt->default_case.get()) : stmt->cases[stmt->case_of_body(body)].get();
+            auto ran = dispatch_stmt(label);
+            environment_ = previous;
+            if (!ran) {
+                end_scope(body_env);
+                return ran;
+            }
+            // On yield the scope survives for the resume; else its end runs the body's destructors
+            if (hasYieldRequest_) {
+                if (active_coroutine_) { coroutine_state(*active_coroutine_, engine_).push_replay(stmt, rp_case_body, body, {switch_value}, body_env); }
+                return {};
+            }
+            end_scope(body_env);
+        } catch (...) {
+            environment_ = previous;
+            end_scope(body_env);
+            throw;
+        }
+        // A `break;` ends the switch and never leaks to an enclosing loop; a continue, a return or an unwind goes on outward
+        if (hasBreakRequest_) {
+            hasBreakRequest_ = false;
+            break;
+        }
+        if (hasContinueRequest_ || hasReturnValue_ || is_unwinding_ || !should_fallthrough_) { break; }
+    }
     return {};
 }
 
@@ -7648,14 +8138,31 @@ checked_result<void> interpreter::visit_fallthrough_stmt(fallthrough_stmt* stmt)
     return {};
 }
 
+// KEEP BYTE-PARALLEL with vm_backend::declaring_class_code
+detail::class_code interpreter::declaring_class_code() const {
+    detail::class_code result;
+    const class_definition* const written_in = environment_->is_program_scope() ? nullptr : environment_->find_access_context();
+    if (!written_in) { return result; }
+    if (member_scope_.state == detail::member_scope_state::instance && member_scope_.this_storage) {
+        const script_value& self = member_scope_.this_storage->deref();
+        if (self.is_object() && !self.is_null()) {
+            result.object = self;
+            result.code_class = const_cast<class_definition*>(written_in)->shared_from_this();
+        }
+    } else if (member_scope_.state == detail::member_scope_state::statics && member_scope_.statics) {
+        result.code_class = member_scope_.statics->shared_from_this();
+    }
+    return result;
+}
+
 checked_result<void> interpreter::visit_function_decl(function_decl* decl) {
     if (decl->is_coroutine) {
         // Coroutine function - calling it returns a coroutine_handle instead of executing.
         // The shared function_decl copy the handle pins is identical on every execution
-        // of this declaration - mint it once per node.
+        // of this declaration in one run of its unit - mint it once per node and run.
         auto& func_decl_ptr = decl->coroutine_mint_cache;
         const unit_stamp decl_unit = current_unit();
-        if (!func_decl_ptr || func_decl_ptr->unit.id != decl_unit.id) {
+        if (!func_decl_ptr || func_decl_ptr->unit != decl_unit) {
             func_decl_ptr = std::make_shared<function_decl>(decl->location, decl->name, decl->name_id);
             func_decl_ptr->parameters = decl->parameters;
             func_decl_ptr->return_type = decl->return_type;
@@ -7664,68 +8171,12 @@ checked_result<void> interpreter::visit_function_decl(function_decl* decl) {
             func_decl_ptr->local_count = decl->local_count;
         }
 
-        auto closure_env = environment_;
-
-        // Nested (function-local) coroutine: the resumed body runs on its own call
-        // frame, so enclosing-frame slot locals are invisible to it. Snapshot them by
-        // value into a capture env, lambda-style: the first declaration builds the plan
-        // and patches those body identifiers to env lookups; later declarations replay it.
-        if (!call_stack_.empty()) {
-            if (!decl->outer_slot_plan_built) {
-                std::unordered_set<uint64_t> declared;
-                for (const auto& p : decl->parameters) {
-                    if (p.symbol_id == UINT64_MAX) {
-                        p.symbol_id = string_symbolizer_->intern(p.name);
-                    }
-                    declared.insert(p.symbol_id);
-                }
-                {
-                    detail::body_walker walker;
-                    walker.symbolizer = string_symbolizer_;
-                    walker.on_declared = [&declared](uint64_t id) { declared.insert(id); };
-                    walker.stmt(decl->body);
-                }
-                std::vector<identifier_expr*> to_patch;
-                std::unordered_set<uint64_t> seen;
-                detail::body_walker walker;
-                walker.symbolizer = string_symbolizer_;
-                walker.on_identifier = [&](identifier_expr* ident) {
-                    if (ident->slot_index == SIZE_MAX) return;
-                    if (declared.count(ident->symbol_id)) return;
-                    if (seen.insert(ident->symbol_id).second) {
-                        decl->outer_slot_plan.emplace_back(ident->symbol_id, ident->slot_index);
-                    }
-                    to_patch.push_back(ident);
-                };
-                walker.stmt(decl->body);
-                for (auto* ident : to_patch) {
-                    ident->slot_index = SIZE_MAX;
-                }
-                decl->outer_slot_plan_built = true;
-            }
-            if (!decl->outer_slot_plan.empty()) {
-                const size_t outer_slot_count = call_stack_.back().local_count();
-                std::shared_ptr<environment> captureEnv;
-                for (const auto& [sym, slot] : decl->outer_slot_plan) {
-                    if (slot < outer_slot_count) {
-                        if (script_value* slot_val = call_stack_.back().get_local(slot)) {
-                            if (!captureEnv) {
-                                // parented on the globals, as a lambda's capture environment is
-                                captureEnv = std::make_shared<environment>(get_global_environment(), string_symbolizer_);
-                            }
-                            captureEnv->define(sym, detail::clone_for_capture(slot_val->deref()));
-                        }
-                    }
-                }
-                if (captureEnv) {
-                    closure_env = captureEnv;
-                }
-            }
-        }
+        if (!environment_->is_program_scope()) { environment_->note_kept_name(decl->name_id); }   // KEEP BYTE-PARALLEL with the vm
         engine* eng = engine_;
         func_decl_ptr->unit = decl_unit;
         uint64_t coroutine_type_id = coroutine_handle_type_id_;
-        script_value functionValue = script_value::make_function(coroutine_mint{eng, coroutine_type_id, func_decl_ptr, closure_env}, engine_);
+        detail::class_code code = declaring_class_code();
+        script_value functionValue = script_value::make_function(coroutine_mint{eng, coroutine_type_id, func_decl_ptr, environment_, {}, {}, std::move(code.object), std::move(code.code_class)}, engine_);
 
         return detail::declare_script_function(*engine_, *decl, environment_, nullptr, std::move(functionValue));
     }
@@ -7733,9 +8184,13 @@ checked_result<void> interpreter::visit_function_decl(function_decl* decl) {
     // Don't capture any environment in the closure - just use nullptr (which also makes
     // the mint node-cacheable: every execution of this declaration under one unit is identical;
     // another unit executing the node, an includer of the same file, mints its own)
-    auto& scriptFunc = decl->mint_cache;
     const unit_stamp decl_unit = current_unit();
-    if (!scriptFunc || scriptFunc->unit.id != decl_unit.id) {
+    class_definition* const written_in = const_cast<class_definition*>(environment_->find_access_context());   // a function declared in a method body: that class
+    // declared in a body or a block: that scope is the function's own (lexical lookup), so each run of the declaration mints its function
+    const bool scoped = !environment_->is_program_scope();
+    std::shared_ptr<script_defined_function> minted;
+    auto& scriptFunc = scoped ? minted : decl->mint_cache;
+    if (!scriptFunc || scriptFunc->unit.id != decl_unit.id || scriptFunc->access_class != written_in) {
         scriptFunc = std::make_shared<script_defined_function>(
             decl->name,
             shared_parameters_for(decl),
@@ -7744,10 +8199,21 @@ checked_result<void> interpreter::visit_function_decl(function_decl* decl) {
             nullptr,  // No closure needed - environment stack handles everything
             decl->local_count  // Slot count for stack allocation
         );
-        detail::stamp_local_alias_homes(*scriptFunc);
+        detail::stamp_local_alias_homes(*scriptFunc, scoped);
+    }
+    if (scoped) {
+        scriptFunc->declaring_scope = environment_;
+        scriptFunc->declaring_scope_raw = environment_.get();
+        environment_->note_kept_name(decl->name_id);
+        if (detail::class_code code = declaring_class_code(); !code.object.is_null()) {
+            scriptFunc->captured_this = std::move(code.object);
+            scriptFunc->captures_this = true;
+        } else if (code.code_class) {   // its calls read the class's statics ahead of the globals, as the static method does
+            scriptFunc->closure_env = std::make_shared<environment>(environment_, env_symbolizer_, std::move(code.code_class));
+        }
     }
     scriptFunc->unit = decl_unit;
-    scriptFunc->block_defined = environment_->block_scope();
+    scriptFunc->access_class = written_in;
     scriptFunc->declared = true;
     scriptFunc->line = decl->location.line;
     scriptFunc->context = engine_->host_entry_generation();
@@ -7777,6 +8243,7 @@ checked_result<void> interpreter::visit_class_decl(class_decl* decl) {
                 ~env_restore() { self.environment_ = std::move(previous); }
             } restore{*this, environment_};
             if (env) { environment_ = env; }
+            const full_expression whole(*this, e.get());
             note_running_statement(e.get());   // an initializer's failure stands at its own line, as the vm's frame for it does
             auto evaluated = dispatch_expr(e.get());
             if (!evaluated) {
@@ -7818,7 +8285,7 @@ checked_result<void> interpreter::visit_namespace_decl(namespace_decl* decl) {
     if (!ns_data) {
         ns_data = std::make_shared<script_namespace_data>();
     }
-    detail::namespace_scope(*engine_, *ns_data, decl->name_id);
+    detail::namespace_view(*engine_, decl->name_id, current_unit(), detail::opens_namespace_view(*decl));   // the unit's code here reads the members there are now (KEEP BYTE-PARALLEL with the vm)
 
     // Process all declarations within the namespace
     // Functions, variables, and classes are stored in the namespace_data registry
@@ -7891,7 +8358,13 @@ checked_result<void> interpreter::visit_namespace_decl(namespace_decl* decl) {
             if (debug_hook_ && debug_hook_->wants_statement(static_cast<uint32_t>(var_decl->location.line))) [[unlikely]] {
                 (void)debug_hook_->on_statement(var_decl, static_cast<int>(call_stack_.size()));
             }
-            JAISCRIPT_TRY(visit_variable_decl(var_decl));
+            {   // the closures its initializer makes close over the unit's view (KEEP BYTE-PARALLEL with the vm's closure_proto::namespace_view)
+                struct top_level_scope { bool& flag; bool saved; ~top_level_scope() { flag = saved; } } top_level{namespace_top_level_, namespace_top_level_};
+                namespace_top_level_ = true;
+                const full_expression whole(*this, var_decl);
+                JAISCRIPT_TRY(visit_variable_decl(var_decl));
+            }
+            detail::note_namespace_member(*engine_, *ns_data, decl->name_id, var_decl->name_id, current_unit());   // KEEP BYTE-PARALLEL with the vm
             if (is_unwinding_) {
                 return {};
             }
@@ -7905,7 +8378,7 @@ checked_result<void> interpreter::visit_namespace_decl(namespace_decl* decl) {
 
             {   // its methods, constructors and initializers read the namespace's members by their bare names (KEEP BYTE-PARALLEL with the vm)
                 struct scope_swap { std::shared_ptr<environment>& slot; std::shared_ptr<environment> saved; ~scope_swap() { slot = std::move(saved); } } swap{environment_, environment_};
-                environment_ = detail::namespace_class_environment(*engine_, decl->name_id);
+                environment_ = detail::namespace_view(*engine_, decl->name_id, current_unit());
                 JAISCRIPT_TRY(dispatch_decl(class_decl_ptr));
             }
             detail::register_namespace_class(*engine_, *ns_data, *class_decl_ptr);
@@ -7916,8 +8389,8 @@ checked_result<void> interpreter::visit_namespace_decl(namespace_decl* decl) {
         } else if (member_decl->get_type() == node_type::generic_instance_decl) {
             // an instance's request runs nothing (KEEP BYTE-PARALLEL with the vm)
         } else if (member_decl->get_type() == node_type::enum_decl) {
-            detail::declare_namespace_enum(*engine_, *ns_data, decl->name_id, static_cast<const enum_decl&>(*member_decl));   // KEEP BYTE-PARALLEL with the vm
-
+            detail::declare_namespace_enum(*engine_, *ns_data, decl->name_id, static_cast<const enum_decl&>(*member_decl), current_unit());   // KEEP BYTE-PARALLEL with the vm
+            JAISCRIPT_TRY(detail::declare_waiting_instances(*engine_));
         } else {
             // Other declaration types (expressions, includes, etc.) - execute normally
             JAISCRIPT_TRY(dispatch_decl(member_decl.get()));
@@ -7928,21 +8401,24 @@ checked_result<void> interpreter::visit_namespace_decl(namespace_decl* decl) {
 }
 
 // The block-level statement form (the parser wraps every `expr;` inside a block as an
-// expression_decl): the value stays on the stack for a top-level implicit return
+// expression_decl): the value stays on the stack for a top-level implicit return, any other
+// goes here, ahead of the temporaries the statement keeps, which were made before it
 template<bool Replaying>
 checked_result<void> interpreter::visit_expression_decl_t(expression_decl* decl) {
     // A statement's value is not consumed: no read-back for an assignment expression (the
     // top-level implicit return hands the host the right-hand side, like the vm)
     struct restore_root { const expression*& root; const expression* saved; ~restore_root() { root = saved; } } restore{ unconsumed_root_, unconsumed_root_ };
     unconsumed_root_ = decl->expression.get();
+    const bool returned = unconsumed_root_ == returned_root_;   // asked first: a nested run's end clears it
     JAISCRIPT_TRY_ROOT(decl, decl->expression.get());
+    if (!returned && !is_unwinding_) { pop_value(); }
     return {};
 }
 
 // One include body for BOTH positions: statement (include_decl, value discarded by the
 // caller) and expression (include_expr, value IS the expression) — identical path
 // resolution, execution, and errors by construction.
-checked_result<void> interpreter::include_into_value_stack(expression* path_expr_node, const std::string& literal_path) {
+checked_result<void> interpreter::include_into_value_stack(expression* path_expr_node, const std::string& literal_path, const include_names& around) {
     // Get the engine reference
     auto engine_ptr = engine_;
     if (!engine_ptr) {
@@ -7997,7 +8473,7 @@ checked_result<void> interpreter::include_into_value_stack(expression* path_expr
     }
     nested_failure_.parked = false;
     try {
-        push_value(engine_ptr->execute_include_source(resolved_path, content, scope));
+        push_value(engine_ptr->execute_include_source(resolved_path, content, scope, *environment_, path, around));
     } catch (const std::exception& e) {
         return raise_nested_failure(e);
     }
@@ -8005,15 +8481,47 @@ checked_result<void> interpreter::include_into_value_stack(expression* path_expr
 }
 
 checked_result<void> interpreter::raise_native_exception(const std::exception& e) {
-    active_exception_value_ = make_value(std::string(detail::native_exception_text(e)));
-    if (const auto* thrown = dynamic_cast<const script_exception*>(&e)) {
-        current_exception_ = *thrown;
-    } else {
-        current_exception_ = script_exception(detail::native_exception_text(e)); detail::engine_access::set_exception_kind(*current_exception_, error_kind::host);
+    if (!resume_throw_from_host(e)) {
+        active_exception_value_ = make_value(std::string(detail::native_exception_text(e)));
+        if (const auto* thrown = dynamic_cast<const script_exception*>(&e)) {
+            current_exception_ = *thrown;
+        } else {
+            current_exception_ = script_exception(detail::native_exception_text(e)); detail::engine_access::set_exception_kind(*current_exception_, error_kind::host);
+        }
     }
     is_unwinding_ = true;
     push_value(make_value());
     return {};
+}
+
+// KEEP BYTE-PARALLEL with vm_backend::throw_unwind_to_host
+void interpreter::throw_unwind_to_host() {
+    script_exception raised = std::move(current_exception_.value());
+    std::optional<script_value> value = std::move(active_exception_value_);
+    std::vector<stack_trace_entry> trace = std::move(captured_trace_);
+    is_unwinding_ = false;
+    current_exception_.reset();
+    active_exception_value_.reset();
+    captured_trace_.clear();
+    trace_captured_ = false;
+    if (current_catch_var_id_ != 0 && !handled_errors_.empty() && handled_errors_.back()->handled()) {   // in a handler: its exception is the one active again
+        current_exception_ = handled_errors_.back()->handled();
+        active_exception_value_ = handled_errors_.back()->handled_value();
+    }
+    if (raised.thrown && value) { throw detail::script_throw_through_host(raised, engine_->hold(std::move(*value)), std::move(trace)); }
+    throw runtime_error(raised.what());
+}
+
+// KEEP BYTE-PARALLEL with vm_backend::resume_throw_from_host
+bool interpreter::resume_throw_from_host(const std::exception& e) {
+    const auto* carried = dynamic_cast<const detail::script_throw_through_host*>(&e);
+    if (!carried || carried->value.get_engine() != engine_) { return false; }
+    active_exception_value_ = carried->value.value();
+    current_exception_ = static_cast<const script_exception&>(*carried);
+    captured_trace_ = carried->trace;
+    trace_captured_ = !captured_trace_.empty();
+    is_unwinding_ = true;
+    return true;
 }
 
 // A failure of a nested run (include/import) re-raised in this run as if the nested code ran here: its runtime error
@@ -8038,11 +8546,11 @@ checked_result<void> interpreter::raise_nested_failure(const std::exception& e) 
 }
 
 checked_result<void> interpreter::visit_include_decl(include_decl* decl) {
-    return include_into_value_stack(decl->path_expr.get(), decl->path);
+    return include_into_value_stack(decl->path_expr.get(), decl->path, decl->around);
 }
 
 checked_result<void> interpreter::visit_include_expr(include_expr* expr) {
-    return include_into_value_stack(expr->path_expr.get(), expr->path);
+    return include_into_value_stack(expr->path_expr.get(), expr->path, expr->around);
 }
 
 // The import step both forms take (KEEP BYTE-PARALLEL with vm_backend::exec_import): the engine's check pass decides
@@ -8121,6 +8629,7 @@ checked_result<script_value> interpreter::execute_method_ast(std::shared_ptr<fun
                                                        method_env->get_access_context());
         auto handle = std::make_shared<coroutine_handle>(engine_);
         handle->set_function(ast, args, coro_env);
+        handle->settle_auto_arguments(*this, args);
         handle->set_receiver(std::move(this_obj));
         return make_coroutine_object(engine_, coroutine_handle_type_id_, handle);
     }
@@ -8156,18 +8665,21 @@ checked_result<void> interpreter::evaluate_field_initializers(strong_ptr<class_i
     // Support multiple inheritance by iterating over all parent classes
     // Skip this if parents were already processed (e.g., by multi-level super() chain handling)
     if (!skip_parent_recursion) {
-        for (const auto& parent : class_def->get_parent_classes()) {
+        const auto parents = class_def->get_parent_classes();   // copies, here and below: an initializer's code may reload the class
+        for (const auto& parent : parents) {
             auto parent_script_class = std::dynamic_pointer_cast<script_class_definition>(parent);
             if (parent_script_class) {
                 // Recursively evaluate parent field initializers
-                auto initialized = evaluate_field_initializers(instance, parent_script_class, init_env, false, aggregate);
+                const bool elsewhere = !parallel_worker_ && parent_script_class->namespace_scope() != class_def->namespace_scope();
+                auto initialized = evaluate_field_initializers(instance, parent_script_class, elsewhere ? detail::initializer_environment(*parent_script_class,
+                    script_value::make_class_object(*instance->get_class_definition(), instance, engine_), *engine_, string_symbolizer_) : init_env, false, aggregate);
                 if (!initialized) { return initialized.error_value(); }
             }
         }
     }
 
     // Now evaluate this class's field initializers
-    const auto& field_initializers = class_def->get_field_initializer_asts();
+    const auto field_initializers = class_def->get_field_initializer_asts();
 
     // Temporarily switch to the init environment for evaluation. Field initializers
     // run in the new instance's member scope (no call frame is pushed here), so the
@@ -8195,11 +8707,13 @@ checked_result<void> interpreter::evaluate_field_initializers(strong_ptr<class_i
 
     detail::dispatch_level_scope level_dispatch(*instance, class_def.get(), class_instance::cdtor_phase::construction);   // KEEP BYTE-PARALLEL with the vm
     // in a constructor's activation its frame is at the initializer; outside one (an aggregate, a reload) the class is a frame of its own
-    const bool in_activation = prologue_frame_ != SIZE_MAX && prologue_frame_ + 1 == call_stack_.size();
+    const bool in_activation = !aggregate && prologue_frame_ != SIZE_MAX && prologue_frame_ + 1 == call_stack_.size();
     std::optional<construction_trace_scope> level_trace;
     if (!in_activation) { level_trace.emplace(this, class_def->get_name(), nullptr); }
     auto initialize_field = [&](uint64_t field_id, const expression_ptr& initializer_ast) -> checked_result<void> {
+        if (is_unwinding_) { return {}; }   // an initializer above threw (its expression or its conversion): no later one runs
         if (in_activation) { call_stack_.back().current_node = initializer_ast.get(); } else { construction_traces_.back().node = initializer_ast.get(); }
+        const full_expression whole(*this, initializer_ast.get());
         auto result = dispatch_expr(initializer_ast.get());
         if (!result) {   // KEEP BYTE-PARALLEL with the vm: the initializer's own error, the class the frame it stands in
             if (!in_activation && !trace_captured_) { capture_stack_trace(); }
@@ -8210,11 +8724,12 @@ checked_result<void> interpreter::evaluate_field_initializers(strong_ptr<class_i
             instance->set_field(field_id, field_value);
             return {};
         }
-        instance->set_initialized_field(field_id, field_value);
+        instance->set_initialized_field(field_id, std::move(field_value));
         return {};
     };
 
     if (aggregate) [[unlikely]] {
+        pending_call_ctx_ = nullptr;   // the arguments are fields now: a copy constructor filling one is no call of this site
         return detail::aggregate_fill_own_fields(*instance, *class_def, *aggregate, engine_, initialize_field);
     }
     if (plan) {
@@ -8244,10 +8759,7 @@ void interpreter::apply_field_initializers(const strong_ptr<class_instance>& ins
     auto script_def = std::dynamic_pointer_cast<script_class_definition>(class_def);
     if (!script_def || !instance) { return; }
     auto this_value = script_value::make_class_object(*class_def, instance, engine_);
-    auto init_env = std::make_shared<environment>(get_global_environment(), string_symbolizer_);
-    init_env->define("this", this_value);
-    init_env->set_access_context(class_def.get());
-    auto initialized = evaluate_field_initializers(instance, script_def, init_env, false);
+    auto initialized = evaluate_field_initializers(instance, script_def, detail::initializer_environment(*script_def, this_value, *engine_, string_symbolizer_), false);
     if (!initialized) { throw runtime_error(format_error(initialized, *string_symbolizer_)); }
 }
 
@@ -8257,10 +8769,11 @@ struct interpreter::construction_lender final : detail::construction_host {
     std::shared_ptr<environment> entry_env;
     const detail::call_site_context* call_ctx = nullptr;   // the constructor call's site, while it names these arguments
     const std::vector<script_value>* call_args;
+    std::shared_ptr<environment> listed_scope;   // the initializer list's arguments were evaluated in
 
     explicit construction_lender(interpreter& a_self, const std::vector<script_value>* a_callArgs = nullptr) :
         detail::construction_host(a_self.engine_, a_self.string_symbolizer_, a_self.env_symbolizer_, a_self.current_call_depth_,
-                                  a_self.limits_->interpreter_call_depth_limit, a_self.is_unwinding_),
+                                  a_self.limits_->interpreter_call_depth_limit, a_self.is_unwinding_, a_self.handle_construction_),
         self(a_self),
         entry_env(a_self.environment_),
         call_args(a_callArgs) {
@@ -8269,6 +8782,18 @@ struct interpreter::construction_lender final : detail::construction_host {
         }
     }
     ~construction_lender() { self.environment_ = std::move(entry_env); }
+
+    interpreter::full_expression initializer_scope() { return {self, nullptr}; }
+
+    // a C++ base's constructor takes a T& from the place its initializer list names
+    struct base_call {
+        interpreter& self;
+        detail::call_site_context site;
+        pending_call_scope pending{self.pending_call_ctx_, &site};
+    };
+    base_call base_constructor_call(const constructor_initializer* init, const detail::construction_scope& scope, const std::vector<script_value>& args, const class_definition& base) {
+        return {self, {init ? &init->arguments : nullptr, &args, nullptr, base.get_name(), &scope.env}};
+    }
 
     void at(const ast_node* node) {
         if (self.prologue_frame_ != SIZE_MAX && self.prologue_frame_ + 1 == self.call_stack_.size()) { self.call_stack_.back().current_node = node; }
@@ -8281,7 +8806,7 @@ struct interpreter::construction_lender final : detail::construction_host {
             std::shared_ptr<environment> previous;
             ~env_restore() { self.environment_ = std::move(previous); }
         } restore{self, self.environment_};
-        self.environment_ = scope.env;
+        self.environment_ = listed_scope = scope.env;
         if (!self.call_stack_.empty()) { self.call_stack_.back().current_node = expr.get(); }
         auto result = self.dispatch_expr(expr.get());
         if (!result) { return result.error_value(); }
@@ -8292,8 +8817,8 @@ struct interpreter::construction_lender final : detail::construction_host {
     // its slots), then its body
     template <class Prologue>
     checked_result<void> run_constructor(const std::shared_ptr<script_class_definition>& level, const std::shared_ptr<function_decl>& ctor,
-                                         const std::vector<script_value>& args, const std::shared_ptr<environment>& definition_env,
-                                         const script_value& this_value, Prologue&& prologue) {
+                                         const std::vector<script_value>& args, const std::vector<expression_ptr>* written,
+                                         const std::shared_ptr<environment>& definition_env, const script_value& this_value, Prologue&& prologue) {
         interpreter::constructor_prologue_hook hook;
         hook.frame = self.call_stack_.size();
         hook.body = ctor->body.get();
@@ -8319,6 +8844,12 @@ struct interpreter::construction_lender final : detail::construction_host {
             ~owned_restore() { self.owned_args_ = saved; }
         } owned{self, self.owned_args_};
         if (&args != call_args) { self.owned_args_ = &args; }   // a list the construction built, not the caller's
+        struct written_restore {
+            interpreter& self;
+            decltype(interpreter::construction_arguments_) saved;
+            ~written_restore() { self.construction_arguments_ = saved; }
+        } written_scope{self, self.construction_arguments_};
+        self.construction_arguments_ = {&args, written ? written : call_ctx ? call_ctx->arg_exprs : nullptr, written ? listed_scope.get() : nullptr};
         auto ran = self.call_function(body, args, &method);
         if (!ran) { return ran.error_value(); }
         return {};
@@ -8343,27 +8874,36 @@ struct interpreter::construction_lender final : detail::construction_host {
     }
 
     bool owns_arguments(const std::vector<script_value>&) const { return call_ctx != nullptr; }
-    checked_result<void> bind_reference_arguments(const function_decl& ctor, std::vector<script_value>& args) override {
+    checked_result<void> bind_reference_arguments(const class_definition& cls, const function_decl& ctor, std::vector<script_value>& args) override {
         if (!call_ctx) { return {}; }
         call_frame* caller_locals = self.call_stack_.empty() ? nullptr : &self.call_stack_.back();
         for (size_t i = 0; i < ctor.parameters.size() && i < args.size() && i < call_ctx->arg_exprs->size(); ++i) {
-            if (!ctor.parameters[i].is_reference) { continue; }
-            if (const script_value* early = detail::early_bound_reference(args[i])) {
-                script_value bound = *early;
-                args[i] = std::move(bound);
-                continue;
-            }
-            script_value bound(std::monostate{}, self.engine_);
-            auto site = self.bind_site_reference((*call_ctx->arg_exprs)[i].get(), caller_locals, entry_env, bound);
-            if (!site) { return site.error_value(); }
-            if (site.value()) {
-                args[i] = std::move(bound);
-                continue;
-            }
-            script_value taken = detail::argument_for_binding(args[i], detail::arg_binding::reference);
-            JAISCRIPT_TRY(detail::bind_placeless_reference_argument(self.engine_, ctor, i, taken, !self.parallel_worker_));
-            args[i] = std::move(taken);
+            const expression* const written = (*call_ctx->arg_exprs)[i].get();
+            if (ctor.parameters[i].is_reference) { JAISCRIPT_TRY(bind_reference_argument(ctor, args, i, written, caller_locals)); }
+            const detail::ref_write_callee callee{ &ctor.parameters, ctor.body.get(), ctor.name, nullptr, false, {}, &ctor.initializers };
+            JAISCRIPT_TRY(detail::const_argument_guard(written, args[i], callee, cls.get_name(), i, self.guard_frame(self.call_stack_.size()), detail::caller_frame_view{caller_locals}, entry_env.get(), self.engine_,
+                                                       self.string_symbolizer_, !self.parallel_worker_));
         }
+        return {};
+    }
+    checked_result<void> bind_reference_argument(const function_decl& ctor, std::vector<script_value>& args, size_t i, const expression* written, call_frame* caller_locals) {
+        if (const script_value* early = detail::early_bound_reference(args[i])) {
+            script_value bound = *early;
+            args[i] = std::move(bound);
+            return {};
+        }
+        script_value bound(std::monostate{}, self.engine_);
+        auto site = self.bind_site_reference(written, caller_locals, entry_env, bound);
+        if (!site) { return site.error_value(); }
+        if (site.value()) {
+            args[i] = std::move(bound);
+            return {};
+        }
+        script_value taken = detail::argument_for_binding(args[i], detail::arg_binding::reference);
+        if (!detail::bind_picked_this(written, taken, detail::caller_frame_view{caller_locals}, entry_env.get(), self.engine_, self.string_symbolizer_)) {
+            JAISCRIPT_TRY(detail::bind_placeless_reference_argument(self.engine_, ctor, i, taken, !self.parallel_worker_));
+        }
+        args[i] = std::move(taken);
         return {};
     }
     checked_result<bool> initializer_place(detail::construction_scope& scope, const expression* argument, script_value& out) {
@@ -8383,6 +8923,49 @@ struct interpreter::construction_lender final : detail::construction_host {
     }
 };
 
+void interpreter::run_isolated_hook(void (*fn)(void*), void* ctx, std::string& inner_error) {
+    struct isolate_guard {
+        interpreter* self;
+        std::string& out;
+        std::optional<script_exception> exception;
+        std::optional<script_value> value;
+        std::vector<stack_trace_entry> trace;
+        bool trace_captured = false;
+        uint64_t catch_var = 0;
+        std::optional<error_propagator> run_error;
+        bool unwinding = false;
+        isolate_guard(interpreter* in, std::string& err) : self(in), out(err) {
+            exception = std::move(self->current_exception_);
+            self->current_exception_.reset();
+            value = std::move(self->active_exception_value_);
+            self->active_exception_value_.reset();
+            trace = std::move(self->captured_trace_);
+            self->captured_trace_.clear();
+            trace_captured = self->trace_captured_;
+            self->trace_captured_ = false;
+            catch_var = self->current_catch_var_id_;
+            self->current_catch_var_id_ = 0;
+            run_error = std::move(self->run_error_);
+            self->run_error_.reset();
+            unwinding = std::exchange(self->is_unwinding_, false);
+        }
+        ~isolate_guard() {
+            if (self->is_unwinding_ && self->current_exception_ && out.empty()) {
+                try { out = self->current_exception_->what(); } catch (...) {}
+            }
+            self->current_exception_ = std::move(exception);
+            self->active_exception_value_ = std::move(value);
+            self->captured_trace_ = std::move(trace);
+            self->trace_captured_ = trace_captured;
+            self->current_catch_var_id_ = catch_var;
+            self->run_error_ = std::move(run_error);
+            self->is_unwinding_ = unwinding;
+        }
+    };
+    isolate_guard guard(this, inner_error);
+    fn(ctx);
+}
+
 checked_result<script_value> interpreter::execute_callable(const script_callable& payload, const std::vector<script_value>& args) {
     arm_native_stack();
     detail::release_sync release_first(engine_);
@@ -8396,6 +8979,8 @@ checked_result<script_value> interpreter::execute_callable(const script_callable
         std::vector<stack_trace_entry> trace;
         bool trace_captured = false;
         uint64_t catch_var = 0;
+        std::optional<error_propagator> run_error;
+        bool unwinding = false;
         explicit unwind_park(interpreter* in) : self(in) {
             exception = std::move(self->current_exception_);
             self->current_exception_.reset();
@@ -8407,7 +8992,9 @@ checked_result<script_value> interpreter::execute_callable(const script_callable
             self->trace_captured_ = false;
             catch_var = self->current_catch_var_id_;
             self->current_catch_var_id_ = 0;
-            self->is_unwinding_ = false;
+            run_error = std::move(self->run_error_);
+            self->run_error_.reset();
+            unwinding = std::exchange(self->is_unwinding_, false);
         }
         ~unwind_park() {
             if (self->is_unwinding_ && self->current_exception_) { self->engine_->report_script_error(self->current_exception_->what(), {}); }
@@ -8416,11 +9003,12 @@ checked_result<script_value> interpreter::execute_callable(const script_callable
             self->captured_trace_ = std::move(trace);
             self->trace_captured_ = trace_captured;
             self->current_catch_var_id_ = catch_var;
-            self->is_unwinding_ = true;
+            self->run_error_ = std::move(run_error);
+            self->is_unwinding_ = unwinding;
         }
     };
     std::optional<unwind_park> park;
-    if (is_unwinding_) [[unlikely]] { park.emplace(this); }
+    if (is_unwinding_ || limits_->cleanup_depth != 0) [[unlikely]] { park.emplace(this); }   // a destructor body on the cleanup allowance too
     // A callable returns its result; what its statements leave on the value stack (an expression declaration's value, kept for
     // a block's statement boundary) is gone when it returns, so a destructor running in the middle of an expression never hands
     // the expression a value of its own
@@ -8457,9 +9045,10 @@ checked_result<script_value> interpreter::execute_callable(const script_callable
             if (!script_cls) {
                 return checked_result<script_value>(make_error_code(runtime_error_code::internal_error), "Constructor payload without script class definition");
             }
+            if (!script_cls->abstract_text().empty()) [[unlikely]] { return detail::raise_abstract_construction(*script_cls, engine_); }   // every construction comes here
             const bool waived = !parallel_worker_ && engine_->take_construction_access_waiver();
             if (script_cls->get_constructor_asts().empty()) {
-                if (auto made = detail::construct_literal_default(script_cls, args, engine_, current_call_depth_, limits_->interpreter_call_depth_limit)) {
+                if (auto made = detail::construct_literal_default(script_cls, args, engine_, current_call_depth_, limits_->interpreter_call_depth_limit, false)) {
                     return std::move(*made);
                 }
                 construction_lender host(*this);
@@ -8469,6 +9058,16 @@ checked_result<script_value> interpreter::execute_callable(const script_callable
         }
     }
     return checked_result<script_value>(make_error_code(runtime_error_code::internal_error), "Unknown callable kind");
+}
+
+// An owned list's arguments past the receiver are the call's own too: a prvalue among them is its parameter (KEEP BYTE-PARALLEL
+// with vm_backend::execute_callable_from's first)
+checked_result<script_value> interpreter::execute_callable_from(const script_callable& payload, const std::vector<script_value>& args, size_t first) {
+    if (first == 0 || owned_args_ != &args) { return execution_backend::execute_callable_from(payload, args, first); }
+    auto& owned = const_cast<std::vector<script_value>&>(args);
+    std::vector<script_value> rest(std::make_move_iterator(owned.begin() + static_cast<std::ptrdiff_t>(first)), std::make_move_iterator(owned.end()));
+    owned_args_scope scope{*this, &rest};
+    return execute_callable(payload, rest);
 }
 
 checked_result<script_value> interpreter::construct_instance(std::shared_ptr<script_class_definition> class_def,
@@ -8515,17 +9114,10 @@ std::optional<checked_result<script_value>> interpreter::bind_bare_cpp_property_
     if (global_qualified) {
         return std::nullopt;
     }
-    script_value* this_ptr = !env && member_scope_.state == detail::member_scope_state::instance && member_scope_.this_storage
+    const script_value* self = !env && member_scope_.state == detail::member_scope_state::instance && member_scope_.this_storage
         ? member_scope_.this_storage
         : (env ? env : environment_.get())->get_value_ptr(string_symbolizer_->get_this_id());
-    if (!this_ptr || !this_ptr->is_object() || this_ptr->is_null()) {
-        return std::nullopt;
-    }
-    auto instance = this_ptr->get_class_instance();
-    if (!instance || !detail::cpp_property_getter_id(instance.get(), symbol_id)) {
-        return std::nullopt;
-    }
-    return detail::bind_cpp_property_ref(*this_ptr, symbol_id, engine_, string_symbolizer_);
+    return detail::bind_bare_cpp_property_ref(self, symbol_id, engine_, string_symbolizer_, parallel_method_pins_);
 }
 
 // Resolves a call-site argument expression to the reference a T& binds: a static, a variable (its cell), a member of the
@@ -8549,7 +9141,7 @@ checked_result<bool> interpreter::bind_site_reference(const expression* argExpr,
         const uint64_t symbol_id = identExpr->symbol_id;
 
         // ::name ref args bind against the GLOBAL env only
-        if (identExpr->global_qualified) {
+        if (identExpr->binding.global_qualified) {
             script_value* g = program_scope()->get_value_ptr(symbol_id);
             if (!g) {
                 return checked_result<bool>(
@@ -8557,15 +9149,16 @@ checked_result<bool> interpreter::bind_site_reference(const expression* argExpr,
                     environment_->undefined_text(symbol_id, "Cannot take reference of undefined variable"), symbol_id
                 );
             }
+            if (engine_->function_cell(g)) [[unlikely]] { return function_reference_refusal(symbol_id); }
             return reference_to_storage(*g, out);
         }
 
         // Caller frame-slot local (env lookup can't see slot locals and would walk to
         // an unrelated same-named outer variable)
-        if (identExpr->slot_index != SIZE_MAX && caller_locals) {
-            if (script_value* slotPtr = caller_locals->get_local(identExpr->slot_index)) {
+        if (identExpr->binding.slot_index != SIZE_MAX && caller_locals) {
+            if (script_value* slotPtr = caller_locals->get_local(identExpr->binding.slot_index)) {
                 if (slot_out && !slotPtr->is_reference()) {   // an unboxed local: nothing else reaches it during a host call
-                    *slot_out = host_slot{ reinterpret_cast<const void*>(caller_index + 1), identExpr->slot_index };
+                    *slot_out = host_slot{ reinterpret_cast<const void*>(caller_index + 1), identExpr->binding.slot_index };
                     out = *slotPtr;
                     return true;
                 }
@@ -8588,17 +9181,22 @@ checked_result<bool> interpreter::bind_site_reference(const expression* argExpr,
             }
             auto member = detail::probe_member_scope(caller_state, caller_locals->scope_this,
                                                      caller_locals->scope_static, symbol_id,
-                                                     /*want_methods*/ false);
+                                                     /*want_methods*/ false, parallel_method_pins_);
             if (member) {
                 JAISCRIPT_TRY(detail::bare_member_access(member, symbol_id,
                                                          caller_env ? caller_env->find_access_context() : nullptr));
             }
             if (member.value_ptr) {
+                if (auto field = member.what == detail::member_probe_hit::kind::field
+                        ? detail::bare_field_reference(member.instance, symbol_id, *member.value_ptr, engine_) : std::nullopt) {
+                    out = std::move(*field);
+                    return true;
+                }
                 return reference_to_storage(*member.value_ptr, out);
             }
             // A C++ property binds the member itself / its accessors
             if (member.what == detail::member_probe_hit::kind::cpp_property) {
-                auto minted = detail::bind_cpp_property_ref(*caller_locals->scope_this, symbol_id, engine_, string_symbolizer_);
+                auto minted = detail::bind_cpp_property_ref(*caller_locals->scope_this, symbol_id, engine_, string_symbolizer_, parallel_method_pins_);
                 if (!minted) {
                     return minted.error_value();
                 }
@@ -8622,6 +9220,7 @@ checked_result<bool> interpreter::bind_site_reference(const expression* argExpr,
                     environment_->undefined_text(symbol_id, "Cannot take reference of undefined variable"), symbol_id
                 );
             }
+            if (engine_->function_cell(beyond)) [[unlikely]] { return function_reference_refusal(symbol_id); }
             return reference_to_storage(*beyond, out);
         }
 
@@ -8641,12 +9240,13 @@ checked_result<bool> interpreter::bind_site_reference(const expression* argExpr,
                 environment_->undefined_text(symbol_id, "Cannot take reference of undefined variable"), symbol_id
             );
         }
+        if (engine_->function_cell(argPtr)) [[unlikely]] { return function_reference_refusal(symbol_id); }   // KEEP BYTE-PARALLEL with vm_backend::bind_site_reference
         return reference_to_storage(*argPtr, out);
     }
 
-    // Field/subscript/chain lvalue argument: resolve through the shared helper into
+    // Field/subscript/chain lvalue argument or `this`: resolve through the shared helper into
     // an owner-pinned reference
-    if (argExpr && detail::is_ref_bindable_lvalue(argExpr)) {
+    if (detail::is_ref_bindable_argument(argExpr)) {
         auto resolved = detail::resolve_ref_lvalue(argExpr, detail::caller_frame_view{caller_locals},
                                                    caller_env.get(), engine_, string_symbolizer_);
         if (resolved) {
@@ -8699,19 +9299,20 @@ checked_result<script_value> interpreter::component_reference(const expression* 
         [this](script_value& storage) { return share_boxed_slot(storage); });
 }
 
-// Boxing a frame's slot on demand (a reference argument, a reference declaration) marks that frame: its exit checks the
-// cells it shared, as a frame whose locals a lambda captures by reference does
-script_value interpreter::share_boxed_slot(script_value& storage) {
-    if (!storage.is_reference() && !parallel_worker_) [[unlikely]] {
-        for (size_t i = call_stack_.size(); i-- > 0;) {
-            auto& locals = call_stack_[i].locals;
-            if (!locals.empty() && &storage >= locals.data() && &storage < locals.data() + locals.size()) {
-                call_stack_[i].boxed_cells = true;
-                break;
-            }
-        }
+script_value interpreter::share_boxed_slot(script_value& storage) { return share_boxed_env_storage(storage, engine_); }
+
+JAI_NOINLINE checked_result<bool> interpreter::function_reference_refusal(uint64_t symbol_id) {
+    return checked_result<bool>(make_error_code(runtime_error_code::invalid_reference), "{0}",
+                                string_symbolizer_->intern(detail::function_reference_text(string_symbolizer_->get_string(symbol_id))));
+}
+
+// A bare name's storage bound by reference: a field of the frame's receiver binds the field reference `this.name` binds
+// (detail::bare_field_reference), any other storage boxes in place and shares. KEEP BYTE-PARALLEL with vm_backend::bare_name_reference
+script_value interpreter::bare_name_reference(uint64_t symbol_id, script_value& storage) {
+    if (!storage.is_reference() && member_scope_.state == detail::member_scope_state::instance) {
+        if (auto field = detail::bare_field_reference(member_scope_.this_storage, symbol_id, storage, engine_)) { return std::move(*field); }
     }
-    return share_boxed_env_storage(storage, engine_);
+    return share_boxed_slot(storage);
 }
 
 checked_result<bool> interpreter::reference_to_storage(script_value& storage, script_value& out) {
@@ -8720,6 +9321,20 @@ checked_result<bool> interpreter::reference_to_storage(script_value& storage, sc
     // predates its escape mark (cross-execute global, C++ define, dynamic shape)
     out = share_boxed_slot(storage);
     return true;
+}
+
+// KEEP BYTE-PARALLEL with vm_backend::judge_const_parameter
+checked_result<void> interpreter::judge_const_argument(const script_defined_function& function, const std::vector<expression_ptr>* written, environment* caller_env, size_t i,
+                                                       const script_value& bound, size_t frame_index, unit_stamp caller_unit) {
+    if (!written || !caller_env || i >= written->size() || (*written)[i]->const_argument == 0) { return {}; }
+    unit_sync_scope unitSync{ this };
+    enter_unit(caller_unit);
+    const constructor_prologue_hook* const hook = pending_prologue_ && pending_prologue_->frame == frame_index && pending_prologue_->body == function.body.get() ? pending_prologue_ : nullptr;
+    const detail::ref_write_callee callee{ &function.parameters(), function.body.get(), function.name, nullptr, false, {}, hook ? &hook->ctor->initializers : nullptr };
+    const class_definition* const cls = member_scope_.statics;
+    return detail::const_argument_guard((*written)[i].get(), bound, callee,
+                                        cls ? std::string_view(cls->get_name()) : std::string_view(), i, guard_frame(frame_index),
+                                        detail::caller_frame_view{frame_index >= 1 ? &call_stack_[frame_index - 1] : nullptr}, caller_env, engine_, string_symbolizer_, !parallel_worker_);
 }
 
 // Stateless ref-param binding straight from the call-site arg expression. Kept out of
@@ -8771,32 +9386,32 @@ checked_result<void> interpreter::bind_reference_parameter(const parameter& para
         call_stack_[frame_index].set_local(param.slot_index, detail::make_reference_argument_temporary(param, *evaluated_arg, engine_));
         return {};
     }
+    if (script_value picked = evaluated_arg ? *evaluated_arg : script_value(std::monostate{}, engine_);
+        detail::bind_picked_this(argExpr, picked, detail::caller_frame_view{caller_locals}, caller_env.get(), engine_, string_symbolizer_)) {
+        call_stack_[frame_index].set_local(param.slot_index, std::move(picked));
+        return {};
+    }
 
-    return checked_result<void>(
-        make_error_code(runtime_error_code::invalid_reference),
-        "Cannot pass non-lvalue to reference parameter"
-    );
+    return detail::non_lvalue_argument_error(param, callee ? std::string_view(callee->name) : std::string_view(), string_symbolizer_);
 }
 
 // The prologue's scopes: the field initializers' (`this` and the class as the access context), and over it the initializer list's,
 // each parameter's name a cell over its slot, so what the prologue stores to a parameter the body reads
 checked_result<void> interpreter::run_constructor_prologue(constructor_prologue_hook& hook, size_t frame_index, const script_defined_function& function) {
     detail::construction_scope scope;
-    if (detail::prologue_evaluates(static_cast<const script_class_definition&>(*hook.level), *hook.ctor)) {
-        scope.members = std::make_shared<environment>(*hook.definition_env, env_symbolizer_);
-        scope.members->define(string_symbolizer_->get_this_id(), *hook.this_value);
-        scope.members->set_access_context(hook.level);
-        scope.env = scope.members;
-        for (const auto& param : function.parameters()) {
-            if (param.slot_index == SIZE_MAX) { continue; }
-            if (script_value* slot = call_stack_[frame_index].get_local(param.slot_index)) {
-                if (scope.env == scope.members) {
-                    scope.env = std::make_shared<environment>(scope.members, env_symbolizer_);
-                    scope.env->set_access_context(hook.level);
-                }
-                if (param.symbol_id == UINT64_MAX) { param.symbol_id = string_symbolizer_->intern(param.name); }
-                scope.env->define(param.symbol_id, share_boxed_slot(*slot));
+    scope.members = std::make_shared<environment>(*hook.definition_env, env_symbolizer_);
+    scope.members->define(string_symbolizer_->get_this_id(), *hook.this_value);
+    scope.members->set_access_context(hook.level);
+    scope.env = scope.members;
+    for (const auto& param : function.parameters()) {
+        if (param.slot_index == SIZE_MAX) { continue; }
+        if (script_value* slot = call_stack_[frame_index].get_local(param.slot_index)) {
+            if (scope.env == scope.members) {
+                scope.env = std::make_shared<environment>(scope.members, env_symbolizer_);
+                scope.env->set_access_context(hook.level);
             }
+            if (param.symbol_id == UINT64_MAX) { param.symbol_id = string_symbolizer_->intern(param.name); }
+            scope.env->define(param.symbol_id, share_boxed_slot(*slot));
         }
     }
     struct frame_restore {
@@ -8845,10 +9460,32 @@ checked_result<void> interpreter::bind_later_places(const script_defined_functio
     return {};
 }
 
-// A host callable's T& argument (execution_backend::host_reference_argument): the argument the call in flight passed, when
-// the callable received it (a callback a builtin makes with its own arguments did not), resolved as a T& parameter binds it
+// A host callable's T& argument (execution_backend::host_reference_argument): a const's is judged as the callable takes it (KEEP BYTE-PARALLEL
+// with the vm's)
 checked_result<script_value> interpreter::host_reference_argument(const std::vector<script_value>& args, size_t index, size_t offset,
-                                                                  host_slot& slot) {
+                                                                  host_slot& slot, bool written) {
+    checked_result<script_value> place = host_argument_place(args, index, offset, slot);
+    if (written && place && (slot.frame || place.value().is_reference())) {
+        if (auto ok = host_write_guard(args, index, &place.value()); !ok) { return ok.error_value(); }
+    }
+    return place;
+}
+
+checked_result<void> interpreter::host_write_guard(const std::vector<script_value>& args, size_t index, const script_value* bound) {
+    if (!pending_call_ctx_ || !pending_call_ctx_->arg_exprs) { return {}; }
+    const size_t first = reflected_ && !bound ? reflected_->offset(pending_call_ctx_->values, args) : 0;
+    if (first + index >= pending_call_ctx_->arg_exprs->size()) { return {}; }
+    if (!bound && (index >= args.size() || (!first && !detail::same_arguments(pending_call_ctx_->values, args)))) { return {}; }
+    const expression* const argument = (*pending_call_ctx_->arg_exprs)[first + index].get();
+    environment* const scope = (pending_call_ctx_->scope ? *pending_call_ctx_->scope : environment_).get();
+    if (!detail::const_place(argument, bound ? *bound : args[index], guard_frame(call_stack_.size()), detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}, scope, engine_,
+                             string_symbolizer_)) { return {}; }
+    return detail::const_place_refusal(argument, pending_call_ctx_->call ? detail::const_callee_name(pending_call_ctx_->call) : std::string(pending_call_ctx_->base), string_symbolizer_);
+}
+
+// The argument the call in flight passed, when the callable received it (a callback a builtin makes with its own arguments did not), resolved
+// as a T& parameter binds it
+checked_result<script_value> interpreter::host_argument_place(const std::vector<script_value>& args, size_t index, size_t offset, host_slot& slot) {
     slot = {};
     script_value none(std::monostate{}, engine_);
     const detail::call_site_context* ctx = pending_call_ctx_;
@@ -8863,14 +9500,18 @@ checked_result<script_value> interpreter::host_reference_argument(const std::vec
     if (const script_value* early = detail::early_bound_reference(passed)) {
         return *early;
     }
+    // it follows its element while the callee runs script, and so does the argument the call keeps, or its container would outlive its owner
+    script_value::bind_view(passed);
+    script_value::bind_view(args[index + offset]);
     const expression* argExpr = (*ctx->arg_exprs)[index].get();
     call_frame* caller_locals = call_stack_.empty() ? nullptr : &call_stack_.back();
     script_value bound(std::monostate{}, engine_);
-    auto site = bind_site_reference(argExpr, caller_locals, environment_, bound, &slot, call_stack_.empty() ? 0 : call_stack_.size() - 1);
+    auto site = bind_site_reference(argExpr, caller_locals, ctx->scope ? *ctx->scope : environment_, bound, &slot, call_stack_.empty() ? 0 : call_stack_.size() - 1);
     if (!site) {
         return site.error_value();
     }
     if (site.value()) {
+        script_value::bind_view(bound);
         return bound;
     }
     if (const auto* holder = detail::deferred_argument(passed)) {
@@ -8897,7 +9538,7 @@ void note_scope_slot(size_t slot, std::string_view name, std::vector<std::pair<s
 void note_scope_decl(const statement* d, std::vector<std::pair<size_t, std::string_view>>& out) {
     if (d->get_type() == node_type::variable_decl) {
         const auto* v = static_cast<const variable_decl*>(d);
-        if (!v->is_static) note_scope_slot(v->slot_index, v->name, out);
+        note_scope_slot(v->slot_index, v->name, out);
     } else if (d->get_type() == node_type::destructuring_decl) {
         const auto* dd = static_cast<const destructuring_decl*>(d);
         for (size_t i = 0; i < dd->names.size() && i < dd->slot_indices.size(); ++i) note_scope_slot(dd->slot_indices[i], dd->names[i].first, out);
@@ -9038,6 +9679,13 @@ script_value* interpreter::debug_local_storage(const std::string& name, size_t f
     return environment::find_scope_variable(env, plain ? function_frame->closure_env.get() : get_global_environment().get(), string_symbolizer_->intern(name));
 }
 
+// the member scope the frame's push stamped (KEEP BYTE-PARALLEL with vm_backend::debug_frame_statics)
+class_definition* interpreter::debug_frame_statics(size_t frame_index) {
+    frame_index = debug_stack_position(frame_index);
+    if (frame_index >= call_stack_.size()) return nullptr;
+    return call_stack_[call_stack_.size() - 1 - frame_index].scope_static;
+}
+
 // KEEP BYTE-PARALLEL with vm_backend::begin_debug_evaluation / end_debug_evaluation
 void interpreter::begin_debug_evaluation(std::chrono::nanoseconds budget) {
     debug_evaluation_save saved;
@@ -9050,6 +9698,8 @@ void interpreter::begin_debug_evaluation(std::chrono::nanoseconds budget) {
     saved.unwinding = is_unwinding_;
     saved.trace_captured = trace_captured_;
     saved.terminal = limits_->terminal_error;
+    saved.cleanup_armed = std::exchange(limits_->cleanup_armed, false);
+    saved.cleanup_spent = std::exchange(limits_->cleanup_spent, false);
     saved.budget_active = budget_active_;
     saved.budget = execution_budget_;
     saved.deadline = execution_deadline_;
@@ -9069,9 +9719,29 @@ void interpreter::end_debug_evaluation() {
     is_unwinding_ = saved.unwinding;
     trace_captured_ = saved.trace_captured;
     limits_->terminal_error = saved.terminal;
+    limits_->cleanup_armed = saved.cleanup_armed;
+    limits_->cleanup_spent = saved.cleanup_spent;
     budget_active_ = saved.budget_active;
     execution_budget_ = saved.budget;
     execution_deadline_ = saved.deadline;
+}
+
+// KEEP BYTE-PARALLEL with vm_backend::debug_own_aliases
+void interpreter::debug_own_aliases() {
+    for (size_t i = 0; i < call_stack_.size(); ++i) {
+        detail::own_alias_slots(alias_marks_, call_stack_[i], nullptr, [&](size_t slot) { return call_stack_[i].get_local(slot); });
+    }
+}
+
+// Out of line: the walk's temporaries stay off the native frame of an ordinary recursion
+JAI_NOINLINE checked_result<void> interpreter::judge_reflected_call(const detail::call_site_context& ctx, const script_defined_function& fn,
+                                                                     const std::vector<script_value>& args, const method_call_override* method) {
+    const size_t skip = reflected_->offset(ctx.values, args);
+    if (!skip) { return {}; }
+    const auto* ctor = pending_prologue_ && pending_prologue_->frame == call_stack_.size() && pending_prologue_->body == fn.body.get() ? pending_prologue_->ctor : nullptr;
+    return detail::const_reflected_arguments(ctx.arg_exprs, skip, args, fn, method ? method->access_ctx : fn.access_class, ctor,
+        guard_frame(call_stack_.size()), detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()},
+        environment_.get(), engine_, string_symbolizer_, !parallel_worker_);
 }
 
 // Function call implementation - returns checked_result for consistent error handling
@@ -9079,12 +9749,15 @@ void interpreter::end_debug_evaluation() {
 
 checked_result<script_value> interpreter::call_function(const script_defined_function& function, const std::vector<script_value>& args,
                                                         const method_call_override* method_ctx) {
+    if (function.home.space && !pending_pause_ && args.size() != function.parameters().size() && !arity_accepts(function.parameters(), args.size())) [[unlikely]] {
+        return detail::namespace_call_miss(*engine_, function.home, args);   // KEEP BYTE-PARALLEL with vm_backend::call_script_function
+    }
     // Check recursion depth limit FIRST
     if (current_call_depth_ >= limits_->interpreter_call_depth_limit) {
         return detail::raise_call_depth();
     }
     // Wide native frames can exhaust a small host stack before the cap: a catchable error of its own, never 0xC00000FD
-    if (detail::native_stack_low()) [[unlikely]] {
+    if (detail::native_stack_low_for(function.name)) [[unlikely]] {
         return detail::raise_native_stack();
     }
 
@@ -9106,8 +9779,11 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
     const detail::call_site_context* call_ctx = pending_call_ctx_;
     pending_call_ctx_ = nullptr;
     if (call_ctx && !detail::same_arguments(call_ctx->values, args)) {
+        if (reflected_) [[unlikely]] { JAISCRIPT_TRY(judge_reflected_call(*call_ctx, function, args, method_ctx)); }
         call_ctx = nullptr;   // a callback a builtin or a host makes with its own arguments
     }
+    const std::vector<expression_ptr>* const written_arguments = call_ctx ? call_ctx->arg_exprs : construction_arguments_.first == &args ? construction_arguments_.second : nullptr;
+    environment* const written_in = call_ctx ? environment_.get() : construction_arguments_.first == &args ? construction_arguments_.listed : nullptr;   // null: a construction's own, judged as it bound them
 
 
     coroutine_pause* const pause = std::exchange(pending_pause_, nullptr);
@@ -9204,11 +9880,25 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
                 }
             }
         }
+    } else if (function.captures_this) {
+        // declared in an object's code: a method frame over the object it holds, under where it was written (KEEP BYTE-PARALLEL with
+        // vm_backend::setup_callee_env)
+        auto parent = function.lexical_parent(previousEnv);
+        call_stack_[frame_index].set_this(function.captured_this);
+        call_stack_[frame_index].closure_env = parent;
+        environment_ = method_environment(parent, function.captured_this, function.access_class);
+        member_scope_.state = detail::member_scope_state::instance;
+        member_scope_.this_storage = call_stack_[frame_index].this_object_ptr.get();
+        member_scope_.statics = function.access_class;
+        member_scope_.floor = parent.get();
     } else {
-        // Regular function: the caller's chain past its block scopes (C++: a callee never sees a block's declarations)
-        auto parent = environment::call_parent(previousEnv, function.block_defined);
+        // Regular function: the scope it was written in, never its caller's (C++ unqualified lookup)
+        auto parent = function.lexical_parent(previousEnv);
         call_stack_[frame_index].closure_env = parent;
         environment_ = std::make_shared<environment>(std::move(parent), env_symbolizer_);
+        // the class whose code this is comes from where the function was written (KEEP BYTE-PARALLEL with vm_backend::setup_callee_env)
+        environment_->set_call_scope();
+        environment_->set_access_context(function.access_class);
     }
 
     // Mirror the member scope onto the frame: the shared ref-lvalue kernel
@@ -9221,45 +9911,48 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
 
     // Store previous return state
     bool previousHasReturn = hasReturnValue_;
-    std::optional<script_value> previousReturn = returnValue_;
+    std::optional<script_value> previousReturn = std::exchange(returnValue_, std::nullopt);   // a pending return has the one holder: a destructor may count it
     hasReturnValue_ = false;
+    const loop_requests_aside caller_loop{this};
 
     // Helper lambda to cleanup and restore state
     auto cleanup = [&](bool clear_this = true) {
         // capture before pop_back: deeper frames are still present
         if (is_unwinding_) { debug_raised([&] { return current_exception_ ? std::string(current_exception_->what()) : std::string(); }, try_depth_ > 0); }
         if (is_unwinding_ && !trace_captured_) capture_stack_trace();
-        detail::shared_cell_release shared_cells{engine_};   // declared first: its check runs after the frame's locals die
+        const detail::cell_recheck recheck{engine_};   // declared first: it runs once the frame and its environment have gone
         {
             // The locals die while this frame is still the innermost one, as C++ destroys them inside the function: a destructor
             // they fire traces through it (KEEP BYTE-PARALLEL with the vm). Each is moved out of its slot first, last declared
             // first, so a destructor reentering call_function only grows call_stack_ above this frame and a debugger stopped in
             // it sees the locals still alive (the vm's slot kills).
             const size_t dying_index = call_stack_.size() - 1;
-            if ((call_stack_[dying_index].boxed_cells || (function.body && function.body->shares_cells)) && !parallel_worker_) [[unlikely]] {
-                script_value::gather_shared_cells(call_stack_[dying_index].locals.data(), call_stack_[dying_index].locals.size(), shared_cells.cells);
-            }
             call_stack_[dying_index].exiting = true;
             for (size_t k = call_stack_[dying_index].locals.size(); k-- > 0;) {
+                if (call_stack_[dying_index].locals[k].is_reference()) {
+                    end_reference_slot(call_stack_[dying_index], k, engine_);
+                    continue;
+                }
                 script_value dying = std::move(call_stack_[dying_index].locals[k]);
                 call_stack_[dying_index].locals[k] = script_value(std::monostate{}, engine_);
+                if (!parallel_worker_ && !detail::value_local_alias(alias_marks_, call_stack_[dying_index], nullptr, k)) { detail::value_local_leaves(dying, false); }
             }
             reverse_destroyed_values dying_locals = std::move(call_stack_[dying_index].locals);
         }
         call_frame dying_frame = std::move(call_stack_.back());
         call_stack_.pop_back();
 
-        auto function_env = environment_;
+        auto function_env = std::exchange(environment_, previousEnv);
+        if (function_env && function_env->may_be_kept()) { environment::end_declaring_scope(function_env); }
         if (clear_this) {
             // only the callee's own method scope lets go of this: a plain callee's scope may be parented on the caller's
             if (function_env->is_method_env()) {
                 function_env->clear_this_reference();
             }
         }
-        environment_ = previousEnv;
         member_scope_ = previousScope;
         hasReturnValue_ = previousHasReturn;
-        returnValue_ = previousReturn;
+        returnValue_ = std::move(previousReturn);
     };
 
     // A coroutine paused at a site (pause_coroutine_at): its frame is placed and it suspends here, as a yield suspends it
@@ -9276,22 +9969,31 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
         environment_ = previousEnv;
         member_scope_ = previousScope;
         hasReturnValue_ = previousHasReturn;
-        returnValue_ = previousReturn;
+        returnValue_ = std::move(previousReturn);
         return make_value();
     }
 
     // parameters bind into the call frame; a reference parameter binds to its argument's storage
     // an error while they bind is the callee's: the stack is taken while its frame stands, as for a throw there (KEEP BYTE-PARALLEL
     // with vm_backend::binding_failed)
+    reverse_destroyed_values held_args;
+    const bool own_list = (call_ctx && call_ctx->values == &args) || owned_args_ == &args;
+    // the call's own arguments die ahead of the parameters bound before the one that failed, last made first (C++; as the vm's stack does)
+    auto arguments_end = [&]() {
+        for (size_t i = own_list ? args.size() : 0; i-- > 0;) {
+            if (i < held_args.size()) { const script_value dying = std::move(held_args[i]); }
+            const script_value dying = std::move(const_cast<script_value&>(args[i]));
+        }
+    };
     auto binding_failed = [&]() {
         if (!trace_captured_) { capture_stack_trace(); }
+        arguments_end();
         cleanup();
     };
 
-    std::vector<script_value> held_args;
     const std::vector<script_value>* argv = &args;
-    // while its parameters bind, the frame stands at its first statement, as the vm's stands at its first instruction; a constructor's
-    // prologue comes first, standing at the constructor
+    // while its parameters bind, the frame stands at its first statement, as the vm's stands at its entry (vm_backend::k_entry_ip); a
+    // constructor's prologue comes first, standing at the constructor
     if (pending_prologue_ && pending_prologue_->frame == frame_index && pending_prologue_->body == function.body.get()) {
         call_stack_[frame_index].current_node = pending_prologue_->ctor;
     } else if (function.body && !function.body->declarations.empty()) {
@@ -9311,7 +10013,7 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
                 // The default binds as the argument it stands in for: a reference parameter the storage it names, a by-value
                 // one its converted copy (KEEP BYTE-PARALLEL with vm_backend::bind_parameters)
                 script_value default_val = make_value();
-                auto storage = param.is_reference ? named_storage_reference(param.default_value.get()) : std::nullopt;
+                auto storage = param.is_reference && param.default_value->get_type() == node_type::identifier_expr ? named_storage_reference(param.default_value.get()) : std::nullopt;
                 if (storage) {
                     if (!*storage) {
                         binding_failed();
@@ -9319,6 +10021,7 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
                     }
                     default_val = std::move(storage->value());
                 } else {
+                    const full_expression whole(*this, param.default_value.get());
                     auto default_result = dispatch_expr(param.default_value.get());
                     if (!default_result) {
                         binding_failed();
@@ -9336,6 +10039,7 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
                                 default_val = std::move(cell->value());
                             }
                         }
+                        if (auto typed = detail::container_temporary_in_type(param, default_val, engine_)) { default_val = std::move(*typed); }
                     } else if (!is_unwinding_) {
                         auto bound = detail::default_argument_value(default_val, param, [&](const script_value& v) {
                             return try_convert_for_parameter(v, param.type, detail::slot_site{detail::slot_kind::parameter, param.name, function.name, false});
@@ -9362,10 +10066,15 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
         if (param.is_reference) {
             if (const script_value* early = detail::early_bound_reference((*argv)[i])) {
                 call_stack_[frame_index].set_local(param.slot_index, script_value(*early));
+                if (call_ctx && call_ctx->values == &args && argv == &args) { const_cast<script_value&>(args[i]) = script_value(std::monostate{}, engine_); }   // what it held goes, as below
+                if (auto judged = judge_const_argument(function, written_arguments, written_in, i, *call_stack_[frame_index].get_local(param.slot_index), frame_index, caller_unit); !judged) {
+                    binding_failed();
+                    return judged.error_value();
+                }
                 continue;
             }
         }
-        const auto& arg = detail::argument_for_binding((*argv)[i], detail::parameter_binding(param));
+        const auto& arg = detail::argument_for_parameter((*argv)[i], param);
 
         // Use pre-cached symbol ID (parameter binding optimization)
         // Symbol IDs are cached at function definition time in visit_function_decl
@@ -9401,11 +10110,12 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
                     call_stack_[frame_index].set_local(param.slot_index, detail::make_reference_argument_temporary(param, arg, engine_));
                 } else {
                     binding_failed();
-                    return checked_result<script_value>(
-                        make_error_code(runtime_error_code::invalid_reference),
-                        "Cannot pass non-lvalue to reference parameter"
-                    );
+                    return detail::non_lvalue_argument_error(param, function.name, string_symbolizer_);
                 }
+            }
+            if (auto judged = judge_const_argument(function, written_arguments, written_in, i, *call_stack_[frame_index].get_local(param.slot_index), frame_index, caller_unit); !judged) {
+                binding_failed();
+                return judged.error_value();
             }
         } else {
             // Escape-marked value params box into a cell so downstream ref binds share it
@@ -9417,11 +10127,11 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
             };
             // A prvalue argument (the call site's only holder of its aggregate) is the parameter itself: C++17 guaranteed
             // elision (KEEP BYTE-PARALLEL with vm_backend::bind_parameters)
-            bool elide = ((call_ctx && call_ctx->values == &args) || owned_args_ == &args) && argv == &args && &arg == &args[i] &&
+            bool elide = own_list && &arg == &(*argv)[i] &&
                          !arg.is_reference() && detail::uniquely_held(arg);
             // the argument stands for its parameter only as C++ allows it (KEEP BYTE-PARALLEL with vm_backend::bind_parameters)
             if (elide && call_ctx && call_ctx->values == &args && call_ctx->arg_exprs && i < call_ctx->arg_exprs->size()) {
-                elide = detail::source_skips_copy(source_class((*call_ctx->arg_exprs)[i].get()), arg);
+                elide = detail::argument_is_parameter(source_class((*call_ctx->arg_exprs)[i].get()), arg);
             }
             auto bind_elided = [&]() {
                 call_stack_[frame_index].set_local(param.slot_index, boxed_param(std::move(const_cast<script_value&>(arg))));
@@ -9442,6 +10152,7 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
                     if (!param.ref_escaping && detail::parameter_alias_allows(derefed) && detail::readonly_parameter_alias(*engine_, function, i, !parallel_worker_)) {
                         if (!parallel_worker_) { engine_->note_parameter_alias_bind(); }
                         call_stack_[frame_index].set_local(param.slot_index, script_value(derefed));
+                        alias_marks_.note(call_stack_[frame_index], frame_index, nullptr, param.slot_index);
                         continue;
                     }
                     if (elide) { bind_elided(); continue; }
@@ -9458,8 +10169,14 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
             if (argv == &args && i + 1 < args.size() && detail::binding_may_run_code(arg, param.type.get()) &&
                 (detail::later_capture_candidate(i + 1, args.size(), [&](size_t j) -> const script_value& { return args[j]; }) ||
                  later_place_argument(function, call_ctx, i + 1, args))) [[unlikely]] {
-                held_args = args;
+                held_args.assign(args.begin(), args.end());
+                if (elide) { held_args[i] = script_value(std::monostate{}, engine_); }   // arg stays its one holder
                 for (size_t j = i + 1; j < held_args.size(); ++j) {
+                    // the call's own list hands a by-value argument over, so what it alone held stays one holder's and is taken
+                    // without a copy, as the vm takes it in place on its stack
+                    if (own_list && j < function.parameters().size() && !function.parameters()[j].is_reference && !args[j].is_reference()) {
+                        const_cast<script_value&>(args[j]) = script_value(std::monostate{}, engine_);
+                    }
                     detail::capture_argument(engine_, held_args[j], detail::transient_read_marker::arg_capture_full, detail::parameters_binding(function.parameters(), j));
                 }
                 if (auto placed = bind_later_places(function, call_ctx, i + 1, held_args, frame_index, previousEnv, caller_unit); !placed) {
@@ -9468,8 +10185,19 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
                 }
                 argv = &held_args;
             }
+            if (auto judged = judge_const_argument(function, written_arguments, written_in, i, arg, frame_index, caller_unit); !judged) {
+                binding_failed();
+                return judged.error_value();
+            }
+            script_value place(std::monostate{}, engine_);
+            if (detail::converts_place(param, arg) && !arg.is_reference() && call_ctx && call_ctx->arg_exprs && i < call_ctx->arg_exprs->size()) {   // the constructor's T& binds as the callee's own would (KEEP BYTE-PARALLEL with vm_backend::bind_parameters)
+                unit_sync_scope unitSync{ this };
+                enter_unit(caller_unit);
+                auto site = bind_site_reference((*call_ctx->arg_exprs)[i].get(), frame_index >= 1 ? &call_stack_[frame_index - 1] : nullptr, previousEnv, place);
+                if (site && site.value()) { elide = false; }   // a function's name has no place: its value converts
+            }
             // a prvalue argument a converting constructor takes is that constructor's parameter
-            auto convert_result = try_convert_for_parameter(arg, param.type,
+            auto convert_result = try_convert_for_parameter(place.is_reference() ? place : arg, param.type,
                 detail::slot_site{detail::slot_kind::parameter, param.name, function.name, param.is_reference},
                 elide ? &const_cast<script_value&>(arg) : nullptr);
             if (!convert_result) {
@@ -9499,15 +10227,20 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
             // IMPORTANT: Use call_stack_[frame_index] not a cached reference (vector may have reallocated)
             if (should_share) {
                 // Shallow copy - share ownership (reference semantics)
-                call_stack_[frame_index].set_local(param.slot_index, boxed_param(script_value(shared_probe)));
+                script_value taken = shared_probe;
+                detail::keep_handle_slot_type(taken, param.type);   // one read through a reference has its own
+                call_stack_[frame_index].set_local(param.slot_index, boxed_param(std::move(taken)));
             } else {
                 // Deep copy - value semantics (C++-like default); a proven read-only parameter
                 // keeps the converted value as is (an identity conversion shares the argument,
                 // a converting one is already a fresh value - neither needs the clone)
                 const bool heavy = shared_probe.is_object() || shared_probe.is_array() || shared_probe.is_map();
-                if (heavy && !param.ref_escaping && detail::parameter_alias_allows(shared_probe) && detail::readonly_parameter_alias(*engine_, function, i, !parallel_worker_)) {
+                if (heavy && !param.ref_escaping && detail::parameter_alias_allows(shared_probe) &&
+                    (detail::readonly_parameter_alias(*engine_, function, i, !parallel_worker_) ||
+                     (!parallel_worker_ && [&]() { const script_value* at[32]; const size_t n = std::min<size_t>(argv->size(), 32); for (size_t j = 0; j < n; ++j) { at[j] = j == i ? &shared_probe : &(*argv)[j]; } return detail::readonly_class_parameter_alias(*engine_, function, i, at, n); }()))) {
                     if (!parallel_worker_) { engine_->note_parameter_alias_bind(); }
                     call_stack_[frame_index].set_local(param.slot_index, script_value(shared_probe));
+                    alias_marks_.note(call_stack_[frame_index], frame_index, nullptr, param.slot_index);
                     continue;
                 }
                 if (elide && detail::same_heavy_node(shared_probe, arg)) { bind_elided(); continue; }
@@ -9521,13 +10254,22 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
             }
         }
     }
-    // A temporary a by-value parameter was copied from dies once the parameters are bound, as the vm's argument window lets it go
-    if (call_ctx && call_ctx->values == &args && argv == &args && !is_unwinding_) {
+    if (is_unwinding_) { arguments_end(); }
+    // A by-value parameter is its argument once the parameters are bound, as the vm's argument window is the frame's first slots:
+    // the list the call owns lets go of the value (a handle's use_count() counts the parameter alone, and a temporary a
+    // parameter was copied from dies here, the one a reference to its member kept too). A list a construction built holds no name of its caller's: a T& parameter's temporary is
+    // the parameter's alone too, and dies in its turn, last made first; an operator's operand goes back to the operation
+    const bool built = owned_args_ == &args && construction_arguments_.first == &args;
+    if (own_list && !is_unwinding_) {
         for (size_t i = 0; i < args.size() && i < function.parameters().size(); ++i) {
-            const script_value& arg = args[i];
-            if (!function.parameters()[i].is_reference && !arg.is_reference() && detail::uniquely_held(arg) && detail::value_copies_observably(arg)) {
-                script_value dying = std::move(const_cast<script_value&>(arg));
-            }
+            const bool names = function.parameters()[i].is_reference;
+            if (names && !built) { continue; }
+            const auto lets_go = [names](const script_value& arg) {
+                const auto* const place = arg.is_reference() ? arg.get_reference_holder() : nullptr;
+                return names || !arg.is_reference() || (place && place->root_cell);
+            };
+            if (lets_go(args[i])) { script_value dying = std::move(const_cast<script_value&>(args[i])); }
+            if (i < held_args.size() && lets_go(held_args[i])) { script_value dying = std::move(held_args[i]); }
         }
     }
     // A T& parameter binds a T, judged on the bound lvalue so a non-lvalue argument keeps its own text (KEEP BYTE-PARALLEL with
@@ -9535,24 +10277,31 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
     for (size_t i = 0; i < function.parameters().size() && !is_unwinding_; ++i) {
         const auto& param = function.parameters()[i];
         if (!param.is_reference) {
-            if (param.declared_var()) {
-                if (script_value* bound = call_stack_[frame_index].get_local(param.slot_index)) { detail::var_parameter_stamp(*bound, param.type, engine_); }
+            if (script_value* bound = call_stack_[frame_index].get_local(param.slot_index)) {
+                detail::by_value_parameter_stamp(*bound, param.type, param.follows_argument && auto_parameter_is_var(param, i, args.size(), written_arguments), engine_);
             }
             continue;
         }
         const script_value* bound = call_stack_[frame_index].get_local(param.slot_index);
+        bool viewed = false;
         if (bound) {   // KEEP BYTE-PARALLEL with vm_backend::bind_parameters
-            if (auto named = detail::bind_handle_object(*const_cast<script_value*>(bound), param.type.get(), engine_); !named) {
+            const auto named = detail::bind_handle_object(*const_cast<script_value*>(bound), param.type.get(), engine_);
+            if (!named) {
                 binding_failed();
                 return named.error_value();
             }
+            viewed = named.value();
+            if (viewed && owned_args_ == &args && i < args.size() && !args[i].is_reference()) { const_cast<script_value&>(args[i]) = args.size() == 1 ? script_value(*bound) : make_value(); }   // as the vm's list lets go
             script_value::bind_view(*bound);
         }
-        if (!param.type) { continue; }
+        if (!param.type) {
+            if (bound && detail::gone_reference_text(*bound)) { (void)bound->deref(); }   // an auto& reads its argument as the admission below reads a typed one's: gone, the call raises
+            continue;
+        }
         if (bound && !detail::reference_binding_admits(param.type.get(), *bound, engine_)) {
             // a const T& binds a T made from the argument, as a T parameter converts it (C++; KEEP BYTE-PARALLEL with vm_backend::bind_parameters)
             if (param.is_const) {
-                auto converted = try_convert_for_parameter(bound->deref(), param.type,
+                auto converted = try_convert_for_parameter(detail::const_reference_source(*bound, viewed, param.type.get(), engine_), param.type,
                     detail::slot_site{detail::slot_kind::parameter, param.name, function.name, false}, nullptr);
                 if (converted) {
                     call_stack_[frame_index].set_local(param.slot_index, script_value::make_cell_reference(std::move(converted.value()), engine_));
@@ -9563,9 +10312,7 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
             binding_failed();
             return rejection;
         }
-        if ((param.ref_escaping || param.declared_ref_escapes) && bound) [[unlikely]] {   // its reference reaches a binding that cannot see the name
-            detail::ref_declare(*const_cast<script_value*>(bound), const_cast<type_info*>(detail::parameter_declared_ref(param)), engine_);
-        }
+        if (bound) { detail::declare_parameter(*const_cast<script_value*>(bound), const_cast<type_info*>(detail::parameter_declared_ref(param)), engine_); }   // every use judges what the slot holds now
     }
 
     // a constructor's activation runs its prologue (bases, then fields) in this frame, the parameters bound, ahead of its body
@@ -9626,7 +10373,6 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
     if (hasYieldRequest_ && active_coroutine_ &&
         active_coroutine_->get_function() && active_coroutine_->get_function()->body == function.body) {
         {
-            result = active_coroutine_->last_value();
             auto& coro_state = coroutine_state(*active_coroutine_, engine_);
             // Record where to resume in the function body.
             // If inner constructs pushed continuations, re-enter this statement.
@@ -9655,7 +10401,7 @@ checked_result<script_value> interpreter::call_function(const script_defined_fun
         environment_ = previousEnv;
         member_scope_ = previousScope;
         hasReturnValue_ = previousHasReturn;
-        returnValue_ = previousReturn;
+        returnValue_ = std::move(previousReturn);
         return result;
     }
 
@@ -9693,6 +10439,10 @@ checked_result<script_value> interpreter::try_convert_for_parameter(const script
     const script_value& derefed_arg = arg.deref();
     const auto target_base_type = target_type->base_type;
     if (target_base_type == script_value_type::jai_any_type) return arg;
+    // the slot's own storage under another stamp (a var's, an enum's over an int): the bound value holds the slot's declared type (a
+    // callable once the table finds it fits the signature)
+    const bool stamps = detail::takes_declared_stamp(derefed_arg, target_type.get());
+    if (stamps && target_base_type != script_value_type::jai_object_type && target_base_type != script_value_type::jai_function_type) return detail::held_as_declared(derefed_arg, target_type);
     switch (derefed_arg.raw_storage_index()) {   // same-storage scalars and handles bind as-is (the table's identity / handle rows)
         case script_value::TYPEID_INT: if (target_base_type == script_value_type::jai_int_type) return arg; break;
         case script_value::TYPEID_FLOAT: if (target_base_type == script_value_type::jai_float_type) return arg; break;
@@ -9703,7 +10453,7 @@ checked_result<script_value> interpreter::try_convert_for_parameter(const script
         default: break;
     }
 
-    auto outcome = detail::convert_for_typed_slot(arg, target_type, engine_, consumable);
+    auto outcome = detail::convert_for_typed_slot(arg, target_type, engine_, consumable, site.kind);
     if (!outcome) {
         return outcome.error_value();
     }
@@ -9711,10 +10461,13 @@ checked_result<script_value> interpreter::try_convert_for_parameter(const script
     detail::slot_conversion& out = outcome.value();
     switch (out.v) {
         case verdict::identity:
+            if (stamps) return detail::held_as_declared(derefed_arg, target_type);
             return arg;
         case verdict::identity_exact:
+            if (stamps) return detail::held_as_declared(derefed_arg, target_type);
             return derefed_arg;
         case verdict::converted:
+            detail::declared_stamp(*out.value, target_type);   // a class value copied out of a handle holds the declared class too
             return std::move(*out.value);
         case verdict::container_mismatch: {
             auto* sym = engine_->get_symbolizer();
@@ -9742,6 +10495,9 @@ checked_result<script_value> interpreter::try_convert_for_parameter(const script
                 detail::keep_handle_slot_type(bound, target_type);
                 return bound;
             }
+            // a shared handle into a weak_ptr<T> parameter or return downgrades under the declared type, as every weak_ptr<T> slot
+            // takes one (C++: weak = shared; KEEP BYTE-PARALLEL with vm_backend)
+            if (target_base_type == script_value_type::jai_weak_ptr_type) { return detail::weak_parameter_value(target_type, derefed_arg, engine_, site); }
             break;
         }
         default:
@@ -9755,35 +10511,68 @@ checked_result<script_value> interpreter::try_convert_for_parameter(const script
     return detail::typed_slot_rejection(derefed_arg, *target_type, site, engine_);
 }
 
-interpreter_coroutine_state::~interpreter_coroutine_state() {
+// KEEP BYTE-PARALLEL with vm_backend::vm_coroutine_state::release_next
+bool interpreter_coroutine_state::release_next() noexcept {
+    if (phase_ == leaving::nothing) {
+        phase_ = leaving::loops;
+        coroutine_locals_leave(saved_call_stack);
+    }
+    while (!kept_temporaries.empty()) {
+        std::vector<script_value>& kept = kept_temporaries.front().second;
+        if (kept.empty()) { kept_temporaries.erase(kept_temporaries.begin()); continue; }
+        detail::engine_access::release_suspended_values(*eng, &kept.back(), 1);
+        kept.pop_back();
+        return true;
+    }
     // a suspended loop's interior (its variable's slot and the slots above it) dies before its range, the innermost loop first
-    // (KEEP BYTE-PARALLEL with vm_backend::vm_coroutine_state)
-    if (saved_call_stack.size() == 1) {
+    for (; saved_call_stack.size() == 1 && loop_at_ < continuations_.size(); ++loop_at_) {
+        continuation_point& point = continuations_[loop_at_];
+        if (!point.saved_container || !point.node || point.node->get_type() != node_type::range_for_stmt) { continue; }
+        const size_t first = static_cast<const range_for_stmt*>(point.node)->variable_slot_index;
+        if (first == SIZE_MAX) { continue; }
         auto& locals = saved_call_stack.back().locals;
-        for (continuation_point& point : continuations_) {
-            if (!point.saved_container || !point.node || point.node->get_type() != node_type::range_for_stmt) { continue; }
-            const size_t first = static_cast<const range_for_stmt*>(point.node)->variable_slot_index;
-            if (first == SIZE_MAX) { continue; }
-            for (size_t at = locals.size(); at-- > first;) {
-                if (!locals[at].is_reference()) { script_value dying = std::move(locals[at]); }
-            }
-            point.saved_container.reset();
+        for (slot_at_ = std::min(slot_at_, locals.size()); slot_at_ > first;) {
+            script_value& held = locals[--slot_at_];
+            if (held.trivially_copies() || held.is_reference()) { continue; }
+            const script_value dying = std::move(held);
+            return true;
+        }
+        slot_at_ = SIZE_MAX;
+        point.saved_container.reset();
+        return true;
+    }
+    if (phase_ == leaving::loops) {
+        phase_ = leaving::slots;
+        listed_ = script_value::listed_cells(eng);
+        drop_saved_containers(interpreter::rp_catch);
+        parked_exception_value.reset();
+        return true;
+    }
+    if (phase_ == leaving::all || !eng) { return false; }
+    for (; frame_at_ < saved_call_stack.size(); ++frame_at_, slot_at_ = SIZE_MAX) {
+        call_frame& frame = saved_call_stack[saved_call_stack.size() - 1 - frame_at_];
+        for (slot_at_ = std::min(slot_at_, frame.locals.size()); slot_at_ > 0;) {
+            script_value& held = frame.locals[--slot_at_];
+            if (held.trivially_copies()) { continue; }
+            if (script_value::is_shared_cell(held)) { end_reference_slot(frame, slot_at_, eng); }
+            else { detail::engine_access::release_suspended_values(*eng, &held, 1); }
+            return true;
         }
     }
-    drop_saved_containers(interpreter::rp_catch);
-    parked_exception_value.reset();
-    std::vector<script_value> shared;
-    for (auto& frame : saved_call_stack) {
-        if (frame.boxed_cells || (frame.function && frame.function->body && frame.function->body->shares_cells)) {
-            script_value::gather_shared_cells(frame.locals.data(), frame.locals.size(), shared);
-        }
+    // what a suspended expression had made, the innermost one's first, the last made first
+    for (; operands_at_ < continuations_.size(); ++operands_at_) {
+        std::vector<script_value>& made = continuations_[operands_at_].partial;
+        if (made.empty()) { continue; }
+        detail::engine_access::release_suspended_values(*eng, &made.back(), 1);
+        made.pop_back();
+        return true;
     }
-    if (eng) {
-        for (size_t f = saved_call_stack.size(); f-- > 0;) { detail::engine_access::release_suspended_values(*eng, saved_call_stack[f].locals.data(), saved_call_stack[f].locals.size()); }
+    phase_ = leaving::all;
+    if (script_value::listed_cells(eng) > listed_) {
+        saved_call_stack.clear();
+        script_value::recheck_cells(listed_, eng);
     }
-    if (shared.empty()) { return; }
-    saved_call_stack.clear();
-    script_value::release_cell_cycles(shared, eng);
+    return true;
 }
 
 // The frame a site describes onto the body's fresh activation, and the continuation each construct around the yield would
@@ -9795,7 +10584,6 @@ void interpreter::place_paused_frame(const coroutine_pause& a_pause, size_t a_fr
     {
         call_frame& frame = call_stack_[a_frameIndex];
         for (size_t slot = 0; slot < image.slots.size(); ++slot) {
-            if (image.slots[slot].is_reference()) { frame.boxed_cells = true; }
             frame.set_local(slot, std::move(image.slots[slot]));
         }
     }
@@ -9823,7 +10611,7 @@ void interpreter::place_paused_frame(const coroutine_pause& a_pause, size_t a_fr
     const auto subject_of = [&](size_t a_switch, const switch_stmt* a_statement) {
         if (detail::switch_subject_held(*a_statement)) { return image.subjects[a_switch]; }
         const auto* name = static_cast<const identifier_expr*>(a_statement->condition.get());
-        const script_value* held = resolve_local_or_env(name->slot_index, name->symbol_id);
+        const script_value* held = resolve_local_or_env(name->binding.slot_index, name->symbol_id);
         return held ? script_value(held->deref()) : make_value();
     };
     bool any = false;
@@ -9840,8 +10628,8 @@ void interpreter::place_paused_frame(const coroutine_pause& a_pause, size_t a_fr
                 coro_state.push_continuation(node, any ? step.index : step.index + 1);
                 any = true;
                 ast_node* owner = const_cast<switch_stmt*>(step.owner);
-                coro_state.push_replay(owner, step.what == step_kind::case_body ? rp_case_body : rp_default_body,
-                                       step.what == step_kind::case_body ? step.branch : 0, {subject_of(switch_of[i], step.owner)}, scopes[i]);
+                coro_state.push_replay(owner, rp_case_body, step.what == step_kind::case_body ? step.owner->body_of_case(step.branch) : step.owner->default_at,
+                                       {subject_of(switch_of[i], step.owner)}, scopes[i]);
                 break;
             }
             case step_kind::if_then:
@@ -9916,7 +10704,7 @@ bool interpreter::paused_coroutine_frame(coroutine_handle& a_handle, const std::
                 if (it == entries.end()) { return false; }
                 loop.key = it->first;
             }
-        } else if (point.node->get_type() == node_type::switch_stmt && (point.phase == rp_case_body || point.phase == rp_default_body)) {
+        } else if (point.node->get_type() == node_type::switch_stmt && point.phase == rp_case_body) {
             if (switches >= site.switches.size() || site.switches[switches] != point.node) { return false; }
             if (!point.partial.empty()) { a_frame.subjects[switches] = point.partial[0]; }
             ++switches;
@@ -9951,7 +10739,7 @@ bool interpreter::pause_coroutine_at(coroutine_handle& a_handle, const std::vect
     a_handle.release_args();
     a_handle.note_yield_node(a_sites[a_site].yield);
     a_handle.set_status(coroutine_handle::status::suspended);
-    limits_->memory_charge_deferred(detail::k_coroutine_state_charge);
+    a_handle.charge_state(*limits_);
     return true;
 }
 
@@ -9994,7 +10782,7 @@ checked_result<script_value> interpreter::resume_coroutine(coroutine_handle& han
 
     auto prev_status = handle.get_status();
     handle.set_status(coroutine_handle::status::running);
-    if (prev_status == coroutine_handle::status::created) { limits_->memory_charge_deferred(detail::k_coroutine_state_charge); }
+    if (prev_status == coroutine_handle::status::created) { handle.charge_state(*limits_); }
 
     // Every exit hands the resumer back its coroutine and yield request; a C++ exception escaping the body fails the
     // handle (vm run_fiber parity). Declared ahead of the exception swap, so it runs after it.
@@ -10052,9 +10840,10 @@ checked_result<script_value> interpreter::resume_coroutine(coroutine_handle& han
     } exception_guard(this, &state, &handle, prev_status == coroutine_handle::status::created);
 
     // A runtime error in the (re)started segment must reach the caller as an error;
-    // falling through to `return handle.yield_value_` would hand back the PREVIOUS
-    // yield as a bogus success and silently swallow the failure.
+    // falling through to the return below would hand back null as a bogus success and
+    // silently swallow the failure.
     std::optional<checked_result<script_value>> error_result;
+    bool returned = false;
 
     auto function = handle.get_function();
 
@@ -10066,6 +10855,7 @@ checked_result<script_value> interpreter::resume_coroutine(coroutine_handle& han
         // the creation-site lvalues, so reference binding is meaningless here.
         std::vector<parameter> value_params = function->parameters;
         for (auto& p : value_params) { p.is_reference = false; }
+        for (size_t i = 0; i < value_params.size() && i < handle.binding_args().size(); ++i) { value_params[i].follows_argument = false; }   // the call stamped what it passed
         // Owned by the coroutine state, not this stack: the saved frames point at it
         // across every later resume (return-site conversion, debugger locals)
         state.function.emplace(
@@ -10101,26 +10891,25 @@ checked_result<script_value> interpreter::resume_coroutine(coroutine_handle& han
             handle.set_status(coroutine_handle::status::failed);
         } else {
             handle.yield_value_ = std::move(call_result.value());
-            handle.complete(handle.yield_value_);
+            returned = true;
         }
 
     } else {
         detail::call_depth_guard depth_guard(current_call_depth_);
         // Detached frames die LAST (after the caller state is restored): releasing their
         // locals can fire destructors that reenter call_function
-        detail::shared_cell_release dying_cells{engine_};   // the cells the finished frames shared, checked after they die
+        const detail::cell_recheck recheck{engine_};
         std::vector<call_frame> dying_frames;
-        struct gather_dying_cells {
+        struct end_dying_locals {
             std::vector<call_frame>& frames;
-            std::vector<script_value>& cells;
-            ~gather_dying_cells() {
-                for (auto& frame : frames) {
-                    if (frame.boxed_cells || (frame.function && frame.function->body && frame.function->body->shares_cells)) {
-                        script_value::gather_shared_cells(frame.locals.data(), frame.locals.size(), cells);
-                    }
+            engine* eng;
+            ~end_dying_locals() {
+                coroutine_locals_leave(frames);
+                for (size_t f = frames.size(); f-- > 0;) {
+                    for (size_t k = frames[f].locals.size(); k-- > 0;) { end_reference_slot(frames[f], k, eng); }
                 }
             }
-        } gather_dying{dying_frames, dying_cells.cells};
+        } end_locals{dying_frames, engine_};
         struct caller_state_restore {
             interpreter* in;
             std::shared_ptr<environment> env;
@@ -10186,9 +10975,15 @@ checked_result<script_value> interpreter::resume_coroutine(coroutine_handle& han
             // are still on the stack and will be consumed by visit_block_stmt,
             // visit_if_stmt, visit_while_stmt, etc. to fast-forward to the
             // exact point where yield occurred.
-            checked_result<void> decl_result = i == start_index
-                ? dispatch_decl_resuming(function->body->declarations[i].get())
-                : dispatch_decl(function->body->declarations[i].get());
+            checked_result<void> decl_result;
+            try {
+                decl_result = i == start_index
+                    ? dispatch_decl_resuming(function->body->declarations[i].get())
+                    : dispatch_decl(function->body->declarations[i].get());
+            } catch (...) {
+                if (!trace_captured_) { capture_stack_trace(); }   // a native exception names the segment's frames, as call_function's catch does
+                throw;
+            }
             // Statement boundary (visit_block_stmt parity): partial operands never
             // accumulate across the resumed body
             valueStack_.truncate(stack_mark);
@@ -10230,21 +11025,11 @@ checked_result<script_value> interpreter::resume_coroutine(coroutine_handle& han
                 state.saved_has_return = hasReturnValue_;
                 state.saved_member_scope = member_scope_;
                 handle.set_status(coroutine_handle::status::suspended);
-            } else if (hasReturnValue_) {
-                if (returnValue_) {
-                    // call_function epilogue parity: the return site already converted; deref
-                    handle.yield_value_ = returnValue_.value().is_reference()
-                        ? returnValue_.value().deref()
-                        : std::move(returnValue_.value());
-                }
-                handle.complete(returnValue_ ? handle.yield_value_ : make_value());
-                state.saved_environment.reset();
-                detach_frames(dying_frames);
             } else {
-                // Ran past the final yield: completion yields null (vm run_fiber parity),
-                // never a replay of the stale last-yielded value.
-                handle.yield_value_ = make_value();
-                handle.complete(handle.yield_value_);
+                // call_function epilogue parity: the return site already converted; deref. Past the final yield: null
+                if (!hasReturnValue_ || !returnValue_) { handle.yield_value_ = make_value(); }
+                else { handle.yield_value_ = returnValue_->is_reference() ? returnValue_->deref() : std::move(*returnValue_); }
+                returned = true;
                 state.saved_environment.reset();
                 detach_frames(dying_frames);
             }
@@ -10254,14 +11039,13 @@ checked_result<script_value> interpreter::resume_coroutine(coroutine_handle& han
     if (error_result) {
         return std::move(*error_result);
     }
-    return handle.yield_value_;
+    if (returned) { handle.complete(handle.yield_value_); }   // the body's locals are dead (vm run_fiber parity)
+    return handle.take_yielded();
 }
 
 
 std::shared_ptr<environment> interpreter::block_environment(std::shared_ptr<environment> parent) {
-    auto env = std::make_shared<environment>(std::move(parent), env_symbolizer_);
-    env->set_block_scope(true);
-    return env;
+    return std::make_shared<environment>(std::move(parent), env_symbolizer_);
 }
 
 std::shared_ptr<environment> interpreter::method_environment(std::shared_ptr<environment> parent, script_value this_obj, class_definition* access_ctx) {
@@ -10273,7 +11057,20 @@ std::shared_ptr<environment> interpreter::method_environment(std::shared_ptr<env
 // A scope that ends: its values die now, in the order a block's locals die (an escaped scope, a suspended coroutine's, is never
 // ended here)
 void interpreter::end_scope(const std::shared_ptr<environment>& env) {
+    if (env && env->may_be_kept() && environment::end_declaring_scope(env)) { return; }   // a function it declared escaped: it holds the scope
     if (env) { env->reset(nullptr); }
+}
+
+// An environment name's value read: a function an ended scope's cell holds, read in value position, holds that scope (KEEP
+// BYTE-PARALLEL with vm_backend::exec_load_impl)
+void interpreter::push_env_read(const script_value& v) {
+    if (!identifier_callee_lookup_ && v.raw_storage_index() == script_value::TYPEID_FUNCTION) [[unlikely]] {
+        if (auto held = environment::escaping_function_value(v)) {
+            push_value(std::move(*held));
+            return;
+        }
+    }
+    push_value(v);
 }
 
 // A suspendable run's execution state (vm_backend::vm_run_state's twin): swapped whole with the live members at every switch,
@@ -10284,7 +11081,7 @@ struct interpreter::interpreter_run_state : backend_run_state {
     std::shared_ptr<environment> pending_instance_env;
     detail::member_scope_ctx member_scope{};
     const detail::call_site_context* pending_call_ctx = nullptr;
-    std::vector<const detail::call_site_context*> external_ctx_stack;
+    std::vector<std::pair<const detail::call_site_context*, size_t>> external_ctx_stack;
     const std::vector<script_value>* owned_args = nullptr;
     script_valueStack values;
     std::optional<script_value> return_value;
@@ -10326,6 +11123,8 @@ struct interpreter::interpreter_run_state : backend_run_state {
     constructor_prologue_hook* pending_prologue = nullptr;
     size_t prologue_frame = SIZE_MAX;
     detail::native_stack_mark stack_mark;   // a run's walk stops near its fiber's stack end, the host's near the host thread's
+    std::vector<const_note> const_notes;
+    std::unordered_map<const expression*, std::vector<awaited_key>> awaited_keys;
 };
 
 std::unique_ptr<backend_run_state> interpreter::make_run_state() {
@@ -10370,6 +11169,8 @@ void interpreter::swap_run_state(backend_run_state& a_state) noexcept {
     swap(budget_tick_, s.budget_tick);
     swap(budget_active_, s.budget_active);
     swap(call_stack_, s.call_stack);
+    swap(const_notes_, s.const_notes);
+    swap(awaited_keys_, s.awaited_keys);
     swap(identifier_callee_lookup_, s.identifier_callee_lookup);
     swap(member_callee_lookup_, s.member_callee_lookup);
     swap(expression_result_needed_, s.expression_result_needed);
@@ -10385,6 +11186,66 @@ void interpreter::swap_run_state(backend_run_state& a_state) noexcept {
     swap(prologue_frame_, s.prologue_frame);
     swap(stack_mark_, s.stack_mark);
     sync_unit();
+}
+
+// The function a frame runs whose body the predicate picks (execution_backend::frame_where), in collect_value_locals' order: the runs a
+// nested one stands on, the call stacks a nested execute set aside, the running stack, the suspended runs (KEEP BYTE-PARALLEL with
+// vm_backend::frame_where)
+std::string interpreter::frame_where(const std::function<bool(const block_stmt*, const frame_parameters*)>& a_picks) {
+    std::string result;
+    auto take_stack = [&](const std::vector<call_frame>& a_stack) {
+        for (const call_frame& frame : a_stack) {
+            if (!result.empty() || !frame.function) { continue; }
+            const frame_parameters parameters = frame.function->shared_parameters ? detail::object_parameters(*frame.function->shared_parameters) : frame_parameters{};
+            if (a_picks(frame.function->body.get(), &parameters)) { result = call_frame_trace(frame).function; }
+        }
+    };
+    detail::run_registry* runs = engine_ ? &detail::engine_access::run_registry(*engine_) : nullptr;
+    if (runs) {
+        std::vector<backend_run_state*> outer;
+        for (detail::run_record* r = runs->active; r; r = r->outer) { outer.push_back(r->backend_state.get()); }
+        for (auto it = outer.rbegin(); it != outer.rend(); ++it) {
+            if (*it) { take_stack(static_cast<interpreter_run_state&>(**it).call_stack); }
+        }
+    }
+    for (const std::vector<call_frame>* saved : reentry_stacks_) { take_stack(*saved); }
+    take_stack(call_stack_);
+    if (runs) {
+        for (detail::run_record* r : runs->suspended) {
+            if (r != runs->active && r->backend_state) { take_stack(static_cast<interpreter_run_state&>(*r->backend_state).call_stack); }
+        }
+    }
+    return result;
+}
+
+// reflect::instances' class-value locals (execution_backend::collect_value_locals): the runs a nested one stands on, outermost first, the
+// call stacks a nested execute set aside, the running stack, then every suspended run, each frame's locals in slot order
+void interpreter::collect_value_locals(const class_definition* a_class, std::vector<script_value>& a_out) {
+    auto take_stack = [&](const std::vector<call_frame>& a_stack) {
+        for (const call_frame& frame : a_stack) {
+            for (size_t s = 0; s < frame.locals.size(); ++s) {
+                const script_value* local = &frame.locals[s];
+                std::vector<script_value::scope_slot> scope;
+                if (local->is_reference() && frame.function && local->get_reference_holder()->plain_cell() && scope_slots_below(*frame.function, s, scope)) { local = local->get_reference_holder()->cell(); }   // a variable something names besides its slot
+                if (class_instance* instance = detail::value_local_instance(*local); instance && instance->get_class_definition() == a_class) { a_out.push_back(*local); }
+            }
+        }
+    };
+    detail::run_registry* runs = engine_ ? &detail::engine_access::run_registry(*engine_) : nullptr;
+    if (runs) {
+        std::vector<backend_run_state*> outer;
+        for (detail::run_record* r = runs->active; r; r = r->outer) { outer.push_back(r->backend_state.get()); }
+        for (auto it = outer.rbegin(); it != outer.rend(); ++it) {
+            if (*it) { take_stack(static_cast<interpreter_run_state&>(**it).call_stack); }
+        }
+    }
+    for (const std::vector<call_frame>* saved : reentry_stacks_) { take_stack(*saved); }
+    take_stack(call_stack_);
+    if (runs) {
+        for (detail::run_record* r : runs->suspended) {
+            if (r != runs->active && r->backend_state) { take_stack(static_cast<interpreter_run_state&>(*r->backend_state).call_stack); }
+        }
+    }
 }
 
 void interpreter::reset_run_state(backend_run_state& a_state) {
@@ -10428,6 +11289,8 @@ void interpreter::reset_run_state(backend_run_state& a_state) {
     s.construction_traces.clear();
     s.pending_prologue = nullptr;
     s.prologue_frame = SIZE_MAX;
+    s.const_notes.clear();
+    s.awaited_keys.clear();
 }
 
 void interpreter::adopt_run_trace(backend_run_state& a_state) {
@@ -10438,9 +11301,12 @@ void interpreter::adopt_run_trace(backend_run_state& a_state) {
 }
 
 checked_result<void> interpreter::visit_enum_decl(enum_decl* decl) {
+    type_info* retyped = detail::enum_kind_retyped(*engine_, *decl);   // KEEP BYTE-PARALLEL with vm_backend::exec_enum_decl
+    if (retyped) [[unlikely]] { JAISCRIPT_TRY(detail::refuse_enum_kind(*engine_, *decl, retyped)); }
     environment_->define(decl->name_id, detail::enum_value_table(*decl, engine_));
+    if (retyped) [[unlikely]] { detail::engine_access::note_retyped(*engine_, decl->name_id, name_binding::origin_enum, retyped, retyped); }
     if (environment_->is_program_scope()) { engine_->mark_const_cell(environment_->get_env_var_ptr(decl->name_id), true); }   // vm parity: exec_enum_decl
-    return {};
+    return detail::declare_waiting_instances(*engine_);
 }
 
 // extern declares nothing: the name resolves to whatever defines it, and a use while nothing does raises the
@@ -10454,8 +11320,9 @@ checked_result<void> interpreter::visit_extern_decl(extern_decl* decl) {
 template<bool Replaying>
 checked_result<void> interpreter::visit_destructuring_decl_t(destructuring_decl* decl) {
     JAISCRIPT_TRY_ROOT(decl, decl->initializer.get());
-    script_value source = pop_value();
+    const script_value read = pop_value();
     if (is_unwinding_) { return {}; }   // a raising initializer wins over the array check
+    const script_value source = read.deref();   // an element or entry arrives as its reference
 
     if (!source.is_array()) {
         return checked_result<void>(make_error_code(runtime_error_code::type_mismatch),
@@ -10464,15 +11331,30 @@ checked_result<void> interpreter::visit_destructuring_decl_t(destructuring_decl*
 
     const auto& node = *get_array_storage(source);
 
+    // every part is copied before a name is declared: a copy that throws declares none of them and the finished copies die,
+    // last made first (KEEP BYTE-PARALLEL with vm_backend::exec_destructure)
+    std::vector<script_value> parts;
+    parts.reserve(decl->names.size());
     for (size_t i = 0; i < decl->names.size(); ++i) {
-        script_value val = i < node.size()
-            ? (node.is_typed() ? node.get(i, engine_) : clone_for_assignment(node.values()[i]))
-            : make_value();
+        parts.push_back(i < node.size()
+            ? (node.is_typed() ? clone_for_assignment(node.get(i, engine_)) : clone_for_assignment(node.values()[i]))
+            : make_value());
+        if (is_unwinding_) [[unlikely]] {
+            while (!parts.empty()) { parts.pop_back(); }
+            return {};
+        }
+    }
+
+    for (size_t i = 0; i < decl->names.size(); ++i) {
+        script_value val = std::move(parts[i]);
+        if (decl->declares_vars()) { detail::var_stamp(val, type_info_ptr{}, engine_); }   // as `var a = e[0];` gives it
 
         if (decl->slot_indices[i] != SIZE_MAX && !call_stack_.empty()) {
             call_stack_.back().set_local(decl->slot_indices[i], std::move(val));
-        } else if (!environment_->define_variable(decl->names[i].second, std::move(val))) [[unlikely]] {
-            return detail::inline_redefinition(*string_symbolizer_, decl->names[i].second, nullptr);
+        } else {
+            const bool redeclared = !parallel_worker_ && environment_->is_program_scope() && environment_->get_own_value_ptr(decl->names[i].second) != nullptr;   // vm parity: define_decl_value
+            if (!environment_->define_variable(decl->names[i].second, std::move(val))) [[unlikely]] { return detail::inline_redefinition(*string_symbolizer_, decl->names[i].second, nullptr); }
+            if (redeclared) { engine_->bump_definition_epoch(); }
         }
     }
 
@@ -10485,6 +11367,36 @@ void interpreter::park_operands(ast_node* node, uint32_t phase, size_t index, st
     }
 }
 
+interpreter::full_expression::full_expression(interpreter& a_self, const ast_node* a_node)
+    : self(a_self), node(a_node), outer(std::exchange(a_self.full_expression_, this)) {
+    if (!self.active_coroutine_) { return; }
+    auto& parked = coroutine_state(*self.active_coroutine_, self.engine_).kept_temporaries;
+    if (!parked.empty() && parked.back().first == node) { kept = std::move(parked.back().second); parked.pop_back(); }
+}
+
+interpreter::full_expression::~full_expression() {
+    self.full_expression_ = outer;
+    if (kept.empty()) { return; }
+    if (self.hasYieldRequest_ && self.active_coroutine_) { coroutine_state(*self.active_coroutine_, self.engine_).kept_temporaries.emplace_back(node, std::move(kept)); }
+    else { release(); }
+}
+
+void interpreter::full_expression::release() {
+    detail::engine_access::release_suspended_values(*self.engine_, kept.data(), kept.size());
+    kept.clear();
+}
+
+checked_result<void> interpreter::keep_result(const expression* expr, checked_result<void> done) {
+    if (!(expr->result_kept || expr->part_taken) || !done || is_unwinding_ || hasYieldRequest_ || !full_expression_) { return done; }
+    const script_value& made = valueStack_.top();
+    if (expr->result_kept) {   // a T&, and a handle stored, have their place all the same: the parts read next are none of a temporary's
+        const bool placed = made.is_reference() || (expr->get_type() == node_type::assignment_expr && made.is_shared_ptr_type());
+        full_expression_->kept.push_back(placed ? make_value() : made);
+    }
+    else if (!full_expression_->kept.empty()) { detail::take_part(expr, full_expression_->kept.back(), made); }
+    return done;
+}
+
 // A statement whose expression suspended: it owns the replay root, so the enclosing block
 // re-enters THIS statement on resume (has_continuations() is true) and hands it to
 // dispatch_decl_resuming. A bare `yield x;` parks nothing - the block skips it as before.
@@ -10493,7 +11405,7 @@ void interpreter::note_statement_yield(ast_node* stmt, expression* root) {
     auto& coro_state = coroutine_state(*active_coroutine_, engine_);
     const node_type kind = stmt->get_type();
     if ((kind == node_type::expression_stmt || kind == node_type::expression_decl) &&
-        root->get_type() == node_type::yield_expr && coro_state.back_node() != root) {
+        root->get_type() == node_type::yield_expr && coro_state.back_node() != root && full_expression_->kept.empty()) {
         return;   // the statement IS the yield and its value is discarded: nothing to continue
     }
     coro_state.push_replay(stmt, rp_root, 0, {});
@@ -10501,7 +11413,7 @@ void interpreter::note_statement_yield(ast_node* stmt, expression* root) {
 
 // Resume side: run the suspended child of a parked expression node. A child with no frame
 // of its own is the recorded yield - consumed exactly once, its operand never re-evaluated.
-checked_result<void> interpreter::replay_expression(expression* expr) {
+checked_result<void> interpreter::replay_expression_unguarded(expression* expr) {
     auto& coro_state = coroutine_state(*active_coroutine_, engine_);
     if (coro_state.back_node() != expr) {
         if (expr->get_type() == node_type::yield_expr) {
@@ -10510,7 +11422,7 @@ checked_result<void> interpreter::replay_expression(expression* expr) {
         }
         return checked_result<void>(make_error_code(runtime_error_code::coroutine_suspended));
     }
-    const replay_point frame = *coro_state.peek_continuation(expr);
+    replay_point frame = *coro_state.peek_continuation(expr);
     coro_state.pop_continuation();
     switch (expr->get_type()) {
         case node_type::binary_expr:        return visit_binary_expr_t<true>(static_cast<binary_expr*>(expr), &frame);
@@ -10521,6 +11433,7 @@ checked_result<void> interpreter::replay_expression(expression* expr) {
         case node_type::new_expr:           return visit_new_expr_t<true>(static_cast<new_expr*>(expr), &frame);
         case node_type::ternary_expr:       return visit_ternary_expr_t<true>(static_cast<ternary_expr*>(expr), &frame);
         case node_type::array_literal_expr: return visit_array_literal_expr_t<true>(static_cast<array_literal_expr*>(expr), &frame);
+        case node_type::lambda_expr:        return visit_lambda_expr_t<true>(static_cast<lambda_expr*>(expr), &frame);
         case node_type::map_literal_expr:   return visit_map_literal_expr_t<true>(static_cast<map_literal_expr*>(expr), &frame);
         case node_type::cast_expr:          return visit_cast_expr_t<true>(static_cast<cast_expr*>(expr), &frame);
         case node_type::throw_expr:         return visit_throw_expr_t<true>(static_cast<throw_expr*>(expr), &frame);
@@ -10542,6 +11455,7 @@ checked_result<void> interpreter::dispatch_stmt_resuming(statement* stmt) {
         return dispatch_stmt(stmt);
     }
     coro_state.pop_continuation();
+    const full_expression whole(*this, stmt);
     switch (stmt->get_type()) {
         case node_type::expression_stmt: return visit_expression_stmt_t<true>(static_cast<expression_stmt*>(stmt));
         case node_type::return_stmt:     return visit_return_stmt_t<true>(static_cast<return_stmt*>(stmt));
@@ -10563,8 +11477,12 @@ checked_result<void> interpreter::dispatch_decl_resuming(declaration* decl) {
         return dispatch_decl(decl);
     }
     coro_state.pop_continuation();
+    const full_expression whole(*this, decl);
     switch (decl->get_type()) {
-        case node_type::variable_decl:        return visit_variable_decl_t<true>(static_cast<variable_decl*>(decl));
+        case node_type::variable_decl: {
+            auto* variable = static_cast<variable_decl*>(decl);
+            return variable->is_static && variable->slot_index != SIZE_MAX ? visit_static_local<true>(variable) : visit_variable_decl_t<true>(variable);
+        }
         case node_type::destructuring_decl:   return visit_destructuring_decl_t<true>(static_cast<destructuring_decl*>(decl));
         case node_type::expression_decl:      return visit_expression_decl_t<true>(static_cast<expression_decl*>(decl));
         default:
@@ -10579,6 +11497,7 @@ checked_result<void> interpreter::visit_call_expr(call_expr* expr) { return visi
 checked_result<void> interpreter::visit_member_expr(member_expr* expr) { return visit_member_expr_t<false>(expr, nullptr); }
 checked_result<void> interpreter::visit_new_expr(new_expr* expr) { return visit_new_expr_t<false>(expr, nullptr); }
 checked_result<void> interpreter::visit_ternary_expr(ternary_expr* expr) { return visit_ternary_expr_t<false>(expr, nullptr); }
+checked_result<void> interpreter::visit_lambda_expr(lambda_expr* expr) { return visit_lambda_expr_t<false>(expr, nullptr); }
 checked_result<void> interpreter::visit_array_literal_expr(array_literal_expr* expr) { return visit_array_literal_expr_t<false>(expr, nullptr); }
 checked_result<void> interpreter::visit_map_literal_expr(map_literal_expr* expr) { return visit_map_literal_expr_t<false>(expr, nullptr); }
 checked_result<void> interpreter::visit_cast_expr(cast_expr* expr) { return visit_cast_expr_t<false>(expr, nullptr); }
@@ -10586,11 +11505,57 @@ checked_result<void> interpreter::visit_throw_expr(throw_expr* expr) { return vi
 checked_result<void> interpreter::visit_yield_expr(yield_expr* expr) { return visit_yield_expr_t<false>(expr, nullptr); }
 checked_result<void> interpreter::visit_expression_stmt(expression_stmt* stmt) { return visit_expression_stmt_t<false>(stmt); }
 checked_result<void> interpreter::visit_return_stmt(return_stmt* stmt) { return visit_return_stmt_t<false>(stmt); }
-checked_result<void> interpreter::visit_variable_decl(variable_decl* decl) { return visit_variable_decl_t<false>(decl); }
+checked_result<void> interpreter::visit_variable_decl(variable_decl* decl) {
+    return decl->is_static && decl->slot_index != SIZE_MAX ? visit_static_local<false>(decl) : visit_variable_decl_t<false>(decl);
+}
+
+// A static local binds its slot to the storage the static holds, else runs its declaration and the storage takes the value
+// (the vm's op_decl_keep / op_decl_share)
+template<bool Replaying>
+checked_result<void> interpreter::visit_static_local(variable_decl* decl) {
+    if (call_stack_.empty()) [[unlikely]] { return visit_variable_decl_t<Replaying>(decl); }
+    // a resumed declaration paused inside its initializer, which it finishes whatever the static holds by now
+    if (const script_value* cell = Replaying ? nullptr : detail::engine_access::static_local_bound(*engine_, *decl)) {
+        call_stack_.back().set_local(decl->slot_index, *cell);
+        return {};
+    }
+    JAISCRIPT_TRY(visit_variable_decl_t<Replaying>(decl));
+    if (is_unwinding_) { return {}; }
+    if (script_value* slot = call_stack_.back().get_local(decl->slot_index)) { detail::engine_access::static_local_initialized(*engine_, *decl, *slot); }
+    return {};
+}
 checked_result<void> interpreter::visit_destructuring_decl(destructuring_decl* decl) { return visit_destructuring_decl_t<false>(decl); }
 checked_result<void> interpreter::visit_expression_decl(expression_decl* decl) { return visit_expression_decl_t<false>(decl); }
 
 checked_result<void> interpreter::dispatch_expr(expression* expr) {
+    if (!awaited_keys_.empty() || detail::const_use_honored(engine_, expr) > detail::const_use_binary) [[unlikely]] { return keep_result(expr, dispatch_judged_expr(expr, /*resumed=*/false)); }
+    return keep_result(expr, dispatch_expr_unguarded(expr));
+}
+
+// an operand with a const use the run time judges, a key a guard waits for; resumed: a yield inside it left it half evaluated (KEEP
+// BYTE-PARALLEL with the vm's op_const_guard)
+checked_result<void> interpreter::dispatch_judged_expr(expression* expr, bool resumed) {
+    const auto caller = [this] { return detail::caller_frame_view{call_stack_.empty() ? nullptr : &call_stack_.back()}; };
+    const uint8_t use = detail::const_use_honored(engine_, expr);
+    const bool ahead = detail::const_use_ahead(expr);
+    if (ahead && !resumed) {   // the callee: its path, ahead of the call
+        JAISCRIPT_TRY(detail::const_use_guard(expr, nullptr, guard_frame(call_stack_.size()), caller(), environment_.get(), engine_, string_symbolizer_));
+    }
+    auto evaluated = resumed ? replay_expression_unguarded(expr) : dispatch_expr_unguarded(expr);
+    const bool operand = use > detail::const_use_binary && !ahead;
+    const auto awaited = awaited_keys_.find(expr);
+    if (!evaluated || is_unwinding_ || (!operand && awaited == awaited_keys_.end())) { return evaluated; }
+    script_value value = pop_value();
+    if (operand) { evaluated = detail::const_use_guard(expr, &value, guard_frame(call_stack_.size()), caller(), environment_.get(), engine_, string_symbolizer_); }
+    for (size_t i = 0; evaluated && awaited != awaited_keys_.end() && i < awaited->second.size(); ++i) {
+        const awaited_key& w = awaited->second[i];
+        evaluated = detail::const_key_guard(w.node, expr, value, w.last, guard_frame(call_stack_.size()), caller(), environment_.get(), engine_, string_symbolizer_);
+    }
+    push_value(std::move(value));
+    return evaluated;
+}
+
+checked_result<void> interpreter::dispatch_expr_unguarded(expression* expr) {
     if (stack_mark_.low()) [[unlikely]] { return detail::raise_nesting_depth(); }
     switch (expr->get_type()) {
         case node_type::literal_expr:
@@ -10752,6 +11717,7 @@ checked_result<void> interpreter::dispatch_stmt(statement* stmt) {
                  !debug_hook_->on_statement(stmt, static_cast<int>(call_stack_.size())))
             return debug_refusal();
     }
+    const full_expression whole(*this, stmt);
     switch (stmt->get_type()) {
         case node_type::expression_stmt:
             return visit_expression_stmt(static_cast<expression_stmt*>(stmt));
@@ -10803,6 +11769,7 @@ checked_result<void> interpreter::dispatch_decl(declaration* decl) {
             !debug_hook_->on_statement(decl, static_cast<int>(call_stack_.size())))
             return debug_refusal();
     }
+    const full_expression whole(*this, decl);
     switch (decl->get_type()) {
         case node_type::variable_decl:
             return visit_variable_decl(static_cast<variable_decl*>(decl));

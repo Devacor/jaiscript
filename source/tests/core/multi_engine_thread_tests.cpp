@@ -34,6 +34,32 @@ namespace multi_engine_detail {
 		auto& reg = jai::serialization::polymorphic_registry::instance();
 		return (0 + ... + (reg.is_assignable(std::type_index(typeid(edge_derived<Ns>)), std::type_index(typeid(edge_base))) ? 1 : 0));
 	}
+
+	struct saved_base { virtual ~saved_base() = default; };
+	struct saved_other { int pad = 7; virtual ~saved_other() = default; };
+	template<int N> struct saved_shape : saved_other, saved_base { int n = 0; };
+
+	// Registers shape N while other threads save and load, and finds it at once by its name, its type and its base
+	template<int N>
+	bool register_shape() {
+		using shape = saved_shape<N>;
+		using jai::serialization::polymorphic_registry;
+		const std::string name = "MtShape" + std::to_string(N);
+		polymorphic_registry::register_manual<shape>(name, [](auto& ar, const shape& it) { ar.serialize("n", it.n); }, [](auto& ar) {
+			auto result = std::make_shared<shape>();
+			ar.serialize("n", result->n);
+			return result;
+		});
+		polymorphic_registry::register_base_relation<shape, saved_base>();
+		auto& reg = polymorphic_registry::instance();
+		const auto* named = reg.find(name);
+		shape one;
+		return named && named == reg.find(std::type_index(typeid(shape))) && reg.is_assignable(std::type_index(typeid(shape)), std::type_index(typeid(saved_base))) &&
+			reg.adjust_to_base(std::type_index(typeid(shape)), std::type_index(typeid(saved_base)), &one) == static_cast<saved_base*>(&one);
+	}
+
+	template<int... Ns>
+	int register_shapes(std::integer_sequence<int, Ns...>) { return (0 + ... + (register_shape<Ns>() ? 1 : 0)); }
 }
 
 class multi_engine_thread_tests : public suite {
@@ -181,6 +207,40 @@ public:
 			check_eq(0, failures.load());
 			check_eq(0, wrong.load());
 			check_true(reads.load() > 0);
+		});
+
+		test("engines_save_and_load_host_objects_on_threads_while_types_are_registered", [this]() {
+			using namespace multi_engine_detail;
+			check_eq(1, register_shapes(std::integer_sequence<int, 1000>{}));
+			std::atomic<bool> stop{false};
+			std::atomic<int> rounds{0};
+			std::vector<std::string> failures(4);
+			std::vector<std::thread> threads;
+			for (int t = 0; t < 4; ++t) {
+				threads.emplace_back([&, t]() {
+					auto eng = make_default_engine();
+					auto shape = std::make_shared<saved_shape<1000>>();
+					for (int i = 0; failures[t].empty() && (i < 50 || !stop); ++i, ++rounds) {
+						shape->n = i;
+						const std::vector<std::shared_ptr<saved_base>> out{shape, shape};
+						std::vector<std::shared_ptr<saved_base>> back;
+						try {
+							jai::from_binary(*eng, jai::to_binary(*eng, out), back);
+						} catch (const std::exception& e) {
+							failures[t] = e.what();
+							break;
+						}
+						const auto* loaded = back.size() == 2 && back[0] == back[1] ? dynamic_cast<saved_shape<1000>*>(back[0].get()) : nullptr;
+						if (!loaded || loaded->n != i || loaded->pad != 7) { failures[t] = "round " + std::to_string(i) + " came back wrong"; }
+					}
+				});
+			}
+			while (rounds < 8) { std::this_thread::yield(); }
+			const int registered = register_shapes(std::make_integer_sequence<int, 48>{});
+			stop = true;
+			for (auto& thread : threads) { thread.join(); }
+			check_eq(48, registered);
+			for (const auto& failure : failures) { check_eq(std::string(), failure); }
 		});
 
 		test("engines_binding_base_classes_on_threads_record_every_relation", [this]() {

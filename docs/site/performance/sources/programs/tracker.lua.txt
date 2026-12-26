@@ -1,0 +1,784 @@
+-- A music tracker: a composer writes songs as pattern text, a player turns the patterns into sound.
+-- Every track runs its score as a coroutine that starts, bends and stops voices between waits. Voices are oscillators
+-- under an envelope; a track's sound goes through its chain of effects into a stereo mix, which is measured, quantized
+-- and packed as an exporter would do it. No clock and no sound card: the report describes the samples.
+--
+-- An object's fields are private to its class: other code goes through the methods. Plain records are the exception.
+
+local SAMPLE_RATE <const> = 8000
+local BLOCK_SIZE <const> = 80
+
+local function class(base)
+	local new_class = {}
+	new_class.__index = new_class
+	if base then setmetatable(new_class, { __index = base }) end
+	return new_class
+end
+
+local function clamp(value, low, high)
+	return math.max(low, math.min(high, value))
+end
+
+local function filled(count, value)
+	local list = {}
+	for i = 1, count do list[i] = value end
+	return list
+end
+
+local function fill(list, value)
+	for i = 1, #list do list[i] = value end
+end
+
+local function deep_copy(value)
+	if type(value) ~= "table" then return value end
+	local copy = {}
+	for key, item in pairs(value) do copy[key] = deep_copy(item) end
+	return copy
+end
+
+local function split_words(text)
+	local words = {}
+	for word in text:gmatch("%S+") do words[#words + 1] = word end
+	return words
+end
+
+local Random = class()
+
+function Random.new(seed) return setmetatable({ state = seed % 2147483646 + 1 }, Random) end
+function Random:next()
+	self.state = self.state * 48271 % 2147483647
+	return self.state
+end
+function Random:below(limit) return self:next() // 8 % limit end
+function Random:chance(percent) return self:below(100) < percent end
+function Random:signed_unit() return self:below(20001) / 10000.0 - 1.0 end
+
+local SongError = class()
+
+function SongError.new(where, reason) return setmetatable({ where = where, reason = reason }, SongError) end
+
+local Tuning = class()
+Tuning.SEMITONE = 1.0594630943592953
+Tuning.LETTERS = { "C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-" }
+
+function Tuning.new()
+	local self = setmetatable({ offsets = {}, frequencies = {} }, Tuning)
+	for i, letter in ipairs(Tuning.LETTERS) do self.offsets[letter] = i - 1 end
+	local frequency = 16.351597831287414
+	for note = 0, 107 do
+		self.frequencies[note] = frequency
+		frequency = frequency * Tuning.SEMITONE
+	end
+	return self
+end
+function Tuning:frequency(note) return self.frequencies[note] end
+function Tuning:name(note) return Tuning.LETTERS[note % 12 + 1] .. note // 12 end
+function Tuning:parse(text)
+	local offset = self.offsets[text:sub(1, 2)]
+	if #text ~= 3 or not offset then error(SongError.new("note '" .. text .. "'", "not a pitch")) end
+	return offset + 12 * (text:byte(3) - 48)
+end
+
+-- An oscillator answers its next sample; step is the part of a period that one sample advances.
+local Waveform = class()
+
+function Waveform:advance(step)
+	self.phase = self.phase + step
+	if self.phase < 1.0 then return false end
+	self.phase = self.phase - 1.0
+	return true
+end
+function Waveform:next() error("a waveform answers its samples") end
+
+local PulseWave = class(Waveform)
+
+function PulseWave.new(width) return setmetatable({ phase = 0.0, duty = width }, PulseWave) end
+function PulseWave:next(step)
+	self:advance(step)
+	return self.phase < self.duty and 0.6 or -0.6
+end
+
+local SawWave = class(Waveform)
+
+function SawWave.new() return setmetatable({ phase = 0.0 }, SawWave) end
+function SawWave:next(step)
+	self:advance(step)
+	return 2.0 * self.phase - 1.0
+end
+
+local TriangleWave = class(Waveform)
+
+function TriangleWave.new() return setmetatable({ phase = 0.0 }, TriangleWave) end
+function TriangleWave:next(step)
+	self:advance(step)
+	return self.phase < 0.5 and 4.0 * self.phase - 1.0 or 3.0 - 4.0 * self.phase
+end
+
+local NoiseWave = class(Waveform)
+
+function NoiseWave.new(seed) return setmetatable({ phase = 0.0, random = Random.new(seed), held = 0.0 }, NoiseWave) end
+function NoiseWave:next(step)
+	if self:advance(step * 16.0) then self.held = self.random:signed_unit() end
+	return self.held
+end
+
+-- A drum: a triangle whose pitch falls while it sounds.
+local KickWave = class(Waveform)
+
+function KickWave.new() return setmetatable({ phase = 0.0, sweep = 6.0 }, KickWave) end
+function KickWave:next(step)
+	self:advance(step * self.sweep)
+	self.sweep = 1.0 + (self.sweep - 1.0) * 0.995
+	return self.phase < 0.5 and 4.0 * self.phase - 1.0 or 3.0 - 4.0 * self.phase
+end
+
+-- Two waves a little out of tune with each other.
+local PairWave = class(Waveform)
+
+function PairWave.new(first, second, detune)
+	return setmetatable({ phase = 0.0, first = first, second = second, detune = detune }, PairWave)
+end
+function PairWave:next(step)
+	return 0.5 * (self.first:next(step) + self.second:next(step * self.detune))
+end
+
+-- How an envelope moves, in level per sample.
+local function shape_from_milliseconds(attack_ms, decay_ms, level, release_ms)
+	local samples = SAMPLE_RATE / 1000.0
+	return {
+		attack = 1.0 / (attack_ms * samples),
+		decay = (1.0 - level) / (decay_ms * samples),
+		sustain = level,
+		release = 1.0 / (release_ms * samples),
+	}
+end
+
+-- The stages are "attack", "decay", "sustain", "release" and "done".
+local Envelope = class()
+
+function Envelope.new(shape) return setmetatable({ shape = shape, stage = "attack", level = 0.0 }, Envelope) end
+function Envelope:release()
+	if self.stage ~= "done" then self.stage = "release" end
+end
+function Envelope:finished() return self.stage == "done" end
+function Envelope:next()
+	local shape = self.shape
+	if self.stage == "attack" then
+		self.level = self.level + shape.attack
+		if self.level >= 1.0 then
+			self.level = 1.0
+			self.stage = "decay"
+		end
+	elseif self.stage == "decay" then
+		self.level = self.level - shape.decay
+		if self.level <= shape.sustain then
+			self.level = shape.sustain
+			self.stage = shape.sustain > 0.0 and "sustain" or "done"
+		end
+	elseif self.stage == "release" then
+		self.level = self.level - shape.release
+		if self.level <= 0.0 then
+			self.level = 0.0
+			self.stage = "done"
+		end
+	end
+	return self.level
+end
+
+-- Pitch factors, one per block: steady at first, then swinging around the pitch.
+local function vibrato(depth, period, delay)
+	return coroutine.wrap(function()
+		for _ = 1, delay do coroutine.yield(1.0) end
+		while true do
+			for i = 0, period - 1 do coroutine.yield(1.0 + depth * (2.0 * i / period - 1.0)) end
+			for i = period, 1, -1 do coroutine.yield(1.0 + depth * (2.0 * i / period - 1.0)) end
+		end
+	end)
+end
+
+local Voice = class()
+
+function Voice.new(wave, shape, gain, pitch, modulation)
+	return setmetatable({
+		wave = wave, envelope = Envelope.new(shape), gain = gain, frequency = pitch, target = pitch, modulation = modulation,
+	}, Voice)
+end
+function Voice:glide_to(pitch) self.target = pitch end
+function Voice:jump_to(pitch)
+	self.target = pitch
+	self.frequency = pitch
+end
+function Voice:release() self.envelope:release() end
+function Voice:finished() return self.envelope:finished() end
+function Voice:render(block)
+	self.frequency = self.frequency + (self.target - self.frequency) * 0.3
+	local step = self.frequency * self.modulation() / SAMPLE_RATE
+	local wave, envelope, gain = self.wave, self.envelope, self.gain
+	for i = 1, #block do block[i] = block[i] + wave:next(step) * envelope:next() * gain end
+end
+
+local Instrument = class()
+
+function Instrument.new(name, make_wave, shape, gain, depth)
+	return setmetatable({ title = name, make_wave = make_wave, shape = shape, volume = gain, vibrato_depth = depth }, Instrument)
+end
+function Instrument:name() return self.title end
+function Instrument:play(pitch)
+	return Voice.new(self.make_wave(), self.shape, self.volume, pitch, vibrato(self.vibrato_depth, 6, 10))
+end
+
+local InstrumentBank = class()
+
+function InstrumentBank.new(seed)
+	local self = setmetatable({ instruments = {} }, InstrumentBank)
+	local seeds = Random.new(seed)
+	self:add("bass", 0.45, 0.0, shape_from_milliseconds(4, 90, 0.6, 60), function() return TriangleWave.new() end)
+	self:add("reed", 0.22, 0.004, shape_from_milliseconds(12, 120, 0.7, 90), function() return PulseWave.new(0.25) end)
+	self:add("brass", 0.20, 0.006, shape_from_milliseconds(30, 200, 0.8, 80), function() return SawWave.new() end)
+	self:add("strings", 0.14, 0.003, shape_from_milliseconds(120, 300, 0.8, 220), function()
+		return PairWave.new(SawWave.new(), PulseWave.new(0.5), 1.007)
+	end)
+	self:add("kick", 0.70, 0.0, shape_from_milliseconds(1, 160, 0.0, 20), function() return KickWave.new() end)
+	self:add("hat", 0.18, 0.0, shape_from_milliseconds(1, 45, 0.0, 20), function() return NoiseWave.new(seeds:next()) end)
+	return self
+end
+function InstrumentBank:add(name, gain, depth, shape, make_wave)
+	self.instruments[name] = Instrument.new(name, make_wave, shape, gain, depth)
+end
+function InstrumentBank:find(name)
+	local instrument = self.instruments[name]
+	if not instrument then error(SongError.new("instrument '" .. name .. "'", "not in the bank")) end
+	return instrument
+end
+
+local Effect = class()
+
+function Effect:process() error("an effect processes a block") end
+
+local LowPass = class(Effect)
+
+function LowPass.new(coefficient) return setmetatable({ amount = coefficient, held = 0.0 }, LowPass) end
+function LowPass:process(block)
+	for i = 1, #block do
+		self.held = self.held + (block[i] - self.held) * self.amount
+		block[i] = self.held
+	end
+end
+
+local Echo = class(Effect)
+
+function Echo.new(samples, strength)
+	return setmetatable({ line = filled(samples, 0.0), position = 0, feedback = strength }, Echo)
+end
+function Echo:process(block)
+	local line = self.line
+	for i = 1, #block do
+		local sample = block[i] + line[self.position + 1] * self.feedback
+		line[self.position + 1] = sample
+		block[i] = sample
+		self.position = (self.position + 1) % #line
+	end
+end
+
+-- Bends loud samples towards one.
+local Drive = class(Effect)
+
+function Drive.new(strength) return setmetatable({ amount = strength }, Drive) end
+function Drive:process(block)
+	for i = 1, #block do
+		local sample = block[i] * self.amount
+		block[i] = sample / (1.0 + math.abs(sample))
+	end
+end
+
+-- Reads a delay line at a place that swings back and forth, between two samples.
+local Chorus = class(Effect)
+Chorus.LINE = 128
+
+function Chorus.new(rate)
+	return setmetatable({ line = filled(Chorus.LINE, 0.0), position = 0, swing = 0.0, speed = rate }, Chorus)
+end
+function Chorus:process(block)
+	local line, size = self.line, Chorus.LINE
+	for i = 1, #block do
+		line[self.position + 1] = block[i]
+		self.swing = self.swing + self.speed
+		if self.swing > 1.0 or self.swing < 0.0 then
+			self.speed = -self.speed
+			self.swing = self.swing + 2.0 * self.speed
+		end
+		local back = 20.0 + 60.0 * self.swing
+		local whole = math.floor(back)
+		local part = back - whole
+		local near = line[(self.position - whole + size) % size + 1]
+		local far = line[(self.position - whole - 1 + size) % size + 1]
+		block[i] = 0.7 * (block[i] + near + (far - near) * part)
+		self.position = (self.position + 1) % size
+	end
+end
+
+-- Makes effects from text, "lowpass 0.3 | echo 900 0.4".
+local EffectRack = class()
+
+function EffectRack.new()
+	local makers = {
+		lowpass = function(settings) return LowPass.new(settings[1]) end,
+		echo = function(settings) return Echo.new(math.floor(settings[1]), settings[2]) end,
+		drive = function(settings) return Drive.new(settings[1]) end,
+		chorus = function(settings) return Chorus.new(settings[1]) end,
+	}
+	return setmetatable({ makers = makers }, EffectRack)
+end
+function EffectRack:build(text)
+	local chain = {}
+	for part in text:gmatch("[^|]+") do
+		local words = split_words(part)
+		if #words > 0 then
+			local make = self.makers[words[1]]
+			if not make then error(SongError.new("effect '" .. words[1] .. "'", "unknown")) end
+			local settings = {}
+			for i = 2, #words do settings[#settings + 1] = tonumber(words[i]) or 0.0 end
+			chain[#chain + 1] = make(settings)
+		end
+	end
+	return chain
+end
+
+-- One bar of one track. Its text has a word per step: "." holds, "=" stops, "C-3" plays, "C-3+G-3" plays a chord,
+-- "~E-3" glides to a note and "^C-3+E-3+G-3" runs through the notes.
+local Pattern = class()
+
+function Pattern.new(text, tuning)
+	local self = setmetatable({ steps = {} }, Pattern)
+	for _, word in ipairs(split_words(text)) do self.steps[#self.steps + 1] = self:parse_step(word, tuning) end
+	return self
+end
+function Pattern:parse_step(word, tuning)
+	if word == "." then return { action = "hold", notes = {} } end
+	if word == "=" then return { action = "stop", notes = {} } end
+	local step = { action = "play", notes = {} }
+	if word:sub(1, 1) == "~" then step.action = "glide" end
+	if word:sub(1, 1) == "^" then step.action = "arpeggio" end
+	if step.action ~= "play" then word = word:sub(2) end
+	for name in word:gmatch("[^+]+") do step.notes[#step.notes + 1] = tuning:parse(name) end
+	return step
+end
+function Pattern:all_steps() return self.steps end
+
+local NoteLog = class()
+
+function NoteLog.new() return setmetatable({ by_track = {}, by_pitch = {}, total = 0 }, NoteLog) end
+function NoteLog:add(track, note)
+	self.by_track[track] = (self.by_track[track] or 0) + 1
+	self.by_pitch[note] = (self.by_pitch[note] or 0) + 1
+	self.total = self.total + 1
+end
+function NoteLog:count() return self.total end
+function NoteLog:on_track(track) return self.by_track[track] or 0 end
+function NoteLog:favourites(limit, tuning)
+	local by_pitch = self.by_pitch
+	local notes = {}
+	for note in pairs(by_pitch) do notes[#notes + 1] = note end
+	table.sort(notes, function(a, b)
+		if by_pitch[a] ~= by_pitch[b] then return by_pitch[a] > by_pitch[b] end
+		return a < b
+	end)
+	local parts = {}
+	for i = 1, math.min(limit, #notes) do
+		parts[i] = string.format("%s x%d", tuning:name(notes[i]), by_pitch[notes[i]])
+	end
+	return table.concat(parts, ", ")
+end
+
+local Track = class()
+
+function Track.new(plan, tuning, instrument, effects, listener)
+	local self = setmetatable({
+		title = plan.title, tuning = tuning, instrument = instrument, effects = effects, patterns = {}, on_note = listener,
+		voices = {}, held = {}, last_note = -1, score = nil, waiting = 0, left = 1.0 - plan.pan, right = plan.pan, most_voices = 0,
+	}, Track)
+	for name, text in pairs(plan.patterns) do self.patterns[name] = Pattern.new(text, tuning) end
+	return self
+end
+function Track:start(note)
+	local voice = self.instrument:play(self.tuning:frequency(note))
+	self.voices[#self.voices + 1] = voice
+	self.held[note] = voice
+	self.last_note = note
+	self.most_voices = math.max(self.most_voices, #self.voices)
+	self.on_note(self.title, note)
+end
+function Track:stop_all()
+	for _, voice in pairs(self.held) do voice:release() end
+	self.held = {}
+end
+-- The held voice changes its note; without one the note starts.
+function Track:move(note, smoothly)
+	local voice = self.held[self.last_note]
+	if not voice then
+		self:start(note)
+		return
+	end
+	self.held[self.last_note] = nil
+	self.held[note] = voice
+	self.last_note = note
+	if smoothly then voice:glide_to(self.tuning:frequency(note)) else voice:jump_to(self.tuning:frequency(note)) end
+end
+function Track:run_through(notes, ticks)
+	return coroutine.wrap(function()
+		for i = 0, ticks - 1 do coroutine.yield(notes[i // 2 % #notes + 1]) end
+	end)
+end
+-- The score: yields how many ticks to wait before it goes on.
+function Track:perform(order, ticks_per_step)
+	for _, name in ipairs(order) do
+		for _, step in ipairs(self.patterns[name]:all_steps()) do
+			if step.action == "arpeggio" then
+				self:stop_all()
+				for note in self:run_through(step.notes, ticks_per_step) do
+					self:move(note, false)
+					coroutine.yield(1)
+				end
+			else
+				if step.action == "play" or step.action == "stop" then self:stop_all() end
+				if step.action == "play" then
+					for _, note in ipairs(step.notes) do self:start(note) end
+				elseif step.action == "glide" then
+					self:move(step.notes[1], true)
+				end
+				coroutine.yield(ticks_per_step)
+			end
+		end
+	end
+	self:stop_all()
+end
+function Track:name() return self.title end
+function Track:polyphony() return self.most_voices end
+function Track:begin(order, ticks_per_step)
+	self.score = coroutine.wrap(function() self:perform(order, ticks_per_step) end)
+end
+function Track:is_playing() return self.score ~= nil or #self.voices > 0 end
+function Track:tick()
+	while self.score and self.waiting <= 0 do
+		local ticks = self.score()
+		if ticks then self.waiting = ticks else self.score = nil end
+	end
+	self.waiting = self.waiting - 1
+end
+function Track:remove_finished()
+	local voices = self.voices
+	local sounding = 0
+	for _, voice in ipairs(voices) do
+		if not voice:finished() then
+			sounding = sounding + 1
+			voices[sounding] = voice
+		end
+	end
+	for i = #voices, sounding + 1, -1 do voices[i] = nil end
+end
+function Track:render(block)
+	fill(block, 0.0)
+	for _, voice in ipairs(self.voices) do voice:render(block) end
+	self:remove_finished()
+	for _, effect in ipairs(self.effects) do effect:process(block) end
+end
+function Track:mix(block, left_out, right_out)
+	for i = 1, #block do
+		left_out[i] = left_out[i] + block[i] * self.left
+		right_out[i] = right_out[i] + block[i] * self.right
+	end
+end
+
+-- Listens to the mix.
+local Meter = class()
+Meter.SECTION = 4000
+
+function Meter.new()
+	return setmetatable({
+		peak = 0.0, energy = 0.0, section_energy = 0.0, samples = 0, crossings = 0, above = false, sections = {},
+	}, Meter)
+end
+function Meter:listen(left, right)
+	for i = 1, #left do
+		local sample = 0.5 * (left[i] + right[i])
+		self.peak = math.max(self.peak, math.abs(left[i]), math.abs(right[i]))
+		self.energy = self.energy + sample * sample
+		self.section_energy = self.section_energy + sample * sample
+		self.samples = self.samples + 1
+		if (sample > 0.0) ~= self.above then
+			self.above = not self.above
+			self.crossings = self.crossings + 1
+		end
+		if self.samples % Meter.SECTION == 0 then
+			self.sections[#self.sections + 1] = math.sqrt(self.section_energy / Meter.SECTION)
+			self.section_energy = 0.0
+		end
+	end
+end
+function Meter:seconds() return self.samples / SAMPLE_RATE end
+function Meter:summary()
+	return string.format("peak %.4f, rms %.4f, %d crossings", self.peak, math.sqrt(self.energy / self.samples), self.crossings)
+end
+function Meter:picture()
+	local shades = " .:-=+*#%@"
+	local loudest = math.max(0.0, table.unpack(self.sections))
+	local marks = {}
+	for i, section in ipairs(self.sections) do
+		local shade = math.floor(section / loudest * 9.0) + 1
+		marks[i] = shades:sub(shade, shade)
+	end
+	return "[" .. table.concat(marks) .. "]"
+end
+
+-- Packs the samples: 8 bits each, the change from the sample before, and a Huffman code over the changes.
+local Packer = class()
+
+function Packer.new() return setmetatable({ changes = {}, counts = {}, previous = 0, checksum = 7 }, Packer) end
+function Packer:take_lightest(nodes)
+	local best = 1
+	for i = 2, #nodes do
+		local node, lightest = nodes[i], nodes[best]
+		if node.weight < lightest.weight or (node.weight == lightest.weight and node.order < lightest.order) then best = i end
+	end
+	local taken = nodes[best]
+	nodes[best] = nodes[#nodes]
+	nodes[#nodes] = nil
+	return taken
+end
+function Packer:measure(node, depth, lengths)
+	if node.symbol >= 0 then
+		lengths[node.symbol] = math.max(depth, 1)
+		return
+	end
+	self:measure(node.low, depth + 1, lengths)
+	self:measure(node.high, depth + 1, lengths)
+end
+function Packer:code_lengths()
+	local nodes = {}
+	for symbol, count in pairs(self.counts) do nodes[#nodes + 1] = { weight = count, order = symbol, symbol = symbol } end
+	local order = 256
+	while #nodes > 1 do
+		local low = self:take_lightest(nodes)
+		local high = self:take_lightest(nodes)
+		nodes[#nodes + 1] = { weight = low.weight + high.weight, order = order, symbol = -1, low = low, high = high }
+		order = order + 1
+	end
+	local lengths = {}
+	self:measure(nodes[1], 0, lengths)
+	return lengths
+end
+function Packer:add_sample(sample)
+	local value = math.floor(clamp(sample, -1.0, 1.0) * 127.0 + 0.5) + 128
+	local change = (value - self.previous + 256) % 256
+	self.previous = value
+	self.changes[#self.changes + 1] = change
+	self.counts[change] = (self.counts[change] or 0) + 1
+	self.checksum = (self.checksum * 131 + value) % 1000003
+end
+function Packer:add(left, right)
+	for i = 1, #left do
+		self:add_sample(left[i])
+		self:add_sample(right[i])
+	end
+end
+function Packer:packed_bytes()
+	local lengths = self:code_lengths()
+	local bits = 0
+	for _, change in ipairs(self.changes) do bits = bits + lengths[change] end
+	local symbols = 0
+	for _ in pairs(lengths) do symbols = symbols + 1 end
+	return (bits + 7) // 8 + symbols
+end
+function Packer:raw_bytes() return #self.changes end
+function Packer:longest_code()
+	local longest = 0
+	for _, length in pairs(self:code_lengths()) do longest = math.max(longest, length) end
+	return longest
+end
+function Packer:value() return self.checksum end
+
+local Player = class()
+
+function Player.new(tuning, seed)
+	return setmetatable({
+		tuning = tuning, bank = InstrumentBank.new(seed), rack = EffectRack.new(), log = NoteLog.new(), meter = Meter.new(),
+		packer = Packer.new(), tracks = {}, master = {},
+	}, Player)
+end
+function Player:any_playing()
+	for _, track in ipairs(self.tracks) do
+		if track:is_playing() then return true end
+	end
+	return false
+end
+function Player:load(song)
+	local notes = self.log
+	for _, plan in ipairs(song.tracks) do
+		local listener = function(track, note) notes:add(track, note) end
+		local track = Track.new(plan, self.tuning, self.bank:find(plan.instrument), self.rack:build(plan.effects), listener)
+		self.tracks[#self.tracks + 1] = track
+	end
+	self.master = self.rack:build("drive 1.4 | drive 1.4") -- one for each side
+	for _, track in ipairs(self.tracks) do track:begin(song.order, song.ticks_per_step) end
+end
+function Player:play()
+	local block = filled(BLOCK_SIZE, 0.0)
+	local left = filled(BLOCK_SIZE, 0.0)
+	local right = filled(BLOCK_SIZE, 0.0)
+	while self:any_playing() do
+		fill(left, 0.0)
+		fill(right, 0.0)
+		for _, track in ipairs(self.tracks) do
+			track:tick()
+			track:render(block)
+			track:mix(block, left, right)
+		end
+		self.master[1]:process(left)
+		self.master[2]:process(right)
+		self.meter:listen(left, right)
+		self.packer:add(left, right)
+	end
+end
+function Player:report()
+	local parts = {}
+	for i, track in ipairs(self.tracks) do
+		parts[i] = string.format("%s %d/%d", track:name(), self.log:on_track(track:name()), track:polyphony())
+	end
+	local packer = self.packer
+	local packed = packer:packed_bytes()
+	print(string.format("  %.2f s, %s", self.meter:seconds(), self.meter:summary()))
+	print(string.format("  notes %d (%s)", self.log:count(), table.concat(parts, ", ")))
+	print("  favourites " .. self.log:favourites(4, self.tuning))
+	print("  levels " .. self.meter:picture())
+	print(string.format("  packed %d of %d bytes (%.1f%%), longest code %d", packed, packer:raw_bytes(), 100.0 * packed / packer:raw_bytes(), packer:longest_code()))
+end
+function Player:checksum() return self.packer:value() end
+
+-- Writes songs: a chord progression for each section, and pattern text for each track over it.
+local Composer = class()
+
+function Composer.new(tuning, seed)
+	return setmetatable({ random = Random.new(seed), tuning = tuning, scale = {}, root = 0 }, Composer)
+end
+function Composer:degree(index, octave) return self.root + self.scale[index % 7 + 1] + 12 * (octave + index // 7) end
+function Composer:note(index, octave) return self.tuning:name(self:degree(index, octave)) end
+function Composer:chord(index, octave)
+	return self:note(index, octave) .. "+" .. self:note(index + 2, octave) .. "+" .. self:note(index + 4, octave)
+end
+function Composer:bass_line(chords)
+	local random = self.random
+	local words = {}
+	for _, index in ipairs(chords) do
+		words[#words + 1] = self:note(index, 1)
+		words[#words + 1] = "."
+		words[#words + 1] = random:chance(50) and "=" or self:note(index, 2)
+		words[#words + 1] = random:chance(60) and self:note(index + 4, 1) or "."
+	end
+	return table.concat(words, " ")
+end
+function Composer:chord_line(chords)
+	local words = {}
+	for _, index in ipairs(chords) do
+		words[#words + 1] = self:chord(index, 3) .. (self.random:chance(40) and " . . =" or " . . .")
+	end
+	return table.concat(words, " ")
+end
+function Composer:lead_line(chords)
+	local random = self.random
+	local words = {}
+	local position = 7 + random:below(4)
+	for _, index in ipairs(chords) do
+		for beat = 0, 3 do
+			position = clamp(position + random:below(5) - 2, 3, 13)
+			local dice = random:below(100)
+			if beat == 0 and dice < 70 then
+				words[#words + 1] = self:note(index + 7, 3)
+			elseif dice < 40 then
+				words[#words + 1] = self:note(position, 3)
+			elseif dice < 55 then
+				words[#words + 1] = "~" .. self:note(position, 3)
+			elseif dice < 70 then
+				words[#words + 1] = "^" .. self:chord(index, 4)
+			else
+				words[#words + 1] = dice < 90 and "." or "="
+			end
+		end
+	end
+	return table.concat(words, " ")
+end
+function Composer:drum_line(pitch, density, steps)
+	local words = {}
+	for i = 0, steps - 1 do words[i + 1] = (i % 4 == 0 or self.random:chance(density)) and pitch or "." end
+	return table.concat(words, " ")
+end
+function Composer:plan(title, instrument, effects, pan)
+	return { title = title, instrument = instrument, effects = effects, pan = pan, patterns = {} }
+end
+function Composer:compose(title, minor, ticks_per_step, order)
+	self.scale = minor and { 0, 2, 3, 5, 7, 8, 10 } or { 0, 2, 4, 5, 7, 9, 11 }
+	self.root = self.random:below(12)
+	local tracks = {
+		self:plan("bass", "bass", "lowpass 0.5", 0.5),
+		self:plan("chords", "strings", "lowpass 0.35 | chorus 0.0004", 0.3),
+		self:plan("lead", minor and "reed" or "brass", "drive 1.5 | echo 1440 0.35", 0.65),
+		self:plan("kick", "kick", "", 0.5),
+		self:plan("hat", "hat", "echo 480 0.2", 0.6),
+	}
+	for _, section in ipairs(order) do
+		if not tracks[1].patterns[section] then
+			local chords = { 0 }
+			for i = 2, 4 do chords[i] = self.random:below(6) end
+			tracks[1].patterns[section] = self:bass_line(chords)
+			tracks[2].patterns[section] = self:chord_line(chords)
+			tracks[3].patterns[section] = self:lead_line(chords)
+			tracks[4].patterns[section] = self:drum_line("C-3", 15, 16)
+			tracks[5].patterns[section] = self:drum_line("C-6", 45, 16)
+		end
+	end
+	return { title = title, ticks_per_step = ticks_per_step, order = order, tracks = tracks }
+end
+
+local function play_song(tuning, song, with_report)
+	local player = Player.new(tuning, 99)
+	player:load(song)
+	player:play()
+	if with_report then player:report() end
+	return player:checksum()
+end
+
+local function try_song(tuning, song)
+	local ok, problem = pcall(play_song, tuning, song, false)
+	if ok then return "played" end
+	if getmetatable(problem) ~= SongError then error(problem, 0) end
+	return problem.where .. " is " .. problem.reason
+end
+
+local function main()
+	local tuning = Tuning.new()
+	local composer = Composer.new(tuning, 4711)
+	local songs = {
+		composer:compose("Harbour Lights", false, 12, { "A", "A", "B", "A" }),
+		composer:compose("Iron Stairs", true, 10, { "A", "B", "C", "B" }),
+		composer:compose("Last Tram", true, 14, { "A", "B", "A" }),
+	}
+	local total = 0
+	local sums = {}
+	for i, song in ipairs(songs) do
+		print(string.format("song %d: %s (%d ticks a step, order %s)", i, song.title, song.ticks_per_step, table.concat(song.order)))
+		print("  lead " .. song.tracks[3].patterns["A"])
+		sums[i] = play_song(tuning, song, true)
+		total = (total * 31 + sums[i]) % 1000000007
+	end
+
+	local again = play_song(tuning, songs[3], false)
+	print("the last song again: " .. (again == sums[3] and "the same samples" or "DIFFERENT SAMPLES"))
+	local broken = deep_copy(songs[1])
+	broken.tracks[1].patterns["B"] = "C-2 H-2"
+	print("a wrong note: " .. try_song(tuning, broken))
+	broken = deep_copy(songs[2])
+	broken.tracks[2].instrument = "banjo"
+	print("a wrong instrument: " .. try_song(tuning, broken))
+	print(string.format("checksum %d", total))
+end
+
+main()

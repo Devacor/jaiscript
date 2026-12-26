@@ -344,19 +344,19 @@ namespace detail {
 	};
 
 	// A member type the in-place lane reads with the getter's own conversion: integers (not characters), floating
-	// point, bool, std::string, script_value
+	// point, bool, std::string, script_value, a math type
 	template<typename P>
 	inline constexpr bool host_member_value = (std::is_integral_v<P> && !std::is_same_v<P, char> && !std::is_same_v<P, signed char> &&
 	                                           !std::is_same_v<P, unsigned char> && !std::is_same_v<P, wchar_t> && !std::is_same_v<P, char8_t> &&
 	                                           !std::is_same_v<P, char16_t> && !std::is_same_v<P, char32_t>) ||
-	                                          std::is_floating_point_v<P> || std::is_same_v<P, std::string> || detail::is_script_value_v<P>;
+	                                          std::is_floating_point_v<P> || std::is_same_v<P, std::string> || detail::is_script_value_v<P> || math_adapted<P>;
 
 	template<typename P>
 	script_value host_member_read(const void* address, engine* eng) {
 		return value_converter<P>::to(*static_cast<const P*>(address), eng);
 	}
 
-	// The values the setter's as<P>() stores unchanged: an int in range for an integer, a float for a double, a bool, a string
+	// The values the setter's as<P>() stores unchanged: an int in range for an integer, a float for a double, a bool, a string, a vector of the member's kind
 	template<typename P>
 	bool host_member_write(void* address, const script_value& value) {
 		const size_t kind = value.raw_storage_index();
@@ -381,6 +381,9 @@ namespace detail {
 				return false;
 			}
 			held = value;
+		} else if constexpr (math_adapted<P>) {
+			if (value.current_type() != math_adapter<P>::kind) { return false; }
+			*static_cast<P*>(address) = value.as<P>();
 		} else {
 			return false;
 		}
@@ -736,27 +739,23 @@ public:
     }
 
     // The trailing options are .method's: permissions a construction requires, nodiscard (a dropped instance is an error) and
-    // serial (a parallel body may not construct the class, or a script class over it); nodiscard and serial cover every constructor
+    // serial (a parallel body may not construct the class, or a script class over it); nodiscard and serial cover every constructor.
+    // parallel promises for the destructor and the copy constructor too, and counts once every constructor has it
     template<typename... Args, detail::function_option... Options>
     dynamic_binder& constructor(const Options&... options) {
         queue_own_binding();
         const function_options folded = detail::fold_function_options(options...);
-        add_constructor<detail::excludes_execution_time<Options...>, Args...>(folded.required);
+        add_constructor<detail::excludes_execution_time<Options...>, Args...>(folded.required, folded.mark);
         if (folded.nodiscard) { engine_.nodiscard_function(class_name_); }
-        if (folded.serial) { class_def_->serial_only_construction(true); }
         return *this;
     }
 
 private:
     template<bool ExcludeTime, typename... Args>
-    void add_constructor(const permission_set& required = {}) {
-        if constexpr (sizeof...(Args) == 0) {
-            engine_.add_overloaded_function(class_name_, 0, engine_.template bound_function<ExcludeTime>(detail::host_method_call{ &native_constructor_call<>, constructor_state() }, required));
-        } else {
-            engine_.add_overloaded_function_with_full_types(class_name_, sizeof...(Args),
-                writeback_tagged<detail::host_writeback_mask<Args...>()>(engine_.template bound_function<ExcludeTime>(detail::host_method_call{ &native_constructor_call<Args...>, constructor_state() }, required)),
-                std::vector<param_type_info>{ engine::map_cpp_type_to_param_info<std::decay_t<Args>>()... });
-        }
+    void add_constructor(const permission_set& required = {}, parallel_mark mark = parallel_mark::unmarked) {
+        engine_.register_overload_impl(class_name_, sizeof...(Args),
+            writeback_tagged<detail::host_writeback_mask<Args...>()>(engine_.template bound_function<ExcludeTime>(detail::host_method_call{ &native_constructor_call<Args...>, constructor_state() }, required)),
+            std::vector<param_type_info>{ engine::host_parameter_info<Args>()... }, /*create_set_on_first=*/true, { script_value_type::jai_null_type, mark, {} });
     }
 
     std::shared_ptr<const void> constructor_state() const {
@@ -790,7 +789,7 @@ public:
     // skips the leading self parameter of a lambda method). Used to register typed overloads.
     template<typename Tuple, size_t Offset, size_t... Is>
     static std::vector<param_type_info> param_sig_from_tuple_impl(std::index_sequence<Is...>) {
-        return { engine::map_cpp_type_to_param_info<std::decay_t<std::tuple_element_t<Offset + Is, Tuple>>>()... };
+        return { engine::host_parameter_info<std::tuple_element_t<Offset + Is, Tuple>>()... };
     }
     template<typename Tuple, size_t Offset, size_t Count>
     static std::vector<param_type_info> param_sig_from_tuple() {
@@ -814,26 +813,45 @@ public:
         return *this;
     }
 
+    // Marks this C++ class as safe to clone across engines via its C++ copy constructor
+    // (zero per-engine registration overhead; only for types holding no engine* or script_value).
+    dynamic_binder& clone_by_copy() {
+        class_def_->set_clone_by_copy(true);
+        return *this;
+    }
+
+    // Registers a custom cross-engine cloner invoked by engine::clone() for instances of T.
+    dynamic_binder& engine_clone_function(std::function<std::shared_ptr<T>(const T&, engine&)> fn) {
+        if (fn) {
+            class_def_->set_engine_clone_function(
+                [fn = std::move(fn)](const void* raw, engine* target_eng) -> std::shared_ptr<void> {
+                    return fn(*static_cast<const T*>(raw), *target_eng);
+                });
+        }
+        return *this;
+    }
+
     // No script class derives from this one (C++'s final): a class declaration that names it as a base fails the load
     dynamic_binder& final() {
         // a property_owner carries the slot whether or not anything extends it; a class that derives the slot itself asks for extension
         static_assert(!std::is_base_of_v<script_extensible, T> || auto_bind_concepts::is_property_owner<T>,
                       "a class that derives jai::script_extensible is made for script classes to derive from it, so it cannot be final");
         class_def_->set_final(true);
+        detail::engine_access::note_class_shape_change(engine_);
         return *this;
     }
 
     // The direct lane a bound method's C++ signature allows (class_definition::native_lane): the vm calls the method it bound with the
     // ordinary call's conversions, reading the receiver and the arguments in place: a bool, an int in the parameter's range, a number
-    // for a floating parameter, a string, any value for a script_value parameter, and a bound object (T&, const T&, T, shared_ptr<T>)
-    // the ordinary call's extraction takes; any other argument declines to the ordinary call. An overload set dispatches on exact
+    // for a floating parameter, a string, a vector of a math parameter's kind, any value for a script_value parameter, and a bound object
+    // (T&, const T&, T, shared_ptr<T>) the ordinary call's extraction takes; any other argument declines to the ordinary call. An overload set dispatches on exact
     // argument kinds (class_definition::native_exact). A pointer result, a reference-writing parameter or a guarded method has no lane.
     template<typename P>
     static constexpr bool lane_param() {
         using D = std::remove_cvref_t<P>;
         if constexpr (detail::host_object_param<P>()) { return true; }
         else if constexpr (!detail::host_lane_param<P>()) { return false; }
-        else if constexpr (std::is_same_v<D, bool> || std::is_same_v<D, std::string> || detail::is_script_value_v<D> || std::is_floating_point_v<D>) { return true; }
+        else if constexpr (std::is_same_v<D, bool> || std::is_same_v<D, std::string> || detail::is_script_value_v<D> || std::is_floating_point_v<D> || math_adapted<D>) { return true; }
         else if constexpr (std::is_integral_v<D>) {
             return !std::is_same_v<D, char> && !std::is_same_v<D, signed char> && !std::is_same_v<D, unsigned char> && !std::is_same_v<D, wchar_t> &&
                    !std::is_same_v<D, char8_t> && !std::is_same_v<D, char16_t> && !std::is_same_v<D, char32_t>;
@@ -845,20 +863,26 @@ public:
         return !std::is_pointer_v<std::remove_cvref_t<R>>;
     }
     template<typename P>
-    static bool lane_arg(const script_value& a) {
+    static bool lane_arg(const script_value& argument) {
         using D = std::remove_cvref_t<P>;
-        const size_t k = a.raw_storage_index();
+        const size_t kind = argument.raw_storage_index();
         if constexpr (detail::host_object_param<P>()) {
             if constexpr (is_specialization_v<D, std::shared_ptr>) {
-                if (k == script_value::TYPEID_NULL) { return true; }
+                if (kind == script_value::TYPEID_NULL) { return true; }
             }
-            return k == script_value::TYPEID_OBJECT;
+            return kind == script_value::TYPEID_OBJECT;
+        } else if constexpr (detail::is_script_value_v<D>) {
+            return true;
+        } else {   // o.speed and xs[i] arrive as references: what parameter takes them is not known where they are read
+            const script_value* const read = kind == script_value::TYPEID_REFERENCE ? detail::lane_referent(argument) : &argument;
+            if (!read) { return false; }
+            const size_t k = read->raw_storage_index();
+            if constexpr (std::is_same_v<D, bool>) { return k == script_value::TYPEID_BOOL; }
+            else if constexpr (std::is_integral_v<D>) { return k == script_value::TYPEID_INT && std::in_range<D>(read->unchecked_as_int()); }
+            else if constexpr (std::is_floating_point_v<D>) { return k == script_value::TYPEID_INT || k == script_value::TYPEID_FLOAT; }
+            else if constexpr (math_adapted<D>) { return read->current_type() == math_adapter<D>::kind; }
+            else { return k == script_value::TYPEID_STRING; }
         }
-        else if constexpr (detail::is_script_value_v<D>) { return true; }
-        else if constexpr (std::is_same_v<D, bool>) { return k == script_value::TYPEID_BOOL; }
-        else if constexpr (std::is_integral_v<D>) { return k == script_value::TYPEID_INT && std::in_range<D>(a.unchecked_as_int()); }
-        else if constexpr (std::is_floating_point_v<D>) { return k == script_value::TYPEID_INT || k == script_value::TYPEID_FLOAT; }
-        else { return k == script_value::TYPEID_STRING; }
     }
     template<typename... Args, size_t... Is>
     static bool lane_args(const script_value* args, std::index_sequence<Is...>) { return (lane_arg<Args>(args[Is]) && ...); }
@@ -871,6 +895,7 @@ public:
         else if constexpr (std::is_same_v<D, bool>) { return k == script_value::TYPEID_BOOL; }
         else if constexpr (std::is_integral_v<D>) { return k == script_value::TYPEID_INT && std::in_range<D>(a.unchecked_as_int()); }
         else if constexpr (std::is_floating_point_v<D>) { return k == script_value::TYPEID_FLOAT; }
+        else if constexpr (math_adapted<D>) { return a.current_type() == math_adapter<D>::kind; }
         else { return k == script_value::TYPEID_STRING; }
     }
     template<typename... Args>
@@ -902,7 +927,7 @@ public:
         script_value& slot;
         explicit lane_held(script_value& s) : slot(s) {}
         bool prepare() { return true; }
-        decltype(auto) get(engine* eng) { return detail::value_converter<P>::from(slot, eng); }
+        decltype(auto) get(engine* eng) { return detail::parameter_argument<P>(slot, eng); }
     };
     template<typename P> requires std::is_same_v<P, const script_value&>
     struct lane_held<P> {
@@ -918,9 +943,20 @@ public:
         using D = std::remove_cvref_t<P>;
         script_value& slot;
         void* object = nullptr;
+        bool movable = false;
         explicit lane_held(script_value& s) : slot(s) {}
-        bool prepare() { return (object = detail::lane_object_pointer(slot, typeid(D))) != nullptr; }
-        D& get(engine*) const { return *static_cast<D*>(object); }
+        bool prepare() {
+            if constexpr (!std::is_reference_v<P>) {
+                if ((object = detail::movable_argument_object(slot, typeid(D))) != nullptr) { return movable = true; }
+            }
+            return (object = detail::lane_object_pointer(slot, typeid(D))) != nullptr;
+        }
+        std::conditional_t<std::is_reference_v<P>, D&, D> get(engine*) const {
+            if constexpr (!std::is_reference_v<P>) {
+                if (movable) { return D(std::move(*static_cast<D*>(object))); }
+            }
+            return *static_cast<D*>(object);
+        }
     };
     template<typename P> requires (detail::host_object_param<P>() && is_specialization_v<std::remove_cvref_t<P>, std::shared_ptr>)
     struct lane_held<P> {
@@ -957,7 +993,7 @@ public:
             lane_result_out<R>(result, receiver, st.eng, out);
         } else {
             R result = (obj->*std::bit_cast<Method>(st.method))(std::get<Is>(held).get(st.eng)...);
-            out = detail::value_converter<R>::to(result, st.eng);
+            out = detail::value_converter<R>::to(std::forward<R>(result), st.eng);
         }
         return true;
     }
@@ -983,7 +1019,7 @@ public:
             lane_result_out<R>(result, receiver, eng, out);
         } else {
             R result = callable(obj, std::get<Is>(held).get(eng)...);
-            out = detail::value_converter<R>::to(result, eng);
+            out = detail::value_converter<R>::to(std::forward<R>(result), eng);
         }
         return true;
     }
@@ -1038,25 +1074,25 @@ public:
         // parameter signature so same-arity overloads (e.g. set(float...) vs set(int...)) resolve
         // by argument type instead of the last registration silently winning.
         const bool unguarded = options.required.empty();
-        class_def_->note_host_overload(engine_.symbolize(name), sizeof...(Args), IsConst);
-        class_def_->add_method(name, writeback_tagged<writeback>(engine_.template bound_function<ExcludeTime>(detail::host_method_call{ &member_method_call<IsConst, R, Method, Args...>, state }, options.required)), sizeof...(Args),
-            std::vector<param_type_info>{ engine::map_cpp_type_to_param_info<std::decay_t<Args>>()... }, result_info<R>());
+        class_def_->add_host_method(name, !IsConst, writeback_tagged<writeback>(engine_.template bound_function<ExcludeTime>(detail::host_method_call{ &member_method_call<IsConst, R, Method, Args...>, state }, options.required)), sizeof...(Args),
+            std::vector<param_type_info>{ engine::host_parameter_info<Args>()... }, result_info<R>(), options.mark);
         if constexpr (!ExcludeTime && lane_result<R>() && (lane_param<Args>() && ...)) {
             if (unguarded) {
                 class_def_->add_native_lane(engine_.symbolize(name), &member_lane<std::conditional_t<IsConst, const T, T>, R, Method, Args...>, std::move(state),
                                             &lane_exact<Args...>);
-                return apply_method_options(name, IsConst, options);
+                return apply_method_options(name, options);
             }
         }
         class_def_->withdraw_native_lane(engine_.symbolize(name));
-        return apply_method_options(name, IsConst, options);
+        return apply_method_options(name, options);
     }
     template<typename ArgsTuple, size_t... Is>
     static constexpr bool self_lane_params(std::index_sequence<Is...>) { return (lane_param<std::tuple_element_t<Is + 1, ArgsTuple>>() && ...); }
 
-    // The trailing options: permissions the call requires, nodiscard (Class.method drops no result) and serial (a parallel body
-    // may not call it). serial on a non-const overload covers the name's non-const overloads; on a const one, all. A noexcept
-    // member binds as the same member without it.
+    // The trailing options: permissions the call requires, nodiscard (Class.method drops no result), serial (a parallel body
+    // may not call it) and parallel (one of a strict_parallel engine may, once every overload of that argument count is marked).
+    // serial on a non-const overload covers the name's non-const overloads; on a const one, all. A noexcept member binds as the
+    // same member without it.
     template<typename R, typename... Args, bool Noexcept, detail::function_option... Options>
     dynamic_binder& method(const std::string& name, R(T::*member)(Args...) noexcept(Noexcept), const Options&... options) {
         return bind_member_method<detail::excludes_execution_time<Options...>, false, R, R(T::*)(Args...), Args...>(name, member, detail::fold_function_options(options...));
@@ -1149,20 +1185,19 @@ private:
             }
             const bool lane = !ExcludeTime && lane_shaped && options.required.empty();
             constexpr bool is_const = !std::is_same_v<std::tuple_element_t<0, args_tuple>, T&>;
-            class_def_->note_host_overload(engine_.symbolize(name), script_arity, is_const);
 
             // the C++ parameter signature after the self parameter, so same-arity lambda overloads resolve by argument type
-            class_def_->add_method(name, writeback_tagged<writeback>(engine_.template bound_function<ExcludeTime>(detail::host_method_call{ &callable_method_call<R, args_tuple, CallableType>, state }, options.required)), script_arity,
-                param_sig_from_tuple<args_tuple, 1, script_arity>(), result_info<R>());
+            class_def_->add_host_method(name, !is_const, writeback_tagged<writeback>(engine_.template bound_function<ExcludeTime>(detail::host_method_call{ &callable_method_call<R, args_tuple, CallableType>, state }, options.required)), script_arity,
+                param_sig_from_tuple<args_tuple, 1, script_arity>(), result_info<R>(), options.mark);
             if constexpr (lane_shaped) {
                 if (lane) {
                     class_def_->add_native_lane(engine_.symbolize(name), &self_lane<R, args_tuple, CallableType, script_arity>, std::move(state),
                                                 &self_lane_exact<args_tuple, script_arity>);
-                    return apply_method_options(name, is_const, options);
+                    return apply_method_options(name, options);
                 }
             }
             class_def_->withdraw_native_lane(engine_.symbolize(name));
-            return apply_method_options(name, is_const, options);
+            return apply_method_options(name, options);
         }
     }
 
@@ -1224,10 +1259,9 @@ public:
         const function_options folded = detail::fold_function_options(options...);
         using traits = detail::function_traits<std::decay_t<Callable>>;
         constexpr uint64_t writeback = detail::tuple_writeback_mask<typename traits::argument_types>::value;
-        class_def_->add_static_method(name, writeback_tagged<writeback>(engine_.template bound_function<detail::excludes_execution_time<Options...>>(make_function_binder(std::forward<Callable>(callable), &engine_).bind(), folded.required)), traits::arity);
+        class_def_->add_static_method(name, writeback_tagged<writeback>(engine_.template bound_function<detail::excludes_execution_time<Options...>>(make_function_binder(std::forward<Callable>(callable), &engine_).bind(), folded.required)), param_sig_from_tuple<typename traits::argument_types, 0, traits::arity>(), folded.mark);
         if (folded.nodiscard) { engine_.nodiscard_function(class_name_ + "." + name); }
         if (folded.type_result) { engine_.type_result_function(class_name_ + "." + name, folded.type_result); }
-        if (folded.serial) { class_def_->mark_serial_static_method(engine_.symbolize(name)); }
         return *this;
     }
 
@@ -1248,28 +1282,49 @@ public:
     dynamic_binder& property(const std::string& name, P T::*member) {
         return property_impl<P, true>(name, member);
     }
+    template<typename P, detail::parallel_mark_option Option>
+    dynamic_binder& property(const std::string& name, P T::*member, Option option) {
+        return property_impl<P, true>(name, member, detail::fold_function_options(option).mark);
+    }
 
     // A property scripts reach and the class's archives leave out, as a property_owner's leave out a JAI_TRANSIENT_PROPERTY
     template<typename P>
     dynamic_binder& transient_property(const std::string& name, P T::*member) {
         return property_impl<P, false>(name, member);
     }
+    template<typename P, detail::parallel_mark_option Option>
+    dynamic_binder& transient_property(const std::string& name, P T::*member, Option option) {
+        return property_impl<P, false>(name, member, detail::fold_function_options(option).mark);
+    }
 
-    template<typename Getter, typename Setter>
-    dynamic_binder& transient_property(const std::string& name, Getter&& getter, Setter&& setter) {
-        return accessor_property<false>(name, std::forward<Getter>(getter), std::forward<Setter>(setter));
+    template<typename Getter, typename Setter, detail::parallel_mark_option... Options>
+        requires (!detail::parallel_mark_option<Setter>)
+    dynamic_binder& transient_property(const std::string& name, Getter&& getter, Setter&& setter, const Options&... options) {
+        return accessor_property<false>(name, std::forward<Getter>(getter), std::forward<Setter>(setter), detail::fold_function_options(options...).mark);
     }
 
 private:
-    dynamic_binder& apply_method_options(const std::string& name, bool is_const, const function_options& options) {
+    dynamic_binder& apply_method_options(const std::string& name, const function_options& options) {
         if (options.nodiscard) { engine_.nodiscard_function(class_name_ + "." + name); }
         if (options.type_result) { engine_.type_result_function(class_name_ + "." + name, options.type_result); }
-        if (options.serial) {
-            const uint64_t name_id = engine_.symbolize(name);
-            const serial_overloads* marked = class_def_->serial_method(name_id);
-            if (is_const || !marked) { class_def_->mark_serial_method(name_id, is_const ? serial_overloads::every : serial_overloads::non_const); }
-        }
         return *this;
+    }
+
+    // What a member's store runs is the library's own: no assignment operator or destructor of a host class
+    template<typename P>
+    static constexpr bool stores_without_host_code() {
+        if constexpr (is_specialization_v<P, std::vector>) {
+            return stores_without_host_code<typename P::value_type>();
+        } else {
+            return std::is_trivially_copyable_v<P> || std::is_same_v<P, std::string>;
+        }
+    }
+    // A read likewise, and what it hands out is no callable: a function or a script_value may hold the host's. A container but a
+    // vector is copied whole, and a property_owner's property may be observed
+    template<typename P>
+    static constexpr parallel_mark member_read_mark() {
+        return dynamic_binder_validation::is_std_function<P>::value || detail::is_script_value_v<P> || std::is_base_of_v<property_base, P> ||
+               (dynamic_binder_validation::is_std_container<P>::value && !is_specialization_v<P, std::vector>) ? parallel_mark::unmarked : parallel_mark::parallel;
     }
 
     template<typename P>
@@ -1366,7 +1421,7 @@ private:
         if constexpr (is_specialization_v<P, std::vector>) {
             using element_type = typename P::value_type;
             auto wrapper = std::make_shared<bound_cpp_vector<element_type>>(
-                cpp_obj->*member, engine_ptr);
+                cpp_obj->*member, engine_ptr, detail::receiver_pin(args[0]));
             return engine_ptr->make_value_object(wrapper);
         }
         else if constexpr (dynamic_binder_validation::is_signal_type<P>::value) {
@@ -1394,7 +1449,9 @@ private:
             // Registered class members bind by reference (cpp_bound) so mutation and
             // signal connect act on the live member, not a copy (which non-copyables
             // like signal_emitter would reject outright); unregistered copyables copy.
-            return convert_reference_with_registry(cpp_obj->*member, engine_ptr);
+            script_value result = convert_reference_with_registry(cpp_obj->*member, engine_ptr);
+            if (engine_ptr->parallel_region_active()) [[unlikely]] { detail::note_region_part(result, args[0], engine_ptr); }
+            return result;
         }
         else {
             return detail::value_converter<P>::to(cpp_obj->*member, engine_ptr);
@@ -1426,6 +1483,15 @@ private:
             cpp_obj->*member = detail::value_converter<char>::from(args[1], engine_ptr);   // a one-character string, as a char field takes
         } else if constexpr (std::is_enum_v<P>) {
             cpp_obj->*member = detail::value_converter<P>::from(args[1], engine_ptr);   // the int its getter hands out
+        } else if constexpr (detail::host_object_param<const P&>() && !is_specialization_v<P, std::shared_ptr> && std::is_copy_assignable_v<P> && std::is_move_assignable_v<P>) {
+            // a bound object is assigned as C++ assigns it: a temporary nothing else reaches moves in, anything else is copied in
+            if (void* object = detail::movable_argument_object(args[1], typeid(P))) {
+                cpp_obj->*member = std::move(*static_cast<P*>(object));
+            } else if (void* source = detail::lane_object_pointer(args[1], typeid(P))) {
+                cpp_obj->*member = *static_cast<const P*>(source);
+            } else {
+                cpp_obj->*member = args[1].as<P>();
+            }
         } else {
             cpp_obj->*member = args[1].as<P>();
         }
@@ -1440,7 +1506,7 @@ private:
     }
 
     template<typename P, bool Archived>
-    dynamic_binder& property_impl(const std::string& name, P T::*member) {
+    dynamic_binder& property_impl(const std::string& name, P T::*member, parallel_mark mark = parallel_mark::unmarked) {
         queue_own_binding();
         // Signal members may hand out the generic view at read time — make
         // sure its type exists before any getter can run.
@@ -1472,12 +1538,14 @@ private:
 
         // Add a special method that handles property access
         // The interpreter's visitMemberExpr will need to check for these
-        class_def_->add_method("_get_" + name, detail::host_method_call{ &property_get_call<P>, state });
+        class_def_->add_method("_get_" + name, detail::host_method_call{ &property_get_call<P>, state }, SIZE_MAX, {}, {},
+                               mark != parallel_mark::unmarked ? mark : member_read_mark<P>());
         class_def_->register_property_getter(engine_.symbolize(name), engine_.symbolize("_get_" + name));
 
         // Only create setter for copy-assignable types
         if constexpr (std::is_copy_assignable_v<P>) {
-            class_def_->add_method("_set_" + name, detail::host_method_call{ &property_set_call<P>, state });
+            class_def_->add_method("_set_" + name, detail::host_method_call{ &property_set_call<P>, state }, SIZE_MAX, {}, {},
+                                   mark == parallel_mark::unmarked && stores_without_host_code<P>() ? parallel_mark::parallel : mark);
 
             // Register field_id -> setter_id mapping for fast runtime lookup
             uint64_t field_id = engine_.symbolize(name);
@@ -1490,7 +1558,7 @@ private:
         if constexpr (detail::host_member_value<P> && !std::is_const_v<P>) {
             class_def_->register_host_member_lane(engine_.symbolize(name), detail::make_host_member_lane<T, P>(member, class_def_->get_type_id()));
         } else {
-            class_def_->register_host_member_lane(engine_.symbolize(name), nullptr);
+            class_def_->register_host_member_lane(engine_.symbolize(name), std::make_shared<const detail::host_member_lane>());
         }
 
         // A box-decodable member binds BY REFERENCE as the member itself: record its address
@@ -1510,6 +1578,8 @@ private:
             // Check if already registered
             auto existing = engine_.get_class_definition_by_type(std::type_index(typeid(bound_cpp_vector<element_type>)));
             if (!existing) {
+                // the library's methods, but for a host element they copy
+                const detail::engine_access::library_names own_names(engine_, stores_without_host_code<element_type>());
                 // Register bound_cpp_vector<element_type> with array-like methods
                 dynamic_binder<bound_cpp_vector<element_type>>(engine_, wrapper_type_name)
                     .method("size", &bound_cpp_vector<element_type>::size)
@@ -1542,15 +1612,16 @@ private:
     }
 
 public:
-    // Add property with getter/setter (supports both lambdas and member function pointers)
-    template<typename Getter, typename Setter>
-    dynamic_binder& property(const std::string& name, Getter&& getter, Setter&& setter) {
-        return accessor_property<true>(name, std::forward<Getter>(getter), std::forward<Setter>(setter));
+    // Add property with getter/setter (supports both lambdas and member function pointers); jai::serial or jai::parallel marks both
+    template<typename Getter, typename Setter, detail::parallel_mark_option... Options>
+        requires (!detail::parallel_mark_option<Setter>)
+    dynamic_binder& property(const std::string& name, Getter&& getter, Setter&& setter, const Options&... options) {
+        return accessor_property<true>(name, std::forward<Getter>(getter), std::forward<Setter>(setter), detail::fold_function_options(options...).mark);
     }
 
 private:
     template<bool Archived, typename Getter, typename Setter>
-    dynamic_binder& accessor_property(const std::string& name, Getter&& getter, Setter&& setter) {
+    dynamic_binder& accessor_property(const std::string& name, Getter&& getter, Setter&& setter, parallel_mark mark) {
         queue_own_binding();
         // Register the property as a field
         class_def_->add_field(name, script_value(std::monostate{}, &engine_)); // Register field name
@@ -1598,7 +1669,7 @@ private:
                 // Call lambda: getter(*cpp_obj)
                 return detail::value_converter<decltype(getter(*cpp_obj))>::to(getter(*cpp_obj), engine_ptr);
             }
-        });
+        }, SIZE_MAX, {}, {}, mark);
         class_def_->register_property_getter(engine_.symbolize(name), engine_.symbolize("_get_" + name));
         class_def_->register_host_member_lane(engine_.symbolize(name), nullptr);
 
@@ -1621,7 +1692,7 @@ private:
                 auto value = args[1].as<read_type>();
                 (cpp_obj->*setter)(value);
                 return script_value(std::monostate{}, engine_ptr);
-            });
+            }, SIZE_MAX, {}, {}, mark);
         } else {
             // Lambda setter
             class_def_->add_method("_set_" + name, [setter = std::forward<Setter>(setter), engine_ptr = &engine_, native_type_id = class_def_->get_type_id()](const std::vector<script_value>& args) -> script_value {
@@ -1637,7 +1708,7 @@ private:
                 auto value = args[1].as<read_type>();
                 setter(*cpp_obj, value);
                 return script_value(std::monostate{}, engine_ptr);
-            });
+            }, SIZE_MAX, {}, {}, mark);
         }
 
         // Register field_id -> setter_id mapping for fast runtime lookup
@@ -1673,7 +1744,7 @@ public:
             if (args.size() != 1) {
                 throw_text_with_count("Static property setter expects 1 argument, got ", args.size());
             }
-            setter(detail::value_converter<SetterArg>::from(args[0], engine_ptr));
+            setter(detail::parameter_argument<SetterArg>(args[0], engine_ptr));
             return script_value(std::monostate{}, engine_ptr);
         });
 
@@ -1914,10 +1985,24 @@ private:
 
         // copy assignment only where it cannot fail to compile; any other class binds "=" itself
         if constexpr (std::is_trivially_copy_assignable_v<T> && !std::is_empty_v<T>) {
-            method("=", [](T& self, const T& other) -> T& { return self = other; });
+            method("=", [](T& self, const T& other) -> T& { return self = other; }, parallel);
         }
 
         detail::method_access::bind(*this);
+
+        // Auto-detect C++ rollback lifecycle hooks (zero cost if absent).
+        if constexpr (requires(T& self) { self.on_rollback_destroy(); }) {
+            method("on_rollback_destroy", [](T& self) { self.on_rollback_destroy(); });
+        }
+        if constexpr (requires(T& self) { self.on_rollback_create(); }) {
+            method("on_rollback_create", [](T& self) { self.on_rollback_create(); });
+        }
+        if constexpr (requires(T& self) { self.on_rollback_update(); }) {
+            method("on_rollback_update", [](T& self) { self.on_rollback_update(); });
+        }
+        if constexpr (std::is_copy_constructible_v<T> && requires(T& self, const T& prev) { self.on_rollback_update(prev); }) {
+            method("on_rollback_update", [](T& self, const T& prev) { self.on_rollback_update(prev); });
+        }
 
         if constexpr (auto_bind_concepts::hook_kind<T>() == 1) {
             T::jai_auto_bind(*this);
@@ -2037,7 +2122,7 @@ private:
             }
             return script_value(std::monostate{}, eng);
         };
-        property(prop_name, std::move(getter), nullptr);
+        property(prop_name, std::move(getter), nullptr, parallel);
     }
 
     template<typename ValueT>
@@ -2073,11 +2158,12 @@ public:
 
         // Register automatic copy function for copyable types
         if constexpr (std::is_copy_constructible_v<T>) {
-            class_def_->set_copy_function(&copy_native_object);
+            class_def_->set_copy_function(&copy_native_object, !std::is_trivially_copyable_v<T>);
         }
         
         class_def_->set_cpp_backed(true);   // reflect::is_cpp_bound's class-form answer
         class_def_->set_cpp_type(&typeid(T));
+        class_def_->set_cpp_size(sizeof(T));
         engine_.add_class<T>(class_name_, class_def_);
 
         if constexpr (serialization_traits::is_property_owner_v<T>) {
@@ -2095,12 +2181,17 @@ public:
         // Handle conversions also work for abstract bases; no T is constructed here.
         registry->register_entry(conversions::type_id::of<std::shared_ptr<T>>(), {&shared_from_script, &shared_to_script, &engine_, bound});
 
-        // Value conversions need a copy; a default-constructible class replaces any earlier registration, any other keeps it
+        // Value conversions copy, and a result moves; a type with no copy constructor takes only a result. A default-constructible class
+        // replaces any earlier registration, any other keeps it
         if constexpr (!std::is_abstract_v<T> && std::is_copy_constructible_v<T>) {
             if constexpr (std::is_default_constructible_v<T>) {
-                registry->register_entry(conversions::type_id::of<T>(), {&value_from_script, &value_to_script, &engine_, bound});
+                registry->register_entry(conversions::type_id::of<T>(), {&value_from_script, &value_to_script, &engine_, bound, &value_move_to_script});
             } else if (!registry->template has_conversion<T>()) {
-                registry->register_entry(conversions::type_id::of<T>(), {&checked_value_from_script, &value_to_script, &engine_, bound});
+                registry->register_entry(conversions::type_id::of<T>(), {&checked_value_from_script, &value_to_script, &engine_, bound, &value_move_to_script});
+            }
+        } else if constexpr (!std::is_abstract_v<T> && std::is_move_constructible_v<T>) {
+            if (!registry->template has_conversion<T>()) {
+                registry->register_entry(conversions::type_id::of<T>(), {&refused_value_from_script, &refused_value_to_script, &engine_, bound, &value_move_to_script});
             }
         }
 
@@ -2224,6 +2315,7 @@ private:
     static void value_from_script(const conversions::conversion_entry& entry, const script_value& v, void* out) {
         static_cast<std::optional<T>*>(out)->emplace(*detail::extract_cpp_object_ptr<T>(v, bound_of(entry).def->get_type_id()));
     }
+    static void refused_value_from_script(const conversions::conversion_entry&, const script_value& v, void*) { detail::refuse_argument_copy(v); }
     static void checked_value_from_script(const conversions::conversion_entry& entry, const script_value& v, void* out) {
         bound_of(entry).require_object(v);
         value_from_script(entry, v, out);
@@ -2233,6 +2325,12 @@ private:
         if (entry.eng && entry.eng->parallel_region_active()) [[unlikely]] { detail::note_region_made(result, entry.eng); }
         return result;
     }
+    static script_value value_move_to_script(const conversions::conversion_entry& entry, void* value) {
+        script_value result = bound_of(entry).wrap(std::make_shared<T>(std::move(*static_cast<T*>(value))), entry.eng);
+        if (entry.eng && entry.eng->parallel_region_active()) [[unlikely]] { detail::note_region_made(result, entry.eng); }
+        return result;
+    }
+    static script_value refused_value_to_script(const conversions::conversion_entry& entry, const void*) { detail::refuse_cpp_object_copy(bound_of(entry).name); }
 
     // A host callable with non-const T& parameters carries its mask for the argument capture (host_writeback_function)
     template<uint64_t Mask>
@@ -2249,7 +2347,7 @@ private:
     template<typename P, size_t I, size_t Offset>
     static carrier_t<P> make_carrier(const std::vector<script_value>& args, engine* eng) {
         if constexpr (detail::host_writes_back<P>()) { return detail::make_writeback_argument<std::remove_cvref_t<P>>(args, I, Offset, eng); }
-        else { return detail::value_converter<P>::from(args[I + Offset], eng); }
+        else { return detail::parameter_argument<P>(args[I + Offset], eng); }
     }
     template<typename P, typename C>
     static decltype(auto) pass_carrier(C& c) {
@@ -2288,9 +2386,9 @@ private:
             if (!result) { throw_checked_error(eng, result.message(), result.symbol_id(), result.symbol_id2()); }
             return made;
         } else if constexpr (std::is_constructible_v<T, engine*, Args...>) {
-            return std::make_shared<T>(eng, detail::value_converter<Args>::from(args[Is], eng)...);   // an engine-first constructor takes the constructing engine
+            return std::make_shared<T>(eng, detail::parameter_argument<Args>(args[Is], eng)...);   // an engine-first constructor takes the constructing engine
         } else {
-            return std::make_shared<T>(detail::value_converter<Args>::from(args[Is], eng)...);
+            return std::make_shared<T>(detail::parameter_argument<Args>(args[Is], eng)...);
         }
     }
 
@@ -2305,11 +2403,11 @@ private:
             return call_with_writeback<R, std::tuple<Args...>, 0, 1>([obj, method](auto&&... a) -> decltype(auto) { return (obj->*method)(std::forward<decltype(a)>(a)...); },
                                                                args, std::index_sequence<Is...>{}, eng);
         } else if constexpr (std::is_void_v<R>) {
-            (obj->*method)(detail::value_converter<Args>::from(args[Is + 1], eng)...);
+            (obj->*method)(detail::parameter_argument<Args>(args[Is + 1], eng)...);
             return script_value(std::monostate{}, eng); // null for void
         } else {
-            R result = (obj->*method)(detail::value_converter<Args>::from(args[Is + 1], eng)...);
-            return detail::value_converter<R>::to(result, eng);
+            R result = (obj->*method)(detail::parameter_argument<Args>(args[Is + 1], eng)...);
+            return detail::value_converter<R>::to(std::forward<R>(result), eng);
         }
     }
     
@@ -2324,11 +2422,11 @@ private:
             return call_with_writeback<R, std::tuple<Args...>, 0, 1>([obj, method](auto&&... a) -> decltype(auto) { return (obj->*method)(std::forward<decltype(a)>(a)...); },
                                                                args, std::index_sequence<Is...>{}, eng);
         } else if constexpr (std::is_void_v<R>) {
-            (obj->*method)(detail::value_converter<Args>::from(args[Is + 1], eng)...);
+            (obj->*method)(detail::parameter_argument<Args>(args[Is + 1], eng)...);
             return script_value(std::monostate{}, eng); // null for void
         } else {
-            R result = (obj->*method)(detail::value_converter<Args>::from(args[Is + 1], eng)...);
-            return detail::value_converter<R>::to(result, eng);
+            R result = (obj->*method)(detail::parameter_argument<Args>(args[Is + 1], eng)...);
+            return detail::value_converter<R>::to(std::forward<R>(result), eng);
         }
     }
     
@@ -2342,11 +2440,11 @@ private:
         if constexpr (detail::tuple_writeback_mask<ArgsTuple>::value != 0) {
             return call_with_writeback<R, ArgsTuple, 0, 0>(callable, args, std::index_sequence<Is...>{}, eng);
         } else if constexpr (std::is_void_v<R>) {
-            callable(detail::value_converter<std::tuple_element_t<Is, ArgsTuple>>::from(args[Is], eng)...);
+            callable(detail::parameter_argument<std::tuple_element_t<Is, ArgsTuple>>(args[Is], eng)...);
             return script_value(std::monostate{}, eng); // null for void
         } else {
-            R result = callable(detail::value_converter<std::tuple_element_t<Is, ArgsTuple>>::from(args[Is], eng)...);
-            return detail::value_converter<R>::to(result, eng);
+            R result = callable(detail::parameter_argument<std::tuple_element_t<Is, ArgsTuple>>(args[Is], eng)...);
+            return detail::value_converter<R>::to(std::forward<R>(result), eng);
         }
     }
     
@@ -2380,17 +2478,17 @@ private:
             }
         } else if constexpr (std::is_void_v<R>) {
             // Call with self as first argument, then args[1], args[2], etc.
-            callable(*self, detail::value_converter<std::tuple_element_t<Is + 1, ArgsTuple>>::from(args[Is + 1], eng)...);
+            callable(*self, detail::parameter_argument<std::tuple_element_t<Is + 1, ArgsTuple>>(args[Is + 1], eng)...);
             return script_value(std::monostate{}, eng); // null for void
         } else {
             // For return type R&, we need special handling for method chaining
             if constexpr (std::is_reference_v<R> && std::is_same_v<std::remove_reference_t<R>, T>) {
                 // Method returns T&, so we should return the original 'this' script_value for chaining
-                callable(*self, detail::value_converter<std::tuple_element_t<Is + 1, ArgsTuple>>::from(args[Is + 1], eng)...);
+                callable(*self, detail::parameter_argument<std::tuple_element_t<Is + 1, ArgsTuple>>(args[Is + 1], eng)...);
                 return args[0]; // Return the original 'this' for chaining
             } else {
-                R result = callable(*self, detail::value_converter<std::tuple_element_t<Is + 1, ArgsTuple>>::from(args[Is + 1], eng)...);
-                return detail::value_converter<R>::to(result, eng);
+                R result = callable(*self, detail::parameter_argument<std::tuple_element_t<Is + 1, ArgsTuple>>(args[Is + 1], eng)...);
+                return detail::value_converter<R>::to(std::forward<R>(result), eng);
             }
         }
     }

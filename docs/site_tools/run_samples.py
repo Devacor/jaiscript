@@ -11,7 +11,8 @@ file instead (written next to the samples of its page, never run on its own); a 
 
 A labeled block nobody imports runs on its own under its label's file name (so the listing
 matches the page). A block that carries data-host is skipped (it needs the embedding host);
-data-budget="N" runs with --budget=N. A label that says the block needs the host ("with the
+data-budget="N" runs with --budget=N, and data-timing marks
+one that prints how long it took: every "<number> ms" in its output counts as the same. A label that says the block needs the host ("with the
 host above", "needs the host", "sketch", "under the ... cap") is reported as host-dependent
 but unmarked.
 
@@ -172,6 +173,9 @@ def norm(text, sample_dir):
     return text.strip()
 
 
+TIME_RE = re.compile(r"\b\d+(?:\.\d+)? ms\b")
+
+
 def run(runner, backend, main_path, budget, timeout, warnings=False):
     cmd = [str(runner), "--no-pause", "--backend=" + backend] + (["--warnings"] if warnings else [])
     if budget:
@@ -213,7 +217,7 @@ def canon(line):
 
 
 def compare_expected(expected, stdout, stderr):
-    """Every non-empty expected line (minus '== result'/'== error' harness lines and caret
+    """Every non-empty expected line (minus '== result' harness lines, the '== error:' before an error's text and caret
     lines) must appear, in order, in the real output, after folding file-name spellings."""
     if expected is None:
         return None
@@ -223,6 +227,7 @@ def compare_expected(expected, stdout, stderr):
     pos = 0
     for line in expected.replace("\r\n", "\n").split("\n"):
         l = line.strip()
+        l = l.removeprefix("== error:").strip()
         if not l or l.startswith("==") or set(l) <= {"^", " "}:
             continue
         l = canon(l)
@@ -237,8 +242,8 @@ def compare_expected(expected, stdout, stderr):
     return missing
 
 
-HERO_RE = re.compile(r'<div class="demo" id="hero-demo".*?<pre>(.*?)</pre>', re.S)
-HERO_MAIN = """include "world.jai";
+GATOR_RE = re.compile(r'<div class="demo" id="gator-demo".*?<pre>(.*?)</pre>', re.S)
+GATOR_MAIN = """include "world.jai";
 include "gator.jai";
 include "stage.jai";
 for (int i = 0; i < 1200; ++i) { frame(); }
@@ -246,43 +251,59 @@ print(state());
 """
 
 
-def check_hero(runner, out, timeout):
-    """The landing page's gator.jai is the text its scene runs, on world.jai and stage.jai: it must load and eat cake."""
-    found = HERO_RE.search((SITE / "index.html").read_text(encoding="utf-8"))
+def check_gator(runner, out, timeout):
+    """The tour's gator.jai is the text its scene runs, on world.jai and stage.jai: it must load and eat cake."""
+    found = GATOR_RE.search((SITE / "tour" / "index.html").read_text(encoding="utf-8"))
     if not found:
-        return ["index.html: no hero gator.jai"]
-    hero = out / "hero"
-    hero.mkdir()
-    (hero / "gator.jai").write_text(html.unescape(re.sub(r"<[^>]+>", "", found.group(1))) + "\n", encoding="utf-8", newline="\n")
+        return ["tour/index.html: no gator.jai"]
+    stage = out / "gator"
+    stage.mkdir()
+    (stage / "gator.jai").write_text(html.unescape(re.sub(r"<[^>]+>", "", found.group(1))) + "\n", encoding="utf-8", newline="\n")
     for name in ("world.jai", "stage.jai"):
-        shutil.copy2(SITE / "assets" / "gator" / name, hero / name)
-    (hero / "main.jai").write_text(HERO_MAIN, encoding="utf-8", newline="\n")
+        shutil.copy2(SITE / "assets" / "gator" / name, stage / name)
+    (stage / "main.jai").write_text(GATOR_MAIN, encoding="utf-8", newline="\n")
     printed = {}
     for be in ("vm", "interp"):
-        rc, so, se = run(runner, be, hero / "main.jai", None, timeout)
+        rc, so, se = run(runner, be, stage / "main.jai", None, timeout)
         if rc != 0 or "Nom." not in so:
-            return ["hero gator.jai [%s]: exit %s, printed %r %r" % (be, rc, so.strip(), se.strip()[:400])]
+            return ["the tour's gator.jai [%s]: exit %s, printed %r %r" % (be, rc, so.strip(), se.strip()[:400])]
         printed[be] = so
-    return [] if printed["vm"] == printed["interp"] else ["hero gator.jai: vm printed %r, interp %r" % (printed["vm"], printed["interp"])]
+    return [] if printed["vm"] == printed["interp"] else ["the tour's gator.jai: vm printed %r, interp %r" % (printed["vm"], printed["interp"])]
 
 
-def check_sandbox_game(runner, timeout):
-    """The Play page's sandbox opens on cakewalk.jai, which live.jai plays: it stays under 300 lines and draws the same frames on both backends."""
-    game = SITE / "play" / "sandbox" / "cakewalk.jai"
-    lines = len(game.read_text(encoding="utf-8").splitlines())
-    if lines >= 300:
-        return ["play/sandbox/cakewalk.jai: %d lines, and the sandbox's game stays under 300" % lines]
-    printed = {}
-    for be in ("vm", "interp"):
-        try:
-            p = subprocess.run([str(runner), "--no-pause", "--backend=" + be, "live.jai", "--", game.name, "45"], cwd=str(game.parent),
-                               capture_output=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return ["play/sandbox/cakewalk.jai [%s]: no end after %ss" % (be, timeout)]
-        if p.returncode != 0 or b"CAKEWALK  cave 1" not in p.stdout:
-            return ["play/sandbox/cakewalk.jai [%s]: exit %s, %r" % (be, p.returncode, p.stderr.decode("utf-8", "replace").strip()[:400])]
-        printed[be] = p.stdout
-    return [] if printed["vm"] == printed["interp"] else ["play/sandbox/cakewalk.jai: vm and interp drew different frames"]
+SANDBOX_FILE_RE = re.compile(r'file: "sandbox/(\w+\.jai)"')
+SANDBOX_DEFAULT_LINES = 42
+
+
+def check_sandbox_programs(runner, timeout):
+    """The Demos page's sandbox lists its live programs in sandbox.js, the one it opens on first: that one stays short enough to
+    read at a glance, and every one of them, played by live.jai, draws the same frames on both backends."""
+    folder = SITE / "play" / "sandbox"
+    names = SANDBOX_FILE_RE.findall((SITE / "play" / "sandbox.js").read_text(encoding="utf-8"))
+    if not names:
+        return ["play/sandbox.js: no live programs"]
+    failures = []
+    lines = len((folder / names[0]).read_text(encoding="utf-8").splitlines())
+    if lines > SANDBOX_DEFAULT_LINES:
+        failures.append("play/sandbox/%s: %d lines, and the program the sandbox opens on has at most %d" % (names[0], lines, SANDBOX_DEFAULT_LINES))
+    for name in names:
+        printed = {}
+        for be in ("vm", "interp"):
+            try:
+                p = subprocess.run([str(runner), "--no-pause", "--backend=" + be, "live.jai", "--", name, "20"], cwd=str(folder),
+                                   capture_output=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                failures.append("play/sandbox/%s [%s]: no end after %ss" % (name, be, timeout))
+                continue
+            printed[be] = p.stdout
+            # live.jai tells a program's mistake in the window's title and plays on
+            told = re.search(rb"\x1b\]0;(.*?)\x07", p.stdout)
+            if p.returncode != 0 or told or p.stdout.count(b"\x1b[H") < 20:
+                failures.append("play/sandbox/%s [%s]: exit %s, %r" % (name, be, p.returncode,
+                                (told.group(1) if told else p.stderr).decode("utf-8", "replace").strip()[:400]))
+        if len(printed) == 2 and printed["vm"] != printed["interp"]:
+            failures.append("play/sandbox/%s: vm and interp drew different frames" % name)
+    return failures
 
 
 def main():
@@ -342,6 +363,8 @@ def main():
             for be in ("vm", "interp"):
                 rc, so, se = run(runner, be, main_path, budget, args.timeout)
                 results[be] = (rc, norm(so, sdir), norm(se, sdir))
+                if "data-timing" in s["attrs"]:
+                    results[be] = (rc, TIME_RE.sub("N ms", results[be][1]), results[be][2])
             (rc_v, so_v, se_v), (rc_i, so_i, se_i) = results["vm"], results["interp"]
             if (so_v, se_v) != (so_i, se_i) or rc_v != rc_i:
                 diverge.append((tag, results))
@@ -367,13 +390,16 @@ def main():
                 if s["expected_warnings"]:
                     _, so_c, se_c = run(runner, "vm", main_path, budget, args.timeout, True)
                     so_c, se_c = norm(so_c, sdir), norm(se_c, sdir)
-                missing = compare_expected(s["expected"], so_c, se_c)
+                expected = s["expected"]
+                if expected and "data-timing" in s["attrs"]:
+                    expected = TIME_RE.sub("N ms", expected)
+                missing = compare_expected(expected, so_c, se_c)
                 if missing:
                     drift.append((tag + (" [--warnings]" if s["expected_warnings"] else ""), missing, so_c, se_c))
 
-    hero_failures = check_hero(runner, out, args.timeout) if not args.page or args.page in "index.html" else []
+    scene_failures = check_gator(runner, out, args.timeout) if not args.page or args.page in "tour/index.html" else []
     if not args.page or args.page in "play/index.html":
-        hero_failures += check_sandbox_game(runner, args.timeout)
+        scene_failures += check_sandbox_programs(runner, args.timeout)
     print("\n%d samples on %d pages: %d skipped (data-host), %d intentional-error samples matched"
           % (total, len(pages), skipped, len(error_ok)))
     for n in notes_all:
@@ -424,14 +450,14 @@ def main():
             for l in (so + ("\n" + se if se else "")).split("\n")[:8]:
                 print("      got      | " + l)
 
-    if hero_failures:
-        print("\nPAGE PROGRAMS (the landing scene, the sandbox game):")
-        for line in hero_failures:
+    if scene_failures:
+        print("\nPAGE PROGRAMS (the tour's scene, the sandbox's live programs):")
+        for line in scene_failures:
             print("  " + line)
 
     if not args.keep:
         shutil.rmtree(out, ignore_errors=True)
-    return 1 if (hard or diverge or hero_failures or (drift and not args.allow_drift)) else 0
+    return 1 if (hard or diverge or scene_failures or (drift and not args.allow_drift)) else 0
 
 
 if __name__ == "__main__":

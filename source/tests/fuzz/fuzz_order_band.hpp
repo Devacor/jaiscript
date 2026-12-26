@@ -8,9 +8,13 @@
 // model below computes from the language's rules (left-to-right operands, C++17 assignment sequencing, the assignment table,
 // value semantics). The model walks the generator's own tree; it never runs the engine. An int slot takes no float, so the
 // generator lands one through cast<int>(e) or math::itrunc(e): where the value's static type is float, and where the model
-// sees a float arrive from a var.
+// sees a float arrive from a var. Beside the writing calls, writes no call node shows: a class's `operator+` (over a typed object,
+// a var's and a local's) as a later literal element, argument or operand, a call in a store target's index that writes what the
+// right side read, and a by-value call whose argument itself writes the local an earlier operand read (`x + tk0(++x)`). Under --order-args the program ends with the call places of fuzz_order_places.hpp: element receivers and reference
+// arguments beside an argument that restructures their container.
 
 #include "fuzz_harness.hpp"
+#include "fuzz_order_places.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -87,7 +91,7 @@ namespace jai::fuzz::order {
 		bool bare = false;
 	};
 
-	enum class ek : uint8_t { lit, read, bin, neg, lnot, tern, call, math, alias, cast };
+	enum class ek : uint8_t { lit, read, bin, neg, lnot, tern, call, math, alias, cast, write };
 	struct expr {
 		ek kind = ek::lit;
 		mval lit;
@@ -98,6 +102,7 @@ namespace jai::fuzz::order {
 		std::vector<eptr> args;
 		std::string recv;
 		bool recv_global = true;
+		ty common = ty::v;   // a conditional's one type, known when both arms' are
 	};
 
 	enum class sk : uint8_t { decl, assign, compound, eval, if_, for_, while_, print, ret, arr_decl, map_decl, obj_decl, lambda_decl };
@@ -141,6 +146,7 @@ namespace jai::fuzz::order {
 		std::vector<std::pair<std::string, ty>> fields;
 		std::vector<mval> init;
 		std::vector<int> methods;
+		int op = -1;   // `int operator+(int k)`: a class operator that writes storage, which no call node shows
 	};
 	struct prog {
 		std::vector<klass> classes;
@@ -173,7 +179,9 @@ namespace jai::fuzz::order {
 			for (const klass& k : p_.classes) {
 				out += "class " + k.name + " {\n";
 				for (size_t f = 0; f < k.fields.size(); ++f) { out += "\t" + std::string(type_text(k.fields[f].second)) + " " + k.fields[f].first + " = " + literal_text(k.init[f]) + ";\n"; }
-				for (int m : k.methods) {
+				std::vector<int> ms = k.methods;
+				if (k.op >= 0) { ms.push_back(k.op); }
+				for (int m : ms) {
 					const callable& c = p_.calls[static_cast<size_t>(m)];
 					out += "\t" + std::string(type_text(c.ret)) + " " + c.name + "(" + params(c) + ") {\n";
 					block(c.body, 2, out, false);
@@ -223,6 +231,7 @@ namespace jai::fuzz::order {
 		}
 		std::string call_text(const expr& e, const std::vector<std::string>& args) {
 			const callable& c = p_.calls[static_cast<size_t>(e.callee)];
+			if (c.name == "operator+") { return "(" + e.recv + " + " + args[0] + ")"; }
 			std::string s = c.kind == ck::method ? e.recv + "." + c.name + "(" : c.name + "(";
 			for (size_t i = 0; i < args.size(); ++i) { if (i) { s += ", "; } s += args[i]; }
 			return s + ")";
@@ -246,6 +255,10 @@ namespace jai::fuzz::order {
 				return s + ")";
 			}
 			case ek::cast: return "cast<int>(" + expr_text(e->a) + ")";
+			case ek::write: {
+				const std::string x = place_text(e->p);
+				return "(" + (e->op == "++x" ? "++" + x : e->op == "x++" ? x + "++" : x + " " + e->op + " " + literal_text(e->lit)) + ")";
+			}
 			}
 			return "0";
 		}
@@ -292,7 +305,7 @@ namespace jai::fuzz::order {
 					return t;
 				}
 				const std::string t = temp();
-				out += tabs(depth) + "var " + t + ";\n";
+				out += tabs(depth) + type_text(e->common) + " " + t + ";\n";
 				out += tabs(depth) + "if (" + c + ") {\n";
 				const std::string a = hoist(e->b, depth + 1, out);
 				out += tabs(depth + 1) + t + " = " + a + ";\n";
@@ -320,6 +333,11 @@ namespace jai::fuzz::order {
 				return s + ")";
 			}
 			case ek::cast: return "cast<int>(" + hoist(e->a, depth, out) + ")";
+			case ek::write: {
+				const std::string t = temp();
+				out += tabs(depth) + "auto " + t + " = " + expr_text(e) + ";\n";
+				return t;
+			}
 			}
 			return "0";
 		}
@@ -400,7 +418,7 @@ namespace jai::fuzz::order {
 				out += tabs(depth) + decl + " " + s->name + " = " + text + ";\n";
 				return;
 			}
-			case sk::obj_decl: out += tabs(depth) + s->tag + " " + s->name + " = " + s->tag + "();\n"; return;
+			case sk::obj_decl: out += tabs(depth) + (s->n == 1 ? std::string("var") : s->tag) + " " + s->name + " = " + s->tag + "();\n"; return;
 			case sk::lambda_decl: {
 				const callable& c = p_.calls[static_cast<size_t>(s->callee)];
 				out += tabs(depth) + "var " + c.name + " = " + (c.by_ref ? "[&]" : "[=]") + "(" + params(c) + ")";
@@ -656,9 +674,9 @@ namespace jai::fuzz::order {
 				return r;
 			}
 			case ek::lnot: return mb(!truthy(eval(e->a, f)));
-			case ek::tern: {   // the common type of both arms: unknown when either arm's is
+			case ek::tern: {   // the common type of both arms: unknown when either arm's is, and the value then stays as it is
 				const bool first = truthy(eval(e->a, f));
-				mval r = eval(first ? e->b : e->c, f);
+				mval r = convert(e->common, eval(first ? e->b : e->c, f), nullptr);
 				r.dyn = r.dyn || static_dyn(first ? e->c : e->b, f);
 				return r;
 			}
@@ -704,6 +722,12 @@ namespace jai::fuzz::order {
 				if (a.k == 'f') return mi(checked_trunc(a.f));
 				if (a.k == 'b') return mi(a.b ? 1 : 0);
 				no("cast of a non-number");
+			}
+			case ek::write: {
+				const slot sl = resolve(e->p, f);
+				const mval old = *sl.v;
+				store(sl, e->op == "=" ? e->lit : arith("+", old, e->op == "+=" ? e->lit : mi(1)), false, nullptr);
+				return e->op == "x++" ? old : *sl.v;
 			}
 			}
 			no("expression");
@@ -856,7 +880,8 @@ namespace jai::fuzz::order {
 	}
 
 	// truncates every value whose static type is float where it lands in an int slot: a declaration, a store, a compound
-	// store's right side, a by-value argument, a return, an element of an int array or map literal
+	// store's right side, a by-value argument, a return, an element of an int array or map literal; and gives every
+	// conditional its common type
 	class static_float_truncation {
 	public:
 		static_float_truncation(prog& p, int& ordinal) : p_(p), ordinal_(ordinal) {}
@@ -864,7 +889,7 @@ namespace jai::fuzz::order {
 		void run() {
 			names empty;
 			for (const sptr& s : p_.globals) { statement(s, empty, nullptr); }
-			for (const klass& k : p_.classes) { for (int m : k.methods) { callable_body(m, empty); } }
+			for (const klass& k : p_.classes) { for (int m : k.methods) { callable_body(m, empty); } if (k.op >= 0) { callable_body(k.op, empty); } }
 			for (int f : p_.functions) { callable_body(f, empty); }
 			for (const sptr& s : p_.top) { statement(s, empty, nullptr); }
 		}
@@ -917,8 +942,18 @@ namespace jai::fuzz::order {
 				return ty::f;
 			case ek::alias: return ty::f;
 			case ek::cast: return ty::i;
+			case ek::write: return known(place_type(e->p, local));
 			}
 			return ty::v;
+		}
+		// an arm is a literal, a call or a conditional; what a lambda's variable returns has no static type
+		ty arm_type(const eptr& e, const names& local) const {
+			return e->kind == ek::tern ? e->common : e->kind == ek::call && p_.calls[static_cast<size_t>(e->callee)].kind == ck::lambda ? ty::v : type_of(e, local);
+		}
+		static ty common_of(ty a, ty b) {
+			if (a == b) return a;
+			if (a == ty::v || b == ty::v || a == ty::s || b == ty::s) return ty::v;
+			return a == ty::f || b == ty::f ? ty::f : ty::i;
 		}
 		void land(const eptr& e, ty slot, const names& local) {
 			if (slot == ty::i && type_of(e, local) == ty::f) { truncate_in_place(*e, ordinal_++); }
@@ -930,6 +965,7 @@ namespace jai::fuzz::order {
 			operands(e->b, local);
 			operands(e->c, local);
 			for (const eptr& a : e->args) { operands(a, local); }
+			if (e->kind == ek::tern) { e->common = common_of(arm_type(e->b, local), arm_type(e->c, local)); }
 			if (e->kind == ek::call) {
 				const callable& c = p_.calls[static_cast<size_t>(e->callee)];
 				for (size_t i = 0; i < e->args.size() && i < c.params.size(); ++i) { if (!c.params[i].ref) { land(e->args[i], c.params[i].t, local); } }
@@ -995,7 +1031,7 @@ namespace jai::fuzz::order {
 
 	class generator {
 	public:
-		generator(uint64_t seed, bool argument_hazards) : rng_(mix64(seed + 0x2545F4914F6CDD1DULL)), args_(argument_hazards), seed_(seed) {}
+		generator(uint64_t seed, bool argument_hazards) : rng_(mix64(seed + 0x2545F4914F6CDD1DULL)), ext_rng_(mix64(seed + 0x9E3779B97F4A7C15ULL)), write_rng_(mix64(seed + 0x5851F42D4C957F2DULL)), args_(argument_hazards), seed_(seed) {}
 
 		generated generate() {
 			block_ = rng_.chance(55);
@@ -1032,11 +1068,18 @@ namespace jai::fuzz::order {
 				for (const expr* e : m.float_arrivals()) { truncate_in_place(const_cast<expr&>(*e), truncations++); }
 			}
 			g.original.seed = seed_;
-			g.original.host_math_aliases = true;
+			g.original.host_math_functions = true;
 			g.original.segments.push_back(renderer(p_, false).render());
 			g.variant.seed = seed_;
-			g.variant.host_math_aliases = true;
+			g.variant.host_math_functions = true;
 			g.variant.segments.push_back(renderer(p_, true).render());
+			if (call_places places(seed_); args_ && places.roll()) {   // ahead of the program's last statement, its result
+				const call_places::block sites = places.emit();
+				const std::string_view last = "\"done\";\n";
+				g.original.segments[0].insert(g.original.segments[0].size() - last.size(), sites.original);
+				g.variant.segments[0].insert(g.variant.segments[0].size() - last.size(), sites.variant);
+				g.expected += sites.expected;
+			}
 			return g;
 		}
 
@@ -1051,6 +1094,10 @@ namespace jai::fuzz::order {
 
 		// draws never share an unsequenced expression (call arguments, + operands) so every compiler generates the same program per seed; a split draws the right operand first, the order GCC and MSVC used, so seeds keep their programs
 		fuzz_rng rng_;
+		// the shapes of a class operator, an index that calls and an argument ahead of an operator draw from their own stream, so every
+		// seed keeps the program its other shapes made
+		fuzz_rng ext_rng_;
+		fuzz_rng write_rng_;   // local_write_statement's, for the same reason
 		bool args_;
 		bool block_ = false;   // the program keeps to what the vm closes into cell blocks and regions: typed scalars and arrays, grafted leaves
 		uint64_t seed_;
@@ -1169,6 +1216,7 @@ namespace jai::fuzz::order {
 			s->kind = sk::obj_decl; s->tag = "K0"; s->name = "O0"; s->global = true;
 			p_.globals.push_back(s);
 			g_.objects.push_back(o);
+			emit_operator();
 		}
 
 		// a place of the storage visible here (the driver's locals, then the globals)
@@ -1235,6 +1283,8 @@ namespace jai::fuzz::order {
 			for (int k = 0; k < pures; ++k) { emit_pure(); }
 			emit_getters();
 			if (!g_.strings.empty()) { const int n = static_cast<int>(rng_.range(1, 2)); for (int k = 0; k < n; ++k) emit_string_writer(); }
+			emit_index_writer_and_sink();
+			emit_takers();
 		}
 		// `int& g() { return G; }` over an int global or an int element: an operand that reads through the call's reference result
 		std::vector<std::pair<int, place>> getters_;
@@ -1510,6 +1560,193 @@ namespace jai::fuzz::order {
 			pures_.push_back(static_cast<int>(p_.calls.size() - 1));
 			p_.functions.push_back(pures_.back());
 		}
+
+		// ---------------- the shapes no call node shows (their own stream, ext_rng_)
+
+		// `int operator+(int k)` on K0: it adds k to one or two numeric globals or elements and steps the receiver's v, so an operand ahead
+		// of `O + k` reads what the operator writes; the receivers are O0 and, sometimes, a var OV0 (a var operand's operator)
+		int op_ = -1;
+		std::vector<placed> op_writes_;
+		std::vector<std::pair<std::string, bool>> op_receivers_;
+		int index_writer_ = -1;
+		std::vector<placed> index_writes_;
+		int sink_ = -1;
+		std::vector<placed> numeric_globals(int n, std::vector<placed>& writes) {
+			std::vector<placed> pool;
+			for (const auto& v : g_.scalars) { if (v.t == ty::i || v.t == ty::f || v.t == ty::v) pool.push_back({var_p(v.name, true), v.t}); }
+			for (const auto& a : g_.arrays) { pool.push_back({elem_p(a.name, true, lit_e(mi(ext_rng_.range(0, a.len - 1)))), a.t}); }
+			for (int k = 0; k < n && !pool.empty(); ++k) { writes.push_back(pool[ext_rng_.below(static_cast<uint32_t>(pool.size()))]); }
+			return writes;
+		}
+		void emit_operator() {
+			if (!ext_rng_.chance(90)) return;
+			callable c;
+			c.kind = ck::method;
+			c.cls = "K0";
+			c.name = "operator+";
+			c.ret = ty::i;
+			c.result = ty::i;
+			c.params.push_back({"k", ty::i});
+			numeric_globals(static_cast<int>(ext_rng_.range(1, 2)), op_writes_);
+			for (const placed& t : op_writes_) {
+				c.body.push_back(assign_s(t.p, bin_e("+", read_e(t.p), read_e(var_p("k", false)))));
+				c.writes.push_back(t.p);
+			}
+			c.body.push_back(assign_s(bare_p("v"), bin_e("+", read_e(bare_p("v")), lit_e(mi(1)))));
+			c.body.push_back(ret_s(ext_rng_.chance(50) ? read_e(bare_p("v")) : lit_e(mi(ext_rng_.range(0, 4)))));
+			p_.calls.push_back(c);
+			op_ = static_cast<int>(p_.calls.size() - 1);
+			p_.classes.back().op = op_;
+			op_receivers_.push_back({"O0", true});
+			if (ext_rng_.chance(60)) {
+				auto s = std::make_shared<stmt>();
+				s->kind = sk::obj_decl; s->tag = "K0"; s->name = "OV0"; s->global = true; s->n = 1;
+				p_.globals.push_back(s);
+				op_receivers_.push_back({"OV0", true});
+			}
+		}
+		// ix0() writes one or two numeric globals and returns an index every array has, for a store's target: `A[ix0()] = <read of what
+		// ix0 writes>`; snk0(var a, int b) hands back its first argument, a by-value argument ahead of an operator's
+		void emit_index_writer_and_sink() {
+			if (ext_rng_.chance(70)) {
+				callable c;
+				c.name = "ix0";
+				c.ret = ty::i;
+				c.result = ty::i;
+				numeric_globals(static_cast<int>(ext_rng_.range(1, 2)), index_writes_);
+				for (const placed& t : index_writes_) {
+					c.body.push_back(assign_s(t.p, bin_e("+", read_e(t.p), lit_e(mi(ext_rng_.range(1, 5))))));
+					c.writes.push_back(t.p);
+				}
+				c.body.push_back(ret_s(lit_e(mi(ext_rng_.range(0, 2)))));
+				p_.calls.push_back(c);
+				index_writer_ = static_cast<int>(p_.calls.size() - 1);
+				p_.functions.push_back(index_writer_);
+			}
+			if (op_ >= 0) {
+				callable c;
+				c.name = "snk0";
+				c.params.push_back({"a", ty::v});
+				c.params.push_back({"b", ty::i});
+				c.ret = ty::v;
+				c.result = ty::v;
+				c.body.push_back(ret_s(read_e(var_p("a", false))));
+				p_.calls.push_back(c);
+				sink_ = static_cast<int>(p_.calls.size() - 1);
+				p_.functions.push_back(sink_);
+			}
+		}
+		// tk0(int a), and K0's tk1(int a): leaves that take their argument by value and write nothing
+		std::vector<int> takers_;
+		void emit_takers() {
+			for (const bool method : {false, true}) {
+				if (method && p_.classes.empty()) return;
+				callable c;
+				c.name = method ? "tk1" : "tk0";
+				if (method) { c.kind = ck::method; c.cls = "K0"; }
+				c.params.push_back({"a", ty::i});
+				c.body.push_back(ret_s(bin_e("+", read_e(var_p("a", false)), lit_e(mi(1)))));
+				p_.calls.push_back(c);
+				takers_.push_back(static_cast<int>(p_.calls.size() - 1));
+				(method ? p_.classes.back().methods : p_.functions).push_back(takers_.back());
+			}
+		}
+		// `x + tk0(x += k)`: a driver's local read, then written by the argument of a call that writes nothing itself
+		void local_write_statement(std::vector<sptr>& b) {
+			std::vector<store_info> pool;
+			for (const auto& v : local_->scalars) { if (v.t == ty::i || v.t == ty::f) pool.push_back(v); }
+			if (pool.empty()) return;
+			const store_info x = pool[write_rng_.below(static_cast<uint32_t>(pool.size()))];
+			const eptr X = read_e(var_p(x.name, false));
+			const uint32_t shape = write_rng_.below(local_->arrays.empty() ? 6 : 7);
+			static constexpr const char* writes[] = {"=", "+=", "++x", "x++"};
+			auto w = std::make_shared<expr>();
+			w->kind = ek::write; w->p = X->p;
+			w->op = writes[shape == 6 ? 0 : write_rng_.below(4)];
+			w->lit = x.t == ty::f ? mf(0.5 * static_cast<double>(write_rng_.range(1, 7))) : mi(write_rng_.range(1, 4));
+			auto W = call0(takers_[write_rng_.below(static_cast<uint32_t>(takers_.size()))]);
+			W->recv = "O0";
+			W->args.push_back(w);
+			if (shape == 6) {   // a store's value, ahead of the call in its target
+				const store_info& a = local_->arrays.front();
+				b.push_back(assign_s(elem_p(a.name, false, bin_e("%", W, lit_e(mi(a.len)))), X));
+				return;
+			}
+			if (shape == 5) {
+				auto s = std::make_shared<stmt>();
+				s->kind = sk::if_;
+				s->e = bin_e(write_rng_.chance(50) ? "<" : "==", X, W);
+				s->body.push_back(assign_s(var_p("ai", false), bin_e("+", read_e(var_p("ai", false)), lit_e(mi(1)))));
+				b.push_back(s);
+				return;
+			}
+			eptr e = bin_e(shape == 1 ? "-" : "+", X, W);
+			if (shape == 2) { e = bin_e("+", X, bin_e("*", W, X)); }
+			if (shape == 3) { e = bin_e("+", bin_e("*", X, lit_e(mi(10))), e); }
+			if (shape == 4) { auto outer = call0(takers_[0]); outer->args.push_back(e); e = outer; }
+			const std::string n = fresh_ext("ew");
+			const ty t = block_ || write_rng_.chance(50) ? x.t : ty::v;
+			b.push_back(decl_s(t, n, e, false));
+			accumulate(b, n, t);
+		}
+		eptr ext_read(const std::vector<placed>& writes, const std::pair<std::string, bool>* recv) {
+			if (recv && ext_rng_.chance(25)) return read_e(field_p(recv->first, recv->second, "v"));
+			if (writes.empty()) return lit_e(mi(ext_rng_.range(0, 4)));
+			return read_e(writes[ext_rng_.below(static_cast<uint32_t>(writes.size()))].p);
+		}
+		// a statement of one of the shapes: false when the program has none of what it needs
+		bool ext_statement(std::vector<sptr>& b, bool in_function) {
+			const uint32_t shape = ext_rng_.below(5);
+			if (shape <= 1) {   // `A[ix0()] = R;` / `A[ix0()] op= R;`: the right side, then the index's call that writes what R read
+				if (index_writer_ < 0) return false;
+				std::vector<std::pair<const store_info*, bool>> arrays;
+				if (local_) { for (const auto& a : local_->arrays) arrays.push_back({&a, false}); }
+				for (const auto& a : g_.arrays) arrays.push_back({&a, true});
+				if (arrays.empty()) return false;
+				const auto [a, global] = arrays[ext_rng_.below(static_cast<uint32_t>(arrays.size()))];
+				const place t = elem_p(a->name, global, call0(index_writer_));
+				eptr r = ext_read(index_writes_, nullptr);
+				if (ext_rng_.chance(30)) { r = bin_e("+", r, lit_e(mi(ext_rng_.range(1, 3)))); }
+				b.push_back(shape == 0 ? assign_s(t, r) : compound_s(t, ext_rng_.chance(50) ? "+" : "-", r));
+				return true;
+			}
+			if (op_ < 0) return false;
+			std::vector<std::pair<std::string, bool>> recvs = op_receivers_;
+			if (local_) { for (const auto& o : local_->objects) recvs.push_back({o.name, false}); }
+			const auto& recv = recvs[ext_rng_.below(static_cast<uint32_t>(recvs.size()))];
+			auto op = call0(op_);
+			op->recv = recv.first;
+			op->recv_global = recv.second;
+			op->args.push_back(lit_e(mi(ext_rng_.range(1, 4))));
+			const eptr r = ext_read(op_writes_, &recv);
+			if (shape == 2) {   // `[R, O + k, R]`: each element taken as it is evaluated, left to right
+				const eptr r2 = ext_read(op_writes_, &recv);
+				auto s = std::make_shared<stmt>();
+				s->kind = sk::arr_decl; s->t = ty::v; s->name = fresh_ext("et"); s->global = !in_function;
+				s->list = {r, op, r2};
+				b.push_back(s);
+				if (in_function) {
+					for (int i = 0; i < 3; ++i) b.push_back(assign_s(var_p("av", false), bin_e("+", read_e(var_p("av", false)), read_e(elem_p(s->name, false, lit_e(mi(i)))))));
+				} else {
+					for (int i = 0; i < 3; ++i) printed_elems_.push_back({s->name, i});
+				}
+				return true;
+			}
+			eptr e;
+			if (shape == 3) {   // `snk0(R, O + k)`: the by-value argument keeps the value it had when evaluated
+				if (sink_ < 0) return false;
+				e = call0(sink_);
+				e->args = {r, op};
+			} else {   // `R + (O + k)`: the left operand first
+				e = bin_e("+", r, op);
+			}
+			const std::string n = fresh_ext("er");
+			b.push_back(decl_s(ty::v, n, e, !in_function));
+			if (in_function) accumulate(b, n, ty::v); else printed_.push_back(n);
+			return true;
+		}
+		int ext_names_ = 0;
+		std::string fresh_ext(const char* prefix) { return prefix + std::to_string(ext_names_++); }
 
 		// ---------------- drivers
 
@@ -1950,6 +2187,8 @@ namespace jai::fuzz::order {
 		}
 
 		void hazard_statement(std::vector<sptr>& b, bool in_function) {
+			if (in_function && write_rng_.chance(30)) { local_write_statement(b); }
+			if (ext_rng_.chance(25) && ext_statement(b, in_function)) return;
 			if (strings_in_reach() && rng_.chance(18)) { string_statement(b, in_function); return; }
 			switch (block_ ? pick({38, 18, 14, 10, 0, 0, 12, 8}) : pick({34, 16, 14, 10, 7, 6, 6, 7})) {
 			case 0: {
@@ -2122,6 +2361,7 @@ namespace jai::fuzz::order {
 			}
 			if (has_map_) p_.top.push_back(print_s("M0", {read_e(map_p("M0", true, "a")), read_e(map_p("M0", true, "b")), read_e(map_p("M0", true, "c"))}));
 			for (const auto& o : g_.objects) p_.top.push_back(print_s(o.name, {read_e(field_p(o.name, true, "v")), read_e(field_p(o.name, true, "w"))}));
+			for (const auto& [n, global] : op_receivers_) { if (n != "O0") p_.top.push_back(print_s(n, {read_e(field_p(n, true, "v")), read_e(field_p(n, true, "w"))})); }
 			std::vector<eptr> t;
 			for (const auto& n : printed_) t.push_back(read_e(var_p(n, true)));
 			for (const auto& [n, i] : printed_elems_) t.push_back(read_e(elem_p(n, true, lit_e(mi(i)))));

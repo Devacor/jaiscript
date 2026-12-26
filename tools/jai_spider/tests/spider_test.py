@@ -235,7 +235,7 @@ class Suite:
 		r = self.request("POST", "/image/avatar", upload(picture), {"Content-Type": "multipart/form-data; boundary=" + boundary})
 		self.check("an uploaded PNG is scaled to an avatar and saved", r.status == 200 and r.json() == {"source": "png", "format": "png", "width": 16, "height": 16}, r.text())
 		r = self.request("POST", "/image/avatar", upload(b"/etc/passwd"), {"Content-Type": "multipart/form-data; boundary=" + boundary})
-		self.check("an upload reading /etc/passwd is no image, and no file is read", r.status == 422 and r.text() == "Image data is not a JPEG, PNG or GIF (read a file with image::load(file::read(path)))", r.text())
+		self.check("an upload reading /etc/passwd is no image, and no file is read", r.status == 422 and r.text() == "Image data is not a JPEG, PNG, GIF or WebP (read a file with image::load(file::read(path)))", r.text())
 		r = self.request("POST", "/echo/body", "x" * 1000)
 		self.check("a Content-Length body arrives whole", r.json() == {"method": "POST", "body": "x" * 1000, "length": 1000})
 		chunked = b"POST /echo/body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n"
@@ -285,6 +285,9 @@ class Suite:
 		r = self.request("POST", "/items/nested")
 		self.check("a throw in a nested transaction rolls back to its savepoint only",
 			r.json() == {"thrown": "inner fails", "outer": 1, "inner": 0, "open": False}, r.text())
+		r = self.request("POST", "/items/typed-throw")
+		self.check("a class thrown in a transaction rolls back and is caught by its type past db.transaction",
+			r.json() == {"caught": "typed y", "count": 0}, r.text())
 		r = self.request("GET", "/sql-error")
 		self.check("an SQL error uncaught is a 500", r.status == 500 and b"no such table: missing_table" in r.body, r.text()[:200])
 

@@ -391,23 +391,6 @@ public:
         });
 
         // =====================================================================
-        // MIXED INHERITANCE TESTS (Script inheriting from C++)
-        // Note: Script classes inheriting from C++ classes with serialization
-        // is a complex feature that may require additional infrastructure.
-        // These tests document the intended behavior for future implementation.
-        // =====================================================================
-
-        // TODO: script_inheriting_cpp_class_round_trip
-        // A script class extending a C++ class should serialize both the
-        // C++ properties and script-defined fields, and correctly restore
-        // the mixed inheritance hierarchy on deserialization.
-
-        // TODO: script_inheriting_cpp_derived_class
-        // A script class extending a C++ derived class (full chain:
-        // C++ base -> C++ derived -> Script class) should serialize and
-        // deserialize the complete hierarchy.
-
-        // =====================================================================
         // TYPE PRESERVATION TESTS
         // =====================================================================
 
@@ -1201,6 +1184,17 @@ struct HybridCreature {
 };
 static jai::registrar<HybridCreature, void> _hybridCreatureReg("HybridCreature");
 
+// A C++ class derived from the C++ base, for a script class at the end of the chain (C++ base -> C++ derived -> script class)
+struct HybridBeast : HybridCreature {
+    int armor = 5;
+    std::string speak() override { return "beast"; }
+    template<class Ar> void serialize(Ar& ar) {
+        HybridCreature::serialize(ar);
+        ar(jai::serialization::make_nvp("armor", armor));
+    }
+};
+static jai::registrar<HybridBeast, void, jai::bases<HybridCreature>> _hybridBeastReg("HybridBeast");
+
 struct SlotCreature : jai::script_extensible {
     virtual ~SlotCreature() = default;
     int health = 100;
@@ -1627,6 +1621,49 @@ public:
             archive_round_trips<SlotCreature>("s", "Slotkin", "slotkin");
         });
 
+        test("a_script_class_over_a_derived_cpp_class_round_trips", [&]() {
+            // C++ base -> C++ derived -> script class: the object saves as the script class, both C++ levels' fields in its payload,
+            // and loads back through the base pointer as the script class over the derived C++ object
+            auto eng = hybrid_engine();
+            dynamic_binder<HybridBeast>(*eng, "HybridBeast").constructor<>().base_class<HybridCreature>().property("armor", &HybridBeast::armor).build();
+            eng->execute(R"(
+                class Wolfkin : HybridBeast {
+                    int chomp = 3;
+                    Wolfkin() : super() {}
+                    string speak() override { return "wolfkin"; }
+                }
+                var w = Wolfkin();
+                w.health = 42;
+                w.label = "howler";
+                w.armor = 9;
+                w.chomp = 7;
+            )");
+            auto original = eng->execute("w").as<std::shared_ptr<HybridCreature>>();
+            check(std::dynamic_pointer_cast<HybridBeast>(original) != nullptr, "the hybrid's C++ object is the derived class");
+
+            jai::serialization::json_archive_writer w(0, eng.get());
+            w(original);
+            const std::string json = w.str();
+            check(json.find("Wolfkin") != std::string::npos && json.find("$script") != std::string::npos && json.find("armor") != std::string::npos,
+                  "$type is the script class, script fields and the derived level ride along: " + json);
+            jai::serialization::json_archive_reader r(json, eng.get());
+            std::shared_ptr<HybridCreature> loaded;
+            r(loaded);
+            for (const auto& [form, object] : {std::pair<const char*, std::shared_ptr<HybridCreature>>{"json", loaded}, {"binary", roundtrip_binary(*eng, original)}}) {
+                const auto beast = std::dynamic_pointer_cast<HybridBeast>(object);
+                check(beast != nullptr && beast.get() != original.get(), std::string(form) + ": a fresh derived C++ object");
+                if (!beast) { continue; }
+                check_eq(42, beast->health, std::string(form) + ": the base's field");
+                check_eq(std::string("howler"), beast->label, std::string(form) + ": the base's field");
+                check_eq(9, beast->armor, std::string(form) + ": the derived level's field");
+                const std::string name = std::string("loaded_") + form;
+                check_layer(eng, object, name.c_str(), "wolfkin");
+                check_eq((script_int)9, eng->execute(name + ".armor").as_int(), std::string(form) + ": the derived property through the layer");
+            }
+            check_eq(std::string("wolfkin 7 9 42"), eng->execute("var back = from_json(to_json(w)); `${back.speak()} ${back.chomp} ${back.armor} ${back.health}`").as<std::string>(),
+                     "script-level to_json / from_json");
+        });
+
         test("hybrid_inside_owning_struct_round_trip", [&]() {
             holder_round_trips<hybrid_holder, HybridCreature>("v", "voidkin");
             holder_round_trips<slot_holder, SlotCreature>("s", "slotkin");
@@ -1792,6 +1829,49 @@ public:
             check_eq((script_int)100, eng->execute("same.health").as_int(), "and still reaches the object");
             eng->execute("same.chomp = 12;");
             check_eq((script_int)12, eng->execute("raw.chomp").as_int(), "writes through the stale wrapper land on the layer");
+        });
+
+        // A reference declared over an extended object holds the layer's class whichever handle names it, one made before the extend
+        // included, and one declared over a host class holds the classes below it
+        test("a_declared_reference_holds_an_extended_objects_layer", [&]() {
+            const std::string ways = R"(
+                int small(const Slotkin& k) { return k.chomp; }
+                int large(const Slotkin& k, int n) { int s = 0; for (int i = 0; i < n; ++i) { s += k.chomp + k.health; if (s > 100000) { s = 0; } } return s; }
+                string ways(array<var>& vs, int n) {
+                    string out = "";
+                    Slotkin& k = vs[0];
+                    SlotCreature& b = vs[0];
+                    for (int i = 0; i < n; ++i) { out = `${k.chomp} ${k.speak()} ${small(k)} ${large(k, 3)} ${b.health}`; k.chomp = k.chomp + 1; }
+                    return out;
+                }
+                class Other { int chomp = 1; int health = 2; }
+                string replaced(array<var>& vs) {
+                    Slotkin& k = vs[0];
+                    int s = k.chomp;
+                    vs[0] = make_shared<Other>();
+                    try { s += small(k); } catch (e) { return `${s} ${e.message}`; }
+                    return `took ${s}`;
+                }
+            )";
+            auto eng = hybrid_engine();
+            auto slot = std::make_shared<SlotCreature>();
+            eng->add_global("raw", eng->make_object(slot));
+            eng->add_global("same", eng->make_object(slot));
+            eng->execute("extend(raw, Slotkin); raw.chomp = 9;" + ways);
+            check_eq(std::string("11 slotkin 11 333 100"), eng->execute("array<var> before = [same]; return ways(before, 3);").as<std::string>(), "a handle made before the extend");
+            check_eq(std::string("14 slotkin 14 342 100"), eng->execute("array<var> layer = [raw]; return ways(layer, 3);").as<std::string>(), "the extended handle");
+            check_eq(std::string("took 30"), eng->execute("return replaced(before);").as<std::string>(), "over a handle it names the object, which other handles keep");
+            check_eq(std::string("3 Reference to a 'Slotkin' now names a 'shared_ptr<Other>'"), eng->execute("array<var> own = [Slotkin()]; return replaced(own);").as<std::string>(), "over a class value it names the slot, which took a handle to another class");
+
+            auto order = order_engine();
+            dynamic_binder<OrderElite>(*order, "OrderElite").constructor<>().base_class<OrderPoly>().property("rank", &OrderElite::rank).build();
+            order->add_global("elite", std::make_shared<OrderElite>());
+            check_eq((script_int)300, order->execute(R"(
+                int health_of(const OrderPoly& p) { return p.health; }
+                int sum(array<var>& vs, int n) { int s = 0; OrderPoly& p = vs[0]; for (int i = 0; i < n; ++i) { s += i == 1 ? p.health : health_of(p); } return s; }
+                array<var> vs = [elite];
+                return sum(vs, 3);
+            )").as_int(), "a host subclass behind a reference to its host base");
         });
 
         // The handle you passed in IS the layer afterwards: no rebinding.
@@ -2275,7 +2355,7 @@ public:
             )";
             // what a class of the same name with untyped fields saved: nulls where the reader declares types
             const char* writer_classes = "class Outer { var n; var f; var s; var b; var c; var u; var m; var xs; var ks; var ss; var inners; var named; var inner; var h; var w; var any; var v2; var fs; var grid; }";
-            const std::string kept = "n=3 f=1.5 s=\"d\" b=false c={\"$char\":107} u=\"u\" m=1 xs=[7] ks={\"z\":9} ss=[\"q\"] inners=[] named={} "
+            const std::string kept = "n=3 f=1.5 s=\"d\" b=false c={\"$char\":107} u=\"u\" m={\"$type\":\"Mode\",\"$val\":1} xs=[7] ks={\"z\":9} ss=[\"q\"] inners=[] named={} "
                                      "inner={\"$type\":\"Inner\",\"$val\":{\"v\":1}} h=null w=null cb=null any=null v2={\"$type\":\"math::vec2\",\"$val\":{\"x\":1.0,\"y\":2.0}} fs=[0.5] grid=[[1]] ";
             for (const bool binary : {false, true}) {
                 const std::string format = binary ? "binary" : "JSON";

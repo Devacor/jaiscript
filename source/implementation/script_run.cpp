@@ -207,6 +207,7 @@ namespace {
         engine& eng = *run.eng;
         detail::run_registry& runs = detail::engine_access::run_registry(eng);
         execution_backend* backend = detail::engine_access::get_execution_backend(eng);
+        detail::engine_access::enter_on_this_thread(eng);   // a resume reaches no note_host_entry
         // a call the budget does not count that steps a run: its time so far is credited to the entry it is in, before that entry's state swaps out
         detail::host_time_pause host_paused(detail::engine_access::execution_limits(eng), *backend);
         run.outer = runs.active;
@@ -364,11 +365,17 @@ namespace {
         } else {
             run->backend_state = backend->make_run_state();
         }
+        if (detail::engine_access::in_sandbox(eng)) [[unlikely]] {
+            detail::engine_access::sandbox_note_run_created(eng, run.get());
+        }
         return run;
     }
 
     void recycle_run(std::unique_ptr<detail::run_record> run) {
         if (!run || run->alive.expired() || !run->eng) { return; }
+        if (detail::engine_access::in_sandbox(*run->eng)) [[unlikely]] {
+            detail::engine_access::sandbox_note_run_destroyed(*run->eng, run.get());
+        }
         detail::run_registry& runs = detail::engine_access::run_registry(*run->eng);
         run->result.reset();
         run->callable.reset();
@@ -387,12 +394,34 @@ void engine::cancel_suspended_runs() noexcept {
     }
 }
 
+void engine::cancel_sandbox_run_list(const std::vector<detail::run_record*>& targets, std::string* out_error) noexcept {
+    if (targets.empty()) { return; }
+    detail::run_registry& runs = run_registry();
+    for (size_t i = runs.suspended.size(); i-- > 0;) {
+        detail::run_record* run = runs.suspended[i];
+        if (!run || std::find(targets.begin(), targets.end(), run) == targets.end()) { continue; }
+        // Never cancel a run currently executing on the active call stack (D)
+        if (run == runs.active || run->state == detail::run_record::phase::running) { continue; }
+        try {
+            cancel_run(*run);
+        } catch (const std::exception& e) {
+            if (out_error && out_error->empty()) { try { *out_error = std::string("cancel run: ") + e.what(); } catch (...) {} }
+        } catch (...) {
+            if (out_error && out_error->empty()) { try { *out_error = "cancel run: unknown exception"; } catch (...) {} }
+        }
+        if (i < runs.suspended.size() && runs.suspended[i] == run) {
+            runs.suspended.erase(runs.suspended.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    }
+}
+
 // The first switch: the run goes as far as its first sleep or its end before the host holds it
 script_run engine::launch_run(std::unique_ptr<detail::run_record> run) {
     detail::run_registry& runs = run_registry();
     try {
         run->fiber = acquire_fiber(runs);
     } catch (...) {
+        if (in_sandbox()) [[unlikely]] { sandbox_note_run_destroyed(run.get()); }
         runs.spare_states.push_back(std::move(run->backend_state));
         throw;
     }
@@ -404,6 +433,7 @@ script_run engine::launch_run(std::unique_ptr<detail::run_record> run) {
         recycle_run(std::move(run));
         throw;
     }
+    get_execution_backend()->end_host_entry();
     return script_run(std::move(run));
 }
 
@@ -427,6 +457,7 @@ script_run engine::start_file_source(const std::string& resolvedPath, const std:
 }
 
 script_run engine::start(jai::jaibite& bite) {
+    refuse_foreign_bite(bite);
     auto run = prepare_run(*this, detail::run_record::body_kind::bite);
     run->bite = &bite;
     return launch_run(std::move(run));
@@ -490,6 +521,7 @@ script_run::status script_run::resume() {
     if (run.eng->time().monotonic_now() < run.wake) { return status::suspended; }
     switch_into(run, true);
     settle(run, true);
+    detail::engine_access::get_execution_backend(*run.eng)->end_host_entry();
     return state();
 }
 

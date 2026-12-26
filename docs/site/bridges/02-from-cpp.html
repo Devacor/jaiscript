@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -61,50 +61,58 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 #include &lt;iostream&gt;
 #include &lt;vector&gt;
 
-struct Vec2 {
-    double x = 0.0;
-    double y = 0.0;
-    Vec2 operator+(const Vec2&amp; o) const { return {x + o.x, y + o.y}; }
-    Vec2 operator*(double s) const { return {x * s, y * s}; }
-    Vec2&amp; operator+=(const Vec2&amp; o) { x += o.x; y += o.y; return *this; }
-    bool operator==(const Vec2&amp; o) const = default;
+struct LapTime {
+    int minutes = 0;
+    double seconds = 0.0;
+    LapTime&amp; operator+=(const LapTime&amp; o) {
+        minutes += o.minutes;
+        seconds += o.seconds;
+        if (seconds &gt;= 60.0) { minutes += 1; seconds -= 60.0; }
+        return *this;
+    }
+    LapTime operator+(const LapTime&amp; o) const { LapTime sum = *this; sum += o; return sum; }
+    bool operator==(const LapTime&amp; o) const = default;
 };
 
 int main() {
-    std::vector&lt;Vec2&gt; points = {{1.0, 2.0}, {3.0, 4.0}, {-2.0, 0.5}};
-    const Vec2 velocity{0.5, -1.0};
-    for (auto&amp; p : points) { p += velocity * 2.0; }
-    Vec2 first = points[0];                      // a copy
-    first.x = 100.0;
-    Vec2 sum;
-    for (const auto&amp; p : points) { sum = sum + p; }
-    std::cout &lt;&lt; std::format("{:.1f} {:.1f}\n", points[0].x, first.x);
-    std::cout &lt;&lt; std::format("{:.1f} {:.1f} {}\n", sum.x, sum.y, points[0] == Vec2{2.0, 0.0});
+    std::vector&lt;LapTime&gt; laps = {{1, 32.5}, {1, 30.0}, {1, 31.5}};
+    const LapTime penalty{0, 5.0};
+    for (auto&amp; lap : laps) { lap += penalty; }
+    LapTime first = laps[0];                     // a copy
+    first.seconds = 0.0;
+    LapTime total;
+    for (const auto&amp; lap : laps) { total = total + lap; }
+    std::cout &lt;&lt; std::format("{}:{:04.1f} {}:{:04.1f}\n", laps[0].minutes, laps[0].seconds, first.minutes, first.seconds);
+    std::cout &lt;&lt; std::format("{}:{:04.1f} {}\n", total.minutes, total.seconds, laps[1] == LapTime{1, 35.0});
 }</code></pre></div>
 </div>
 <div class="tab-panel" id="port-a-jai" role="tabpanel" aria-labelledby="port-a-tab-jai" tabindex="0">
-<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Vec2 {
-    float x = 0.0;
-    float y = 0.0;
-    Vec2 operator+(const Vec2&amp; o) { return Vec2{x + o.x, y + o.y}; }
-    Vec2 operator*(float s) { return Vec2{x * s, y * s}; }
-    Vec2&amp; operator+=(const Vec2&amp; o) { x += o.x; y += o.y; return this; }
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class LapTime {
+    int minutes = 0;
+    float seconds = 0.0;
+    LapTime&amp; operator+=(const LapTime&amp; o) {
+        minutes += o.minutes;
+        seconds += o.seconds;
+        if (seconds &gt;= 60.0) { minutes += 1; seconds -= 60.0; }
+        return this;
+    }
+    LapTime operator+(const LapTime&amp; o) { LapTime sum = this; sum += o; return sum; }
 }
 
-array&lt;Vec2&gt; points = [Vec2{1.0, 2.0}, Vec2{3.0, 4.0}, Vec2{-2.0, 0.5}];
-const Vec2 velocity{0.5, -1.0};
-for (auto&amp; p : points) { p += velocity * 2.0; }
-Vec2 first = points[0];                      // a copy
-first.x = 100.0;
-Vec2 sum;
-for (const auto&amp; p : points) { sum = sum + p; }
-print("{:.1f} {:.1f}", points[0].x, first.x);
-print("{:.1f} {:.1f} {}", sum.x, sum.y, points[0] == Vec2{2.0, 0.0});</code></pre></div>
+array&lt;LapTime&gt; laps = [LapTime{1, 32.5}, LapTime{1, 30.0}, LapTime{1, 31.5}];
+const LapTime penalty{0, 5.0};
+for (auto&amp; lap : laps) { lap += penalty; }
+LapTime first = laps[0];                     // a copy
+first.seconds = 0.0;
+LapTime total;
+for (const auto&amp; lap : laps) { total = total + lap; }
+print("{}:{:04.1f} {}:{:04.1f}", laps[0].minutes, laps[0].seconds, first.minutes, first.seconds);
+print("{}:{:04.1f} {}", total.minutes, total.seconds, laps[1] == LapTime{1, 35.0});</code></pre></div>
 </div>
 </div>
-<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">2.0 100.0
-5.0 0.5 true</code></pre></div>
-<ul><li>The rest is C++ as written: a class is a value, <code>auto&amp;</code> names the element, and <code>Vec2 first = points[0];</code> copies.</li><li><code>operator+=</code> is declared as in C++ and runs on the element in place; <code>return this;</code> is C++&#x27;s <code>return *this;</code>, and a class without one runs <code>a = a + b</code>. <code>==</code> compares fields without a declaration. Braces name their class (<code>Vec2{1.0, 2.0}</code>), and there are no const methods.</li></ul>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">1:37.5 1:00.0
+4:49.0 true</code></pre></div>
+<ul><li>The rest is C++ as written: a class is a value, <code>auto&amp;</code> names the element, and <code>LapTime first = laps[0];</code> copies.</li><li><code>operator+=</code> is declared as in C++ and runs on the element in place; <code>return this;</code> is C++&#x27;s <code>return *this;</code>, and a class without one runs <code>a = a + b</code>. <code>==</code> compares fields without a declaration. Braces name their class (<code>LapTime{1, 32.5}</code>), and there are no const methods.</li></ul>
 <h3 id="port-b">Shared ownership<a class="hlink" href="#port-b" aria-label="link">&#8203;</a></h3>
 <div class="tabs" id="port-b-tabs">
 <div class="tab-list" role="tablist" aria-label="C++ and its JaiScript port" hidden>
@@ -454,21 +462,21 @@ rope=2</code></pre></div>
 <tr><td>initializer list</td><td><code>Ship(std::string n) : name(std::move(n)), engine(900) {}</code>, <code>Ship() : Ship("dinghy") {}</code></td><td><code>Ship(string n) : name(n), engine(900) {}</code>, <code>Ship() : Ship("dinghy") {}</code>: bases, then fields in declaration order (a list out of order warns)</td></tr>
 <tr><td>copy construction</td><td><code>Hero b(a);</code>, <code>std::make_shared&lt;Hero&gt;(*h)</code></td><td><code>Hero b(a);</code>, <code>new Hero(h)</code>: one argument of the class, a value or a handle, copies (the declared <code>Hero(const Hero&amp;)</code>, else member by member)</td></tr>
 <tr><td>inheritance</td><td><code>class Mage : public Hero</code>, <code>Mage() : Hero(5) {}</code>, <code>Hero::describe()</code></td><td><code>class Mage : Hero</code>, <code>Mage() : super(5) {}</code> (<code>: this(...)</code> delegates), <code>super::describe()</code></td></tr>
-<tr><td>virtual</td><td><code>virtual</code> in the base, <code>override</code> optional</td><td>every method is virtual; a redefinition requires <code>override</code></td></tr>
+<tr><td>virtual</td><td><code>virtual</code> in the base, <code>override</code> optional</td><td>every method is virtual; a redefinition requires <code>override</code>; <code>float area() = 0;</code> makes the class abstract</td></tr>
 <tr><td>destructor</td><td><code>~Hero()</code></td><td><code>~Hero()</code>, run when the value's scope ends, a throw included</td></tr>
 <tr><td>heap object</td><td><code>std::make_shared&lt;Hero&gt;()</code>, <code>Hero*</code>, <code>delete</code></td><td><code>make_shared&lt;Hero&gt;()</code> or <code>new Hero()</code>: a <code>shared_ptr&lt;Hero&gt;</code>. <code>weak_ptr&lt;T&gt;</code> with <code>lock()</code> and <code>expired()</code>. No raw pointers; the last handle frees the object, and a reference into it (<code>Hero&amp; h = p;</code>) then raises <code>Reference to a destroyed object</code> instead of dangling. As in C++, a <code>Hero</code> value never becomes a handle on its own: <code>make_shared&lt;Hero&gt;(h)</code> copies it into one</td></tr>
 <tr><td>statics</td><td><code>Hero::count</code></td><td><code>Hero::count</code></td></tr>
 <tr><td>no copies</td><td><code>Hero(const Hero&amp;) = delete;</code></td><td><code>nocopy class Hero { ... }</code></td></tr>
 <tr><td>reference member</td><td><code>Account&amp; account;</code>, bound by <code>Teller(Account&amp; a) : account(a) {}</code></td><td>a handle: <code>shared_ptr&lt;Account&gt; account;</code> to own it, <code>weak_ptr&lt;Account&gt; account;</code> to observe it. A reference field fails the parse: <code>A reference cannot be a field: hold a shared_ptr&lt;Account&gt; (owning) or a weak_ptr&lt;Account&gt; (observing)</code></td></tr>
-<tr><td>operators</td><td><code>Vec operator+(const Vec&amp; o) const</code></td><td><code>Vec operator+(Vec o)</code>, <code>Vec&amp; operator+=(Vec o)</code>, <code>operator++()</code> / <code>operator++(int)</code>; C++'s set less <code>&amp;&amp;</code>, <code>||</code>, <code>,</code>, <code>-&gt;</code>, <code>-&gt;*</code>, unary <code>&amp;</code> and <code>*</code>, <code>new</code>, <code>delete</code> and <code>!</code>; <code>operator&lt;=&gt;</code> supplies the comparisons as in C++20</td></tr>
-<tr><td>bool conversion</td><td><code>explicit operator bool() const</code></td><td><code>bool to_bool()</code></td></tr>
+<tr><td>operators</td><td><code>Money operator+(const Money&amp; o) const</code></td><td><code>Money operator+(Money o)</code>, <code>Money&amp; operator+=(Money o)</code>, <code>operator++()</code> / <code>operator++(int)</code>; C++'s set less <code>&amp;&amp;</code>, <code>||</code>, <code>,</code>, <code>-&gt;</code>, <code>-&gt;*</code>, unary <code>&amp;</code> and <code>*</code>, <code>new</code>, <code>delete</code> and <code>!</code>; <code>operator&lt;=&gt;</code> supplies the comparisons as in C++20</td></tr>
+<tr><td>bool conversion</td><td><code>explicit operator bool() const</code></td><td><code>explicit operator bool()</code>, or <code>bool to_bool()</code></td></tr>
 </tbody></table></div>
 <h3 id="control-flow-and-errors">Control flow and the rest<a class="hlink" href="#control-flow-and-errors" aria-label="link">&#8203;</a></h3>
 <div class="tablewrap"><table><thead><tr><th></th><th>C++</th><th>JaiScript</th></tr></thead><tbody>
 <tr><td>range-for, bindings</td><td><code>for (auto&amp; x : v)</code>, <code>for (auto&amp; [k, v] : m)</code>, <code>auto [a, b] = p;</code></td><td>the same; <code>auto [a, b] = arr;</code> unpacks an array</td></tr>
 <tr><td>loops</td><td><code>do { } while (c);</code>, <code>goto</code></td><td><code>do</code>/<code>while</code> the same; no <code>goto</code></td></tr>
 <tr><td>throw, catch</td><td><code>throw std::runtime_error("x");</code>, <code>catch (const std::exception&amp; e)</code></td><td><code>throw "x";</code> (any value); <code>catch (Err e)</code> by type, <code>catch (error e)</code> for a run-time error, <code>catch (e)</code> for anything</td></tr>
-<tr><td>enum</td><td><code>enum class Dir { N, S = 5 };</code></td><td><code>enum Dir { n, s = 5 }</code>: a type, scoped as <code>Dir::n</code>, converting to <code>int</code> implicitly and back only through <code>cast&lt;Dir&gt;(i)</code></td></tr>
+<tr><td>enum</td><td><code>enum class Dir { N, S = 5 };</code></td><td><code>enum Dir { n, s = 5 }</code>: a type, scoped as <code>Dir::n</code>, converting to <code>int</code> implicitly and back only through <code>cast&lt;Dir&gt;(i)</code>; <code>enum_flags</code> declares bit flags (<a href="../guide/11-kitchen-sink.html#flags-enums">Flags enums</a>)</td></tr>
 <tr><td>namespace</td><td><code>namespace util { }</code>, <code>using util::f;</code></td><td>the same; no <code>using namespace</code></td></tr>
 <tr><td>include</td><td><code>#include "x.h"</code></td><td><code>#include "x.jai"</code> runs the file's text in place; <code>import "x.jai";</code> loads a module once and reloads it when it changes</td></tr>
 <tr><td>coroutine</td><td>C++20 <code>co_yield</code></td><td><code>coroutine int gen() { yield 1; }</code>, driven by <code>next()</code> or range-<code>for</code></td></tr>
@@ -572,7 +580,7 @@ print("{} {}", cast&lt;int&gt;(d), d == cast&lt;Dir&gt;(5));</code></pre></div>
 <tr><td>a non-const reference never binds a literal</td><td><code>const T&amp;</code> binds one, and so does a plain <code>T&amp;</code> the body never writes through. A <code>string&amp;</code> takes a literal even when written (a writable temporary); a written <code>int&amp;</code> needs a variable: <code>'bump' writes through parameter 'x' (line 1); pass a variable</code></td></tr>
 <tr id="reference-captures"><td>a returned <code>[&amp;]</code> lambda dangles</td><td>a reference capture keeps its variable alive, and a C-style <code>for</code> variable captured by reference is fresh per iteration</td></tr>
 <tr id="returned-reference"><td>returning a reference to a local dangles</td><td>a <code>T&amp;</code> return of a local shares the local, as a <code>[&amp;]</code> capture does: the caller's reference keeps it alive (<a href="../guide/03-value-semantics.html#no-pointers">what a reference keeps alive</a>)</td></tr>
-<tr id="reference-across-insert"><td>a reference held across <code>insert</code> or <code>erase</code> dangles or names another element</td><td>a reference never reseats: after an <code>insert</code> or <code>remove</code> at or below its index it raises <code>Reference to a moved array element</code>, and once its element or map entry is gone it raises <code>Reference to a removed array element</code> or <code>Reference to a removed map entry</code>, a reference to a field of the element alike; growth and reallocation keep it valid, <code>sort</code> and <code>reverse</code> keep it on its slot</td></tr>
+<tr id="reference-across-insert"><td>a reference held across <code>insert</code> or <code>erase</code> dangles or names another element</td><td>a reference follows its element through growth and through an <code>insert</code> or <code>remove</code> before it, and once its own element or map entry is removed it raises <code>Reference to a removed array element</code> or <code>Reference to a removed map entry</code> (<a href="../reference/rules.html#rule-reference-names-one-object">the rule</a>)</td></tr>
 <tr id="reference-to-pointee"><td><code>T&amp; r = *p;</code></td><td>spelled <code>T&amp; r = p;</code>: a class reference over a handle binds the object, never the handle, and does not own it (<code>auto&amp; r = p;</code> names the handle variable)</td></tr>
 <tr id="reference-type-holds"><td>a <code>Dog&amp;</code> into an <code>Animal</code> that later holds a <code>Cat</code> is undefined</td><td>a reference keeps its type: its next use raises <code>Reference to a 'Dog' now names a 'Cat'</code></td></tr>
 <tr id="switch"><td><code>switch</code> falls through</td><td>a case with statements ends at the next case; empty stacked labels (<code>case 1: case 2:</code>) share a body, and <code>fallthrough;</code> continues on purpose</td></tr>
@@ -688,14 +696,18 @@ int i = f;</code></pre></div>
 </div>
 <p>The C++ side links through a pointer and compiles with one conversion warning; the same intent written with values stops the JaiScript load.</p>
 <h3 id="not-there">What is not there<a class="hlink" href="#not-there" aria-label="link">&#8203;</a></h3>
-<p>Raw pointers (<code>T*</code>, <code>&amp;x</code>, <code>delete</code>), the <code>template&lt;...&gt;</code> prefix with its specializations and non-type parameters (a <a href="../guide/21-generics.html">generic</a> lists its type parameters after its name), const methods and types, <code>const_cast</code>, <code>constexpr</code>, <code>unsigned</code> and sized integers, <code>struct</code>, <code>virtual</code>, <code>mutable</code>, <code>enum class</code>, <code>goto</code>, <code>static_cast</code> (spelled <code>cast</code>) and <code>sizeof</code>. <code>&amp;x</code>, <code>delete</code>, a const method or type, <code>const_cast</code>, <code>constexpr</code>, a <code>mutable</code> field, <code>virtual</code> and <code>goto</code> are parse errors that name the JaiScript spelling; the others fail with a message that does not name the missing feature, so a puzzling error on a C++-shaped line is worth checking against this list.</p>
+<p>Raw pointers (<code>T*</code>, <code>&amp;x</code>, <code>delete</code>), the <code>template&lt;...&gt;</code> prefix with its specializations and non-type parameters, const methods and types, <code>const_cast</code>, <code>constexpr</code>, <code>typedef</code>, <code>unsigned</code> and sized integers, <code>struct</code>, <code>virtual</code>, <code>mutable</code>, <code>goto</code> and several names in one declaration (<code>int a = 1, b = 2;</code>) are parse errors that name the JaiScript spelling. These fail with a plainer message:</p>
+<ul>
+<li><code>static_cast&lt;T&gt;(x)</code> is spelled <code>cast&lt;T&gt;(x)</code>, <code>enum class E</code> is <code>enum E</code>, and <code>class B : public A</code> is <code>class B : A</code>.</li>
+<li><code>sizeof</code>, <code>friend</code>, <code>noexcept</code>, <code>= default</code>, <code>= delete</code> (<code>nocopy class</code> for a class) and <code>using namespace</code> have no counterpart.</li>
+</ul>
 <h2 id="where-to-next">Where to next<a class="hlink" href="#where-to-next" aria-label="link">&#8203;</a></h2>
 <p><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a> has the copy and reference rules, <a href="../guide/07-classes.html">Classes</a> constructors, access and hot reload, and <a href="../guide/13-strict-checking.html">Types That Fail Early</a> what the checker stops at load. Embedding starts at the <a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a>.</p>
 <nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../bridges/index.html"><span>&larr; bridges</span>Bridges</a><a class="next" rel="next" href="../guide/01-hello.html"><span>next &middot; the guide &rarr;</span>Hello &amp; Basics</a></nav></article>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

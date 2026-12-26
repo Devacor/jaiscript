@@ -73,14 +73,14 @@ public:
                 auto engine = jai::foundry::make_default_engine();
                 engine->set_backend(backend_type::vm);
                 engine->execution_budget(0);
-                const uint64_t before = detail::engine_access::trace_graft_frame_reads(*engine);
+                const uint64_t before = detail::engine_access::trace_leaf_frame_reads(*engine);
                 check_eq(script_int(depth), engine->execute(R"(
                     int hops = 0;
                     int rethrow(int n) { if (n == 0) { throw "deep"; } try { return rethrow(n - 1); } catch (e) { hops += 1; throw e; } }
                     try { rethrow()" + std::to_string(depth) + R"(); } catch (e) { }
                     hops;
                 )").as_int());
-                return detail::engine_access::trace_graft_frame_reads(*engine) - before;
+                return detail::engine_access::trace_leaf_frame_reads(*engine) - before;
             };
             const uint64_t reads = reads_for(1000), doubled = reads_for(2000);
             check_true(reads > 0 && doubled * 2 < reads * 5, "reads at depth 1000: " + std::to_string(reads) + ", at 2000: " + std::to_string(doubled));
@@ -183,6 +183,36 @@ public:
             check_eq(std::string("int true 43 42"), engine->execute("try { throw 42; } catch (e) { return reflect::type_of(e) + \" \" + to_string(e == 42) + \" \" + to_string(e + 1) + \" \" + to_string(e); }").as_string());
         });
 
+        test("a_container_clause_takes_what_its_variable_can_hold", [this]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"try { throw [1, 2]; } catch (array<int> e) { print(e); }", "[1, 2]"},
+                {"try { throw [1, 2]; } catch (array<float> e) { print(e); }", "[1.0, 2.0]"},
+                {"try { array<int> s = [1]; throw s; } catch (array<float> e) { print(e); }", "[1.0]"},
+                {"try { throw [1, \"a\"]; } catch (array<var> e) { print(e); }", "[1, \"a\"]"},
+                {"try { throw []; } catch (array<int> e) { print(e); }", "[]"},
+                {"try { throw [[1], []]; } catch (array<array<int>> e) { print(e); }", "[[1], []]"},
+                {"try { throw [C(1)]; } catch (array<P> e) { print(e[0].n); }", "1"},
+                {"try { throw [make_shared<P>(4)]; } catch (array<shared_ptr<P>> e) { print(e[0].n); }", "4"},
+                {"try { throw {\"a\": [1]}; } catch (map<string, array<float>> e) { print(e); }", "{\"a\": [1.0]}"},
+                {"try { throw {Col::red: 1}; } catch (map<Col, int> e) { print(e); }", "{red: 1}"},
+                {"try { throw [Col::red]; } catch (array<Col> e) { print(e); }", "[red]"},
+                {"try { throw [Col::red]; } catch (array<int> e) { print(e); }", "[0]"},
+                {"n::t();", "2\n[a]"},
+                // passed over: the next clause that can hold it, here or further out, takes the value
+                {"try { throw [1, 2]; } catch (array<string> e) { print(\"in\"); } catch (array<int> e) { print(e); }", "[1, 2]"},
+                {"try { throw [\"a\"]; } catch (array<int> e) { print(\"in\"); } catch (array<string> e) { print(e); }", "[\"a\"]"},
+                {"try { array<string> s = [\"a\"]; throw s; } catch (array<int> e) { print(\"in\"); } catch (array<string> e) { print(e); }", "[\"a\"]"},
+                {"try { throw [1, \"a\"]; } catch (array<int> e) { print(\"in\"); } catch (e) { print(e); }", "[1, \"a\"]"},
+                {"try { throw [null]; } catch (array<int> e) { print(\"in\"); } catch (e) { print(e); }", "[null]"},
+                {"try { throw [P(1)]; } catch (array<Z> e) { print(\"in\"); } catch (array<C> e) { print(\"in\"); } catch (array<shared_ptr<P>> e) { print(\"in\"); } catch (array<P> e) { print(e[0].n); }", "1"},
+                {"try { throw [[1], [\"b\"]]; } catch (array<array<int>> e) { print(\"in\"); } catch (e) { print(e); }", "[[1], [\"b\"]]"},
+                {"try { throw {\"a\": 1}; } catch (map<int, int> e) { print(\"in\"); } catch (map<string, string> e) { print(\"in\"); } catch (map<string, int> e) { print(e); }", "{\"a\": 1}"},
+                {"try { throw [0, 1]; } catch (array<Col> e) { print(\"in\"); } catch (array<int> e) { print(e); }", "[0, 1]"},
+                {"void t() { try { throw [1, 2]; } catch (array<string> e) { print(\"in\"); } } try { t(); } catch (array<int> e) { print(e); }", "[1, 2]"},
+            }, "class P { int n = 0; P() {} P(int a) { n = a; } } class C : P { C(int a) : super(a) { } } class Z { int z = 1; } enum Col { red, blue }\n"
+               "namespace n { class C { int k = 2; } enum F { a, b } void t() { try { throw [C()]; } catch (array<C> e) { print(e[0].k); } try { throw [F::a]; } catch (array<F> e) { print(e); } } }\n");
+        });
+
         test("catch_clauses_take_a_thrown_value_by_type_and_a_run_time_error_by_kind", [this]() {
             const std::string prelude =
                 "class Oops { int code = 7; string to_string() { return \"oops!\"; } }\n"
@@ -241,6 +271,21 @@ public:
                 {"string bounds = error_kind::bounds; array<int> xs = [1, 2, 3, 4];\nparallel_for (auto& x : xs) { try { var a = [1]; a[x + 5]; } catch (string s) { x = -1; } "
                  "catch (error e) { x = e.kind == bounds ? 100 + x : -2; } }\nprint(xs);", "[101, 102, 103, 104]"},
                 {"try { throw 1; } catch (var e) { print(e); }\ntry { throw 2; } catch (auto e) { print(e); }\ntry { throw 3; } catch { print(\"bare\"); }", "1\n2\nbare"},
+                // a math value, a callable and a handle are caught as the type a variable of theirs has; a handle that names no object by its declared class
+                {"class Q { int n = 1; }\nclass D : Q { }\nclass Z { }\ncoroutine int ticks() { yield 1; }\ncoroutine string words() { yield \"a\"; }\n"
+                 "string kind(var thrower) {\n    try { thrower(); }\n"
+                 "    catch (math::vec3 v) { return \"vec3 \" + to_string(v.z); }\n    catch (math::vec2 v) { return \"vec2 \" + to_string(v.x); }\n    catch (math::ivec2 v) { return \"ivec2\"; }\n"
+                 "    catch (function<int(string)> f) { return \"of string\"; }\n    catch (function<int(int)> f) { return \"of int \" + to_string(f(4)); }\n    catch (function f) { return \"callable\"; }\n"
+                 "    catch (weak_ptr<Z> w) { return \"weak Z\"; }\n    catch (weak_ptr<Q> w) { return \"weak Q \" + to_string(w.expired()); }\n"
+                 "    catch (shared_ptr<Z> z) { return \"shared Z\"; }\n    catch (shared_ptr<Q> q) { return \"shared Q \" + to_string(q == null); }\n    catch (Q q) { return \"Q\"; }\n"
+                 "    catch (coroutine<string> c) { return \"words\"; }\n    catch (coroutine<int> c) { return \"ticks\"; }\n"
+                 "    catch (e) { return \"all\"; }\n    return \"none\";\n}\n"
+                 "shared_ptr<D> live = make_shared<D>();\nshared_ptr<Q> empty = null;\nweak_ptr<Q> seen = live;\nweak_ptr<D> unset;\nfunction<int(string)> unbound = null;\n"
+                 "print(kind(() => { throw math::vec2(1.5, 2.0); }), \"|\", kind(() => { throw math::vec3(1.0, 2.0, 3.5); }), \"|\", kind(() => { throw math::ivec2(1, 2); }), \"|\", kind(() => { throw math::color(1.0, 0.0, 0.0); }));\n"
+                 "print(kind(() => { throw (int x) => x + 1; }), \"|\", kind(() => { throw (string s) => 1; }), \"|\", kind(() => { throw (int a, int b) => a; }), \"|\", kind(() => { throw unbound; }));\n"
+                 "print(kind(() => { throw seen; }), \"|\", kind(() => { throw unset; }), \"|\", kind(() => { throw live; }), \"|\", kind(() => { throw empty; }), \"|\", kind(() => { throw D(); }), \"|\", kind(() => { throw null; }));\n"
+                 "print(kind(() => { throw ticks(); }), \"|\", kind(() => { throw words(); }));",
+                 "vec2 1.5|vec3 3.5|ivec2|all\nof int 5|of string|callable|all\nweak Q false|weak Q true|shared Q false|shared Q true|Q|all\nticks|words"},
                 {"try { throw 1; } catch (e) { } catch (int n) { }", "ERROR a catch with no type catches everything: it is the last handler of its try"},
                 {"try { throw 1; } catch (int n) { } catch { } catch (string s) { }", "ERROR a catch with no type catches everything: it is the last handler of its try"},
                 {"try { throw 1; } catch (Nope n) { }", "ERROR unknown type 'Nope'"},
@@ -862,6 +907,22 @@ public:
                 check_eq(std::string("x"), what);
                 check_eq(std::string("co:3|<script>:8"), trace_shape(*engine));
             }
+            {
+                auto engine = make_engine();
+                const char* src =
+                    "class P { int v = 0; P(int x) { v = x; } }\n"                  // 1
+                    "array<P> garr = [P(1), P(2)];\n"                               // 2
+                    "coroutine int co() {\n"                                        // 3
+                    "  auto& r = garr[1];\n"                                        // 4
+                    "  while (true) { r.v += 1; yield r.v; }\n"                     // 5
+                    "}\n"                                                           // 6
+                    "coroutine<int> h;\n"                                           // 7
+                    "void main() { h = co(); h.next(); garr.clear(); h.next(); }\n" // 8
+                    "main();\n";                                                    // 9
+                std::string what = failure_text(*engine, src);
+                check_eq(std::string("Reference to a removed array element"), what);
+                check_eq(std::string("co:5|main:8|<script>:9"), trace_shape(*engine));
+            }
         });
 
         // ---- returncatch (C++ semantics): the typed-return conversion is part of the
@@ -1326,6 +1387,62 @@ public:
             });
         });
 
+        // A value with no bool conversion, or whose to_bool() raises, ends the statement that tests it: nothing it chooses between runs, and a
+        // try, a constructor or a call that would have run next does not clear the error
+        test("a_value_that_is_no_condition_stops_the_statement_that_tests_it", [this]() {
+            const char* prelude = R"jai(
+                class NoBool { int n = 0; }
+                class Thrower { bool to_bool() { throw "tb"; } }
+                class Raiser { bool to_bool() { return 1 / zero > 0; } }
+                class Quiet { Quiet() { try { print("built"); } catch (x) { } } }
+                int zero = 0;
+                var u = "abc";
+                int ran(string s) { try { print("ran ", s); } catch (x) { } return 1; }
+            )jai";
+            const char* text = "a string is not a condition: write !s.empty()";
+            const std::pair<const char*, const char*> cases[] = {
+                {"if (u) { ran(\"then\"); } else { try { ran(\"else\"); } catch (x) { } }", text},
+                {"if (u) { ran(\"then\"); } else { { try { ran(\"else\"); } catch (x) { } } }", text},
+                {"if (u) { ran(\"then\"); } else if (zero == 0) { try { ran(\"else\"); } catch (x) { } }", text},
+                {"var v = NoBool(); if (v) { ran(\"then\"); } else { try { ran(\"else\"); } catch (x) { } }", "'NoBool' is not a condition: declare bool to_bool() in class 'NoBool'"},
+                {"var v = Thrower(); if (v) { ran(\"then\"); } else { try { ran(\"else\"); } catch (x) { } }", "tb"},
+                {"Thrower v; if (v) { ran(\"then\"); } else { try { ran(\"else\"); } catch (x) { } }", "tb"},
+                {"var v = Raiser(); if (v) { ran(\"then\"); } else { try { ran(\"else\"); } catch (x) { } }", "Division by zero"},
+                {"while (u) { try { ran(\"body\"); } catch (x) { } }", text},
+                {"for (; u; ran(\"update\")) { }", text},
+                {"for (int i = 0; u; ++i) { try { ran(\"body\"); } catch (x) { } }", text},
+                {"for (int i = 0; i < 2; u ? ++i : ++i) { }", text},
+                {"do { ran(\"body\"); } while (u);", "ran body\na string is not a condition: write !s.empty()"},
+                {"int k = u ? ran(\"a\") : ran(\"b\");", text},
+                {"var k = u ? new Quiet() : new Quiet();", text},
+                {"int k = u ? 1 : throw \"other\";", text},
+                {"var k = [!u, new Quiet()];", text},
+                {"var k = {\"a\": !u, \"b\": new Quiet()};", text},
+                {"print(!u, new Quiet());", text},
+                {"if (!u) { ran(\"then\"); } else { try { ran(\"else\"); } catch (x) { } }", text},
+                {"bool b = u && ran(\"right\") > 0;", text},
+                {"bool b = u || new Quiet() != null;", text},
+                {"bool b = ran(\"left\") > 0 && u; ran(\"next\");", "ran left\na string is not a condition: write !s.empty()"},
+                {"if (zero == 1 || u) { ran(\"then\"); } else { try { ran(\"else\"); } catch (x) { } }", text},
+                {"switch (!u) { case true: ran(\"case\"); break; default: try { ran(\"default\"); } catch (x) { } }", text},
+                {"array<int> xs = [1, 2]; parallel_for (int x : xs) { if (u) { } else { try { int k = x; } catch (y) { } } }", text},
+                {"auto g = [&]() { if (u) { return 1; } else { try { return 2; } catch (x) { } } return 3; }; print(g());", text},
+            };
+            check_each(cases, [&](const auto& c) {
+                const std::string body = std::string(c.first) + " print(\"went on\"); }";
+                for (const std::string& program : {"try { " + body + " catch (e) { print(e); }", "void f() { " + body + " try { f(); } catch (e) { print(e); }"}) {
+                    auto engine = make_engine();
+                    std::string reported;
+                    engine->set_script_error_handler([&](const std::string& what) { reported += what; });
+                    check_eq(std::string(c.second), printed_output(*engine, prelude + program));
+                    check_eq(std::string(), reported);
+                }
+            });
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"var u = \"abc\"; coroutine int g() { if (u) { yield 1; } else { try { yield 2; } catch (x) { } } yield 3; } auto c = g(); try { print(c.next()); } catch (e) { print(e); }", text},
+            });
+        });
+
         // A default argument or an argument's conversion that raises is the call's error: nothing more binds, no instruction of the
         // callee runs (the VM ran its first one on a null parameter), and nothing is reported as lost
         test("an_error_raised_while_parameters_bind_runs_nothing_of_the_callee", [this]() {
@@ -1650,6 +1767,35 @@ public:
                 check_eq(texts[1], texts[0], source);
                 check_true(texts[0].find("C++ exception") == std::string::npos, texts[0]);
                 check_true(texts[0] != "<no throw>", source);
+            }
+        });
+
+        // a function that holds a try, and a loop that holds one, open no scope of their own for it
+        test("a_try_costs_its_function_no_scope", [this]() {
+            const char* source = R"JAI(
+                string LOG = "";
+                class D { string n = ""; D(string a) { n = a; } ~D() { LOG += `~${n} `; } }
+                int raise(int i) { if (i % 3 == 0) { throw `three ${i}`; } return i; }
+                int passes(int n) { int t = 0; int k = 0; while (k < n) { k = k + 1; try { t = t + raise(k); } catch (e) { t = t + 100; continue; } if (k == 8) { break; } } return t; }
+                int leaves(int n) { D outer("o"); for (int i = 1; i < 9; ++i) { try { D inner(`i${i}`); if (i == n) { return raise(i); } } catch (e) { LOG += `${e} `; return -i; } } return 0; }
+                string nested() { try { try { raise(6); } catch (e) { LOG += `in ${e} `; throw; } } catch (e) { function<string()> kept = [&e]() { return `kept ${e}`; }; return kept(); } return "none"; }
+                int deep(int n) { try { if (n == 0) { return raise(0); } return deep(n - 1) + 1; } catch (e) { if (n < 2) { throw; } return 40 + n; } }
+                string shadow(int e) { try { raise(3); } catch (e) { LOG += `${e} `; } return `${e}`; }
+                `${passes(20)} ${leaves(2)} ${leaves(3)} ${nested()} ${deep(5)} ${shadow(7)} | ${LOG}`;
+            )JAI";
+            const std::string expected = "227 2 -3 kept three 6 45 7 | ~i1 ~i2 ~o ~i1 ~i2 ~i3 three 3 ~o in three 6 three 3 ";
+            for (const char* form : {"interpreter", "vm", "reference", "registers"}) {
+                auto eng = jai::foundry::make_default_engine();
+                eng->set_backend(form[0] == 'i' ? backend_type::interpreter : backend_type::vm);
+                if (std::string(form) == "reference") { eng->vm_reference_mode(true); }
+                if (std::string(form) == "registers") { detail::engine_access::register_vm(*eng, true); }
+                stdlib::register_all(*eng);
+                std::string listing;
+                eng->disassembly_sink([&listing](const std::string& text, const std::string&) { listing += text; });
+                check_eq(expected, eng->execute(source).to_string(), form);
+                if (form[0] == 'i') { continue; }
+                const size_t at = listing.find("== passes (");
+                check_true(at != std::string::npos && listing.substr(at, listing.find("\n== ", at) - at).find("SCOPE_PUSH") == std::string::npos, form);
             }
         });
     }

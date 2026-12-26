@@ -7,6 +7,7 @@
 #include <typeindex>
 #include <mutex>
 #include <cstdint>
+#include <jaiscript/detail/published_copy.hpp>
 #include <jaiscript/math/adapter.hpp>
 
 namespace jai {
@@ -159,6 +160,8 @@ public:
 private:
 	type_registry() = default;
 
+	type_property_schema& schema_of(std::type_index ti);   // under the lock
+
 	bool inherits_from_locked(std::type_index derived, std::type_index base) const;
 
 	void collect_properties_recursive(std::type_index ti, std::vector<const property_meta*>& result) const;
@@ -166,6 +169,8 @@ private:
 	mutable std::mutex mutex_;
 	// Hashed on std::type_index: libstdc++'s type_info::before is not a strict weak order between internal-linkage and other types
 	std::unordered_map<std::type_index, type_property_schema> schemas_;
+	std::unordered_map<std::type_index, const type_property_schema*> index_;
+	detail::published_copy<decltype(index_)> published_;   // a script's reflect::fields reads it while it runs
 };
 
 } // namespace jai

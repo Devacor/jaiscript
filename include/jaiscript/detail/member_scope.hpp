@@ -52,14 +52,21 @@ struct member_scope_ctx {
     }
 };
 
+// The class's code a function or coroutine is declared in: the object it runs on, which the declared one holds as a [this] lambda
+// does, or (a null object) a static method's class. No class: no class's code
+struct class_code {
+    script_value object{std::monostate{}, static_cast<engine*>(nullptr)};
+    std::shared_ptr<class_definition> code_class;
+};
+
 struct member_probe_hit {
     enum class kind : uint8_t { miss, field, static_field, method, cpp_property };
     kind what = kind::miss;
     script_value* value_ptr = nullptr;   // field/static_field: stable storage
-    // method: the stored (unbound) value; cpp_property (want_methods): the chain's _get_
-    // accessor (null-engine monostate until a hit fills it)
+    // method: the stored (unbound) value (null-engine monostate until a hit fills it)
     script_value method_value{std::monostate{}, static_cast<engine*>(nullptr)};
     uint64_t getter_id = 0;              // cpp_property: the _get_ id
+    const script_value* getter = nullptr;   // cpp_property (want_methods): the chain's binding of it
     class_instance* instance = nullptr;  // field/cpp_property: owning instance (write kernels)
     class_definition* class_def = nullptr;
 
@@ -89,6 +96,17 @@ inline uint64_t cpp_property_setter_id(const class_instance* instance, uint64_t 
     return cpp_base ? cpp_base->get_property_setter_id(sym) : 0;
 }
 
+struct parallel_method_pin_table;
+// A C++ property read (or stored) on a worker: the accessor its region pinned for the receiver's class. The class's own is every thread's
+// (parallel_transform.cpp)
+checked_result<script_value> call_worker_accessor(const parallel_method_pin_table& pins, const script_value& receiver,
+                                                  uint64_t accessor_id, uint64_t sym, const script_value* stored = nullptr);
+// The place of a C++ property on a worker, a number's, a vector's, a text's or a handle's: a reference over those accessors, which live as long as
+// the body runs. A container or an object names none here: what is written through one is in the C++ object, which no setter is asked about
+checked_result<script_value> worker_property_place(const parallel_method_pin_table& pins, const script_value& receiver, uint64_t getter_id, uint64_t sym, engine* eng);
+// The region's copy of the static a class declares, null where it keeps none (parallel_transform.cpp)
+script_value* region_static(const parallel_method_pin_table& region, const class_definition* owner, uint64_t sym);
+
 // The C++ property READ every spelling shares (this.name, the bare name, a [=]
 // snapshot): the _get_ accessor called on the receiver; a bound getter on a retired
 // script layer reports; a non-owning result is pinned to the receiver's data (the same
@@ -101,7 +119,7 @@ inline checked_result<script_value> read_cpp_property(const script_value& receiv
                                                       uint64_t getter_id) {
     const script_function& func = getter.as_function();
     if (instance && instance->script_layer_retired() &&
-        !func.target<script_method_dispatch>() && !class_def->is_auto_accessor(getter_id)) {
+        !func.target<script_method_dispatch>() && class_def->user_accessor(getter_id)) {
         return checked_result<script_value>(make_error_code(runtime_error_code::script_layer_retired),
             "Script layer '{0}' was detached (script_layer_detach, or a move to another engine): this handle no longer reaches its object",
             class_def->get_type_id());
@@ -111,30 +129,23 @@ inline checked_result<script_value> read_cpp_property(const script_value& receiv
     if (!result) {
         return result;
     }
-    script_value& value = result.value();
-    if (value.is_non_owning_object()) {
-        auto result_holder = value.get_object_holder();
-        auto receiver_holder = receiver.get_object_holder();
-        if (result_holder && receiver_holder) {
-            result_holder->set_keep_alive(receiver_holder->holds_object() ? receiver_holder->held()
-                                                              : receiver_holder->keep_alive());
-        }
-    }
+    anchor_to_receiver(result.value(), receiver);
     return result;
 }
 
 // The bare-name read (kernel rung cpp_property, non-scope this-tails, [=] captures):
-// read_cpp_property through the chain's getter (the probe's method_value, or
-// instance->get_method(getter_id, false)), degrading on a throw to the placeholder cell
+// read_cpp_property through the chain's getter (the probe's, else looked up), degrading on a throw to the placeholder cell
 // exactly as the this.name ladder does; a host getter's own exception arrives as its
 // runtime error and raises.
 inline checked_result<script_value> read_bare_cpp_property(const script_value& receiver,
                                                            class_instance* instance,
-                                                           const script_value& getter,
                                                            uint64_t getter_id,
-                                                           uint64_t sym) {
+                                                           uint64_t sym,
+                                                           const parallel_method_pin_table* worker = nullptr,
+                                                           const script_value* getter = nullptr) {
+    if (worker) { return call_worker_accessor(*worker, receiver, getter_id, sym); }
     try {
-        return read_cpp_property(receiver, instance->get_class_definition(), instance, getter, getter_id);
+        return read_cpp_property(receiver, instance->get_class_definition(), instance, getter ? script_value(*getter) : instance->get_method(getter_id, false), getter_id);
     } catch (const std::exception&) {
         if (instance->script_layer_retired()) { throw; }
     }
@@ -147,7 +158,14 @@ inline checked_result<script_value> read_bare_cpp_property(const script_value& r
 inline checked_result<void> write_cpp_property(const script_value& receiver,
                                                class_definition* class_def,
                                                uint64_t setter_id,
-                                               const script_value& value) {
+                                               const script_value& value,
+                                               uint64_t sym = UINT64_MAX,
+                                               const parallel_method_pin_table* worker = nullptr) {
+    if (worker) {
+        auto stored = call_worker_accessor(*worker, receiver, setter_id, sym, &value);
+        if (!stored) { return stored.error_value(); }
+        return {};
+    }
     script_value setter = class_def->get_method(setter_id, false);
     if (setter.is_invalid() || !setter.is_function()) {
         return checked_result<void>(make_error_code(runtime_error_code::member_not_found),
@@ -199,10 +217,8 @@ inline bool cpp_property_has_script_override(const cpp_property_site& site) {
     class_definition* def = site.view.def;
     if (!def || def->is_cpp_class()) return false;
     auto is_script = [&](uint64_t id) {
-        if (!id) return false;
-        script_value method = def->get_method(id, false);
-        return !method.is_invalid() && method.is_function() &&
-               method.as_function().target<script_method_dispatch>() != nullptr;
+        const script_value* const method = id ? def->method_ptr(id) : nullptr;   // never copied: a worker asks too, and the count is the class's
+        return method && method->is_function() && method->as_function().target<script_method_dispatch>() != nullptr;
     };
     return is_script(site.getter_id) || is_script(site.setter_id);
 }
@@ -275,19 +291,23 @@ inline script_value* own_scope_lookup(environment* current, const environment* f
 }
 
 // A bare static name inside a class's code: the declaring class's chain (C++ lookup, whatever
-// the receiver's dynamic class), then the receiver's own chain (its subclass statics stay visible)
-inline bool probe_static_chain(member_probe_hit& hit, class_definition* origin, uint64_t sym, bool want_methods) {
+// the receiver's dynamic class), then the receiver's own chain (its subclass statics stay visible).
+// region: a parallel worker's, whose copy is the static's cell there, read and bound alike
+inline bool probe_static_chain(member_probe_hit& hit, class_definition* origin, uint64_t sym, bool want_methods,
+                               const parallel_method_pin_table* region) {
     class_definition* owner = nullptr;
     if (script_value* static_ptr = origin->find_static_field_in_chain(sym, &owner)) {
+        script_value* const copy = region ? region_static(*region, owner, sym) : nullptr;
         hit.what = member_probe_hit::kind::static_field;
-        hit.value_ptr = static_ptr;
+        hit.value_ptr = copy ? copy : static_ptr;
         hit.class_def = owner;
         return true;
     }
     if (want_methods) {
         if (const script_value* method = origin->find_static_method_in_chain(sym, &owner)) {
+            const script_value* const copy = region ? region_static(*region, owner, sym) : nullptr;
             hit.what = member_probe_hit::kind::method;
-            hit.method_value = *method;
+            hit.method_value = copy ? *copy : *method;
             hit.class_def = owner;
             return true;
         }
@@ -296,9 +316,17 @@ inline bool probe_static_chain(member_probe_hit& hit, class_definition* origin, 
 }
 
 inline void probe_scope_statics(member_probe_hit& hit, class_definition* declaring, class_definition* dynamic,
-                                uint64_t sym, bool want_methods) {
-    if (declaring && probe_static_chain(hit, declaring, sym, want_methods)) { return; }
-    if (dynamic && dynamic != declaring) { probe_static_chain(hit, dynamic, sym, want_methods); }
+                                uint64_t sym, bool want_methods, const parallel_method_pin_table* region) {
+    if (declaring && probe_static_chain(hit, declaring, sym, want_methods, region)) { return; }
+    if (dynamic && dynamic != declaring) { probe_static_chain(hit, dynamic, sym, want_methods, region); }
+}
+
+// The cell a bare static name reads and binds, null where the classes have none (region: as probe_static_chain's)
+inline script_value* bare_static_cell(class_definition* declaring, class_definition* dynamic, uint64_t sym,
+                                      const parallel_method_pin_table* region) {
+    member_probe_hit hit;
+    probe_scope_statics(hit, declaring, dynamic, sym, /*want_methods*/ false, region);
+    return hit.value_ptr;
 }
 
 // The class a bare static store lands on (it converts through that class's declared type)
@@ -322,7 +350,8 @@ inline member_probe_hit probe_member_scope(member_scope_state state,
                                            script_value* scope_this,
                                            class_definition* scope_static,
                                            uint64_t sym,
-                                           bool want_methods) {
+                                           bool want_methods,
+                                           const parallel_method_pin_table* region = nullptr) {
     member_probe_hit hit;
     if (state == member_scope_state::instance && scope_this) {
         script_value& this_val = *scope_this;
@@ -340,12 +369,11 @@ inline member_probe_hit probe_member_scope(member_scope_state state,
             if (class_def->slot_is_cpp_property(slot)) [[unlikely]] {
                 if (auto cpp_base = class_def->find_cpp_base_class()) {
                     if (uint64_t getter_id = cpp_base->get_property_getter_id(sym)) {
-                        script_value getter = want_methods ? class_def->get_method(getter_id, false)
-                                                           : script_value::make_invalid(nullptr);
-                        if (!want_methods || !getter.is_invalid()) {
+                        const script_value* const getter = want_methods ? class_def->method_ptr(getter_id) : nullptr;
+                        if (!want_methods || getter) {
                             hit.what = member_probe_hit::kind::cpp_property;
                             hit.getter_id = getter_id;
-                            hit.method_value = std::move(getter);
+                            hit.getter = getter;
                             hit.instance = instance;
                             hit.class_def = class_def;
                             return hit;
@@ -382,11 +410,11 @@ inline member_probe_hit probe_member_scope(member_scope_state state,
                 return hit;
             }
         }
-        probe_scope_statics(hit, scope_static, instance->get_class_definition(), sym, want_methods);
+        probe_scope_statics(hit, scope_static, instance->get_class_definition(), sym, want_methods, region);
         return hit;
     }
     if (state == member_scope_state::statics && scope_static) {
-        probe_scope_statics(hit, scope_static, nullptr, sym, want_methods);
+        probe_scope_statics(hit, scope_static, nullptr, sym, want_methods, region);
     }
     return hit;
 }
@@ -397,6 +425,59 @@ inline member_probe_hit probe_member_scope(member_scope_state state,
 inline checked_result<void> bare_member_access(const member_probe_hit& hit, uint64_t sym, const class_definition* ctx) {
     if (!hit.class_def || !hit.class_def->chain_has_nonpublic()) [[likely]] { return {}; }
     return enforce_member_access(hit.class_def, sym, ctx);
+}
+
+// The callee of a call by a bare name, one of whose arguments changed a class: a method or a static is looked up when the call is made.
+// `found`, what the name gave ahead of the arguments (no value: a method the caller did not keep), becomes what it gives now, a method bound to
+// its receiver; false: the receiver has no such member any more. A callable object's operator and a static that a variable holds stay
+template<class Bind>
+checked_result<bool> bare_callee_now(script_value& found, uint64_t sym, const member_scope_ctx& scope, environment* current, const class_definition* accessor, Bind&& bind) {
+    script_value receiver = scope.state == member_scope_state::instance && scope.this_storage ? *scope.this_storage : script_value(std::monostate{}, static_cast<engine*>(nullptr));
+    const script_value* method = &found;
+    if (found.is_function()) {
+        const script_function& callee = found.as_function();
+        const auto* thunk = callee.target<script_callable_thunk>();
+        if (const auto* bound = callee.target<bound_method_fn>()) {
+            receiver = bound->this_obj;
+            method = &bound->method;
+        } else if (thunk && thunk->payload.kind == script_callable::kind_type::bound_method && thunk->payload.this_obj() && thunk->payload.bound_dispatch()) {
+            receiver = *thunk->payload.this_obj();
+            method = &*thunk->payload.bound_dispatch();
+        }
+    }
+    const script_static_method_dispatch* fixed = nullptr;
+    if (method->is_function()) {
+        const script_function& fn = method->as_function();
+        const auto* scripted = fn.target<script_method_dispatch>();
+        const auto* native = fn.target<class_definition::cpp_method_dispatch>();
+        fixed = fn.target<script_static_method_dispatch>();
+        if ((scripted ? scripted->name_id : native ? native->name_id : fixed ? fixed->name_id : UINT64_MAX) != sym) { return true; }
+        if (fixed) {
+            script_value* held = scope.active() ? own_scope_lookup(current, scope.floor, sym) : &found;
+            if (!held && scope.floor) { held = scope.floor->get_value_ptr(sym); }
+            if (held && held->deref().is_function() && held->deref().as_function().target<script_static_method_dispatch>()) { return true; }
+        }
+    }
+    const bool instance = !receiver.is_null();
+    member_probe_hit hit = probe_member_scope(instance ? member_scope_state::instance : scope.state, instance ? &receiver : nullptr, scope.statics, sym, true);
+    if (auto access = bare_member_access(hit, sym, accessor); !access) { return access.error_value(); }
+    switch (hit.what) {
+    case member_probe_hit::kind::miss:
+        if (fixed) { return checked_result<bool>(make_error_code(runtime_error_code::static_member_not_found), "class {0} has no static member '{1}'", fixed->cls->get_type_id(), sym); }
+        return false;
+    case member_probe_hit::kind::method:
+        found = hit.instance ? bind(receiver, std::move(hit.method_value)) : std::move(hit.method_value);
+        return true;
+    case member_probe_hit::kind::cpp_property: {
+        auto read = read_bare_cpp_property(receiver, hit.instance, hit.getter_id, sym, nullptr, hit.getter);
+        if (!read) { return read.error_value(); }
+        found = std::move(read.value());
+        return true;
+    }
+    default:
+        found = script_value(hit.value_ptr->deref_elements());
+        return true;
+    }
 }
 
 // A name that could be a member METHOD under this scope (fields/statics answer via
@@ -422,10 +503,12 @@ inline bool member_scope_has_method(member_scope_state state,
     return false;
 }
 
-// The class whose code a lexical chain runs (its method/static/initializer env's access context)
+// The class whose code a lexical chain runs (environment::find_access_context: its method/static/initializer env's access
+// context, a free function's call scope answering for itself)
 inline class_definition* lexical_access_class(environment* from) {
     for (environment* e = from; e; e = e->parent_raw()) {
         if (class_definition* cls = e->get_access_context()) return cls;
+        if (e->call_scope()) return nullptr;
     }
     return nullptr;
 }

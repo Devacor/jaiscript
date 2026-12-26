@@ -1,0 +1,56 @@
+// dasProfile's sampling model: one call calibrates, each batch under the budget regrows the
+// count (1.2x the projection, at most 100x); the batch that meets the budget is reported.
+float PROFILE_BUDGET_MS = 500.0;
+
+function profile_it(string name, function fn) -> float {
+	int n = 1;
+	float total = 0.0;
+	time::stopwatch batch;
+	while (true) {
+		batch.start();
+		for (int i = 0; i < n; ++i) { fn(); }
+		total = batch.elapsed() * 1000.0;
+		if (total >= PROFILE_BUDGET_MS || n >= 1000000000) { break; }
+		float per = math::max(total / n, 0.000001);
+		int next = cast<int>(PROFILE_BUDGET_MS / per * 1.2);
+		next = math::min(next, 100 * n);
+		next = math::max(next, n + 1);
+		n = math::min(next, 1000000000);
+	}
+	float seconds = total / 1000.0 / n;
+	print("\"{}\", {:.8f}, {}", name, seconds, n);
+	return seconds;
+}
+
+var N = 8;
+var solutions = 0;
+
+function is_place_ok(var& a, var n, var c) {
+	for (var i = 1; i < n; ++i) {
+		var ai = a[i];
+		if (ai == c || ai - i == c - n || ai + i == c + n) { return false; }
+	}
+	return true;
+}
+
+function add_queen(var& a, var n) {
+	if (n > N) {
+		++solutions;
+		return;
+	}
+	for (var c = 1; c <= N; ++c) {
+		if (is_place_ok(a, n, c)) {
+			a[n] = c;
+			add_queen(a, n + 1);
+		}
+	}
+}
+
+function run() {
+	solutions = 0;
+	var a = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+	add_queen(a, 1);
+}
+
+profile_it("queen", []() { run(); });
+print("checksum {}", solutions);

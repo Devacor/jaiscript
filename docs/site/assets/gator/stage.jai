@@ -1,4 +1,4 @@
-// The landing page's frame loop, run after gator.jai: the page calls frame() sixty times a second and draws what state() says
+// The tour's frame loop, run after gator.jai: the page calls frame() sixty times a second and draws what state() says
 string state() { return `${gator.x} ${gator.spd} ${gator.slices} ${gator.chewing} ${gator.words}`; }
 
 string frame() {

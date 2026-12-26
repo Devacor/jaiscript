@@ -230,6 +230,7 @@ jai::engine& live_engine_instance() {
 	if (!g_live.eng) {
 		g_live.eng = jai::engine::make();
 		jai::stdlib::register_all(g_live.eng);
+		jai::stdlib::register_rollback(g_live.eng);
 	}
 	return *g_live.eng;
 }
@@ -279,6 +280,13 @@ void print_failure(web_session& session, const std::string& error) {
 	session.out.flush();
 }
 
+// The program is over: what its destructors print is still its own output
+void end_program(web_session& session) {
+	session.run.reset();
+	session.eng.reset();
+	session.out.flush();
+}
+
 std::vector<std::string> split_lines(const char* a_text) {
 	std::vector<std::string> result;
 	std::string current;
@@ -319,6 +327,7 @@ web_session& new_session(const char* a_args, double a_budget, bool a_blocking_sl
 	}
 	jai::stdlib::register_all(eng);
 	jai::stdlib::register_web(eng);
+	jai::stdlib::register_rollback(eng);
 #ifdef JAISCRIPT_ENABLE_IMAGE
 	jai::stdlib::register_image(*eng);
 #endif
@@ -359,7 +368,7 @@ int run_to_end(const char* a_args, double a_budget, const std::function<jai::scr
 		print_failure(session, ex.what());
 		session.exit_code = 1;
 	}
-	session.out.flush();
+	end_program(session);
 	return session.exit_code;
 }
 
@@ -369,8 +378,8 @@ void begin_run(const char* a_args, double a_budget, const std::function<jai::scr
 		session.run.emplace(a_start(*session.eng));
 	} catch (const std::exception& ex) {
 		print_failure(session, ex.what());
-		session.run.reset();
 		session.exit_code = 1;
+		end_program(session);
 	}
 }
 
@@ -426,12 +435,12 @@ EMSCRIPTEN_KEEPALIVE void jaiweb_tick() {
 				print_failure(session, session.eng->format_error(result));
 				session.exit_code = 1;
 			}
-			session.run.reset();
+			end_program(session);
 		}
 	} catch (const std::exception& ex) {
 		print_failure(session, ex.what());
-		session.run.reset();
 		session.exit_code = 1;
+		end_program(session);
 	}
 	session.out.flush();
 }

@@ -1,0 +1,65 @@
+// dasProfile's sampling model: one call calibrates, each batch under the budget regrows the
+// count (1.2x the projection, at most 100x); the batch that meets the budget is reported.
+float PROFILE_BUDGET_MS = 500.0;
+
+function profile_it(string name, function fn) -> float {
+	int n = 1;
+	float total = 0.0;
+	time::stopwatch batch;
+	while (true) {
+		batch.start();
+		for (int i = 0; i < n; ++i) { fn(); }
+		total = batch.elapsed() * 1000.0;
+		if (total >= PROFILE_BUDGET_MS || n >= 1000000000) { break; }
+		float per = math::max(total / n, 0.000001);
+		int next = cast<int>(PROFILE_BUDGET_MS / per * 1.2);
+		next = math::min(next, 100 * n);
+		next = math::max(next, n + 1);
+		n = math::min(next, 1000000000);
+	}
+	float seconds = total / 1000.0 / n;
+	print("\"{}\", {:.8f}, {}", name, seconds, n);
+	return seconds;
+}
+
+class Vec3 {
+	var x = 0.0;
+	var y = 0.0;
+	var z = 0.0;
+	Vec3(var px, var py, var pz) { x = px; y = py; z = pz; }
+}
+
+class Particle {
+	var pos = null;
+	var vel = null;
+	Particle(var p, var v) { pos = p; vel = v; }
+}
+
+function make_particles() {
+	var ps = [];
+	for (var i = 1; i <= 50000; ++i) {
+		ps.push(Particle(Vec3(i + 0.1, i + 0.2, i + 0.3), Vec3(1.1, 2.1, 3.1)));
+	}
+	return ps;
+}
+
+function update(var& ps) {
+	for (var& p : ps) {
+		p.pos.x = p.pos.x + p.vel.x;
+		p.pos.y = p.pos.y + p.vel.y;
+		p.pos.z = p.pos.z + p.vel.z;
+	}
+}
+
+function update_several_times(var& ps, var count) {
+	for (var i = 0; i <= count; ++i) { update(ps); }
+}
+
+var check = make_particles();
+update_several_times(check, 10);
+var checksum = 0.0;
+for (var& p : check) { checksum = checksum + p.pos.x + p.pos.y + p.pos.z; }
+
+var particles = make_particles();
+profile_it("particles kinematics", []() { update_several_times(particles, 10); });
+print("checksum {:.6f}", checksum);

@@ -1,0 +1,399 @@
+// stackvm: a text assembler builds a program for a small stack machine (collatz,
+// a sieve, recursive gcd and a randomly generated arithmetic kernel), and a
+// switch-dispatch VM runs it with different inputs.
+
+const int M = 1000003;
+const int HASH_MOD = 1000000007;
+const int MEM_SIZE = 8192;
+const int KERNEL_OPS = 14;
+const int RUNS = 6;
+
+enum Op { push, pop, dup, load, store, inc, loadi, storei, add, sub, mul, div, mod, lt, le, eq, jmp, jz, jnz, call, ret, enter, halt }
+
+class Instr {
+    Op op;
+    int a = 0;
+    int b = 0;
+}
+
+class Fixup {
+    int at;
+    string label;
+}
+
+class Rng {
+    int state = 1;
+    Rng(int seed) { state = seed; }
+    int next() {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        return state;
+    }
+    int below(int n) { return (next() / 65536) % n; }
+}
+
+string SOURCE = R"(
+# main(n, s). locals: 0 n, 1 s, 2 total, 3 i, 4 j
+main:
+    enter 3; push 1; store 3
+main_collatz:
+    load 3; load 0; le; jz main_sieve
+    load 2; load 3; call collatz 1; add; store 2
+    inc 3 1; jmp main_collatz
+main_sieve:
+    load 2; push 31; mul
+    load 0; push 8; mul; call sieve 1
+    add; push 1000003; mod; store 2
+    push 1; store 3
+main_gcd_i:
+    load 3; push 24; le; jz main_kernel
+    push 1; store 4
+main_gcd_j:
+    load 4; push 24; le; jz main_gcd_next_i
+    load 2; load 3; load 4; load 1; add; call gcd 2; add; store 2
+    inc 4 1; jmp main_gcd_j
+main_gcd_next_i:
+    inc 3 1; jmp main_gcd_i
+main_kernel:
+    load 2; push 31; mul
+    load 0; load 1; call kernel 2
+    add; push 1000003; mod; ret
+
+# collatz(k): steps to reach 1. locals: 0 k, 1 steps
+collatz:
+    enter 1
+collatz_loop:
+    load 0; push 1; eq; jnz collatz_done
+    load 0; push 2; mod; jnz collatz_odd
+    load 0; push 2; div; store 0; jmp collatz_next
+collatz_odd:
+    load 0; push 3; mul; push 1; add; store 0
+collatz_next:
+    inc 1 1; jmp collatz_loop
+collatz_done:
+    load 1; ret
+
+# gcd(a, b), recursive. locals: 0 a, 1 b
+gcd:
+    load 1; jnz gcd_rec
+    load 0; ret
+gcd_rec:
+    load 1; load 0; load 1; mod; call gcd 2; ret
+
+# sieve(n): primes below n, marking composites in memory. locals: 0 n, 1 i, 2 j, 3 count
+sieve:
+    enter 3
+sieve_clear:
+    load 1; load 0; lt; jz sieve_cleared
+    load 1; push 0; storei; inc 1 1; jmp sieve_clear
+sieve_cleared:
+    push 2; store 1
+sieve_outer:
+    load 1; load 0; lt; jz sieve_done
+    load 1; loadi; jnz sieve_next
+    inc 3 1; load 1; load 1; mul; store 2
+sieve_inner:
+    load 2; load 0; lt; jz sieve_next
+    load 2; push 1; storei
+    load 2; load 1; add; store 2; jmp sieve_inner
+sieve_next:
+    inc 1 1; jmp sieve_outer
+sieve_done:
+    load 3; ret
+)";
+
+// ---------------------------------------------------------------- assembler
+
+class Assembler {
+    array<Instr> code;
+    map<string, int> labels;
+    array<Fixup> fixups;
+    map<string, Op> opcodes;
+    int counter = 0;
+
+    Assembler() {
+        for (auto [name, op] : Op) {
+            opcodes[name] = op;
+        }
+    }
+
+    void emit(Op op, int a = 0, int b = 0) {
+        code.push(Instr{op, a, b});
+    }
+
+    string fresh(string base) {
+        counter++;
+        return base + "_" + to_string(counter);
+    }
+
+    void mark(string name) {
+        if (labels.contains(name)) {
+            throw "label defined twice: " + name;
+        }
+        labels[name] = code.size();
+    }
+
+    void jump(Op op, string target, int b = 0) {
+        fixups.push(Fixup{code.size(), target});
+        emit(op, -1, b);
+    }
+
+    void assemble(const string& text) {
+        for (auto line : text.lines()) {
+            int comment = line.find("#");
+            if (comment >= 0) {
+                line = line.substr(0, comment);
+            }
+            for (auto part : line.split(";")) {
+                part.trim();
+                if (part.empty()) {
+                    continue;
+                }
+                if (part.ends_with(":")) {
+                    mark(part.substr(0, part.size() - 1));
+                    continue;
+                }
+                auto words = part.split();
+                if (!opcodes.contains(words[0])) {
+                    throw "unknown mnemonic: " + words[0];
+                }
+                Op op = opcodes[words[0]];
+                if (op == Op::jmp || op == Op::jz || op == Op::jnz || op == Op::call) {
+                    int nargs = words.size() > 2 ? words[2].to_int(0) : 0;
+                    jump(op, words[1], nargs);
+                } else {
+                    int a = words.size() > 1 ? words[1].to_int(0) : 0;
+                    int b = words.size() > 2 ? words[2].to_int(0) : 0;
+                    emit(op, a, b);
+                }
+            }
+        }
+    }
+
+    array<Instr> link() {
+        for (const auto& f : fixups) {
+            if (!labels.contains(f.label)) {
+                throw "undefined label: " + f.label;
+            }
+            code[f.at].a = labels[f.label];
+        }
+        return code;
+    }
+}
+
+// kernel(n, s): a loop whose body is random arithmetic over three accumulators.
+// locals: 0 n, 1 a, 2 b, 3 c, 4 i
+void gen_kernel(Assembler& as, Rng& rng) {
+    as.assemble(R"(
+kernel:
+    enter 3
+    load 1; push 7; mul; push 1000003; mod; store 2
+    load 1; push 13; mul; push 1000003; mod; store 3
+kernel_loop:
+    load 4; load 0; lt; jz kernel_done
+)");
+    for (int k = 0; k < KERNEL_OPS; k++) {
+        int dst = 1 + rng.below(3);
+        int src = 1 + rng.below(3);
+        int choice = rng.below(5);
+        string skip = "";
+        if (rng.below(4) == 0) {
+            skip = as.fresh("kernel_skip");
+            as.emit(Op::load, src);
+            as.emit(Op::push, rng.below(M));
+            as.emit(Op::lt);
+            as.jump(Op::jz, skip);
+        }
+        switch (choice) {
+            case 0:
+                as.emit(Op::load, dst);
+                as.emit(Op::load, src);
+                as.emit(Op::add);
+            case 1:
+                as.emit(Op::load, dst);
+                as.emit(Op::push, M);
+                as.emit(Op::add);
+                as.emit(Op::load, src);
+                as.emit(Op::sub);
+            case 2:
+                as.emit(Op::load, dst);
+                as.emit(Op::load, src);
+                as.emit(Op::mul);
+            case 3:
+                as.emit(Op::load, dst);
+                as.emit(Op::push, 1 + rng.below(1000));
+                as.emit(Op::mul);
+                as.emit(Op::push, 1 + rng.below(1000));
+                as.emit(Op::add);
+            default:
+                as.emit(Op::load, src);
+                as.emit(Op::dup);
+                as.emit(Op::mul);
+                as.emit(Op::load, 4);
+                as.emit(Op::add);
+        }
+        as.emit(Op::push, M);
+        as.emit(Op::mod);
+        as.emit(Op::store, dst);
+        if (skip != "") {
+            as.mark(skip);
+        }
+    }
+    as.assemble(R"(
+    inc 4 1; jmp kernel_loop
+kernel_done:
+    load 1; load 2; add; load 3; add; push 1000003; mod; ret
+)");
+}
+
+// ---------------------------------------------------------------- the machine
+
+class VM {
+    array<Instr> code;
+    array<int> stack;
+    array<int> locals;
+    array<int> frames;
+    array<int> mem;
+    int executed = 0;
+    int max_depth = 0;
+
+    VM(const array<Instr>& program, int mem_size) {
+        code = program;
+        mem = array<int>(mem_size);
+    }
+
+    int run(int entry, const array<int>& args) {
+        stack.clear();
+        locals.clear();
+        frames.clear();
+        for (int a : args) {
+            locals.push(a);
+        }
+        frames.push(-1);
+        frames.push(0);
+        int pc = entry;
+        int fp = 0;
+        while (true) {
+            const Instr& ins = code[pc];
+            pc++;
+            executed++;
+            switch (ins.op) {
+                case Op::push: stack.push(ins.a);
+                case Op::pop: stack.pop();
+                case Op::dup: stack.push(stack.back());
+                case Op::load: stack.push(locals[fp + ins.a]);
+                case Op::store: locals[fp + ins.a] = stack.pop();
+                case Op::inc: locals[fp + ins.a] += ins.b;
+                case Op::loadi: stack.push(mem[stack.pop()]);
+                case Op::storei: {
+                    int value = stack.pop();
+                    int addr = stack.pop();
+                    mem[addr] = value;
+                }
+                case Op::add: {
+                    int b = stack.pop();
+                    int a = stack.pop();
+                    stack.push(a + b);
+                }
+                case Op::sub: {
+                    int b = stack.pop();
+                    int a = stack.pop();
+                    stack.push(a - b);
+                }
+                case Op::mul: {
+                    int b = stack.pop();
+                    int a = stack.pop();
+                    stack.push(a * b);
+                }
+                case Op::div: {
+                    int b = stack.pop();
+                    int a = stack.pop();
+                    stack.push(a / b);
+                }
+                case Op::mod: {
+                    int b = stack.pop();
+                    int a = stack.pop();
+                    stack.push(a % b);
+                }
+                case Op::lt: {
+                    int b = stack.pop();
+                    int a = stack.pop();
+                    stack.push(a < b ? 1 : 0);
+                }
+                case Op::le: {
+                    int b = stack.pop();
+                    int a = stack.pop();
+                    stack.push(a <= b ? 1 : 0);
+                }
+                case Op::eq: {
+                    int b = stack.pop();
+                    int a = stack.pop();
+                    stack.push(a == b ? 1 : 0);
+                }
+                case Op::jmp: pc = ins.a;
+                case Op::jz:
+                    if (stack.pop() == 0) {
+                        pc = ins.a;
+                    }
+                case Op::jnz:
+                    if (stack.pop() != 0) {
+                        pc = ins.a;
+                    }
+                case Op::call: {
+                    frames.push(pc);
+                    frames.push(fp);
+                    int base = stack.size() - ins.b;
+                    int new_fp = locals.size();
+                    for (int k = 0; k < ins.b; k++) {
+                        locals.push(stack[base + k]);
+                    }
+                    stack.resize(base);
+                    fp = new_fp;
+                    pc = ins.a;
+                    if (frames.size() / 2 > max_depth) {
+                        max_depth = frames.size() / 2;
+                    }
+                }
+                case Op::enter:
+                    for (int k = 0; k < ins.a; k++) {
+                        locals.push(0);
+                    }
+                case Op::ret: {
+                    int value = stack.pop();
+                    locals.resize(fp);
+                    fp = frames.pop();
+                    pc = frames.pop();
+                    if (pc < 0) {
+                        return value;
+                    }
+                    stack.push(value);
+                }
+                case Op::halt: return stack.pop();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+Rng rng(777);
+Assembler as;
+as.assemble(SOURCE);
+gen_kernel(as, rng);
+array<Instr> program = as.link();
+int entry = as.labels["main"];
+print("stackvm: {} instructions, {} labels", program.size(), as.labels.size());
+
+print("begin");
+VM vm(program, MEM_SIZE);
+int checksum = 0;
+array<int> results;
+for (int run = 0; run < RUNS; run++) {
+    int n = 240 + run * 60;
+    int s = 1000 + run * 37;
+    int result = vm.run(entry, [n, s]);
+    results.push(result);
+    checksum = (checksum * 1009 + result) % HASH_MOD;
+}
+print("end");
+print("results {}", results.join(" "));
+print("checksum {} executed {} max_depth {}", checksum, vm.executed, vm.max_depth);

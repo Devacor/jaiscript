@@ -66,7 +66,7 @@ inline void register_file_io(jai::engine& eng) {
 	eng.add_function("file::read", [](const std::string& path) -> std::string { return read_file_or_raise(path); }, jai::permissions::filesystem);
 	eng.add_function("file::write", [](const std::string& path, const std::string& content) -> bool {
 		return spill_file(path, content);
-	}, jai::permissions::filesystem);
+	}, jai::nodiscard, jai::permissions::filesystem);
 	eng.add_function("file::exists", [](const std::string& path) -> bool { return fs::exists(path); }, jai::permissions::filesystem);
 	eng.add_function("file::remove", [](const std::string& path) -> bool {
 		std::error_code ec;

@@ -1,0 +1,839 @@
+// A music tracker: a composer writes songs as pattern text, a player turns the patterns into sound.
+// Every track runs its score as a coroutine that starts, bends and stops voices between waits. Voices are oscillators
+// under an envelope; a track's sound goes through its chain of effects into a stereo mix, which is measured, quantized
+// and packed as an exporter would do it. No clock and no sound card: the report describes the samples.
+
+const int SAMPLE_RATE = 8000;
+const int BLOCK_SIZE = 80;
+
+class Random {
+private:
+	int state;
+public:
+	Random(int seed) : state(seed % 2147483646 + 1) {}
+	int next() {
+		state = state * 48271 % 2147483647;
+		return state;
+	}
+	int below(int limit) { return next() / 8 % limit; }
+	bool chance(int percent) { return below(100) < percent; }
+	float signed_unit() { return below(20001) / 10000.0 - 1.0; }
+}
+
+class SongError {
+	string where;
+	string reason;
+}
+
+class Tuning {
+private:
+	const float SEMITONE = 1.0594630943592953;
+	array<string> letters = ["C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-"];
+	map<string, int> offsets;
+	array<float> frequencies;
+public:
+	Tuning() {
+		for (int i = 0; i < letters.size(); ++i) { offsets[letters[i]] = i; }
+		float frequency = 16.351597831287414;
+		for (int note = 0; note < 108; ++note) {
+			frequencies.push(frequency);
+			frequency *= SEMITONE;
+		}
+	}
+	float frequency(int note) { return frequencies[note]; }
+	string name(int note) { return letters[note % 12] + to_string(note / 12); }
+	int parse(string text) {
+		int offset = offsets.get(text.substr(0, 2), -1);
+		if (text.size() != 3 || offset < 0) { throw SongError{"note '" + text + "'", "not a pitch"}; }
+		return offset + 12 * (text[2] - '0');
+	}
+}
+
+// An oscillator answers its next sample; step is the part of a period that one sample advances.
+class Waveform {
+private:
+	float phase = 0.0;
+	bool advance(float step) {
+		phase += step;
+		if (phase < 1.0) { return false; }
+		phase -= 1.0;
+		return true;
+	}
+public:
+	float next(float step) = 0;
+}
+
+class PulseWave : Waveform {
+private:
+	float duty;
+public:
+	PulseWave(float width) : duty(width) {}
+	float next(float step) override {
+		advance(step);
+		return phase < duty ? 0.6 : -0.6;
+	}
+}
+
+class SawWave : Waveform {
+	float next(float step) override {
+		advance(step);
+		return 2.0 * phase - 1.0;
+	}
+}
+
+class TriangleWave : Waveform {
+	float next(float step) override {
+		advance(step);
+		return phase < 0.5 ? 4.0 * phase - 1.0 : 3.0 - 4.0 * phase;
+	}
+}
+
+class NoiseWave : Waveform {
+private:
+	Random random;
+	float held = 0.0;
+public:
+	NoiseWave(int seed) : random(seed) {}
+	float next(float step) override {
+		if (advance(step * 16.0)) { held = random.signed_unit(); }
+		return held;
+	}
+}
+
+// A drum: a triangle whose pitch falls while it sounds.
+class KickWave : Waveform {
+private:
+	float sweep = 6.0;
+public:
+	float next(float step) override {
+		advance(step * sweep);
+		sweep = 1.0 + (sweep - 1.0) * 0.995;
+		return phase < 0.5 ? 4.0 * phase - 1.0 : 3.0 - 4.0 * phase;
+	}
+}
+
+// Two waves a little out of tune with each other.
+class PairWave : Waveform {
+private:
+	shared_ptr<Waveform> first;
+	shared_ptr<Waveform> second;
+	float detune;
+public:
+	PairWave(shared_ptr<Waveform> a, shared_ptr<Waveform> b, float ratio) : first(a), second(b), detune(ratio) {}
+	float next(float step) override { return 0.5 * (first.next(step) + second.next(step * detune)); }
+}
+
+enum Stage { attack, decay, sustain, release, done }
+
+// How an envelope moves, in level per sample.
+class EnvelopeShape {
+	float attack;
+	float decay;
+	float sustain;
+	float release;
+	static EnvelopeShape from_milliseconds(int attack_ms, int decay_ms, float level, int release_ms) {
+		float samples = SAMPLE_RATE / 1000.0;
+		return EnvelopeShape{1.0 / (attack_ms * samples), (1.0 - level) / (decay_ms * samples), level, 1.0 / (release_ms * samples)};
+	}
+}
+
+class Envelope {
+private:
+	EnvelopeShape shape;
+	Stage stage = Stage::attack;
+	float level = 0.0;
+public:
+	Envelope(EnvelopeShape settings) : shape(settings) {}
+	void release() {
+		if (stage != Stage::done) { stage = Stage::release; }
+	}
+	bool finished() { return stage == Stage::done; }
+	float next() {
+		switch (stage) {
+			case Stage::attack:
+				level += shape.attack;
+				if (level >= 1.0) {
+					level = 1.0;
+					stage = Stage::decay;
+				}
+			case Stage::decay:
+				level -= shape.decay;
+				if (level <= shape.sustain) {
+					level = shape.sustain;
+					stage = shape.sustain > 0.0 ? Stage::sustain : Stage::done;
+				}
+			case Stage::release:
+				level -= shape.release;
+				if (level <= 0.0) {
+					level = 0.0;
+					stage = Stage::done;
+				}
+			default:
+				return level;
+		}
+		return level;
+	}
+}
+
+// Pitch factors, one per block: steady at first, then swinging around the pitch.
+coroutine float vibrato(float depth, int period, int delay) {
+	for (int i = 0; i < delay; ++i) { yield 1.0; }
+	while (true) {
+		for (int i = 0; i < period; ++i) { yield 1.0 + depth * (2.0 * i / period - 1.0); }
+		for (int i = period; i > 0; --i) { yield 1.0 + depth * (2.0 * i / period - 1.0); }
+	}
+}
+
+class Voice {
+private:
+	shared_ptr<Waveform> wave;
+	Envelope envelope;
+	float gain;
+	float frequency;
+	float target;
+	coroutine<float> modulation;
+public:
+	Voice(shared_ptr<Waveform> source, EnvelopeShape shape, float volume, float pitch, coroutine<float> bend) :
+		wave(source), envelope(shape), gain(volume), frequency(pitch), target(pitch) {
+
+		modulation = bend;
+	}
+	void glide_to(float pitch) { target = pitch; }
+	void jump_to(float pitch) {
+		target = pitch;
+		frequency = pitch;
+	}
+	void release() { envelope.release(); }
+	bool finished() { return envelope.finished(); }
+	void render(array<float>& block) {
+		frequency += (target - frequency) * 0.3;
+		float step = frequency * modulation.next() / SAMPLE_RATE;
+		int count = block.size();
+		for (int i = 0; i < count; ++i) { block[i] += wave.next(step) * envelope.next() * gain; }
+	}
+}
+
+class Instrument {
+private:
+	string title;
+	function<shared_ptr<Waveform>()> make_wave;
+	EnvelopeShape shape;
+	float volume;
+	float vibrato_depth;
+public:
+	Instrument(string name, function<shared_ptr<Waveform>()> maker, EnvelopeShape envelope, float gain, float depth) :
+		title(name), make_wave(maker), shape(envelope), volume(gain), vibrato_depth(depth) {}
+	string name() { return title; }
+	shared_ptr<Voice> play(float pitch) {
+		return new Voice(make_wave(), shape, volume, pitch, vibrato(vibrato_depth, 6, 10));
+	}
+}
+
+class InstrumentBank {
+private:
+	map<string, shared_ptr<Instrument>> instruments;
+	void add(string name, float gain, float depth, EnvelopeShape shape, function<shared_ptr<Waveform>()> maker) {
+		instruments[name] = new Instrument(name, maker, shape, gain, depth);
+	}
+public:
+	InstrumentBank(int seed) {
+		Random seeds(seed);
+		add("bass", 0.45, 0.0, EnvelopeShape::from_milliseconds(4, 90, 0.6, 60), () => new TriangleWave());
+		add("reed", 0.22, 0.004, EnvelopeShape::from_milliseconds(12, 120, 0.7, 90), () => new PulseWave(0.25));
+		add("brass", 0.20, 0.006, EnvelopeShape::from_milliseconds(30, 200, 0.8, 80), () => new SawWave());
+		add("strings", 0.14, 0.003, EnvelopeShape::from_milliseconds(120, 300, 0.8, 220),
+			() => new PairWave(new SawWave(), new PulseWave(0.5), 1.007));
+		add("kick", 0.70, 0.0, EnvelopeShape::from_milliseconds(1, 160, 0.0, 20), () => new KickWave());
+		add("hat", 0.18, 0.0, EnvelopeShape::from_milliseconds(1, 45, 0.0, 20), () => new NoiseWave(seeds.next()));
+	}
+	shared_ptr<Instrument> find(string name) {
+		auto instrument = instruments.get(name);
+		if (instrument == null) { throw SongError{"instrument '" + name + "'", "not in the bank"}; }
+		return instrument;
+	}
+}
+
+class Effect {
+	void process(array<float>& block) = 0;
+}
+
+class LowPass : Effect {
+private:
+	float amount;
+	float held = 0.0;
+public:
+	LowPass(float coefficient) : amount(coefficient) {}
+	void process(array<float>& block) override {
+		int count = block.size();
+		for (int i = 0; i < count; ++i) {
+			held += (block[i] - held) * amount;
+			block[i] = held;
+		}
+	}
+}
+
+class Echo : Effect {
+private:
+	array<float> line;
+	int position = 0;
+	float feedback;
+public:
+	Echo(int samples, float strength) : line(samples, 0.0), feedback(strength) {}
+	void process(array<float>& block) override {
+		int count = block.size();
+		for (int i = 0; i < count; ++i) {
+			float sample = block[i] + line[position] * feedback;
+			line[position] = sample;
+			block[i] = sample;
+			position = (position + 1) % line.size();
+		}
+	}
+}
+
+// Bends loud samples towards one.
+class Drive : Effect {
+private:
+	float amount;
+public:
+	Drive(float strength) : amount(strength) {}
+	void process(array<float>& block) override {
+		int count = block.size();
+		for (int i = 0; i < count; ++i) {
+			float sample = block[i] * amount;
+			block[i] = sample / (1.0 + math::abs(sample));
+		}
+	}
+}
+
+// Reads a delay line at a place that swings back and forth, between two samples.
+class Chorus : Effect {
+private:
+	const int LINE = 128;
+	array<float> line;
+	int position = 0;
+	float swing = 0.0;
+	float speed;
+public:
+	Chorus(float rate) : line(LINE, 0.0), speed(rate) {}
+	void process(array<float>& block) override {
+		int count = block.size();
+		for (int i = 0; i < count; ++i) {
+			line[position] = block[i];
+			swing += speed;
+			if (swing > 1.0 || swing < 0.0) {
+				speed = -speed;
+				swing += 2.0 * speed;
+			}
+			float back = 20.0 + 60.0 * swing;
+			int whole = math::ifloor(back);
+			float part = back - whole;
+			float near = line[(position - whole + LINE) % LINE];
+			float far = line[(position - whole - 1 + LINE) % LINE];
+			block[i] = 0.7 * (block[i] + near + (far - near) * part);
+			position = (position + 1) % LINE;
+		}
+	}
+}
+
+// Makes effects from text, "lowpass 0.3 | echo 900 0.4".
+class EffectRack {
+private:
+	map<string, function<shared_ptr<Effect>(array<float>)>> makers;
+public:
+	EffectRack() {
+		makers["lowpass"] = settings => new LowPass(settings[0]);
+		makers["echo"] = settings => new Echo(math::ifloor(settings[0]), settings[1]);
+		makers["drive"] = settings => new Drive(settings[0]);
+		makers["chorus"] = settings => new Chorus(settings[0]);
+	}
+	array<shared_ptr<Effect>> build(string text) {
+		array<shared_ptr<Effect>> chain;
+		for (auto& part : text.split("|")) {
+			array<string> words = part.split();
+			if (words.empty()) { continue; }
+			auto make = makers.get(words[0]);
+			if (make == null) { throw SongError{"effect '" + words[0] + "'", "unknown"}; }
+			array<float> settings;
+			for (int i = 1; i < words.size(); ++i) { settings.push(words[i].to_float(0.0)); }
+			chain.push(make(settings));
+		}
+		return chain;
+	}
+}
+
+enum Action { hold, play, stop, glide, arpeggio }
+
+class Step {
+	Action action = Action::hold;
+	array<int> notes;
+}
+
+// One bar of one track. Its text has a word per step: "." holds, "=" stops, "C-3" plays, "C-3+G-3" plays a chord,
+// "~E-3" glides to a note and "^C-3+E-3+G-3" runs through the notes.
+class Pattern {
+private:
+	array<Step> steps;
+	Step parse_step(string word, Tuning& tuning) {
+		if (word == ".") { return Step{Action::hold}; }
+		if (word == "=") { return Step{Action::stop}; }
+		Step step{Action::play};
+		if (word.starts_with("~")) { step.action = Action::glide; }
+		if (word.starts_with("^")) { step.action = Action::arpeggio; }
+		if (step.action != Action::play) { word = word.substr(1, word.size() - 1); }
+		for (auto& name : word.split("+")) { step.notes.push(tuning.parse(name)); }
+		return step;
+	}
+public:
+	Pattern(string text, Tuning& tuning) {
+		for (auto& word : text.split()) { steps.push(parse_step(word, tuning)); }
+	}
+	array<Step>& all_steps() { return steps; }
+}
+
+// What a song says about one track.
+class TrackPlan {
+	string title;
+	string instrument;
+	string effects;
+	float pan;
+	map<string, string> patterns;
+}
+
+class Song {
+	string title;
+	int ticks_per_step;
+	array<string> order;
+	array<TrackPlan> tracks;
+}
+
+class NoteLog {
+private:
+	map<string, int> by_track;
+	map<int, int> by_pitch;
+	int total = 0;
+public:
+	void add(string track, int note) {
+		by_track[track] = by_track.get(track, 0) + 1;
+		by_pitch[note] = by_pitch.get(note, 0) + 1;
+		total += 1;
+	}
+	int count() { return total; }
+	int on_track(string track) { return by_track.get(track, 0); }
+	string favourites(int limit, Tuning& tuning) {
+		array<int> notes = by_pitch.keys();
+		notes.sort([&](int a, int b) { return by_pitch[a] != by_pitch[b] ? by_pitch[a] > by_pitch[b] : a < b; });
+		array<string> parts;
+		for (int i = 0; i < limit && i < notes.size(); ++i) {
+			parts.push(format("{} x{}", tuning.name(notes[i]), by_pitch[notes[i]]));
+		}
+		return parts.join(", ");
+	}
+}
+
+class Track {
+private:
+	string title;
+	shared_ptr<Tuning> tuning;
+	shared_ptr<Instrument> instrument;
+	array<shared_ptr<Effect>> effects;
+	map<string, shared_ptr<Pattern>> patterns;
+	function<void(string, int)> on_note;
+	array<shared_ptr<Voice>> voices;
+	map<int, shared_ptr<Voice>> held;
+	int last_note = -1;
+	coroutine<int> score;
+	int waiting = 0;
+	float left;
+	float right;
+	int most_voices = 0;
+
+	void start(int note) {
+		auto voice = instrument.play(tuning.frequency(note));
+		voices.push(voice);
+		held[note] = voice;
+		last_note = note;
+		most_voices = math::max(most_voices, voices.size());
+		on_note(title, note);
+	}
+	void stop_all() {
+		for (auto& [note, voice] : held) { voice.release(); }
+		held.clear();
+	}
+	// The held voice changes its note; without one the note starts.
+	void move(int note, bool smoothly) {
+		auto voice = held.get(last_note);
+		if (voice == null) {
+			start(note);
+			return;
+		}
+		held.erase(last_note);
+		held[note] = voice;
+		last_note = note;
+		if (smoothly) { voice.glide_to(tuning.frequency(note)); } else { voice.jump_to(tuning.frequency(note)); }
+	}
+	coroutine int run_through(array<int> notes, int ticks) {
+		for (int i = 0; i < ticks; ++i) { yield notes[i / 2 % notes.size()]; }
+	}
+	// The score: yields how many ticks to wait before it goes on.
+	coroutine int perform(array<string> order, int ticks_per_step) {
+		for (auto& name : order) {
+			auto pattern = patterns[name];
+			for (auto& step : pattern.all_steps()) {
+				if (step.action == Action::arpeggio) {
+					stop_all();
+					for (int note : run_through(step.notes, ticks_per_step)) {
+						move(note, false);
+						yield 1;
+					}
+					continue;
+				}
+				if (step.action == Action::play || step.action == Action::stop) { stop_all(); }
+				if (step.action == Action::play) {
+					for (int note : step.notes) { start(note); }
+				} else if (step.action == Action::glide) {
+					move(step.notes[0], true);
+				}
+				yield ticks_per_step;
+			}
+		}
+		stop_all();
+	}
+public:
+	Track(TrackPlan& plan, shared_ptr<Tuning> pitches, shared_ptr<Instrument> sound, array<shared_ptr<Effect>> chain, function<void(string, int)> listener) :
+		title(plan.title), tuning(pitches), instrument(sound), effects(chain), on_note(listener), left(1.0 - plan.pan), right(plan.pan) {
+		for (auto& [name, text] : plan.patterns) { patterns[name] = new Pattern(text, tuning); }
+	}
+	string name() { return title; }
+	int polyphony() { return most_voices; }
+	void begin(array<string> order, int ticks_per_step) { score = perform(order, ticks_per_step); }
+	bool is_playing() { return score != null || !voices.empty(); }
+
+	void tick() {
+		while (score != null && waiting <= 0) {
+			if (!score.advance(waiting)) { score = null; }
+		}
+		waiting -= 1;
+	}
+	void render(array<float>& block) {
+		block.fill(0.0);
+		for (auto& voice : voices) { voice.render(block); }
+		voices.remove_if(voice => voice.finished());
+		for (auto& effect : effects) { effect.process(block); }
+	}
+	void mix(array<float>& block, array<float>& left_out, array<float>& right_out) {
+		int count = block.size();
+		for (int i = 0; i < count; ++i) {
+			left_out[i] += block[i] * left;
+			right_out[i] += block[i] * right;
+		}
+	}
+}
+
+// Listens to the mix.
+class Meter {
+private:
+	const int SECTION = 4000;
+	float peak = 0.0;
+	float energy = 0.0;
+	float section_energy = 0.0;
+	int samples = 0;
+	int crossings = 0;
+	bool above = false;
+	array<float> sections;
+public:
+	void listen(array<float>& left, array<float>& right) {
+		int count = left.size();
+		for (int i = 0; i < count; ++i) {
+			float sample = 0.5 * (left[i] + right[i]);
+			peak = math::max(peak, math::max(math::abs(left[i]), math::abs(right[i])));
+			energy += sample * sample;
+			section_energy += sample * sample;
+			samples += 1;
+			if ((sample > 0.0) != above) {
+				above = !above;
+				crossings += 1;
+			}
+			if (samples % SECTION == 0) {
+				sections.push(math::sqrt(section_energy / SECTION));
+				section_energy = 0.0;
+			}
+		}
+	}
+	float seconds() { return samples * 1.0 / SAMPLE_RATE; }
+	string summary() {
+		return format("peak {:.4f}, rms {:.4f}, {} crossings", peak, math::sqrt(energy / samples), crossings);
+	}
+	string picture() {
+		string shades = " .:-=+*#%@";
+		float loudest = 0.0;
+		for (float section : sections) { loudest = math::max(loudest, section); }
+		string text = "";
+		for (float section : sections) { text += shades[math::ifloor(section / loudest * 9.0)]; }
+		return "[" + text + "]";
+	}
+}
+
+class CodeNode {
+	int weight;
+	int order;
+	int symbol = -1;
+	shared_ptr<CodeNode> low;
+	shared_ptr<CodeNode> high;
+}
+
+// Packs the samples: 8 bits each, the change from the sample before, and a Huffman code over the changes.
+class Packer {
+private:
+	array<int> changes;
+	map<int, int> counts;
+	int previous = 0;
+	int checksum = 7;
+
+	shared_ptr<CodeNode> take_lightest(array<shared_ptr<CodeNode>>& nodes) {
+		int best = 0;
+		for (int i = 1; i < nodes.size(); ++i) {
+			auto node = nodes[i];
+			auto lightest = nodes[best];
+			if (node.weight < lightest.weight || (node.weight == lightest.weight && node.order < lightest.order)) { best = i; }
+		}
+		auto taken = nodes[best];
+		nodes[best] = nodes.back();
+		nodes.pop();
+		return taken;
+	}
+	void measure(shared_ptr<CodeNode> node, int depth, map<int, int>& lengths) {
+		if (node.symbol >= 0) {
+			lengths[node.symbol] = math::max(depth, 1);
+			return;
+		}
+		measure(node.low, depth + 1, lengths);
+		measure(node.high, depth + 1, lengths);
+	}
+	map<int, int> code_lengths() {
+		array<shared_ptr<CodeNode>> nodes;
+		for (auto& [symbol, count] : counts) { nodes.push(new CodeNode{count, symbol, symbol}); }
+		int order = 256;
+		while (nodes.size() > 1) {
+			auto low = take_lightest(nodes);
+			auto high = take_lightest(nodes);
+			nodes.push(new CodeNode{low.weight + high.weight, order, -1, low, high});
+			order += 1;
+		}
+		map<int, int> lengths;
+		measure(nodes[0], 0, lengths);
+		return lengths;
+	}
+	void add_sample(float sample) {
+		int value = math::ifloor(math::clamp(sample, -1.0, 1.0) * 127.0 + 0.5) + 128;
+		int change = (value - previous + 256) % 256;
+		previous = value;
+		changes.push(change);
+		counts[change] = counts.get(change, 0) + 1;
+		checksum = (checksum * 131 + value) % 1000003;
+	}
+public:
+	void add(array<float>& left, array<float>& right) {
+		int count = left.size();
+		for (int i = 0; i < count; ++i) {
+			add_sample(left[i]);
+			add_sample(right[i]);
+		}
+	}
+	int packed_bytes() {
+		map<int, int> lengths = code_lengths();
+		int bits = 0;
+		for (int change : changes) { bits += lengths[change]; }
+		return (bits + 7) / 8 + lengths.size();
+	}
+	int raw_bytes() { return changes.size(); }
+	int longest_code() {
+		int longest = 0;
+		for (auto& [symbol, length] : code_lengths()) { longest = math::max(longest, length); }
+		return longest;
+	}
+	int value() { return checksum; }
+}
+
+class Player {
+private:
+	shared_ptr<Tuning> tuning;
+	InstrumentBank bank;
+	EffectRack rack;
+	shared_ptr<NoteLog> log = new NoteLog();
+	Meter meter;
+	Packer packer;
+	array<shared_ptr<Track>> tracks;
+	array<shared_ptr<Effect>> master;
+
+	bool any_playing() { return tracks.some(track => track.is_playing()); }
+public:
+	Player(shared_ptr<Tuning> pitches, int seed) : tuning(pitches), bank(seed) {}
+	void load(Song& song) {
+		auto notes = log;
+		for (auto& plan : song.tracks) {
+			auto listener = [notes](string track, int note) { notes.add(track, note); };
+			tracks.push(new Track(plan, tuning, bank.find(plan.instrument), rack.build(plan.effects), listener));
+		}
+		master = rack.build("drive 1.4 | drive 1.4");   // one for each side
+		for (auto& track : tracks) { track.begin(song.order, song.ticks_per_step); }
+	}
+	void play() {
+		array<float> block(BLOCK_SIZE, 0.0);
+		array<float> left(BLOCK_SIZE, 0.0);
+		array<float> right(BLOCK_SIZE, 0.0);
+		while (any_playing()) {
+			left.fill(0.0);
+			right.fill(0.0);
+			for (auto& track : tracks) {
+				track.tick();
+				track.render(block);
+				track.mix(block, left, right);
+			}
+			master[0].process(left);
+			master[1].process(right);
+			meter.listen(left, right);
+			packer.add(left, right);
+		}
+	}
+	void report() {
+		array<string> parts;
+		for (auto& track : tracks) { parts.push(format("{} {}/{}", track.name(), log.on_track(track.name()), track.polyphony())); }
+		int packed = packer.packed_bytes();
+		print("  {:.2f} s, {}", meter.seconds(), meter.summary());
+		print("  notes {} ({})", log.count(), parts.join(", "));
+		print("  favourites {}", log.favourites(4, tuning));
+		print("  levels {}", meter.picture());
+		print("  packed {} of {} bytes ({:.1f}%), longest code {}", packed, packer.raw_bytes(), 100.0 * packed / packer.raw_bytes(), packer.longest_code());
+	}
+	int checksum() { return packer.value(); }
+}
+
+// Writes songs: a chord progression for each section, and pattern text for each track over it.
+class Composer {
+private:
+	Random random;
+	shared_ptr<Tuning> tuning;
+	array<int> scale;
+	int root = 0;
+
+	int degree(int index, int octave) { return root + scale[index % 7] + 12 * (octave + index / 7); }
+	string note(int index, int octave) { return tuning.name(degree(index, octave)); }
+	string chord(int index, int octave) {
+		return note(index, octave) + "+" + note(index + 2, octave) + "+" + note(index + 4, octave);
+	}
+	string bass_line(array<int>& chords) {
+		array<string> words;
+		for (int index : chords) {
+			words.push(note(index, 1));
+			words.push(".");
+			words.push(random.chance(50) ? "=" : note(index, 2));
+			words.push(random.chance(60) ? note(index + 4, 1) : ".");
+		}
+		return words.join(" ");
+	}
+	string chord_line(array<int>& chords) {
+		array<string> words;
+		for (int index : chords) { words.push(chord(index, 3) + (random.chance(40) ? " . . =" : " . . .")); }
+		return words.join(" ");
+	}
+	string lead_line(array<int>& chords) {
+		array<string> words;
+		int position = 7 + random.below(4);
+		for (int index : chords) {
+			for (int beat = 0; beat < 4; ++beat) {
+				position = math::clamp(position + random.below(5) - 2, 3, 13);
+				int dice = random.below(100);
+				if (beat == 0 && dice < 70) {
+					words.push(note(index + 7, 3));
+				} else if (dice < 40) {
+					words.push(note(position, 3));
+				} else if (dice < 55) {
+					words.push("~" + note(position, 3));
+				} else if (dice < 70) {
+					words.push("^" + chord(index, 4));
+				} else {
+					words.push(dice < 90 ? "." : "=");
+				}
+			}
+		}
+		return words.join(" ");
+	}
+	string drum_line(string pitch, int density, int steps) {
+		array<string> words;
+		for (int i = 0; i < steps; ++i) { words.push(i % 4 == 0 || random.chance(density) ? pitch : "."); }
+		return words.join(" ");
+	}
+	TrackPlan plan(string title, string instrument, string effects, float pan) {
+		return TrackPlan{title, instrument, effects, pan};
+	}
+public:
+	Composer(shared_ptr<Tuning> pitches, int seed) : random(seed), tuning(pitches) {}
+	Song compose(string title, bool minor, int ticks_per_step, array<string> order) {
+		scale = minor ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
+		root = random.below(12);
+		array<TrackPlan> tracks = [
+			plan("bass", "bass", "lowpass 0.5", 0.5),
+			plan("chords", "strings", "lowpass 0.35 | chorus 0.0004", 0.3),
+			plan("lead", minor ? "reed" : "brass", "drive 1.5 | echo 1440 0.35", 0.65),
+			plan("kick", "kick", "", 0.5),
+			plan("hat", "hat", "echo 480 0.2", 0.6)
+		];
+		for (auto& section : order) {
+			if (tracks[0].patterns.contains(section)) { continue; }
+			array<int> chords = [0];
+			for (int i = 1; i < 4; ++i) { chords.push(random.below(6)); }
+			tracks[0].patterns[section] = bass_line(chords);
+			tracks[1].patterns[section] = chord_line(chords);
+			tracks[2].patterns[section] = lead_line(chords);
+			tracks[3].patterns[section] = drum_line("C-3", 15, 16);
+			tracks[4].patterns[section] = drum_line("C-6", 45, 16);
+		}
+		return Song{title, ticks_per_step, order, tracks};
+	}
+}
+
+int play_song(shared_ptr<Tuning> tuning, Song& song, bool with_report) {
+	Player player(tuning, 99);
+	player.load(song);
+	player.play();
+	if (with_report) { player.report(); }
+	return player.checksum();
+}
+
+string try_song(shared_ptr<Tuning> tuning, Song& song) {
+	try {
+		play_song(tuning, song, false);
+	} catch (SongError problem) {
+		return problem.where + " is " + problem.reason;
+	}
+	return "played";
+}
+
+void main() {
+	auto tuning = make_shared<Tuning>();
+	Composer composer(tuning, 4711);
+	array<Song> songs = [
+		composer.compose("Harbour Lights", false, 12, ["A", "A", "B", "A"]),
+		composer.compose("Iron Stairs", true, 10, ["A", "B", "C", "B"]),
+		composer.compose("Last Tram", true, 14, ["A", "B", "A"])
+	];
+	int total = 0;
+	array<int> sums;
+	for (int i = 0; i < songs.size(); ++i) {
+		print("song {}: {} ({} ticks a step, order {})", i + 1, songs[i].title, songs[i].ticks_per_step, songs[i].order.join(""));
+		print("  lead {}", songs[i].tracks[2].patterns["A"]);
+		sums.push(play_song(tuning, songs[i], true));
+		total = (total * 31 + sums[i]) % 1000000007;
+	}
+
+	int again = play_song(tuning, songs[2], false);
+	print("the last song again: {}", again == sums[2] ? "the same samples" : "DIFFERENT SAMPLES");
+	Song broken = songs[0];
+	broken.tracks[0].patterns["B"] = "C-2 H-2";
+	print("a wrong note: {}", try_song(tuning, broken));
+	broken = songs[1];
+	broken.tracks[1].instrument = "banjo";
+	print("a wrong instrument: {}", try_song(tuning, broken));
+	print("checksum {}", total);
+}
+main();

@@ -67,7 +67,8 @@ public:
         });
 
         test("a_batch_continues_once_after_its_last_task_and_the_tasks_are_gone", [this]() {
-            for (auto where : {then_on::pool, then_on::posted}) {
+            for (int round = 0; round < 200; ++round) {   // a batch may continue before the call that submits it returns
+                const auto where = round % 2 == 0 ? then_on::pool : then_on::posted;
                 thread_pool pool(1);
                 std::atomic<int> continued{0};
                 auto capture = std::make_shared<int>(7);
@@ -81,7 +82,7 @@ public:
                     ++continued;
                 }, where);
                 check(wait_for([&]() { return continued.load() == 1; }, [&]() { pool.run_posted(); }), "the batch must continue");
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (round < 2) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); }   // a second continuation would come behind the first
                 pool.run_posted();
                 check_eq(1, continued.load());
                 check(tasks_released.load(), "the batch's tasks are released before it continues");

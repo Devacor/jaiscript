@@ -5,6 +5,11 @@
 #include "../../include/jaiscript/core/function_binder.hpp"
 #include "../../include/jaiscript/detail/class_runtime.hpp"
 #include "../../include/jaiscript/detail/coroutine_snapshot.hpp"
+#include "../../include/jaiscript/detail/namespace_function.hpp"
+#include "../../include/jaiscript/detail/engine_access.hpp"
+#include "../../include/jaiscript/detail/execution_limits.hpp"
+#include "../../include/jaiscript/detail/release_machine.hpp"
+#include <algorithm>
 #include <utility>
 
 namespace jai {
@@ -37,43 +42,131 @@ std::string detail::coroutine_type_name(const script_value& a_value) {
     return "coroutine<" + (declared ? declared->canonical_name() : std::string("var")) + ">";
 }
 
-coroutine_handle::coroutine_handle(engine* eng)
-    : engine_(eng)
-    , yield_value_(std::monostate{}, eng)
+coroutine_contents::coroutine_contents(engine* eng)
+    : yield_value_(std::monostate{}, eng)
     , result_(std::monostate{}, eng)
-    , receiver_(std::monostate{}, eng) {
+    , receiver_(std::monostate{}, eng) {}
+
+bool coroutine_contents::release_next() noexcept {
+    const auto let_go = [](script_value& held) {
+        if (held.trivially_copies()) { return false; }
+        const script_value dying = std::move(held);
+        return true;
+    };
+    if (backend_state_) {
+        if (!backend_state_->release_next()) { backend_state_.reset(); }
+        return true;
+    }
+    if (let_go(receiver_)) { return true; }
+    if (closure_env_) {
+        closure_env_.reset();
+        return true;
+    }
+    while (released_args_ < initial_args_.size()) { if (let_go(initial_args_[released_args_++])) { return true; } }
+    function_.reset();
+    return let_go(result_) || let_go(yield_value_);
+}
+
+coroutine_handle::coroutine_handle(engine* eng)
+    : coroutine_contents(eng)
+    , engine_(eng) {
     if (engine_) { detail::engine_access::register_coroutine(*engine_, this); }
 }
 
 coroutine_handle::~coroutine_handle() {
-    if (engine_) { detail::engine_access::unregister_coroutine(*engine_, this); }
+    give_back_state_charge();
+    if (!engine_) { return; }
+    detail::engine_access::unregister_coroutine(*engine_, this);
+    detail::release_machine* m = detail::engine_access::release_machine_here(*engine_);
+    if (!m) { return; }
+    if (m->deferring || m->depth >= m->depth_limit) {
+        detail::release_coroutine_frame(*engine_, *m, std::move(*this));
+        return;
+    }
+    ++m->depth;
+    while (release_next()) {}
+    --m->depth;
 }
 
-// Members die in the order the destructor takes them: the suspended frame first, then the receiver and the arguments. The
-// coroutine is over: done() is true, so every resume path reaches resume_refusal
+void coroutine_handle::charge_state(detail::execution_limits& a_limits) noexcept {
+    if (memory_charged_ || !a_limits.memory_armed()) { return; }
+    memory_charged_ = detail::k_coroutine_state_charge;
+    a_limits.memory_used += memory_charged_;
+}
+
+void coroutine_handle::give_back_state_charge() noexcept {
+    if (!memory_charged_ || !engine_) { return; }
+    detail::execution_limits& limits = detail::engine_access::execution_limits(*engine_);
+    limits.memory_used -= std::min(limits.memory_used, memory_charged_);
+    memory_charged_ = 0;
+}
+
+// What it holds dies as in the destructor. The coroutine is over: done() is true, so every resume path reaches resume_refusal
 void coroutine_handle::retire() noexcept {
+    give_back_state_charge();
     engine_ = nullptr;
     if (status_ != status::completed) { status_ = status::failed; }
-    backend_state_.reset();
-    { script_value dying = std::exchange(receiver_, script_value::outlived()); }
-    closure_env_.reset();
-    { std::vector<script_value> dying = std::move(initial_args_); }
-    function_.reset();
-    { script_value dying = std::exchange(result_, script_value::outlived()); }
-    { script_value dying = std::exchange(yield_value_, script_value::outlived()); }
+    while (release_next()) {}
+    receiver_ = script_value::outlived();
+    result_ = script_value::outlived();
+}
+
+namespace {
+
+struct scope_reference {
+    std::shared_ptr<environment> scope;
+    void operator()(environment*) noexcept { scope.reset(); }
+};
+
+bool holds_instance(const script_value& value) noexcept {
+    return value.raw_storage_index() == script_value::TYPEID_OBJECT && !detail::handle_names_object(value) && value.unchecked_object_handle() &&
+           value.unchecked_object_handle()->is_instance();
+}
+
+} // namespace
+
+std::shared_ptr<environment> detail::coroutine_scope_hold(std::shared_ptr<environment> scope) {
+    if (!scope || !scope->may_be_kept()) { return scope; }
+    if (const auto* other = std::get_deleter<scope_reference>(scope)) { scope = other->scope; }   // a copied handle's: a reference of its own
+    environment* const declared_in = scope.get();
+    return std::shared_ptr<environment>(declared_in, scope_reference{std::move(scope)});
+}
+
+const environment* coroutine_handle::declaring_scope() const noexcept {
+    const environment* const closure = closure_env_.get();
+    return closure && (closure->is_method_env() || closure->is_static_method_env()) ? closure->parent_raw() : closure;
 }
 
 void coroutine_handle::set_function(std::shared_ptr<function_decl> func,
-                                     std::vector<script_value> args,
-                                     std::shared_ptr<environment> closure_env) {
+                                     const std::vector<script_value>& args,
+                                     std::shared_ptr<environment> closure_env, bool a_called) {
     function_ = std::move(func);
-    initial_args_ = std::move(args);
-    closure_env_ = std::move(closure_env);
-    // the call's arguments take their values at the call; the body binds them at the first resume
-    for (size_t i = 0; i < initial_args_.size(); ++i) {
-        if (!detail::capture_candidate(initial_args_[i], detail::transient_read_marker::arg_capture_full)) continue;
-        detail::capture_argument(engine_, initial_args_[i], detail::transient_read_marker::arg_capture_full,
-                                 function_ ? detail::parameters_binding(function_->parameters, i) : detail::arg_binding::opaque);
+    initial_args_.clear();
+    initial_args_.reserve(args.size());
+    closure_env_ = detail::coroutine_scope_hold(std::move(closure_env));
+    // the call's arguments take their values at the call, a copy constructor run here included; the body binds them at the first resume. A
+    // temporary only the call's list holds is the coroutine's already
+    for (size_t i = 0; i < args.size(); ++i) {
+        const bool temporary = detail::uniquely_held(args[i]);   // asked ahead of the coroutine's own hold
+        script_value& arg = initial_args_.emplace_back(args[i]);
+        if (temporary || !detail::capture_candidate(arg, detail::transient_read_marker::arg_capture_full)) continue;
+        const auto binding = !function_ ? detail::arg_binding::opaque : i < function_->parameters.size() ? detail::parameter_binding(function_->parameters[i]) : detail::arg_binding::copy;
+        detail::capture_argument(engine_, arg, detail::transient_read_marker::arg_capture_full, binding);
+        if (binding != detail::arg_binding::copy) continue;
+        const type_info* declared = i < function_->parameters.size() ? function_->parameters[i].type.get() : nullptr;
+        if (declared && declared->base_type == script_value_type::jai_object_type && detail::handle_names_object(arg)) {
+            if (detail::handle_holds_class(arg, std::string(declared->type_name), engine_)) { arg = detail::value_slot_object(arg, nullptr); }   // a class parameter takes the handle's object
+        } else if (!detail::uniquely_held(arg) && (detail::copy_runs_copy_constructor(arg) || (a_called && holds_instance(arg)))) {
+            arg = arg.clone();   // an instance capture_argument left shared refused its copy: nocopy raises here, at the call
+        }
+    }
+}
+
+void coroutine_handle::settle_auto_arguments(const execution_backend& backend, const std::vector<script_value>& passed) {
+    for (size_t i = 0; i < initial_args_.size() && i < function_->parameters.size(); ++i) {
+        if (!function_->parameters[i].follows_argument || !backend.auto_argument_is_var(passed, i)) { continue; }
+        initial_args_[i] = script_value(initial_args_[i].deref());
+        detail::var_stamp(initial_args_[i], nullptr, engine_);
     }
 }
 
@@ -208,8 +301,18 @@ checked_result<script_value> coroutine_handle::resume_refusal() const {
 }
 
 checked_result<script_value> coroutine_mint::operator()(const std::vector<script_value>& a_args) const {
+    if (home.space && !arity_accepts(declaration->parameters, a_args.size())) [[unlikely]] { return detail::namespace_call_miss(*eng, home, a_args); }
     auto handle = std::make_shared<coroutine_handle>(eng);
-    handle->set_function(declaration, a_args, closure);
+    std::shared_ptr<environment> scope = closure ? closure : ended_scope.lock();
+    if (code_class) {   // a member scope of its own over the declaring one, as a coroutine method's
+        string_symbolizer* const symbols = detail::engine_access::get_symbolizer(*eng);
+        scope = detail::coroutine_scope_hold(std::move(scope));
+        scope = object.is_null() ? std::make_shared<environment>(std::move(scope), symbols, code_class)
+                                 : detail::method_coroutine_scope(std::move(scope), symbols, symbols->get_this_id(), object, nullptr, code_class.get());
+        handle->set_receiver(object);
+    }
+    handle->set_function(declaration, a_args, std::move(scope));
+    handle->settle_auto_arguments(*detail::engine_access::calling_backend(*eng), a_args);
     return script_value::make_coroutine_handle(type_id, std::static_pointer_cast<void>(handle), eng);
 }
 

@@ -758,7 +758,7 @@ int M_FAMILIAR = mid("Frog Familiar");
 array<int> mon_int_table(int field) {
 	array<int> out;
 	for (int i = 0; i < MONS.size(); ++i) {
-		MonDef m = MONS[i];
+		const MonDef& m = MONS[i];
 		if (field == 0) { out.push(m.speed); }
 		else if (field == 1) { out.push(m.move); }
 		else if (field == 2) { out.push(m.ai); }

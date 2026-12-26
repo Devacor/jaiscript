@@ -31,8 +31,14 @@ namespace jai::detail {
         return holder->unchecked_instance()->get_class_definition();
     }
 
+    // The class a parallel worker's operator wall judges an operand by: an instance's, a shared object's, or a bare C++ holder's
+    inline const class_definition* worker_operand_class(const script_value& v) {
+        const class_definition* result = operand_instance_class(v);
+        return result ? result : parallel_bare_host_class(v);
+    }
+
     inline bool instance_declares_operator(const script_value& v, uint64_t id) {
-        const class_definition* cd = operand_instance_class(v);
+        const class_definition* cd = worker_operand_class(v);
         return cd && cd->defines_method(id);
     }
 

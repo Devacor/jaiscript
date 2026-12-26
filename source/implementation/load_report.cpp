@@ -31,6 +31,7 @@ namespace jai {
             {load_phase::cache_write, "cache_write", "c.writ"},
             {load_phase::vm_compile, "vm_compile", "compil"},
             {load_phase::body_compile, "body_compile", "bodies"},
+            {load_phase::normalize, "normalize", "normal"},
             {load_phase::run, "run", "run"},
             {load_phase::template_compile, "template_compile", "templ"},
             {load_phase::import_bookkeeping, "import_bookkeeping", "import"},

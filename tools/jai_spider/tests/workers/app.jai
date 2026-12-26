@@ -16,7 +16,7 @@ routes.get("/touch", (spider::request req) => {
 });
 routes.get("/sleep/:ms", (spider::request req) => {
 	int started = time::unix_ms();
-	file::write("started-" + req.param("ms") + ".txt", to_string(started));
+	auto _ = file::write("started-" + req.param("ms") + ".txt", to_string(started));
 	sleep(req.param("ms").to_int() / 1000.0);
 	return spider::json({"ms": req.param("ms"), "started": started, "ended": time::unix_ms()});
 });

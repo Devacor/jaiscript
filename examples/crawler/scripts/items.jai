@@ -4,7 +4,7 @@
 function roll_rarity(int floor) -> Rarity {
 	// deeper floors tilt the odds toward the shiny end
 	array<int> weights;
-	for (auto r : RARITIES) {
+	for (const auto& r : RARITIES) {
 		int weight = r.weight;
 		if (r.id == "common") { weight = imax(10, weight - floor * 3); }
 		if (r.id == "rare" || r.id == "epic") { weight += floor; }
@@ -118,7 +118,7 @@ function make_floor_item(int floor) -> Item {
 }
 
 // identify by use: an unknown potion or scroll shows only its look
-function item_label(Item item) -> string {
+function item_label(const Item& item) -> string {
 	if (item.kind == "potion") {
 		if (G.known_potions.has(item.effect)) { return POTIONS[item.effect].name; }
 		return `a ${G.potion_looks[item.effect]} potion`;
@@ -131,7 +131,7 @@ function item_label(Item item) -> string {
 	return item.name;
 }
 
-function item_stats_label(Item item) -> string {
+function item_stats_label(const Item& item) -> string {
 	array<string> parts;
 	if (item.atk != 0) { parts.push(`+${item.atk} atk`); }
 	if (item.def != 0) { parts.push(`+${item.def} def`); }
@@ -145,7 +145,7 @@ function item_stats_label(Item item) -> string {
 // --------------------------------------------------------------- the pack ---
 int PACK_SIZE = 22;
 
-function give_item(var& player, Item item) -> bool {
+function give_item(var& player, const Item& item) -> bool {
 	if (item.kind == "gold") {
 		player.gold += item.amount;
 		log_ink(INK_GOLD, `You pocket ${item.amount} gold.`);
@@ -304,7 +304,7 @@ function smart_equip(var& player) -> bool {
 
 // A find is weighed against what you wear: how much better or worse, and the better ones get a
 // banner in the view, louder by rarity.
-function announce_find(var& player, Item item) -> void {
+function announce_find(var& player, const Item& item) -> void {
 	var worn = player.worn(item.kind);
 	if (worn == null) {
 		log_ink(INK_GOOD, `  Your ${item.kind} slot is empty: E puts it on.`);
@@ -318,7 +318,7 @@ function announce_find(var& player, Item item) -> void {
 	fx_banner(string::to_upper(item.rarity), string::to_upper(item.name), rarity_ink(item.rarity));
 }
 
-function gear_score(Item item) -> int {
+function gear_score(const Item& item) -> int {
 	int score = item.atk * 2 + item.def * 2;
 	for (auto kv : item.bonus) { score += kv.second; }
 	return score;

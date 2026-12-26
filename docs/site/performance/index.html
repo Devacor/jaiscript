@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Performance — JaiScript</title>
+<meta name="description" content="JaiScript against Lua 5.4: whole programs, games, small operations and what a host pays, with the source of every row, and the habits that make a script fast.">
+<meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="JaiScript docs">
+<meta property="og:title" content="Performance — JaiScript">
+<meta property="og:description" content="JaiScript against Lua 5.4: whole programs, games, small operations and what a host pays, with the source of every row, and the habits that make a script fast.">
+<meta property="og:image" content="https://jaiscript.com/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://jaiscript.com/assets/og-card.png">
+<link rel="canonical" href="https://jaiscript.com/performance/index.html">
+<meta property="og:url" content="https://jaiscript.com/performance/index.html">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&amp;family=Chakra+Petch:wght@500;600;700&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap">
+<link rel="stylesheet" href="../assets/style.css">
+<script>(function(){var t=null;try{t=localStorage.getItem("jai-theme")}catch(e){}
+if(!t)t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";
+document.documentElement.setAttribute("data-theme",t);}())</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html" class="active" aria-current="page">Performance</a><a href="../reference/index.html">Reference</a></nav>
+<div class="header-tools">
+<div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
+<a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
+<button id="theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">&#9681;</button>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar" aria-label="On this page"><details class="sidebar-box" open><summary class="sidebar-title">On this page</summary><ol class="page-toc" data-page-toc data-toc-h3></ol></details></aside>
+<script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
+var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
+<main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span>Performance</nav>
+<article class="chapter perf-page"><h1 id="performance">Performance<a class="hlink" href="#performance" aria-label="link">&#8203;</a></h1>
+<p>The same programs in JaiScript <span data-perf="about.jaiscript">0.8.0</span> and in Lua 5.4, on one machine. Both are interpreters: neither
+turns a script into machine code.</p>
+<div class="receipts perf-tiles">
+<div class="receipt perf-tile perf-better" data-step="programs.average"><span class="big"><span data-perf="programs.average:Words">1.1× faster</span></span><span class="what">against Lua 5.4, the average of <span data-perf="programs.count">22</span> whole programs on one core, loading included. The best is <span data-perf="programs.best">3.9× faster</span>, the worst <span data-perf="programs.worst">1.8× slower</span>.</span></div>
+<div class="receipt perf-tile perf-better" data-step="games.average"><span class="big"><span data-perf="games.average:Words">1.1× faster</span></span><span class="what">against Lua 5.4, the average of <span data-perf="games.count">7</span> games and demos on one core. With eight cores, <span data-perf="games.workers">2.1× faster</span>.</span></div>
+<div class="receipt perf-tile perf-best" data-step="games/jaiscript_intro.workers"><span class="big"><span data-perf="games/jaiscript_intro.workers:Words">8.4× faster</span></span><span class="what">with eight cores at work: <a href="../index.html#intro">JaiScript Intro</a>, on the front page, takes <span data-perf="games/jaiscript_intro.workers">56&nbsp;s</span>, in Lua <span data-perf="games/jaiscript_intro.lua">472&nbsp;s</span>.</span></div>
+<div class="receipt perf-tile perf-even" data-step="statements/map_int.jai"><span class="big"><span data-perf="statements/map_int.jai:Words">Even</span></span><span class="what">to read a map: <span data-perf="statements/map_int.jai">8.33&nbsp;ns</span>, in Lua <span data-perf="statements/map_int.lua">8.50&nbsp;ns</span>.</span></div>
+</div>
+<p>Lua is also ahead in calls of a lambda (<span data-perf="statements/closure.jai:slower">1.6×</span>) and where C++ runs a single line of script, such as a
+condition (<span data-perf="embedding/host_call.jai">0.38&nbsp;µs</span>, in Lua <span data-perf="embedding/host_call.lua">0.04&nbsp;µs</span>).</p>
+<h2 id="the-numbers">The numbers<a class="hlink" href="#the-numbers" aria-label="link">&#8203;</a></h2>
+<p>Less is better everywhere. A green cell is faster than Lua, a grey one within five percent of it, a yellow or an orange one
+slower. Rest on a name to see what the program does, and open it for the source in both languages.</p>
+<div class="tabs perf-tabs">
+<div class="tab-list" role="tablist" aria-label="What was measured" hidden>
+<button type="button" role="tab" id="numbers-tab-programs" aria-controls="numbers-programs" aria-selected="true">Programs</button>
+<button type="button" role="tab" id="numbers-tab-games" aria-controls="numbers-games" aria-selected="false">Games</button>
+<button type="button" role="tab" id="numbers-tab-small" aria-controls="numbers-small" aria-selected="false">Small operations</button>
+<button type="button" role="tab" id="numbers-tab-embedding" aria-controls="numbers-embedding" aria-selected="false">Embedding</button>
+</div>
+<div class="tab-panel" id="numbers-programs" role="tabpanel" aria-labelledby="numbers-tab-programs" tabindex="0">
+<!-- table: programs -->
+<h3 id="programs">Whole programs, from start to exit<a class="hlink" href="#programs" aria-label="link">&#8203;</a></h3>
+<p>Milliseconds from the start of the process to its exit: loading, the work and everything between. JaiScript loads its <a href="../embedding/04-jaibite.html"><code>.jaibite</code> files</a>, as a program ships; a first run checks and compiles the source as well.</p>
+<table class="perf-table">
+<thead><tr><th scope="col">Program</th><th scope="col">Lua 5.4</th><th scope="col">JaiScript</th><th scope="col">JaiScript, first run</th></tr></thead>
+<tbody>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/coroutines.jai.txt" data-jai="sources/apps/coroutines.jai.txt" data-lua="sources/apps/coroutines.lua.txt" aria-describedby="programs-coroutines-what">Generators and actors</a><span class="perf-what" role="tooltip" id="programs-coroutines-what">Numbers pulled through three chained coroutines, then 400 actors that each walk, wait and act, resumed once a frame.</span></th><td><b>602&nbsp;ms</b></td><td class="perf-best"><b>155&nbsp;ms</b> <small>3.9× faster</small></td><td class="perf-best"><b>157&nbsp;ms</b> <small>3.8× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/strings.jai.txt" data-jai="sources/apps/strings.jai.txt" data-lua="sources/apps/strings.lua.txt" aria-describedby="programs-strings-what">Text report</a><span class="perf-what" role="tooltip" id="programs-strings-what">A 750-page report of padded columns, built row by row with string formatting.</span></th><td><b>68.1&nbsp;ms</b></td><td class="perf-better"><b>49.4&nbsp;ms</b> <small>1.4× faster</small></td><td class="perf-better"><b>51.4&nbsp;ms</b> <small>1.3× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/bytecode.jai.txt" data-jai="sources/apps/bytecode.jai.txt" data-lua="sources/apps/bytecode.lua.txt" aria-describedby="programs-bytecode-what">Virtual machine</a><span class="perf-what" role="tooltip" id="programs-bytecode-what">A small stack machine written in the script runs its own programs: one big switch in a loop.</span></th><td><b>483&nbsp;ms</b></td><td class="perf-better"><b>353&nbsp;ms</b> <small>1.4× faster</small></td><td class="perf-better"><b>351&nbsp;ms</b> <small>1.4× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/tracker.jai.txt" data-jai="sources/programs/tracker.jai.txt" data-lua="sources/programs/tracker.lua.txt" aria-describedby="programs-tracker-what">Music tracker</a><span class="perf-what" role="tooltip" id="programs-tracker-what">Plays a song written as text: oscillators, envelopes and effects mixed into samples.</span></th><td><b>437&nbsp;ms</b></td><td class="perf-better"><b>350&nbsp;ms</b> <small>1.2× faster</small></td><td class="perf-better"><b>357&nbsp;ms</b> <small>1.2× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/stackvm.jai.txt" data-jai="sources/programs/stackvm.jai.txt" data-lua="sources/programs/stackvm.lua.txt" aria-describedby="programs-stackvm-what">Assembler and machine</a><span class="perf-what" role="tooltip" id="programs-stackvm-what">Turns text into a program for a stack machine, then runs it.</span></th><td><b>122&nbsp;ms</b></td><td class="perf-better"><b>99.9&nbsp;ms</b> <small>1.2× faster</small></td><td class="perf-better"><b>104&nbsp;ms</b> <small>1.2× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/richards.jai.txt" data-jai="sources/apps/richards.jai.txt" data-lua="sources/apps/richards.lua.txt" aria-describedby="programs-richards-what">Richards</a><span class="perf-what" role="tooltip" id="programs-richards-what">An operating system's scheduler, a classic benchmark: four kinds of task and linked queues of packets.</span></th><td><b>308&nbsp;ms</b></td><td class="perf-better"><b>259&nbsp;ms</b> <small>1.2× faster</small></td><td class="perf-better"><b>263&nbsp;ms</b> <small>1.2× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/spatial.jai.txt" data-jai="sources/apps/spatial.jai.txt" data-lua="sources/apps/spatial.lua.txt" aria-describedby="programs-spatial-what">Crowd of 100,000</a><span class="perf-what" role="tooltip" id="programs-spatial-what">100,000 objects steer around their neighbours, found through a map of grid cells rebuilt every step.</span></th><td><b>940&nbsp;ms</b></td><td class="perf-better"><b>829&nbsp;ms</b> <small>1.1× faster</small></td><td class="perf-better"><b>837&nbsp;ms</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/raytrace.jai.txt" data-jai="sources/apps/raytrace.jai.txt" data-lua="sources/apps/raytrace.lua.txt" aria-describedby="programs-raytrace-what">Ray tracer</a><span class="perf-what" role="tooltip" id="programs-raytrace-what">Spheres over a checkered floor with shadows and reflections. Its vectors are a small class with operators.</span></th><td><b>43.7&nbsp;ms</b></td><td class="perf-better"><b>39.3&nbsp;ms</b> <small>1.1× faster</small></td><td class="perf-even"><b>42.5&nbsp;ms</b> <small>even</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/text.jai.txt" data-jai="sources/apps/text.jai.txt" data-lua="sources/apps/text.lua.txt" aria-describedby="programs-text-what">Word count</a><span class="perf-what" role="tooltip" id="programs-text-what">18,000 lines cleaned, split into words, counted in a map and sorted.</span></th><td><b>93.1&nbsp;ms</b></td><td class="perf-better"><b>84.7&nbsp;ms</b> <small>1.1× faster</small></td><td class="perf-better"><b>86.6&nbsp;ms</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/market.jai.txt" data-jai="sources/programs/market.jai.txt" data-lua="sources/programs/market.lua.txt" aria-describedby="programs-market-what">Market</a><span class="perf-what" role="tooltip" id="programs-market-what">40 traders buy and sell goods kept in maps by name, with a ranked report every few ticks.</span></th><td><b>145&nbsp;ms</b></td><td class="perf-better"><b>132&nbsp;ms</b> <small>1.1× faster</small></td><td class="perf-better"><b>134&nbsp;ms</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/exprcalc.jai.txt" data-jai="sources/programs/exprcalc.jai.txt" data-lua="sources/programs/exprcalc.lua.txt" aria-describedby="programs-exprcalc-what">Expression language</a><span class="perf-what" role="tooltip" id="programs-exprcalc-what">Reads, parses and evaluates programs in a tiny arithmetic language.</span></th><td><b>152&nbsp;ms</b></td><td class="perf-better"><b>142&nbsp;ms</b> <small>1.1× faster</small></td><td class="perf-even"><b>145&nbsp;ms</b> <small>even</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/zoo.jai.txt" data-jai="sources/programs/zoo.jai.txt" data-lua="sources/programs/zoo.lua.txt" aria-describedby="programs-zoo-what">Predators and prey</a><span class="perf-what" role="tooltip" id="programs-zoo-what">Plants and animals of four classes that eat, breed and die, step by step.</span></th><td><b>274&nbsp;ms</b></td><td class="perf-better"><b>258&nbsp;ms</b> <small>1.1× faster</small></td><td class="perf-better"><b>259&nbsp;ms</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/json_builtin.jai.txt" data-jai="sources/apps/json_builtin.jai.txt" aria-describedby="programs-json_builtin-what">JSON, built in</a><span class="perf-what" role="tooltip" id="programs-json_builtin-what">The same document through JaiScript's own to_json and from_json. Lua ships no JSON.</span></th><td class="perf-none">&ndash;</td><td><b>65.5&nbsp;ms</b></td><td><b>67.2&nbsp;ms</b></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/astar.jai.txt" data-jai="sources/programs/astar.jai.txt" data-lua="sources/programs/astar.lua.txt" aria-describedby="programs-astar_weighted-what">Path finding, weighted</a><span class="perf-what" role="tooltip" id="programs-astar_weighted-what">60 searches over ground of different cost, each path rebuilt at the end.</span></th><td><b>113&nbsp;ms</b></td><td class="perf-worse"><b>120&nbsp;ms</b> <small>1.1× slower</small></td><td class="perf-worse"><b>121&nbsp;ms</b> <small>1.1× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/deltablue.jai.txt" data-jai="sources/apps/deltablue.jai.txt" data-lua="sources/apps/deltablue.lua.txt" aria-describedby="programs-deltablue-what">DeltaBlue</a><span class="perf-what" role="tooltip" id="programs-deltablue-what">A constraint solver, a classic benchmark: a deep class hierarchy, virtual methods, growing lists.</span></th><td><b>381&nbsp;ms</b></td><td class="perf-worse"><b>422&nbsp;ms</b> <small>1.1× slower</small></td><td class="perf-worse"><b>425&nbsp;ms</b> <small>1.1× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/bigconfig.jai.txt" data-jai="sources/programs/bigconfig.jai.txt" data-lua="sources/programs/bigconfig.lua.txt" aria-describedby="programs-bigconfig-what">Big config table</a><span class="perf-what" role="tooltip" id="programs-bigconfig-what">170 KB of untyped tables, read and changed by name millions of times.</span></th><td><b>1399&nbsp;ms</b></td><td class="perf-worse"><b>1565&nbsp;ms</b> <small>1.1× slower</small></td><td class="perf-worse"><b>1590&nbsp;ms</b> <small>1.1× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/json.jai.txt" data-jai="sources/apps/json.jai.txt" data-lua="sources/apps/json.lua.txt" aria-describedby="programs-json-what">JSON in script</a><span class="perf-what" role="tooltip" id="programs-json-what">A 100 KB document written to text and read back by a codec written in the script.</span></th><td><b>155&nbsp;ms</b></td><td class="perf-worse"><b>173&nbsp;ms</b> <small>1.1× slower</small></td><td class="perf-worse"><b>176&nbsp;ms</b> <small>1.1× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/astar.jai.txt" data-jai="sources/apps/astar.jai.txt" data-lua="sources/apps/astar.lua.txt" aria-describedby="programs-astar-what">Path finding</a><span class="perf-what" role="tooltip" id="programs-astar-what">40 searches over a 160 by 160 grid, with a priority queue written in the script.</span></th><td><b>44&nbsp;ms</b></td><td class="perf-worse"><b>49.7&nbsp;ms</b> <small>1.1× slower</small></td><td class="perf-worse"><b>52&nbsp;ms</b> <small>1.2× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/eventsim.jai.txt" data-jai="sources/programs/eventsim.jai.txt" data-lua="sources/programs/eventsim.lua.txt" aria-describedby="programs-eventsim-what">Service desk</a><span class="perf-what" role="tooltip" id="programs-eventsim-what">A queue of timed events runs callbacks and coroutines for 4,000 customers.</span></th><td><b>62.9&nbsp;ms</b></td><td class="perf-worse"><b>72.7&nbsp;ms</b> <small>1.2× slower</small></td><td class="perf-worse"><b>75.6&nbsp;ms</b> <small>1.2× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/entities.jai.txt" data-jai="sources/apps/entities.jai.txt" data-lua="sources/apps/entities.lua.txt" aria-describedby="programs-entities-what">Game entities</a><span class="perf-what" role="tooltip" id="programs-entities-what">75 frames of about 4,000 entities that wander, chase, shoot, die and respawn.</span></th><td><b>51.3&nbsp;ms</b></td><td class="perf-worse"><b>59.7&nbsp;ms</b> <small>1.2× slower</small></td><td class="perf-worse"><b>61.9&nbsp;ms</b> <small>1.2× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/apps/closures.jai.txt" data-jai="sources/apps/closures.jai.txt" data-lua="sources/apps/closures.lua.txt" aria-describedby="programs-closures-what">Closures</a><span class="perf-what" role="tooltip" id="programs-closures-what">Functions made by functions: mapped, filtered and sorted over arrays, and 80,000 calls to counters.</span></th><td><b>72.4&nbsp;ms</b></td><td class="perf-worse"><b>88.6&nbsp;ms</b> <small>1.2× slower</small></td><td class="perf-worse"><b>90.4&nbsp;ms</b> <small>1.2× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/assetpipe.jai.txt" data-jai="sources/programs/assetpipe.jai.txt" data-lua="sources/programs/assetpipe.lua.txt" aria-describedby="programs-assetpipe-what">Asset build</a><span class="perf-what" role="tooltip" id="programs-assetpipe-what">A project's files in a dependency graph: what changed is built again, the rest comes from a cache.</span></th><td><b>260&nbsp;ms</b></td><td class="perf-worse"><b>338&nbsp;ms</b> <small>1.3× slower</small></td><td class="perf-worse"><b>345&nbsp;ms</b> <small>1.3× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/programs/cardduel.jai.txt" data-jai="sources/programs/cardduel.jai.txt" data-lua="sources/programs/cardduel.lua.txt" aria-describedby="programs-cardduel-what">Card game</a><span class="perf-what" role="tooltip" id="programs-cardduel-what">A league of decks plays duels. Cards are closures over both fighters, minions are classes.</span></th><td><b>280&nbsp;ms</b></td><td class="perf-worst"><b>493&nbsp;ms</b> <small>1.8× slower</small></td><td class="perf-worst"><b>498&nbsp;ms</b> <small>1.8× slower</small></td></tr>
+</tbody>
+<tfoot><tr><th scope="row">Average</th><td></td><td class="perf-better"><b>1.1× faster</b></td><td class="perf-even"><b>even</b></td></tr></tfoot>
+</table>
+<!-- /table -->
+</div>
+<div class="tab-panel" id="numbers-games" role="tabpanel" aria-labelledby="numbers-tab-games" tabindex="0">
+<!-- table: games -->
+<h3 id="games">Games and demos<a class="hlink" href="#games" aria-label="link">&#8203;</a></h3>
+<p>Seconds of work for one minute of play, loading included; the intro is its whole 3 minutes 48 seconds. Lua has no parallel loop, so its time stands against one core and against eight.</p>
+<table class="perf-table">
+<thead><tr><th scope="col">Game</th><th scope="col">Lua 5.4</th><th scope="col">JaiScript</th><th scope="col">JaiScript, 8 cores</th></tr></thead>
+<tbody>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript/tree/main/examples/jaiscript_intro" data-jai="https://github.com/Devacor/jaiscript/tree/main/examples/jaiscript_intro" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/jaiscript_intro/lua" aria-describedby="games-jaiscript_intro-what">JaiScript Intro</a><span class="perf-what" role="tooltip" id="games-jaiscript_intro-what">All of the front page's JaiScript Intro at 120 by 40 cells: 6,840 frames, worked out from 40 frames of each of its 19 shots.</span></th><td><b>472&nbsp;s</b></td><td class="perf-better"><b>329&nbsp;s</b> <small>1.4× faster</small></td><td class="perf-best"><b>56&nbsp;s</b> <small>8.4× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript/tree/main/examples/gloom" data-jai="https://github.com/Devacor/jaiscript/tree/main/examples/gloom" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/gloom/ports/lua" aria-describedby="games-gloom_rendered-what">GLOOM Rendered</a><span class="perf-what" role="tooltip" id="games-gloom_rendered-what">A raycast shooter as it is played: game logic, and a picture with textures and light on every pixel. 1,800 ticks.</span></th><td><b>3.42&nbsp;s</b></td><td class="perf-even"><b>3.26&nbsp;s</b> <small>even</small></td><td class="perf-better"><b>2.97&nbsp;s</b> <small>1.2× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript/tree/main/examples/gloom" data-jai="https://github.com/Devacor/jaiscript/tree/main/examples/gloom" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/gloom/ports/lua" aria-describedby="games-gloom_headless-what">GLOOM Headless</a><span class="perf-what" role="tooltip" id="games-gloom_headless-what">The same game with its plainest picture, so more of the time is game logic. 1,800 ticks.</span></th><td><b>0.69&nbsp;s</b></td><td class="perf-worse"><b>0.81&nbsp;s</b> <small>1.2× slower</small></td><td class="perf-better"><b>0.60&nbsp;s</b> <small>1.2× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript/tree/main/examples/old_reel" data-jai="https://github.com/Devacor/jaiscript/tree/main/examples/old_reel" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/old_reel/ports/lua" aria-describedby="games-ossuary-what">OSSUARY</a><span class="perf-what" role="tooltip" id="games-ossuary-what">A scene of the old reel: a ray marched through a distance function for every pixel. 1,800 frames, worked out from 90.</span></th><td><b>81.8&nbsp;s</b></td><td class="perf-better"><b>72.4&nbsp;s</b> <small>1.1× faster</small></td><td class="perf-best"><b>11.9&nbsp;s</b> <small>6.9× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript/tree/main/examples/old_reel" data-jai="https://github.com/Devacor/jaiscript/tree/main/examples/old_reel" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/old_reel/ports/lua" aria-describedby="games-maelstrom-what">MAELSTROM</a><span class="perf-what" role="tooltip" id="games-maelstrom-what">A scene of the old reel: a fluid simulation over arrays of floats. 1,800 frames, worked out from 90.</span></th><td><b>13.9&nbsp;s</b></td><td class="perf-better"><b>10.5&nbsp;s</b> <small>1.3× faster</small></td><td class="perf-better"><b>7.20&nbsp;s</b> <small>1.9× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript/tree/main/examples/old_reel" data-jai="https://github.com/Devacor/jaiscript/tree/main/examples/old_reel" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/old_reel/ports/lua" aria-describedby="games-globhunter-what">GLOBHUNTER</a><span class="perf-what" role="tooltip" id="games-globhunter-what">A scene of the old reel: a textured raycaster. It has no parallel loop, so eight cores change nothing. 1,800 frames, worked out from 90.</span></th><td><b>3.87&nbsp;s</b></td><td class="perf-better"><b>2.65&nbsp;s</b> <small>1.5× faster</small></td><td class="perf-better"><b>2.66&nbsp;s</b> <small>1.5× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript/tree/main/examples/gatorquest" data-jai="https://github.com/Devacor/jaiscript/tree/main/examples/gatorquest" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/gatorquest/lua" aria-describedby="games-gatorquest-what">Gator Quest</a><span class="perf-what" role="tooltip" id="games-gatorquest-what">The simulation of an online role-playing game: monsters, combat, items, quests and bots. It has no parallel loop, so eight cores change nothing. 600 ticks.</span></th><td><b>1.14&nbsp;s</b></td><td class="perf-worse"><b>1.21&nbsp;s</b> <small>1.1× slower</small></td><td class="perf-worse"><b>1.21&nbsp;s</b> <small>1.1× slower</small></td></tr>
+</tbody>
+<tfoot><tr><th scope="row">Average</th><td></td><td class="perf-better"><b>1.1× faster</b></td><td class="perf-best"><b>2.1× faster</b></td></tr></tfoot>
+</table>
+<!-- /table -->
+</div>
+<div class="tab-panel" id="numbers-small" role="tabpanel" aria-labelledby="numbers-tab-small" tabindex="0">
+<!-- table: kernels -->
+<h3 id="kernels">Small programs<a class="hlink" href="#kernels" aria-label="link">&#8203;</a></h3>
+<p>Milliseconds for one run of the work, loading left out, against Lua 5.5. The last column is the same program with <code>var</code> in place of every type.</p>
+<table class="perf-table">
+<thead><tr><th scope="col">Program</th><th scope="col">Lua 5.5</th><th scope="col">JaiScript</th><th scope="col">JaiScript with var</th></tr></thead>
+<tbody>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/float2string_typed.jai.txt" data-jai="sources/kernels/float2string_typed.jai.txt" data-untyped="sources/kernels/float2string_dyn.jai.txt" data-lua="sources/kernels/float2string.lua.txt" aria-describedby="kernels-float2string-what">Numbers to text</a><span class="perf-what" role="tooltip" id="kernels-float2string-what">Many floats turned into strings.</span></th><td><b>15.9&nbsp;ms</b></td><td class="perf-best"><b>3.10&nbsp;ms</b> <small>5.1× faster</small></td><td class="perf-best"><b>3.18&nbsp;ms</b> <small>5.0× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/mandelbrot_complex_typed.jai.txt" data-jai="sources/kernels/mandelbrot_complex_typed.jai.txt" data-untyped="sources/kernels/mandelbrot_complex_dyn.jai.txt" data-lua="sources/kernels/mandelbrot_complex.lua.txt" aria-describedby="kernels-mandelbrot_complex-what">Mandelbrot with a class</a><span class="perf-what" role="tooltip" id="kernels-mandelbrot_complex-what">The same fractal through a complex-number class with + and *, which makes a new value at each step.</span></th><td><b>63.9&nbsp;ms</b></td><td class="perf-best"><b>29.2&nbsp;ms</b> <small>2.2× faster</small></td><td class="perf-worst"><b>230&nbsp;ms</b> <small>3.6× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/sha256_typed.jai.txt" data-jai="sources/kernels/sha256_typed.jai.txt" data-untyped="sources/kernels/sha256_dyn.jai.txt" data-lua="sources/kernels/sha256.lua.txt" aria-describedby="kernels-sha256-what">SHA-256</a><span class="perf-what" role="tooltip" id="kernels-sha256-what">The hash written in the script: integer bit operations.</span></th><td><b>4.31&nbsp;ms</b></td><td class="perf-better"><b>2.39&nbsp;ms</b> <small>1.8× faster</small></td><td class="perf-even"><b>4.51&nbsp;ms</b> <small>even</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/fib_loop_typed.jai.txt" data-jai="sources/kernels/fib_loop_typed.jai.txt" data-untyped="sources/kernels/fib_loop_dyn.jai.txt" data-lua="sources/kernels/fib_loop.lua.txt" aria-describedby="kernels-fib_loop-what">Fibonacci in a loop</a><span class="perf-what" role="tooltip" id="kernels-fib_loop-what">Six million steps of integer arithmetic.</span></th><td><b>48.6&nbsp;ms</b></td><td class="perf-better"><b>28.1&nbsp;ms</b> <small>1.7× faster</small></td><td class="perf-better"><b>28.1&nbsp;ms</b> <small>1.7× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/sort_typed.jai.txt" data-jai="sources/kernels/sort_typed.jai.txt" data-untyped="sources/kernels/sort_dyn.jai.txt" data-lua="sources/kernels/sort.lua.txt" aria-describedby="kernels-sort-what">Sort</a><span class="perf-what" role="tooltip" id="kernels-sort-what">100,000 numbers sorted with a comparison written in the script.</span></th><td><b>48.7&nbsp;ms</b></td><td class="perf-better"><b>31.6&nbsp;ms</b> <small>1.5× faster</small></td><td class="perf-better"><b>32.7&nbsp;ms</b> <small>1.5× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/queen_typed.jai.txt" data-jai="sources/kernels/queen_typed.jai.txt" data-untyped="sources/kernels/queen_dyn.jai.txt" data-lua="sources/kernels/queen.lua.txt" aria-describedby="kernels-queen-what">Eight queens</a><span class="perf-what" role="tooltip" id="kernels-queen-what">Every way to place eight queens, by recursion over an array.</span></th><td><b>1.06&nbsp;ms</b></td><td class="perf-better"><b>0.95&nbsp;ms</b> <small>1.1× faster</small></td><td class="perf-worst"><b>1.83&nbsp;ms</b> <small>1.7× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/nbodies_typed.jai.txt" data-jai="sources/kernels/nbodies_typed.jai.txt" data-untyped="sources/kernels/nbodies_dyn.jai.txt" data-lua="sources/kernels/nbodies.lua.txt" aria-describedby="kernels-nbodies-what">Five planets</a><span class="perf-what" role="tooltip" id="kernels-nbodies-what">An orbit simulation: float fields of a few objects.</span></th><td><b>34.9&nbsp;ms</b></td><td class="perf-worse"><b>40.8&nbsp;ms</b> <small>1.2× slower</small></td><td class="perf-worst"><b>57.7&nbsp;ms</b> <small>1.7× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/fib_recursive_typed.jai.txt" data-jai="sources/kernels/fib_recursive_typed.jai.txt" data-untyped="sources/kernels/fib_recursive_dyn.jai.txt" data-lua="sources/kernels/fib_recursive.lua.txt" aria-describedby="kernels-fib_recursive-what">Recursive Fibonacci</a><span class="perf-what" role="tooltip" id="kernels-fib_recursive-what">fib(31): nothing but calls.</span></th><td><b>44.5&nbsp;ms</b></td><td class="perf-worse"><b>55.7&nbsp;ms</b> <small>1.3× slower</small></td><td class="perf-worst"><b>101&nbsp;ms</b> <small>2.3× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/dict_typed.jai.txt" data-jai="sources/kernels/dict_typed.jai.txt" data-untyped="sources/kernels/dict_dyn.jai.txt" data-lua="sources/kernels/dict.lua.txt" aria-describedby="kernels-dict-what">Count in a map</a><span class="perf-what" role="tooltip" id="kernels-dict-what">500,000 strings counted in a map.</span></th><td><b>34.4&nbsp;ms</b></td><td class="perf-worst"><b>64.9&nbsp;ms</b> <small>1.9× slower</small></td><td class="perf-worst"><b>63.6&nbsp;ms</b> <small>1.8× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/tree_typed.jai.txt" data-jai="sources/kernels/tree_typed.jai.txt" data-untyped="sources/kernels/tree_dyn.jai.txt" data-lua="sources/kernels/tree.lua.txt" aria-describedby="kernels-tree-what">Search tree</a><span class="perf-what" role="tooltip" id="kernels-tree-what">A treap of linked nodes, split and merged at every step.</span></th><td><b>27&nbsp;ms</b></td><td class="perf-worst"><b>62.4&nbsp;ms</b> <small>2.3× slower</small></td><td class="perf-worst"><b>157&nbsp;ms</b> <small>5.8× slower</small></td></tr>
+</tbody>
+<tfoot><tr><th scope="row">Average</th><td></td><td class="perf-better"><b>1.4× faster</b></td><td class="perf-worse"><b>1.1× slower</b></td></tr></tfoot>
+</table>
+<details class="perf-more"><summary>6 more, all counted in the average</summary>
+<table class="perf-table">
+<thead><tr><th scope="col">Program</th><th scope="col">Lua 5.5</th><th scope="col">JaiScript</th><th scope="col">JaiScript with var</th></tr></thead>
+<tbody>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/mandelbrot_typed.jai.txt" data-jai="sources/kernels/mandelbrot_typed.jai.txt" data-untyped="sources/kernels/mandelbrot_dyn.jai.txt" data-lua="sources/kernels/mandelbrot.lua.txt" aria-describedby="kernels-mandelbrot-what">Mandelbrot</a><span class="perf-what" role="tooltip" id="kernels-mandelbrot-what">The fractal, in plain float arithmetic.</span></th><td><b>4.00&nbsp;ms</b></td><td class="perf-best"><b>1.49&nbsp;ms</b> <small>2.7× faster</small></td><td class="perf-best"><b>1.50&nbsp;ms</b> <small>2.7× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/exp_typed.jai.txt" data-jai="sources/kernels/exp_typed.jai.txt" data-untyped="sources/kernels/exp_dyn.jai.txt" data-lua="sources/kernels/exp.lua.txt" aria-describedby="kernels-exp-what">math::exp</a><span class="perf-what" role="tooltip" id="kernels-exp-what">A million calls to exp.</span></th><td><b>19.2&nbsp;ms</b></td><td class="perf-best"><b>9.16&nbsp;ms</b> <small>2.1× faster</small></td><td class="perf-best"><b>9.12&nbsp;ms</b> <small>2.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/spectral_norm_typed.jai.txt" data-jai="sources/kernels/spectral_norm_typed.jai.txt" data-untyped="sources/kernels/spectral_norm_dyn.jai.txt" data-lua="sources/kernels/spectral_norm.lua.txt" aria-describedby="kernels-spectral_norm-what">Spectral norm</a><span class="perf-what" role="tooltip" id="kernels-spectral_norm-what">Matrix times vector: arrays of floats and a small function in the inner loop.</span></th><td><b>52.6&nbsp;ms</b></td><td class="perf-best"><b>25.2&nbsp;ms</b> <small>2.1× faster</small></td><td class="perf-better"><b>45.7&nbsp;ms</b> <small>1.2× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/string2float_typed.jai.txt" data-jai="sources/kernels/string2float_typed.jai.txt" data-untyped="sources/kernels/string2float_dyn.jai.txt" data-lua="sources/kernels/string2float.lua.txt" aria-describedby="kernels-string2float-what">Text to numbers</a><span class="perf-what" role="tooltip" id="kernels-string2float-what">Many strings read as floats.</span></th><td><b>3.60&nbsp;ms</b></td><td class="perf-better"><b>2.72&nbsp;ms</b> <small>1.3× faster</small></td><td class="perf-better"><b>2.62&nbsp;ms</b> <small>1.4× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/primes_typed.jai.txt" data-jai="sources/kernels/primes_typed.jai.txt" data-untyped="sources/kernels/primes_dyn.jai.txt" data-lua="sources/kernels/primes.lua.txt" aria-describedby="kernels-primes-what">Primes</a><span class="perf-what" role="tooltip" id="kernels-primes-what">Trial division up to 14,000.</span></th><td><b>52.3&nbsp;ms</b></td><td class="perf-better"><b>45.9&nbsp;ms</b> <small>1.1× faster</small></td><td class="perf-better"><b>46.0&nbsp;ms</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/kernels/particles_typed.jai.txt" data-jai="sources/kernels/particles_typed.jai.txt" data-untyped="sources/kernels/particles_dyn.jai.txt" data-lua="sources/kernels/particles.lua.txt" aria-describedby="kernels-particles-what">Particles</a><span class="perf-what" role="tooltip" id="kernels-particles-what">50,000 objects moved ten times.</span></th><td><b>43&nbsp;ms</b></td><td class="perf-worse"><b>54.5&nbsp;ms</b> <small>1.3× slower</small></td><td class="perf-worse"><b>56.4&nbsp;ms</b> <small>1.3× slower</small></td></tr>
+</tbody>
+</table>
+</details>
+<!-- /table -->
+<!-- table: statements -->
+<h3 id="statements">Single operations<a class="hlink" href="#statements" aria-label="link">&#8203;</a></h3>
+<p>Nanoseconds for one pass of a counted loop, the loop included.</p>
+<table class="perf-table">
+<thead><tr><th scope="col">Operation</th><th scope="col">Lua 5.4</th><th scope="col">JaiScript</th></tr></thead>
+<tbody>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/call1.jai.txt" data-jai="sources/statements/call1.jai.txt" data-lua="sources/statements/call1.lua.txt" aria-describedby="statements-call1-what">Call a small function</a><span class="perf-what" role="tooltip" id="statements-call1-what">A function of one line, one argument.</span></th><td><b>11.5&nbsp;ns</b></td><td class="perf-best"><b>2.69&nbsp;ns</b> <small>4.3× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/hmethod_add.jai.txt" data-jai="sources/statements/hmethod_add.jai.txt" data-lua="sources/statements/hmethod_add.lua.txt" aria-describedby="statements-hmethod_add-what">Call a method</a><span class="perf-what" role="tooltip" id="statements-hmethod_add-what">A method of one line, on an object held by a shared_ptr.</span></th><td><b>19&nbsp;ns</b></td><td class="perf-best"><b>6.63&nbsp;ns</b> <small>2.9× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/new.jai.txt" data-jai="sources/statements/new.jai.txt" data-lua="sources/statements/new.lua.txt" aria-describedby="statements-new-what">Make an object</a><span class="perf-what" role="tooltip" id="statements-new-what">A new object, held by a shared_ptr, and dropped again.</span></th><td><b>94.5&nbsp;ns</b></td><td class="perf-best"><b>36.1&nbsp;ns</b> <small>2.6× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/push_pop.jai.txt" data-jai="sources/statements/push_pop.jai.txt" data-lua="sources/statements/push_pop.lua.txt" aria-describedby="statements-push_pop-what">Push and pop</a><span class="perf-what" role="tooltip" id="statements-push_pop-what">One number onto the end of an array and off again.</span></th><td><b>12.5&nbsp;ns</b></td><td class="perf-better"><b>7.53&nbsp;ns</b> <small>1.7× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/arr_read.jai.txt" data-jai="sources/statements/arr_read.jai.txt" data-lua="sources/statements/arr_read.lua.txt" aria-describedby="statements-arr_read-what">Read an array element</a><span class="perf-what" role="tooltip" id="statements-arr_read-what">From an array&lt;int&gt;.</span></th><td><b>6.00&nbsp;ns</b></td><td class="perf-better"><b>4.54&nbsp;ns</b> <small>1.3× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/arith_int.jai.txt" data-jai="sources/statements/arith_int.jai.txt" data-lua="sources/statements/arith_int.lua.txt" aria-describedby="statements-arith_int-what">Integer arithmetic</a><span class="perf-what" role="tooltip" id="statements-arith_int-what">A product, a sum and a bit mask, on int.</span></th><td><b>4.00&nbsp;ns</b></td><td class="perf-better"><b>3.56&nbsp;ns</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/virtual.jai.txt" data-jai="sources/statements/virtual.jai.txt" data-lua="sources/statements/virtual.lua.txt" aria-describedby="statements-virtual-what">Call a virtual method</a><span class="perf-what" role="tooltip" id="statements-virtual-what">An override called through its base class.</span></th><td><b>21&nbsp;ns</b></td><td class="perf-better"><b>18.9&nbsp;ns</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/strcat.jai.txt" data-jai="sources/statements/strcat.jai.txt" data-lua="sources/statements/strcat.lua.txt" aria-describedby="statements-strcat-what">Join two strings</a><span class="perf-what" role="tooltip" id="statements-strcat-what">Two short strings into a new one.</span></th><td><b>16.5&nbsp;ns</b></td><td class="perf-better"><b>15.2&nbsp;ns</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/field_read.jai.txt" data-jai="sources/statements/field_read.jai.txt" data-lua="sources/statements/field_read.lua.txt" aria-describedby="statements-field_read-what">Read a field</a><span class="perf-what" role="tooltip" id="statements-field_read-what">An int field of an object.</span></th><td><b>4.00&nbsp;ns</b></td><td class="perf-even"><b>3.88&nbsp;ns</b> <small>even</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/map_int.jai.txt" data-jai="sources/statements/map_int.jai.txt" data-lua="sources/statements/map_int.lua.txt" aria-describedby="statements-map_int-what">Read a map by number</a><span class="perf-what" role="tooltip" id="statements-map_int-what">From a map&lt;int, int&gt; of 1,024 entries.</span></th><td><b>8.50&nbsp;ns</b></td><td class="perf-even"><b>8.33&nbsp;ns</b> <small>even</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/fib.jai.txt" data-jai="sources/statements/fib.jai.txt" data-lua="sources/statements/fib.lua.txt" aria-describedby="statements-fib27-what">One call of a recursion</a><span class="perf-what" role="tooltip" id="statements-fib27-what">fib(27), divided by its calls.</span></th><td><b>8.41&nbsp;ns</b></td><td class="perf-worse"><b>9.64&nbsp;ns</b> <small>1.1× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/map_int_set.jai.txt" data-jai="sources/statements/map_int_set.jai.txt" data-lua="sources/statements/map_int_set.lua.txt" aria-describedby="statements-map_int_set-what">Write a map by number</a><span class="perf-what" role="tooltip" id="statements-map_int_set-what">Into a map&lt;int, int&gt; of 1,024 entries.</span></th><td><b>7.50&nbsp;ns</b></td><td class="perf-worse"><b>8.78&nbsp;ns</b> <small>1.2× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/map_str.jai.txt" data-jai="sources/statements/map_str.jai.txt" data-lua="sources/statements/map_str.lua.txt" aria-describedby="statements-map_str-what">Read a map by name</a><span class="perf-what" role="tooltip" id="statements-map_str-what">From a map&lt;string, int&gt; of 1,024 entries.</span></th><td><b>12&nbsp;ns</b></td><td class="perf-worse"><b>16.7&nbsp;ns</b> <small>1.4× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/field_write.jai.txt" data-jai="sources/statements/field_write.jai.txt" data-lua="sources/statements/field_write.lua.txt" aria-describedby="statements-field_write-what">Write a field</a><span class="perf-what" role="tooltip" id="statements-field_write-what">An int field of an object.</span></th><td><b>3.00&nbsp;ns</b></td><td class="perf-worst"><b>4.55&nbsp;ns</b> <small>1.5× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/closure.jai.txt" data-jai="sources/statements/closure.jai.txt" data-lua="sources/statements/closure.lua.txt" aria-describedby="statements-closure-what">Call a lambda in a variable</a><span class="perf-what" role="tooltip" id="statements-closure-what">A lambda of one line, kept in a local variable.</span></th><td><b>11&nbsp;ns</b></td><td class="perf-worst"><b>17.5&nbsp;ns</b> <small>1.6× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/list_walk.jai.txt" data-jai="sources/statements/list_walk.jai.txt" data-lua="sources/statements/list_walk.lua.txt" aria-describedby="statements-list_walk-what">Follow a linked list</a><span class="perf-what" role="tooltip" id="statements-list_walk-what">One step: read a value, go to the next node.</span></th><td><b>7.50&nbsp;ns</b></td><td class="perf-worst"><b>14.1&nbsp;ns</b> <small>1.9× slower</small></td></tr>
+</tbody>
+<tfoot><tr><th scope="row">Average</th><td></td><td class="perf-better"><b>1.3× faster</b></td></tr></tfoot>
+</table>
+<details class="perf-more"><summary>27 more, all counted in the average</summary>
+<table class="perf-table">
+<thead><tr><th scope="col">Operation</th><th scope="col">Lua 5.4</th><th scope="col">JaiScript</th></tr></thead>
+<tbody>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/call0.jai.txt" data-jai="sources/statements/call0.jai.txt" data-lua="sources/statements/call0.lua.txt" aria-describedby="statements-call0-what">Call it without arguments</a><span class="perf-what" role="tooltip" id="statements-call0-what">A function of one line.</span></th><td><b>10&nbsp;ns</b></td><td class="perf-best"><b>2.47&nbsp;ns</b> <small>4.0× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/call3.jai.txt" data-jai="sources/statements/call3.jai.txt" data-lua="sources/statements/call3.lua.txt" aria-describedby="statements-call3-what">Call it with three arguments</a><span class="perf-what" role="tooltip" id="statements-call3-what">A function of one line.</span></th><td><b>14.5&nbsp;ns</b></td><td class="perf-best"><b>3.61&nbsp;ns</b> <small>4.0× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/ncall3.jai.txt" data-jai="sources/statements/ncall3.jai.txt" data-lua="sources/statements/ncall3.lua.txt" aria-describedby="statements-ncall3-what">Call a longer function, three arguments</a><span class="perf-what" role="tooltip" id="statements-ncall3-what">A switch in its body keeps JaiScript from copying it into the loop.</span></th><td><b>14.5&nbsp;ns</b></td><td class="perf-best"><b>4.74&nbsp;ns</b> <small>3.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/hmethod_get.jai.txt" data-jai="sources/statements/hmethod_get.jai.txt" data-lua="sources/statements/hmethod_get.lua.txt" aria-describedby="statements-hmethod_get-what">Read through a getter, shared</a><span class="perf-what" role="tooltip" id="statements-hmethod_get-what">On an object held by a shared_ptr.</span></th><td><b>17&nbsp;ns</b></td><td class="perf-best"><b>5.87&nbsp;ns</b> <small>2.9× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/ncall1.jai.txt" data-jai="sources/statements/ncall1.jai.txt" data-lua="sources/statements/ncall1.lua.txt" aria-describedby="statements-ncall1-what">Call a longer function</a><span class="perf-what" role="tooltip" id="statements-ncall1-what">A switch in its body keeps JaiScript from copying it into the loop.</span></th><td><b>11.5&nbsp;ns</b></td><td class="perf-best"><b>4.07&nbsp;ns</b> <small>2.8× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/method_get.jai.txt" data-jai="sources/statements/method_get.jai.txt" data-lua="sources/statements/method_get.lua.txt" aria-describedby="statements-method_get-what">Read through a getter</a><span class="perf-what" role="tooltip" id="statements-method_get-what">On an object held by value.</span></th><td><b>16.5&nbsp;ns</b></td><td class="perf-best"><b>5.88&nbsp;ns</b> <small>2.8× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/hmethod_inc.jai.txt" data-jai="sources/statements/hmethod_inc.jai.txt" data-lua="sources/statements/hmethod_inc.lua.txt" aria-describedby="statements-hmethod_inc-what">Call a method that writes</a><span class="perf-what" role="tooltip" id="statements-hmethod_inc-what">A method of one line that changes its object.</span></th><td><b>20.5&nbsp;ns</b></td><td class="perf-best"><b>7.50&nbsp;ns</b> <small>2.7× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/nmethod.jai.txt" data-jai="sources/statements/nmethod.jai.txt" data-lua="sources/statements/nmethod.lua.txt" aria-describedby="statements-nmethod-what">Call a longer method</a><span class="perf-what" role="tooltip" id="statements-nmethod-what">A switch in its body keeps JaiScript from copying it into the loop.</span></th><td><b>19&nbsp;ns</b></td><td class="perf-best"><b>7.41&nbsp;ns</b> <small>2.6× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/nsetter.jai.txt" data-jai="sources/statements/nsetter.jai.txt" data-lua="sources/statements/nsetter.lua.txt" aria-describedby="statements-nsetter-what">Set through a longer method</a><span class="perf-what" role="tooltip" id="statements-nsetter-what">A switch in its body keeps JaiScript from copying it into the loop.</span></th><td><b>16&nbsp;ns</b></td><td class="perf-best"><b>7.55&nbsp;ns</b> <small>2.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/valobj.jai.txt" data-jai="sources/statements/valobj.jai.txt" data-lua="sources/statements/valobj.lua.txt" aria-describedby="statements-valobj-what">Make an object, by value</a><span class="perf-what" role="tooltip" id="statements-valobj-what">A new object in a local variable, and dropped again.</span></th><td><b>94.5&nbsp;ns</b></td><td class="perf-better"><b>65.1&nbsp;ns</b> <small>1.5× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/while.jai.txt" data-jai="sources/statements/while.jai.txt" data-lua="sources/statements/while.lua.txt" aria-describedby="statements-while-what">while loop</a><span class="perf-what" role="tooltip" id="statements-while-what">A sum in a while loop.</span></th><td><b>3.50&nbsp;ns</b></td><td class="perf-better"><b>2.47&nbsp;ns</b> <small>1.4× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/arr_write.jai.txt" data-jai="sources/statements/arr_write.jai.txt" data-lua="sources/statements/arr_write.lua.txt" aria-describedby="statements-arr_write-what">Write an array element</a><span class="perf-what" role="tooltip" id="statements-arr_write-what">Into an array&lt;int&gt;.</span></th><td><b>5.00&nbsp;ns</b></td><td class="perf-better"><b>3.66&nbsp;ns</b> <small>1.4× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/float.jai.txt" data-jai="sources/statements/float.jai.txt" data-lua="sources/statements/float.lua.txt" aria-describedby="statements-float-what">Float arithmetic</a><span class="perf-what" role="tooltip" id="statements-float-what">A product and a sum, on float.</span></th><td><b>3.50&nbsp;ns</b></td><td class="perf-better"><b>2.76&nbsp;ns</b> <small>1.3× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/branch.jai.txt" data-jai="sources/statements/branch.jai.txt" data-lua="sources/statements/branch.lua.txt" aria-describedby="statements-branch-what">if and else</a><span class="perf-what" role="tooltip" id="statements-branch-what">One test, one of two additions.</span></th><td><b>5.50&nbsp;ns</b></td><td class="perf-better"><b>4.42&nbsp;ns</b> <small>1.2× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/vararr_read.jai.txt" data-jai="sources/statements/vararr_read.jai.txt" data-lua="sources/statements/vararr_read.lua.txt" aria-describedby="statements-vararr_read-what">Read an element of any type</a><span class="perf-what" role="tooltip" id="statements-vararr_read-what">From an array&lt;var&gt;.</span></th><td><b>6.00&nbsp;ns</b></td><td class="perf-better"><b>5.17&nbsp;ns</b> <small>1.2× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/arith_var.jai.txt" data-jai="sources/statements/arith_var.jai.txt" data-lua="sources/statements/arith_var.lua.txt" aria-describedby="statements-arith_var-what">Integer arithmetic, untyped</a><span class="perf-what" role="tooltip" id="statements-arith_var-what">The same on var.</span></th><td><b>4.00&nbsp;ns</b></td><td class="perf-better"><b>3.58&nbsp;ns</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/objarr_field.jai.txt" data-jai="sources/statements/objarr_field.jai.txt" data-lua="sources/statements/objarr_field.lua.txt" aria-describedby="statements-objarr_field-what">Read a field of an array&#x27;s object</a><span class="perf-what" role="tooltip" id="statements-objarr_field-what">From an array that holds its objects by value.</span></th><td><b>8.50&nbsp;ns</b></td><td class="perf-better"><b>7.76&nbsp;ns</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/global.jai.txt" data-jai="sources/statements/global.jai.txt" data-lua="sources/statements/global.lua.txt" aria-describedby="statements-global-what">Read a global</a><span class="perf-what" role="tooltip" id="statements-global-what">A global int added to a sum.</span></th><td><b>4.00&nbsp;ns</b></td><td class="perf-better"><b>3.68&nbsp;ns</b> <small>1.1× faster</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/add_int.jai.txt" data-jai="sources/statements/add_int.jai.txt" data-lua="sources/statements/add_int.lua.txt" aria-describedby="statements-add_int-what">Add</a><span class="perf-what" role="tooltip" id="statements-add_int-what">A sum of ints.</span></th><td><b>2.00&nbsp;ns</b></td><td class="perf-worse"><b>2.14&nbsp;ns</b> <small>1.1× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/add_var.jai.txt" data-jai="sources/statements/add_var.jai.txt" data-lua="sources/statements/add_var.lua.txt" aria-describedby="statements-add_var-what">Add, untyped</a><span class="perf-what" role="tooltip" id="statements-add_var-what">The same on var.</span></th><td><b>2.00&nbsp;ns</b></td><td class="perf-worse"><b>2.15&nbsp;ns</b> <small>1.1× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/hfield_read.jai.txt" data-jai="sources/statements/hfield_read.jai.txt" data-lua="sources/statements/hfield_read.lua.txt" aria-describedby="statements-hfield_read-what">Read a field, shared</a><span class="perf-what" role="tooltip" id="statements-hfield_read-what">The same through a shared_ptr.</span></th><td><b>3.50&nbsp;ns</b></td><td class="perf-worse"><b>3.87&nbsp;ns</b> <small>1.1× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/harr_field.jai.txt" data-jai="sources/statements/harr_field.jai.txt" data-lua="sources/statements/harr_field.lua.txt" aria-describedby="statements-harr_field-what">Read a field of an array&#x27;s shared object</a><span class="perf-what" role="tooltip" id="statements-harr_field-what">From an array of shared_ptr.</span></th><td><b>8.00&nbsp;ns</b></td><td class="perf-worse"><b>9.08&nbsp;ns</b> <small>1.1× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/empty.jai.txt" data-jai="sources/statements/empty.jai.txt" data-lua="sources/statements/empty.lua.txt" aria-describedby="statements-empty-what">Empty loop</a><span class="perf-what" role="tooltip" id="statements-empty-what">Counting alone. Every row here includes it.</span></th><td><b>1.50&nbsp;ns</b></td><td class="perf-worse"><b>1.96&nbsp;ns</b> <small>1.3× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/vararr_write.jai.txt" data-jai="sources/statements/vararr_write.jai.txt" data-lua="sources/statements/vararr_write.lua.txt" aria-describedby="statements-vararr_write-what">Write an element of any type</a><span class="perf-what" role="tooltip" id="statements-vararr_write-what">Into an array&lt;var&gt;.</span></th><td><b>5.00&nbsp;ns</b></td><td class="perf-worse"><b>6.71&nbsp;ns</b> <small>1.3× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/harr_load.jai.txt" data-jai="sources/statements/harr_load.jai.txt" data-lua="sources/statements/harr_load.lua.txt" aria-describedby="statements-harr_load-what">Hold an array&#x27;s shared object, then read</a><span class="perf-what" role="tooltip" id="statements-harr_load-what">The same through a const auto&amp;.</span></th><td><b>8.50&nbsp;ns</b></td><td class="perf-worse"><b>12.3&nbsp;ns</b> <small>1.4× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/hfield_write.jai.txt" data-jai="sources/statements/hfield_write.jai.txt" data-lua="sources/statements/hfield_write.lua.txt" aria-describedby="statements-hfield_write-what">Write a field, shared</a><span class="perf-what" role="tooltip" id="statements-hfield_write-what">The same through a shared_ptr.</span></th><td><b>3.00&nbsp;ns</b></td><td class="perf-worst"><b>4.53&nbsp;ns</b> <small>1.5× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="sources/statements/streq.jai.txt" data-jai="sources/statements/streq.jai.txt" data-lua="sources/statements/streq.lua.txt" aria-describedby="statements-streq-what">Compare strings</a><span class="perf-what" role="tooltip" id="statements-streq-what">An array's string with a constant, eight different strings.</span></th><td><b>7.00&nbsp;ns</b></td><td class="perf-worst"><b>11.9&nbsp;ns</b> <small>1.7× slower</small></td></tr>
+</tbody>
+</table>
+</details>
+<!-- /table -->
+</div>
+<div class="tab-panel" id="numbers-embedding" role="tabpanel" aria-labelledby="numbers-tab-embedding" tabindex="0">
+<!-- table: embedding -->
+<h3 id="embedding">What a host pays<a class="hlink" href="#embedding" aria-label="link">&#8203;</a></h3>
+<p>JaiScript loads slower because it checks the whole program. An engine takes more memory to start with, an array of objects less.</p>
+<table class="perf-table">
+<thead><tr><th scope="col">Cost</th><th scope="col">Lua 5.4</th><th scope="col">JaiScript</th></tr></thead>
+<tbody>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript_benchmarks/tree/main/benchmarks/sol2_comparison.cpp" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/benchmarks/sol2_comparison.cpp" aria-describedby="embedding-host_call-what">C++ runs a line of script</a><span class="perf-what" role="tooltip" id="embedding-host_call-what">add(5, 3), compiled once and run from C++: a jaibite in JaiScript, a loaded chunk through sol2 in Lua.</span></th><td><b>0.04&nbsp;µs</b></td><td class="perf-worst"><b>0.38&nbsp;µs</b> <small>11× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript_benchmarks/tree/main/benchmarks/sol2_comparison.cpp" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/benchmarks/sol2_comparison.cpp" aria-describedby="embedding-bound_tree-what">Script works on C++ objects</a><span class="perf-what" role="tooltip" id="embedding-bound_tree-what">A script builds a tree of 15 bound C++ nodes, turns and sums it: about 60 calls to C++ and as many reads of C++ fields.</span></th><td><b>2.92&nbsp;µs</b></td><td class="perf-worst"><b>7.88&nbsp;µs</b> <small>2.7× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-jai="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" aria-describedby="embedding-load-what">Load twelve programs</a><span class="perf-what" role="tooltip" id="embedding-load-what">The twelve benchmark programs, 55 KB of source, made ready to run: JaiScript from its .jaibite files, Lua from the text.</span></th><td><b>1.12&nbsp;ms</b></td><td class="perf-worst"><b>29.0&nbsp;ms</b> <small>26× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-jai="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" aria-describedby="embedding-load_first-what">Load them the first time</a><span class="perf-what" role="tooltip" id="embedding-load_first-what">The same from the source text, which JaiScript checks and compiles.</span></th><td class="perf-none">&ndash;</td><td><b>51.9&nbsp;ms</b></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-jai="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" aria-describedby="embedding-start-what">Start and stop</a><span class="perf-what" role="tooltip" id="embedding-start-what">The stand-alone program with an empty script, from start to exit.</span></th><td><b>3.63&nbsp;ms</b></td><td class="perf-worst"><b>5.81&nbsp;ms</b> <small>1.6× slower</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-jai="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" aria-describedby="embedding-memory_empty-what">Memory, empty script</a><span class="perf-what" role="tooltip" id="embedding-memory_empty-what">Private memory at its highest, with the standard library loaded.</span></th><td><b>0.68&nbsp;MB</b></td><td class="perf-worst"><b>2.45&nbsp;MB</b> <small>3.6× more</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-jai="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" aria-describedby="embedding-memory_json-what">Memory, JSON in script</a><span class="perf-what" role="tooltip" id="embedding-memory_json-what">The highest private memory of the JSON program.</span></th><td><b>4.61&nbsp;MB</b></td><td class="perf-worst"><b>10.2&nbsp;MB</b> <small>2.2× more</small></td></tr>
+<tr><th scope="row"><a class="perf-name" href="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-jai="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" data-lua="https://github.com/Devacor/jaiscript_benchmarks/tree/main/embedding" aria-describedby="embedding-memory_spatial-what">Memory, crowd of 100,000</a><span class="perf-what" role="tooltip" id="embedding-memory_spatial-what">The highest private memory of the crowd: JaiScript keeps the objects side by side in one array.</span></th><td><b>49.4&nbsp;MB</b></td><td class="perf-better"><b>26.8&nbsp;MB</b> <small>1.8× less</small></td></tr>
+</tbody>
+</table>
+<!-- /table -->
+</div>
+</div>
+<h2 id="how-it-was-measured">How it was measured<a class="hlink" href="#how-it-was-measured" aria-label="link">&#8203;</a></h2>
+<p>On <span data-perf="about.machine">an Intel Core Ultra 9 285HX under Windows 11</span>, <span data-perf="about.measured">26 December 2026</span>: JaiScript <span data-perf="about.jaiscript">0.8.0</span> built with Visual Studio in Release, against Lua
+<span data-perf="about.lua">5.4.8</span> (<span data-perf="about.lua_kernels">5.5.1</span> for the small programs). A program or a game is timed as you would run it, from the start of the process to its
+exit. The two take turns on one performance core for five rounds, three for the games, and the best round counts. Averages are geometric means.</p>
+<p>Each side is written the way its language is usually written. Where one side did work the other did not, it was repaired, and
+the two print the same answer. Two scenes come out a shade apart in a few pixels, because Lua computes its own
+<code>sin</code> and <code>exp</code>: MAELSTROM and JaiScript Intro. The programs, the games and the scripts that time them are in the
+<a href="https://github.com/Devacor/jaiscript_benchmarks">jaiscript_benchmarks</a> repository; the small programs come from
+daScript's <a href="https://github.com/borisbat/dasProfile">dasProfile</a>.</p>
+<h2 id="writing-fast-scripts">Writing fast scripts<a class="hlink" href="#writing-fast-scripts" aria-label="link">&#8203;</a></h2>
+<p>Five habits that pay, each timed on the same machine. Run them here too. A sample in the browser has one
+thread and a slower engine, so the gaps are smaller there, and the engine is still being compiled during the first run: press Run twice.</p>
+<details><summary>timed.jai, the timer every sample includes</summary>
+<div class="codeblock cb-jai" data-file="timed.jai"><span class="cb-label">jaiscript &mdash; timed.jai</span><pre><code class="lang-jai">// The best run in a third of a second, in milliseconds.
+void timed(function body) {
+	time::stopwatch watch;
+	float best = 1000000.0;
+	float spent = 0.0;
+	while (spent &lt; 300.0) {
+		watch.start();
+		body();
+		float ms = watch.elapsed() * 1000.0;
+		best = math::min(best, ms);
+		spent += ms;
+	}
+	print(&quot;{:.2f} ms&quot;, best);
+}</code></pre></div>
+</details>
+<h3 id="give-values-their-types">Give values their types<a class="hlink" href="#give-values-their-types" aria-label="link">&#8203;</a></h3>
+<p>A typed value is read directly, a <code>var</code> is first asked what it holds. <code>auto</code> takes its type from the right side and costs what the spelled type costs.</p>
+<div class="tabs">
+<div class="tab-list" role="tablist" aria-label="Give values their types: fast and slow" hidden>
+<button type="button" role="tab" id="habit-types-tab-fast" aria-controls="habit-types-fast" aria-selected="true">Types &middot; <span data-perf="sample.types_fast">1.32&nbsp;ms</span></button>
+<button type="button" role="tab" id="habit-types-tab-slow" aria-controls="habit-types-slow" aria-selected="false">var &middot; <span data-perf="sample.types_slow">2.13&nbsp;ms</span></button>
+</div>
+<div class="tab-panel" id="habit-types-fast" role="tabpanel" aria-labelledby="habit-types-tab-fast" tabindex="0">
+<div class="codeblock cb-jai" data-timing="types_fast" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+class Body {
+	float x = 0.0;
+	float speed = 1.0;
+}
+
+void step(array&lt;Body&gt;&amp; bodies, float dt) {
+	for (Body&amp; body : bodies) { body.x += body.speed * dt; }
+}
+
+array&lt;Body&gt; bodies;
+bodies.resize(100000);
+timed([]() { step(bodies, 0.1); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">1.32 ms</code></pre></div>
+</div>
+<div class="tab-panel" id="habit-types-slow" role="tabpanel" aria-labelledby="habit-types-tab-slow" tabindex="0">
+<div class="codeblock cb-jai" data-timing="types_slow" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+class Body {
+	var x = 0.0;
+	var speed = 1.0;
+}
+
+void step(var&amp; bodies, var dt) {
+	for (var&amp; body : bodies) { body.x += body.speed * dt; }
+}
+
+array&lt;var&gt; bodies;
+for (int i = 0; i &lt; 100000; ++i) { bodies.push(Body()); }
+timed([]() { step(bodies, 0.1); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">2.13 ms</code></pre></div>
+</div>
+</div>
+<h3 id="use-a-class-for-a-record">Use a class for a record<a class="hlink" href="#use-a-class-for-a-record" aria-label="link">&#8203;</a></h3>
+<p>A field is found when the script loads, a map's key each time it is read.</p>
+<div class="tabs">
+<div class="tab-list" role="tablist" aria-label="Use a class for a record: fast and slow" hidden>
+<button type="button" role="tab" id="habit-records-tab-fast" aria-controls="habit-records-fast" aria-selected="true">Class &middot; <span data-perf="sample.records_fast">0.23&nbsp;ms</span></button>
+<button type="button" role="tab" id="habit-records-tab-slow" aria-controls="habit-records-slow" aria-selected="false">Map &middot; <span data-perf="sample.records_slow">0.67&nbsp;ms</span></button>
+</div>
+<div class="tab-panel" id="habit-records-fast" role="tabpanel" aria-labelledby="habit-records-tab-fast" tabindex="0">
+<div class="codeblock cb-jai" data-timing="records_fast" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+class Item {
+	int price = 0;
+	int count = 0;
+}
+
+int worth(const array&lt;Item&gt;&amp; items) {
+	int total = 0;
+	for (const Item&amp; item : items) { total += item.price * item.count; }
+	return total;
+}
+
+array&lt;Item&gt; items;
+for (int i = 0; i &lt; 20000; ++i) { items.push(Item{i % 90, 3}); }
+timed([]() { worth(items); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">0.23 ms</code></pre></div>
+</div>
+<div class="tab-panel" id="habit-records-slow" role="tabpanel" aria-labelledby="habit-records-tab-slow" tabindex="0">
+<div class="codeblock cb-jai" data-timing="records_slow" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+int worth(const array&lt;map&lt;string, int&gt;&gt;&amp; items) {
+	int total = 0;
+	for (const auto&amp; item : items) { total += item[&quot;price&quot;] * item[&quot;count&quot;]; }
+	return total;
+}
+
+array&lt;map&lt;string, int&gt;&gt; items;
+for (int i = 0; i &lt; 20000; ++i) { items.push({&quot;price&quot;: i % 90, &quot;count&quot;: 3}); }
+timed([]() { worth(items); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">0.67 ms</code></pre></div>
+</div>
+</div>
+<h3 id="change-things-in-place">Change things in place<a class="hlink" href="#change-things-in-place" aria-label="link">&#8203;</a></h3>
+<p>A value parameter that is changed is a copy, and so is a <code>for</code> variable without <code>&amp;</code>. A value parameter that is only read costs no copy.</p>
+<div class="tabs">
+<div class="tab-list" role="tablist" aria-label="Change things in place: fast and slow" hidden>
+<button type="button" role="tab" id="habit-copies-tab-fast" aria-controls="habit-copies-fast" aria-selected="true">In place &middot; <span data-perf="sample.copies_fast">0.10&nbsp;ms</span></button>
+<button type="button" role="tab" id="habit-copies-tab-slow" aria-controls="habit-copies-slow" aria-selected="false">Copied &middot; <span data-perf="sample.copies_slow">1.96&nbsp;ms</span></button>
+</div>
+<div class="tab-panel" id="habit-copies-fast" role="tabpanel" aria-labelledby="habit-copies-tab-fast" tabindex="0">
+<div class="codeblock cb-jai" data-timing="copies_fast" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+class Player {
+	string name = &quot;Grub&quot;;
+	array&lt;int&gt; pack = [3, 1, 4, 1, 5, 9, 2, 6];
+	int health = 100;
+}
+
+void hit(Player&amp; player) { player.health -= 1; }
+
+void fight(array&lt;Player&gt;&amp; players) {
+	for (auto&amp; player : players) { hit(player); }
+}
+
+array&lt;Player&gt; players;
+players.resize(5000);
+timed([]() { fight(players); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">0.10 ms</code></pre></div>
+</div>
+<div class="tab-panel" id="habit-copies-slow" role="tabpanel" aria-labelledby="habit-copies-tab-slow" tabindex="0">
+<div class="codeblock cb-jai" data-timing="copies_slow" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+class Player {
+	string name = &quot;Grub&quot;;
+	array&lt;int&gt; pack = [3, 1, 4, 1, 5, 9, 2, 6];
+	int health = 100;
+}
+
+Player hit(Player player) { player.health -= 1; return player; }
+
+void fight(array&lt;Player&gt;&amp; players) {
+	for (int i = 0; i &lt; players.size(); ++i) { players[i] = hit(players[i]); }
+}
+
+array&lt;Player&gt; players;
+players.resize(5000);
+timed([]() { fight(players); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">1.96 ms</code></pre></div>
+</div>
+</div>
+<h3 id="append-to-one-string">Append to one string<a class="hlink" href="#append-to-one-string" aria-label="link">&#8203;</a></h3>
+<p><code>+=</code> grows the string where it is. Collecting pieces to <code>join</code> them, a habit from other languages, makes each piece first.</p>
+<div class="tabs">
+<div class="tab-list" role="tablist" aria-label="Append to one string: fast and slow" hidden>
+<button type="button" role="tab" id="habit-text-tab-fast" aria-controls="habit-text-fast" aria-selected="true">Append &middot; <span data-perf="sample.text_fast">0.59&nbsp;ms</span></button>
+<button type="button" role="tab" id="habit-text-tab-slow" aria-controls="habit-text-slow" aria-selected="false">Join &middot; <span data-perf="sample.text_slow">2.46&nbsp;ms</span></button>
+</div>
+<div class="tab-panel" id="habit-text-fast" role="tabpanel" aria-labelledby="habit-text-tab-fast" tabindex="0">
+<div class="codeblock cb-jai" data-timing="text_fast" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+string csv(int rows) {
+	string out;
+	for (int i = 0; i &lt; rows; ++i) { out += `${i},${i * i}\n`; }
+	return out;
+}
+
+timed([]() { csv(10000); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">0.59 ms</code></pre></div>
+</div>
+<div class="tab-panel" id="habit-text-slow" role="tabpanel" aria-labelledby="habit-text-tab-slow" tabindex="0">
+<div class="codeblock cb-jai" data-timing="text_slow" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+string csv(int rows) {
+	array&lt;string&gt; lines;
+	for (int i = 0; i &lt; rows; ++i) { lines.push(`${i},${i * i}\n`); }
+	return lines.join(&quot;&quot;);
+}
+
+timed([]() { csv(10000); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">2.46 ms</code></pre></div>
+</div>
+</div>
+<h3 id="put-bulk-work-on-every-core">Put bulk work on every core<a class="hlink" href="#put-bulk-work-on-every-core" aria-label="link">&#8203;</a></h3>
+<p><code>parallel_for</code> runs its passes on every core, here on eight. In this page the engine has one, so the pair comes out about even. What a body may do is in <a href="../guide/16-parallel.html">Parallel Loops</a>.</p>
+<div class="tabs">
+<div class="tab-list" role="tablist" aria-label="Put bulk work on every core: fast and slow" hidden>
+<button type="button" role="tab" id="habit-cores-tab-fast" aria-controls="habit-cores-fast" aria-selected="true">parallel_for &middot; <span data-perf="sample.cores_fast">0.49&nbsp;ms</span></button>
+<button type="button" role="tab" id="habit-cores-tab-slow" aria-controls="habit-cores-slow" aria-selected="false">for &middot; <span data-perf="sample.cores_slow">4.52&nbsp;ms</span></button>
+</div>
+<div class="tab-panel" id="habit-cores-fast" role="tabpanel" aria-labelledby="habit-cores-tab-fast" tabindex="0">
+<div class="codeblock cb-jai" data-timing="cores_fast" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+void wave(array&lt;float&gt;&amp; heights) {
+	parallel_for (int i = 0; i &lt; heights.size(); ++i) {
+		heights[i] = math::sin(i * 0.01) * math::cos(i * 0.02);
+	}
+}
+
+array&lt;float&gt; heights(200000, 0.0);
+timed([]() { wave(heights); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">0.49 ms</code></pre></div>
+</div>
+<div class="tab-panel" id="habit-cores-slow" role="tabpanel" aria-labelledby="habit-cores-tab-slow" tabindex="0">
+<div class="codeblock cb-jai" data-timing="cores_slow" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include &quot;timed.jai&quot;;
+
+void wave(array&lt;float&gt;&amp; heights) {
+	for (int i = 0; i &lt; heights.size(); ++i) {
+		heights[i] = math::sin(i * 0.01) * math::cos(i * 0.02);
+	}
+}
+
+array&lt;float&gt; heights(200000, 0.0);
+timed([]() { wave(heights); });</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">4.52 ms</code></pre></div>
+</div>
+</div>
+<h3 id="what-costs-almost-nothing">What costs almost nothing<a class="hlink" href="#what-costs-almost-nothing" aria-label="link">&#8203;</a></h3>
+<ul>
+<li>Small functions, methods and getters: a call takes one to three nanoseconds.</li>
+<li><code>const</code>, <code>private</code>, namespaces and modules: all are settled when the script loads.</li>
+<li>A <code>shared_ptr</code> in front of an object: its fields and methods cost what a local object's cost.</li>
+<li>An execution budget, and a debugger that waits for someone to attach.</li>
+</ul>
+<p>To see where a script's own time goes, run it with <code>--profile</code>: <a href="../guide/22-profiling.html">Profiling a Script</a>.
+What a C++ host pays, and the settings that change it, is in <a href="../embedding/11-performance.html">Performance for Hosts</a>.</p>
+</article>
+</main>
+</div>
+<footer class="site-footer">
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
+</footer>
+<script src="../assets/search-index.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

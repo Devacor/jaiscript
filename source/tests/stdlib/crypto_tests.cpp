@@ -254,7 +254,7 @@ public:
 			check_eq(std::string("ba7816bf 4"), engine->execute("`${crypto::sha256(\"abc\").substr(0, 8)} ${crypto::random_bytes(4).size()}`;").as<std::string>());
 		});
 
-		test("the_pure_functions_and_secure_randomness_run_in_parallel_bodies_and_sha256_file_stays_serial", [this, caught]() {
+		test("the_functions_and_secure_randomness_run_in_parallel_bodies", [this, caught]() {
 			const std::string source = R"(
 				array<string> texts = [];
 				for (int i = 0; i < 3000; ++i) { texts.push(`<${i}> & '${i}'`); }
@@ -272,8 +272,9 @@ public:
 				engine->parallel_thread_count(workers);
 				check_eq(std::string("true true 8,8,8,8,8,8,8,8"), engine->execute(source).as<std::string>(), "workers " + std::to_string(workers));
 			}
+			// a body hashes a file as the calling thread does, and its failure reads the same text
 			check_true(caught("array<string> paths = [\"a\"]; parallel_for (auto& p : paths) { p = crypto::sha256_file(p); }")
-			               .find("parallel_for: crypto::sha256_file cannot be called in a parallel body (it reads a file)") != std::string::npos);
+			               .find("Cannot read file 'a': not found") != std::string::npos);
 		});
 	}
 };

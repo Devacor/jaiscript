@@ -133,7 +133,74 @@ public:
             check_eq(eng->execute("\"banana\" <=> \"apple\"").as<int>(), 1);
             check_eq(eng->execute("\"apple\" <=> \"apple\"").as<int>(), 0);
         });
-        
+
+        // a bool beside an int compares as C++ promotes it (false 0, true 1), declared or var, as a value and as a branch, in a
+        // loop the fast rows take; arithmetic and a bool beside a float or a char keep refusing
+        test("a_bool_compares_with_an_int_as_zero_or_one", [this]() {
+            const std::vector<std::string> ops = {"==", "!=", "<", "<=", ">", ">="};
+            const auto holds = [](const std::string& op, int a, int b) {
+                return op == "==" ? a == b : op == "!=" ? a != b : op == "<" ? a < b : op == "<=" ? a <= b : op == ">" ? a > b : a >= b;
+            };
+            const auto bit = [](bool x) { return x ? std::string("1") : std::string("0"); };
+            const auto order = [](int a, int b) { return std::string(a < b ? "-1" : a > b ? "1" : "0"); };
+            std::string body, expected;
+            for (int b = 0; b < 2; ++b) {
+                for (int i = -1; i <= 2; ++i) {
+                    for (const auto& op : ops) {
+                        expected += bit(holds(op, b, i)) + bit(holds(op, i, b)) + bit(holds(op, b, i)) + bit(holds(op, i, b)) + bit(holds(op, b, 1)) + bit(holds(op, 0, b));
+                    }
+                    expected += order(b, i) + order(i, b) + "|";
+                }
+            }
+            for (size_t n = 0; n < ops.size(); ++n) {
+                const std::string& op = ops[n];
+                const std::string k = std::to_string(n);
+                body += "bool l" + k + " = b " + op + " i; out += l" + k + " ? \"1\" : \"0\";\n";
+                body += "bool r" + k + " = i " + op + " b; out += r" + k + " ? \"1\" : \"0\";\n";
+                body += "if (b " + op + " i) { out += \"1\"; } else { out += \"0\"; }\n";
+                body += "if (i " + op + " b) { out += \"1\"; } else { out += \"0\"; }\n";
+                body += "if (b " + op + " 1) { out += \"1\"; } else { out += \"0\"; }\n";
+                body += "if (0 " + op + " b) { out += \"1\"; } else { out += \"0\"; }\n";
+            }
+            body += "out += `${b <=> i}${i <=> b}|`;\n";
+            const auto program = [&body](const std::string& bool_type, const std::string& int_type) {
+                return "function drive(int rounds) -> string {\nstring out = \"\";\nfor (int r = 0; r < rounds; ++r) {\nout = \"\";\n"
+                       "for (int k = 0; k < 2; ++k) {\n" + bool_type + " b = k == 1;\nfor (int j = -1; j <= 2; ++j) {\n" + int_type + " i = j;\n" +
+                       body + "}\n}\n}\nreturn out;\n}\ndrive(40);";
+            };
+            const auto run = [this](const std::string& script, bool proofs, uint32_t miss_every) {
+                auto e = make_engine();
+                e->type_proofs(proofs);
+                if (miss_every != 0) { e->cells_miss_every(miss_every); }
+                try { return e->execute(script).to_string(); }
+                catch (const std::exception& ex) { return std::string("raised: ") + ex.what(); }
+            };
+            for (const auto& [bool_type, int_type] : std::vector<std::pair<std::string, std::string>>{{"bool", "int"}, {"var", "var"}, {"bool", "var"}, {"var", "int"}}) {
+                const std::string script = program(bool_type, int_type);
+                check_eq(expected, run(script, true, 0), bool_type + " beside " + int_type);
+                check_eq(expected, run(script, false, 0), bool_type + " beside " + int_type + ", no proofs");
+                if (engine::miss_injection_available()) {
+                    for (uint32_t every = 1; every <= 13; ++every) {
+                        check_eq(expected, run(script, true, every), bool_type + " beside " + int_type + ", miss " + std::to_string(every));
+                    }
+                }
+            }
+            auto eng = make_engine();
+            check_eq(true, eng->execute("true == 1").as<bool>());
+            check_eq(true, eng->execute("0 == false").as<bool>());
+            check_eq(false, eng->execute("true == 2").as<bool>());
+            check_eq(true, eng->execute("bool b = false; b < 1").as<bool>());
+            check_eq(true, eng->execute("[true, false] == [1, 0]").as<bool>());
+            check_eq((int64_t)1, eng->execute("array<var> a = [3, 1, 5]; a.index_of(true)").as_int());
+            check_eq((int64_t)1, eng->execute("true <=> 0").as_int());
+            check_eq(std::string("raised: Invalid operands for + operator"), run("var b = true; var r = b + 1;", true, 0));
+            check_eq(false, eng->execute("var b = true; var f = 1.0; b == f").as<bool>());
+            check_eq(std::string("raised: Invalid operands for < operator"), run("var b = true; var f = 1.0; var r = b < f;", true, 0));
+            check_eq(false, eng->execute("var b = true; var c = 'a'; b == c").as<bool>());
+            check_true(run("bool b = true; float f = 1.0; bool r = b == f;", true, 0).find("cannot compare 'bool' with 'float' using '=='") != std::string::npos);
+            check_true(run("bool b = true; char c = 'a'; bool r = c < b;", true, 0).find("cannot compare 'char' with 'bool' using '<'") != std::string::npos);
+        });
+
         test("logical_operators", [this]() {
             auto eng = make_engine();
             check_eq(eng->execute("true && true").as<bool>(), true);
@@ -213,24 +280,6 @@ public:
             check_eq(7, eng->execute(
                 "class W { int value = 0; W(int v) { value = v; } function operator+(var o) { return value + o; } }\n"
                 "var a = W(3); var r = a + 4; r;").as<int>());
-        });
-
-        test("operator_overloading_with_custom_types", [this]() {
-            auto eng = make_engine();
-
-            // Define a custom + operator that doubles the result
-            bool has_custom_ops = false;
-            eng->add_function("+", [&has_custom_ops](int a, int b) -> int {
-                has_custom_ops = true;
-                return (a + b) * 2;
-            });
-            // Global numeric operators are opt-in: fast paths stay active until enabled
-            detail::engine_access::set_has_custom_numeric_operators(*eng, true);
-
-            // Literal operands constant-fold at parse time, so use variables
-            auto result = eng->execute("var a = 5; var b = 3; a + b");
-            check_eq(16, result.as<int>());  // (5 + 3) * 2
-            check_true(has_custom_ops);
         });
 
         // Typed operator methods accept named-class

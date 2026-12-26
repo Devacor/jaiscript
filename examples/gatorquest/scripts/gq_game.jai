@@ -35,8 +35,8 @@ int screen_cols() { return FORCE_COLS > 0 ? FORCE_COLS : term_cols(); }
 int screen_rows() { return FORCE_ROWS > 0 ? FORCE_ROWS : term_rows(); }
 
 void layout(int cols, int rows) {
-	SCREEN_COLS = imax(60, cols);
-	SCREEN_ROWS = imax(20, rows);
+	SCREEN_COLS = math::max(60, cols);
+	SCREEN_ROWS = math::max(20, rows);
 	PANE_WIDTH = SCREEN_COLS >= 140 ? 38 : (SCREEN_COLS >= 100 ? 34 : 28);
 	VIEW_ROWS = SCREEN_ROWS - 1;
 	int vw = SCREEN_COLS - PANE_WIDTH;
@@ -85,7 +85,7 @@ int best_potion(ClientView& v) {
 	int best = -1;
 	int bestp = 0;
 	for (int i = 0; i < v.pack.size(); ++i) {
-		ItemDef d = ITEMS[v.pack[i].base];
+		const ItemDef& d = ITEMS[v.pack[i].base];
 		if (EFF_NAME[d.eff] == "heal" && d.pow > bestp) { best = i; bestp = d.pow; }
 	}
 	return best;
@@ -167,7 +167,7 @@ void on_menu_key(ClientView& v, string k) {
 		UI_MODE = "play";
 		return;
 	}
-	if (k == "up" || k == "w") { UI_SEL = UI_SEL > 0 ? UI_SEL - 1 : imax(0, n - 1); return; }
+	if (k == "up" || k == "w") { UI_SEL = UI_SEL > 0 ? UI_SEL - 1 : math::max(0, n - 1); return; }
 	if (k == "down" || k == "s") { UI_SEL = UI_SEL + 1 < n ? UI_SEL + 1 : 0; return; }
 	int arg = UI_SEL < n ? MENU_ARG[UI_SEL] : -1;
 	bool go = k == "enter" || k == "space" || k == "e";
@@ -519,8 +519,8 @@ string sketch_frame(ClientView& v) {
 		for (int x = 0; x < VW; ++x) {
 			int a = PIX[(r * 2) * VW + x];
 			int b = PIX[(r * 2 + 1) * VW + x];
-			int lum = (PAL_R[a] * 3 + PAL_G[a] * 5 + PAL_B[a] * 2 + PAL_R[b] * 3 + PAL_G[b] * 5 + PAL_B[b] * 2) / 20;
-			row += ramp.substr(iclamp(lum * 10 / 256, 0, 9), 1);
+			int lum = math::dot(PAL_RGB[a] + PAL_RGB[b], math::ivec3(3, 5, 2)) / 20;
+			row += ramp.substr(math::clamp(lum * 10 / 256, 0, 9), 1);
 		}
 		out += row + strip_sgr(pane[r]) + "\n";
 	}
@@ -572,8 +572,8 @@ int run_shots() {
 		if (t % every == 0 || t == ticks) {
 			render_frame(CV);
 			string name = dir + "/shot_t" + to_string(t);
-			file::write(name + ".ans", compose_frame(CV));
-			file::write(name + ".txt", sketch_frame(CV));
+			auto _ = file::write(name + ".ans", compose_frame(CV));
+			auto _ = file::write(name + ".txt", sketch_frame(CV));
 			png_write_canvas(name + ".png", 3);
 			shots = shots + 1;
 		}

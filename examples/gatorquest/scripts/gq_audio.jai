@@ -36,9 +36,9 @@ string synth(int wave, float f0, float f1, float secs, int vol, float attack, in
 	int held = 0;
 	for (int i = 0; i < n; ++i) {
 		float t = i / (n * 1.0);
-		float f = f0 + (f1 - f0) * t;
+		float f = math::lerp(f0, f1, t);
 		phase = phase + f / SFX_RATE;
-		if (phase >= 1.0) { phase = phase - math::floor(phase); }
+		if (phase >= 1.0) { phase = math::wrap(0.0, 1.0, phase); }
 		float s = 0.0;
 		if (wave == 0) { s = phase < 0.5 ? 1.0 : -1.0; }
 		else if (wave == 1) { s = phase * 2.0 - 1.0; }
@@ -55,21 +55,21 @@ string synth(int wave, float f0, float f1, float secs, int vol, float attack, in
 			s = held / 128.0;
 		}
 		float env = t < attack ? t / attack : 1.0 - (t - attack) / (1.0 - attack);
-		if (env < 0.0) { env = 0.0; }
+		env = math::max(env, 0.0);
 		int v = 128 + math::itrunc(s * env * vol * 1.2);
-		out += to_char(iclamp(v, 1, 255));
+		out += to_char(math::clamp(v, 1, 255));
 	}
 	return out;
 }
 
 // mix two sample strings (same rate), clipping
 string mix(string a, string b) {
-	int n = imax(a.size(), b.size());
+	int n = math::max(a.size(), b.size());
 	string out = "";
 	for (int i = 0; i < n; ++i) {
 		int x = i < a.size() ? (a[i] + 0) - 128 : 0;
 		int y = i < b.size() ? (b[i] + 0) - 128 : 0;
-		out += to_char(iclamp(128 + x + y, 1, 255));
+		out += to_char(math::clamp(128 + x + y, 1, 255));
 	}
 	return out;
 }
@@ -223,7 +223,7 @@ string midi_theme(int theme) {
 			int t = (bar * 16 + s) * step;
 			// bass: root on the beat, a fifth on beat three
 			if (s % 4 == 0) {
-				int bn = iclamp(chord_root - 12 + (s == 8 ? 7 : 0), 20, 100);
+				int bn = math::clamp(chord_root - 12 + (s == 8 ? 7 : 0), 20, 100);
 				at.push(t);
 				msg.push("" + to_char(0x91) + to_char(bn) + to_char(90));
 				at.push(t + step * 3);
@@ -236,8 +236,8 @@ string midi_theme(int theme) {
 			if (bar % 4 == 3 && s > 8) { play = s == 12; }
 			if (play) {
 				seed = (seed * 1103515245 + 12345) & 2147483647;
-				melody = iclamp(melody + (seed >> 8) % 5 - 2, 0, scale.size() * 2);
-				int note = iclamp(root + scale[melody % scale.size()] + (melody / scale.size()) * 12, 30, 100);
+				melody = math::clamp(melody + (seed >> 8) % 5 - 2, 0, scale.size() * 2);
+				int note = math::clamp(root + scale[melody % scale.size()] + (melody / scale.size()) * 12, 30, 100);
 				at.push(t);
 				msg.push("" + to_char(0x90) + to_char(note) + to_char(96));
 				at.push(t + (bar % 4 == 3 ? step * 4 : step));
@@ -269,7 +269,7 @@ string midi_theme(int theme) {
 		last = at[i];
 	}
 	int end = bars * 16 * step;
-	trk += midi_varlen(imax(0, end - last)) + to_char(0xFF) + to_char(0x2F) + to_char(0);
+	trk += midi_varlen(math::max(0, end - last)) + to_char(0xFF) + to_char(0x2F) + to_char(0);
 	return "MThd" + be32(6) + be16(0) + be16(1) + be16(tpq) + "MTrk" + be32(trk.size()) + trk;
 }
 
@@ -281,7 +281,7 @@ void music_play(int which) {
 	if (!MUSIC_ON) { return; }
 	int theme = which == -1 ? 8 : (which == -2 ? 9 : WORLDS[which].music);
 	string p = AUDIO_DIR + "/theme" + to_string(theme) + ".mid";
-	if (!file::exists(p)) { file::write(p, midi_theme(theme)); }
+	if (!file::exists(p)) { auto _ = file::write(p, midi_theme(theme)); }
 	MUSIC = load_sound(p);
 	if (MUSIC != null) { MUSIC.play(true); }
 }

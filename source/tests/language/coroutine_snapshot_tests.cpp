@@ -1,3 +1,4 @@
+#include "../agreed_answer.hpp"
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/jaiscript.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
@@ -85,7 +86,7 @@ public:
 		}
 		check_eq(full[0], full[1], a_name + ": the backends agree on the uninterrupted run");
 		check_eq(full[0], full[2], a_name + ": the reference VM agrees on the uninterrupted run");
-		if (!a_expected.empty()) { check_eq(a_expected, full[1], a_name + ": the uninterrupted run"); }
+		check_answer(a_expected, full[1], a_name + ": the uninterrupted run");
 		const std::vector<std::string> all = steps(full[1]);
 		for (size_t k = 0; k <= all.size(); ++k) {
 			std::string rest;
@@ -178,6 +179,16 @@ public:
 					}
 					function make() { return body(); }
 				)"},
+				{"a class reference over handles", R"(
+					class V { int x = 1; V(int a) { x = a; } }
+					coroutine var body() {
+						array<shared_ptr<V>> hs = [new V(1), new V(2)];
+						for (V& a : hs) { yield a.x; a.x += 1; yield a.x; var q = a; q.x = 50; yield a.x; }
+						for (const V& a : [new V(5), new V(6)]) { yield a.x; }
+						yield hs[0].x + hs[1].x;
+					}
+					function make() { return body(); }
+				)"},
 				{"switch and try", R"(
 					coroutine var body(int n) {
 						for (int i = 0; i < n; ++i) {
@@ -192,6 +203,11 @@ public:
 								case 3: yield "three"; fallthrough;
 								default: yield "rest";
 							}
+							switch (i) {
+								case 1: yield "one then"; fallthrough;
+								default: { int t = i; yield `middle${t}`; } fallthrough;
+								case 2: yield "last";
+							}
 						}
 						try { yield 1; throw "boom"; } catch (e) { }
 						for (int i = 0; i < 2; ++i) { try { yield 10 + i; if (i == 1) { throw "x"; } yield 20 + i; } catch (e) { } }
@@ -199,6 +215,25 @@ public:
 						yield 3;
 					}
 					function make() { return body(4); }
+				)"},
+				{"a switch subject its switch's scope holds", R"(
+					class Counter { int n = 0; }
+					class Holder {
+						shared_ptr<Counter> c;
+						Holder() {}
+						Holder(shared_ptr<Counter> a) { c = a; }
+						~Holder() { if (c != null) { c.n += 1; } }
+						bool operator==(int v) { return v == 1; }
+					}
+					coroutine var body() {
+						auto c = make_shared<Counter>();
+						switch (Holder(c)) {
+							case 1: yield `in${c.n}`; fallthrough;
+							default: yield `d${c.n}`;
+						}
+						yield `out${c.n}`;
+					}
+					function make() { return body(); }
 				)"},
 				{"typed arithmetic, counted loops and loops the VM runs as cell blocks", R"(
 					coroutine var body(int n) {
@@ -407,6 +442,8 @@ public:
 				{"me = self_save(); me.next()", "Cannot save coroutine 'self_save': it is running"},
 				{"auto h = paused(declares()); why([&]() { to_json(h); })", "Cannot save coroutine 'declares': its body declares a function, a class, an enum or a namespace ahead of the yield it is paused at"},
 				{"auto h = paused(outer_fn()); why([&]() { to_json(h); })", "Cannot save coroutine 'local_co': its function is declared inside another function"},
+				{"class Nest { int v = 1; var made() { coroutine int local_co() { yield v; yield 2; } return local_co(); } } auto h = paused(Nest().made()); why([&]() { to_json(h); })", "Cannot save coroutine 'local_co': its function is declared inside another function"},
+				{"class Nest { static var smade() { coroutine int local_co() { yield 1; yield 2; } return local_co(); } } auto h = paused(Nest::smade()); why([&]() { to_json(h); })", "Cannot save coroutine 'local_co': its function is declared inside another function"},
 			};
 			for (const auto& [source, wanted] : cases) { check_both(prelude + source, wanted, source); }
 			// a coroutine paused across a reload that changed its function runs its old body, which no load could find
@@ -676,6 +713,35 @@ public:
 				{"Boss b; b.brain.next(); from_binary(base64_decode(base64_encode(to_binary(b)))).brain.done()", "false"},
 			};
 			for (const auto& [source, expected] : cases) { check_both(prelude + source, expected, source); }
+		});
+
+		test("a_var_local_is_dynamic_after_a_load_as_before_the_save", [this]() {
+			// each body runs to its yield, then a copy loaded through text and one loaded through bytes assign every name another kind
+			const std::string prelude =
+				"class P { int n = 4; }\n"
+				"enum Bits { none = 0, a = 1, b = 2 }\n"
+				"function loads(h) { h.next(); return [from_json(to_json(h)), from_binary(to_binary(h))]; }\n"
+				"function ran(h) { string r = \"\"; for (auto l : loads(h)) { try { r += to_string(l.next()) + \";\"; } catch (e) { r += \"\" + e + \";\"; } } return r; }\n";
+			const std::pair<const char*, const char*> cases[] = {
+				{"coroutine int g() { var i = 1; var f = 1.5; var s = \"s\"; var p = P(); var e = Bits.b; var z = null; yield 0;"
+				 " i = \"i\"; f = [1]; s = 2; p = 3.5; e = \"e\"; z = 7; yield i.size() + f.size() + s + cast<int>(p) + e.size() + z; } ran(g())", "15;15;"},
+				{"coroutine int g(var v, w) { yield 0; v = \"v\"; w = [w]; yield v.size() + w.size(); } ran(g(1, 2))", "2;2;"},
+				{"coroutine int g() { var [a, b] = [1, 2]; array<var> loose = [3, \"x\"]; auto [c, d] = loose; yield 0; a = \"a\"; c = [c]; d = 4; yield a.size() + c.size() + b + d; } ran(g())", "8;8;"},
+				{"coroutine int g() { for (var x : [1]) { yield 0; x = \"x\"; yield x.size(); } } ran(g())", "1;1;"},
+				// the converse: a typed slot still refuses another kind after a load (through a var, so the run time is what refuses)
+				{"coroutine int g() { int i = 1; yield 0; var t = \"i\"; i = t; yield 1; } ran(g())", "Cannot assign string to 'i' (declared int);Cannot assign string to 'i' (declared int);"},
+				{"coroutine int g() { auto i = 1; yield 0; var t = \"i\"; i = t; yield 1; } ran(g())", "Cannot assign string to 'i' (declared int);Cannot assign string to 'i' (declared int);"},
+				{"coroutine int g() { auto [a, b] = [1, 2]; yield 0; a = \"a\"; yield 1; } ran(g())", "Cannot assign string to 'a' (declared int);Cannot assign string to 'a' (declared int);"},
+				{"coroutine int g() { auto p = P(); yield 0; var t = 3; p = t; yield 1; } ran(g())", "Cannot assign int to 'p' (declared P);Cannot assign int to 'p' (declared P);"},
+			};
+			std::string failures;
+			for (const auto& [source, expected] : cases) {
+				auto e = make_engine();
+				jai::stdlib::register_all(e);
+				const std::string got = run(*e, prelude + source);
+				if (got != expected) { failures += std::string(source) + "\n  got: " + got + "\n  want: " + expected + "\n"; }
+			}
+			check_true(failures.empty(), failures);
 		});
 	}
 };

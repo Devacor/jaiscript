@@ -39,7 +39,7 @@ public:
 				// player bolt vs enemies
 				for (auto& e : G.enemies) {
 					if (!e.alive) { continue; }
-					if (dist2(x, y, e.x, e.y) < (e.radius + 0.2) * (e.radius + 0.2)) {
+					if (math::distance_squared(x, y, e.x, e.y) < (e.radius + 0.2) * (e.radius + 0.2)) {
 						explode_hex(x, y);
 						dead = true;
 						break;
@@ -47,7 +47,7 @@ public:
 				}
 			} else {
 				// enemy shot vs player
-				if (dist2(x, y, G.player.px, G.player.py) < 0.14) {
+				if (math::distance_squared(x, y, G.player.px, G.player.py) < 0.14) {
 					if (kind == 2) { explode_fire(x, y); }
 					else {
 						G.player.damage(RNG.roll(4, 9), "a caustic gob");
@@ -67,14 +67,14 @@ private:
 		G.noise = 20;
 		for (auto& e : G.enemies) {
 			if (!e.alive) { continue; }
-			float d2 = dist2(hx, hy, e.x, e.y);
+			float d2 = math::distance_squared(hx, hy, e.x, e.y);
 			if (d2 < 3.24) {                              // radius 1.8
 				int dmg = math::itrunc(42.0 - math::sqrt(d2) * 14.0);
 				if (dmg > 0) { e.hurt(dmg); }
 			}
 		}
 		// standing in your own spell is a choice
-		float pd2 = dist2(hx, hy, G.player.px, G.player.py);
+		float pd2 = math::distance_squared(hx, hy, G.player.px, G.player.py);
 		if (pd2 < 2.25) {
 			int self_dmg = math::itrunc(20.0 - math::sqrt(pd2) * 10.0);
 			if (self_dmg > 0) { G.player.damage(self_dmg, "your own hex"); }
@@ -83,7 +83,7 @@ private:
 
 	void explode_fire(float hx, float hy) {
 		G.fx.explosion(hx, hy);
-		float pd2 = dist2(hx, hy, G.player.px, G.player.py);
+		float pd2 = math::distance_squared(hx, hy, G.player.px, G.player.py);
 		if (pd2 < 2.89) {                                 // radius 1.7
 			int dmg = math::itrunc(26.0 - math::sqrt(pd2) * 9.0);
 			if (dmg > 0) { G.player.damage(dmg, "hollow fire"); }

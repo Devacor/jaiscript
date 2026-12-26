@@ -1,5 +1,5 @@
 // Spec oracles for the robustness pass: every expected value comes from the specification (docs/, the guide under
-// docs/site/guide/, C++ where the docs name it), never from a backend. Every row runs on the interpreter and the VM, proofs on and off, VM passes off,
+// docs/site/guide/, C++ where the docs name it), never from a backend. Every row runs on the interpreter and the VM, proofs on and off,
 // the copy elisions off, and with injected cell misses when the build defines JAISCRIPT_MISS_INJECTION.
 
 #include <jaiscript/testing/foundry.hpp>
@@ -26,7 +26,6 @@ namespace robustness {
 struct run_config {
 	bool vm = false;
 	bool proofs = true;
-	bool passes = true;
 	bool alias = true;
 	uint32_t miss = 0;
 	const char* label = "";
@@ -34,17 +33,16 @@ struct run_config {
 
 inline std::vector<run_config> configs() {
 	std::vector<run_config> out = {
-		{false, true, true, true, 0, "interp"},
-		{false, false, true, true, 0, "interp proofs off"},
-		{false, true, true, false, 0, "interp alias off"},
-		{true, true, true, true, 0, "vm"},
-		{true, false, true, true, 0, "vm proofs off"},
-		{true, true, false, true, 0, "vm passes off"},
-		{true, true, true, false, 0, "vm alias off"},
+		{false, true, true, 0, "interp"},
+		{false, false, true, 0, "interp proofs off"},
+		{false, true, false, 0, "interp alias off"},
+		{true, true, true, 0, "vm"},
+		{true, false, true, 0, "vm proofs off"},
+		{true, true, false, 0, "vm alias off"},
 	};
 	if (engine::miss_injection_available()) {
-		out.push_back({true, true, true, true, 1, "vm miss 1"});
-		out.push_back({true, true, true, true, 3, "vm miss 3"});
+		out.push_back({true, true, true, 1, "vm miss 1"});
+		out.push_back({true, true, true, 3, "vm miss 3"});
 	}
 	return out;
 }
@@ -54,7 +52,6 @@ inline std::shared_ptr<engine> make(const run_config& c) {
 	e->set_backend(c.vm ? backend_type::vm : backend_type::interpreter);
 	stdlib::register_all(*e);
 	if (!c.proofs) { e->type_proofs(false); }
-	if (!c.passes) { e->ir_passes(false); }
 	if (!c.alias) { e->parameter_alias(false); e->local_alias(false); }
 	if (c.miss) { e->cells_miss_every(c.miss); }
 	return e;
@@ -121,9 +118,13 @@ private:
 					static int sf(int v) { return v + 100; }
 				}
 				int free_f(int v) { return v; }
-				C c; var text = "x";
-				`${c.f(true)},${c.h("5")},${c.g(true)},${c.b(text)},${c.b(0)},${C::sf(true)},${free_f(true)}`;
+				C c; var one = 1;
+				`${c.f(true)},${c.h("5")},${c.g(true)},${c.b(one)},${c.b(0)},${C::sf(true)},${free_f(true)}`;
 			)", "1,5,1.0,true,false,101,1");
+			expect("lone method refuses a var's string for a bool", R"(
+				class C { bool b(bool x) { return x; } }
+				C c; var text = "x"; string out = ""; try { c.b(text); } catch (e) { out = e; } out;
+			)", "Cannot pass string to parameter 'x' of 'b' (declared bool)");
 			const std::string verdict = strict_load_error("class C { bool b(bool x) { return x; } int f(int v) { return v; } } C c; c.b(\"x\"); c.f(2.5);");
 			check_true(verdict.find("argument 1 of 'b': cannot pass 'string' to 'x' declared 'bool': write !x.empty() or an explicit comparison") != std::string::npos, "strict rejects b(string): " + verdict);
 			check_true(verdict.find("argument 1 of 'f': cannot pass 'float' to 'v' declared 'int': cast<int>(x) truncates toward zero, math::ifloor(x) rounds down") != std::string::npos, "strict rejects f(float): " + verdict);
@@ -178,14 +179,14 @@ private:
 			check_true(verdict.find("no overload of 'm' matches this call") != std::string::npos, "strict rejects m(string): " + verdict);
 			check_true(verdict.find("no overload of 'E' matches this call") != std::string::npos, "strict rejects E(string): " + verdict);
 			check_true(verdict.find("cannot pass 'string' to 'v' declared 'int'") != std::string::npos, "strict rejects f(string): " + verdict);
-			// the one overload the argument count admits binds a var's string by truthiness; a string the checker sees is refused at load
-			expect("the arity's one overload converts", R"(
+			// the one overload the argument count admits takes no var's string for its bool, at run time as at load
+			expect("the arity's one overload refuses a string", R"(
 				class D { string m(bool b) { return `bool:${b}`; } string m(int a, int b2) { return "pair"; } }
 				class E { bool v = false; E(bool b) { v = b; } E(int a, int b) { } }
-				var s = "s";
-				D d; E x = E(s);
-				`${d.m(s)},${x.v}`;
-			)", "bool:true,true");
+				var s = "s"; string out = "";
+				D d; try { d.m(s); } catch (e) { out += e; } out += "|"; try { E x = E(s); } catch (e) { out += e; }
+				out;
+			)", "Cannot pass string to parameter 'b' of 'm' (declared bool)|Cannot pass string to parameter 'b' of 'E' (declared bool)");
 			const std::string lone_arity = strict_load_error(R"(
 				class D { string m(bool b) { return `bool:${b}`; } string m(int a, int b2) { return "pair"; } }
 				class E { bool v = false; E(bool b) { v = b; } E(int a, int b) { } }
@@ -406,7 +407,7 @@ private:
 			const std::string sp = parse_text("array<int> a = [1, 2]; auto b = [...a, 3];");
 			check_true(sp.find("JaiScript has no spread '...': join arrays with array::concat(a, b)") != std::string::npos, sp);
 			// a lambda body that fails to parse leaves no scope behind: the enclosing function's own local reads as its own
-			// (ASAN: the stale scope pointed at the freed lambda, a heap use after free in resolve_outer_use)
+			// (ASAN: the stale scope pointed at the freed lambda, a heap use after free in lookup_slot)
 			const std::string lam = parse_text("function f() {\n\tint a = 1;\n\tauto l = []() { int b = ; };\n\treturn a;\n}\n");
 			check_true(lam.find("expected expression") != std::string::npos && lam.find("does not capture enclosing local 'a'") == std::string::npos, lam);
 			const std::string fn = parse_text("function g() {\n\tint a = 1;\n\tfunction h() { int b = ; }\n\treturn a;\n}\n");
@@ -440,6 +441,26 @@ private:
 				{"auto a = A();\nclass A { int v = 1; }\n", "'A' is used before its declaration (line 2)"},
 				{"var f = fib2;\nint fib2() { return 1; }\n", "'fib2' is used before its declaration (line 2)"},
 				{"if (true) { print(G); }\nint G = 4;\n", "'G' is used before its declaration (line 2)"},
+				{"A a;\nclass A { int v = 1; }\n", "'A' is used before its declaration (line 2): top-level code runs in order, so declare it above the use or make the use after it"},
+				{"A a(3);\nclass A { int v = 1; A(int x) { v = x; } }\n", "'A' is used before its declaration (line 2)"},
+				{"A a = 3;\nclass A { int v = 1; A(int x) { v = x; } }\n", "'A' is used before its declaration (line 2)"},
+				{"auto a = A{3};\nclass A { int v = 1; }\n", "'A' is used before its declaration (line 2)"},
+				{"var a = new A();\nclass A { int v = 1; }\n", "'A' is used before its declaration (line 2)"},
+				{"array<A> a = [A{1}];\nclass A { int v = 1; }\n", "'A' is used before its declaration (line 2)"},
+				{"{ A a; }\nclass A { int v = 1; }\n", "'A' is used before its declaration (line 2)"},
+				{"print(E::b);\nenum E { a, b }\n", "'E' is used before its declaration (line 2)"},
+				{"E e;\nenum E { a, b }\n", "'E' is used before its declaration (line 2)"},
+				{"print(N::f());\nnamespace N { int f() { return 3; } }\n", "'N::f' is called before its declaration (line 2): top-level code runs in order, so declare it above the call or make the call after it"},
+				{"print(N::x);\nnamespace N { int x = 3; }\n", "'N::x' is used before its declaration (line 2)"},
+				{"N::x = 4;\nnamespace N { int x = 3; }\n", "'N::x' is used before its declaration (line 2)"},
+				{"N::A a;\nnamespace N { class A { int v = 1; } }\n", "'N::A' is used before its declaration (line 2)"},
+				{"auto a = N::A();\nnamespace N { class A { int v = 1; } }\n", "'N::A' is used before its declaration (line 2)"},
+				{"print(N::A::s);\nnamespace N { class A { static int s = 1; } }\n", "'N::A' is used before its declaration (line 2)"},
+				{"print(N::E::b);\nnamespace N { enum E { a, b } }\n", "'N::E' is used before its declaration (line 2)"},
+				{"print(M::N::x);\nnamespace M::N { int x = 3; }\n", "'M::N::x' is used before its declaration (line 2)"},
+				{"namespace N { int g() { return 1; } }\nprint(N::f());\nnamespace N { int f() { return 3; } }\n", "'N::f' is called before its declaration (line 3)"},
+				{"namespace N {\n\tA a;\n\tclass A { int v = 1; }\n}\n", "'N::A' is used before its declaration (line 3)"},
+				{"namespace N {\n\tint x = E::b;\n\tenum E { a, b }\n}\n", "'N::E' is used before its declaration (line 3)"},
 				// a namespace's top-level code admits its members in order too, across its reopenings and nested blocks
 				{"namespace N {\n\tint x = f();\n\tint f() { return 3; }\n}\n", "'f' is called before its declaration (line 3): top-level code runs in order"},
 				{"namespace N {\n\tint x = y;\n\tint y = 3;\n}\n", "'y' is used before its declaration (line 3)"},
@@ -451,6 +472,9 @@ private:
 			expect("a namespace member is not there before its declaration runs",
 			       "namespace Q { int x = g(); int g() { return 3; } } Q::x;", "throw:Undefined variable 'g'", true);
 			check_eq(std::string(""), strict_load_error("int f() { return G + A().v; }\nint G = 4;\nclass A { int v = 1; }\nf();\n"), "a body may use names further down");
+			check_eq(std::string(""), strict_load_error("int f(int e = E::b, A a = A{2}) { return e + a.v + N::x + N::g() + (new N::B()).w; }\nclass Q { A a; int e = E::b; int x = N::x; }\nauto l = () => E::b + N::g();\n"
+				"enum E { a, b }\nclass A { int v = 1; }\nnamespace N { int x = 4; int g() { return 1; } class B { int w = 1; } }\nf(); l(); Q q;\n"), "bodies, defaults and fields run later");
+			check_eq(std::string(""), strict_load_error("shared_ptr<A> h = null;\narray<A> as = [];\nclass A { int v = 1; }\n"), "a handle and an empty array make no object");
 			// before the namespace declares it, a bare name reaches an enclosing namespace's member or the global (C++); a body runs later
 			check_eq(std::string(""), strict_load_error("int f() { return 9; }\nnamespace N { int x = f(); int f() { return 3; } }\n"), "the global answers first");
 			check_eq(std::string(""), strict_load_error("namespace M { int f() { return 5; } namespace N { int x = f(); int f() { return 3; } } }\n"), "the enclosing namespace answers first");
@@ -458,8 +482,9 @@ private:
 			check_eq(std::string(""), strict_load_error("namespace N { int a = 1; }\nnamespace N { int x = a + 1; }\n"), "an earlier block declared it");
 			// a name the engine already holds (an earlier run, another unit) is there when the use runs
 			auto e = robustness::make(robustness::configs()[0]);
-			e->execute("int G = 1; int fib2() { return 1; } class A { int v = 1; }");
+			e->execute("int G = 1; int fib2() { return 1; } class A { int v = 1; } enum E { a, b } namespace N { int f() { return 1; } class B { int w = 1; } }");
 			check_eq(std::string("1|1|1"), e->execute("string r = `${G}|${fib2()}|${A().v}`; int G = 2; int fib2() { return 2; } class A { int v = 2; } r;").as_string());
+			check_eq(std::string("b|1|1"), e->execute("N::B n; string r = `${E::b}|${N::f()}|${n.w}`; enum E { a, b } namespace N { int f() override { return 2; } class B { int w = 1; } } r;").as_string());
 		});
 		test("a_host_overload_miss_names_the_function_and_the_arguments", [this]() {
 			for (const auto& c : robustness::configs()) {

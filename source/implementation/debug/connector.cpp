@@ -130,7 +130,6 @@ struct jval {
     // a number outside int (or NaN) is no valid id or line: converting it would be undefined
     int as_int() const { return kind == t::number && num >= INT_MIN && num <= INT_MAX ? static_cast<int>(num) : 0; }
     double as_num() const { return kind == t::number ? num : 0; }
-    double get_num(const std::string& k) const { auto* v = find(k); return v ? v->as_num() : 0; }
 };
 
 void skip_ws(const std::string& s, size_t& i) {
@@ -808,8 +807,12 @@ struct debug_connector::impl {
 
     // A park-only request needs the parked script thread to read live engine state. If not
     // stopped, answer immediately with an error rather than silently queueing a closure.
+    // A reply that fails answers the request with the failure's text.
     void post_park_only(int req_seq, const std::string& cmd, std::function<void()> reply) {
-        if (!ctrl_->post_command_while_paused(std::move(reply))) { enqueue(make_response(req_seq, cmd, false, "", "not stopped")); }
+        auto answered = [this, req_seq, cmd, reply = std::move(reply)] {
+            try { reply(); } catch (const std::exception& e) { enqueue(make_response(req_seq, cmd, false, "", e.what())); }
+        };
+        if (!ctrl_->post_command_while_paused(std::move(answered))) { enqueue(make_response(req_seq, cmd, false, "", "not stopped")); }
     }
 
     // A frame id or variables reference: the stop's generation (mod 2048) over a 20-bit payload, a positive int32
@@ -927,21 +930,13 @@ struct debug_connector::impl {
 
     // An expression run in the selected frame: a watch or a hover only reads, the console may change state
     void reply_evaluate(int req_seq, const std::string& expression, size_t frame, evaluation_mode mode) {
-        try {
-            const variable_info v = ctrl_->evaluate(expression, frame, mode);
-            enqueue(make_response(req_seq, "evaluate", true, "{\"result\":\"" + json_escape(v.value) + "\"" + variable_fields(v) + "}"));
-        } catch (const std::exception& e) {
-            enqueue(make_response(req_seq, "evaluate", false, "", e.what()));
-        }
+        const variable_info v = ctrl_->evaluate(expression, frame, mode);
+        enqueue(make_response(req_seq, "evaluate", true, "{\"result\":\"" + json_escape(v.value) + "\"" + variable_fields(v) + "}"));
     }
 
     void reply_set_variable(int req_seq, int reference, const std::string& name, const std::string& value) {
-        try {
-            const variable_info v = ctrl_->set_variable(static_cast<uint32_t>(reference), name, value);
-            enqueue(make_response(req_seq, "setVariable", true, "{\"value\":\"" + json_escape(v.value) + "\"" + variable_fields(v) + "}"));
-        } catch (const std::exception& e) {
-            enqueue(make_response(req_seq, "setVariable", false, "", e.what()));
-        }
+        const variable_info v = ctrl_->set_variable(static_cast<uint32_t>(reference), name, value);
+        enqueue(make_response(req_seq, "setVariable", true, "{\"value\":\"" + json_escape(v.value) + "\"" + variable_fields(v) + "}"));
     }
 
     void reply_variables(int req_seq, int reference, size_t start, size_t count) {

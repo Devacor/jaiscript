@@ -1,0 +1,312 @@
+-- exprcalc: generate source text in a tiny arithmetic language, then tokenize,
+-- parse (recursive descent) and evaluate it, many times over.
+
+local MOD <const> = 10007
+local HASH_MOD <const> = 1000000007
+local PROGRAMS <const> = 16
+local STATEMENTS <const> = 40
+local ROUNDS <const> = 24
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+  return setmetatable({ state = seed }, Rng)
+end
+
+function Rng:next()
+  self.state = (self.state * 1103515245 + 12345) % 2147483648
+  return self.state
+end
+
+function Rng:below(n)
+  return (self:next() // 65536) % n
+end
+
+local VAR_NAMES = { "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "seed" }
+
+------------------------------------------------------------------ generation
+
+local function gen_expr(rng, depth)
+  local r = rng:below(12)
+  if depth <= 0 or r < 4 then
+    if rng:below(3) == 0 then
+      return tostring(rng:below(100))
+    end
+    return VAR_NAMES[rng:below(#VAR_NAMES) + 1]
+  end
+  if r == 4 then
+    return "-" .. gen_expr(rng, depth - 1)
+  end
+  if r == 5 then
+    return "(" .. gen_expr(rng, depth - 1) .. ")"
+  end
+  if r == 6 then
+    local name = rng:below(2) == 0 and "max" or "min"
+    local a = gen_expr(rng, depth - 1)
+    local b = gen_expr(rng, depth - 1)
+    return name .. "(" .. a .. ", " .. b .. ")"
+  end
+  if r == 7 then
+    local a = gen_expr(rng, depth - 1)
+    local b = gen_expr(rng, depth - 1)
+    local c = gen_expr(rng, depth - 1)
+    return "mix(" .. a .. ", " .. b .. ", " .. c .. ")"
+  end
+  if r == 8 then
+    return "sq(" .. gen_expr(rng, depth - 1) .. ")"
+  end
+  local ops = "+-*/%"
+  local k = rng:below(5) + 1
+  local op = ops:sub(k, k)
+  local lhs = gen_expr(rng, depth - 1)
+  local rhs = gen_expr(rng, depth - 1)
+  return lhs .. " " .. op .. " " .. rhs
+end
+
+local function gen_program(rng, statements)
+  local result = ""
+  for _ = 1, statements do
+    if rng:below(4) == 0 then
+      result = result .. "print " .. gen_expr(rng, 5) .. ";\n"
+    else
+      local target = VAR_NAMES[rng:below(8) + 1]
+      result = result .. target .. " = " .. gen_expr(rng, 5) .. ";\n"
+    end
+  end
+  return result
+end
+
+------------------------------------------------------------------ lexer
+
+local B_0, B_9 = string.byte("0"), string.byte("9")
+local B_a, B_z = string.byte("a"), string.byte("z")
+local B_A, B_Z = string.byte("A"), string.byte("Z")
+local B_UNDER, B_SPACE, B_NL = string.byte("_"), string.byte(" "), string.byte("\n")
+
+local function is_letter(c)
+  return (c >= B_a and c <= B_z) or (c >= B_A and c <= B_Z) or c == B_UNDER
+end
+
+local function is_digit(c)
+  return c >= B_0 and c <= B_9
+end
+
+local SINGLE = {
+  ["+"] = "plus", ["-"] = "minus", ["*"] = "star", ["/"] = "slash", ["%"] = "percent",
+  ["("] = "lparen", [")"] = "rparen", [","] = "comma", ["="] = "assign", [";"] = "semi",
+}
+
+local function tokenize(src)
+  local result = {}
+  local pos = 1
+  local n = #src
+  while pos <= n do
+    local c = src:byte(pos)
+    if c == B_SPACE or c == B_NL then
+      pos = pos + 1
+    elseif is_digit(c) then
+      local start = pos
+      local value = 0
+      while pos <= n and is_digit(src:byte(pos)) do
+        value = value * 10 + (src:byte(pos) - B_0)
+        pos = pos + 1
+      end
+      result[#result + 1] = { kind = "number", text = src:sub(start, pos - 1), value = value }
+    elseif is_letter(c) then
+      local start = pos
+      while pos <= n and (is_letter(src:byte(pos)) or is_digit(src:byte(pos))) do
+        pos = pos + 1
+      end
+      local word = src:sub(start, pos - 1)
+      if word == "print" then
+        result[#result + 1] = { kind = "kw_print", text = word, value = 0 }
+      else
+        result[#result + 1] = { kind = "ident", text = word, value = 0 }
+      end
+    else
+      local ch = src:sub(pos, pos)
+      local kind = SINGLE[ch]
+      if not kind then
+        error("unexpected character '" .. ch .. "' at " .. (pos - 1))
+      end
+      result[#result + 1] = { kind = kind, text = ch, value = 0 }
+      pos = pos + 1
+    end
+  end
+  result[#result + 1] = { kind = "end", text = "", value = 0 }
+  return result
+end
+
+------------------------------------------------------------------ parser + evaluator
+
+local Parser = {}
+Parser.__index = Parser
+
+function Parser.new()
+  local self = setmetatable({}, Parser)
+  self.toks = nil
+  self.pos = 1
+  self.vars = {}
+  self.printed = 0
+  self.hash = 0
+  self.builtins = {
+    max = function(a) return a[1] > a[2] and a[1] or a[2] end,
+    min = function(a) return a[1] < a[2] and a[1] or a[2] end,
+    mix = function(a) return (a[1] * a[2] + a[3]) % MOD end,
+    sq = function(a) return (a[1] * a[1]) % MOD end,
+  }
+  return self
+end
+
+function Parser:peek()
+  return self.toks[self.pos].kind
+end
+
+function Parser:expect(k)
+  local t = self.toks[self.pos]
+  if t.kind ~= k then
+    error("expected " .. k .. " but found '" .. t.text .. "'")
+  end
+  self.pos = self.pos + 1
+end
+
+function Parser:run(program)
+  self.toks = program
+  self.pos = 1
+  while self:peek() ~= "end" do
+    self:statement()
+  end
+end
+
+function Parser:statement()
+  if self:peek() == "kw_print" then
+    self.pos = self.pos + 1
+    local v = self:expr()
+    self:expect("semi")
+    self.printed = self.printed + 1
+    self.hash = (self.hash * 31 + v) % HASH_MOD
+    return
+  end
+  local name = self.toks[self.pos].text
+  self:expect("ident")
+  self:expect("assign")
+  local v = self:expr()
+  self:expect("semi")
+  self.vars[name] = v
+end
+
+function Parser:expr()
+  local result = self:term()
+  while self:peek() == "plus" or self:peek() == "minus" do
+    local op = self:peek()
+    self.pos = self.pos + 1
+    local rhs = self:term()
+    if op == "plus" then
+      result = (result + rhs) % MOD
+    else
+      result = (result - rhs + MOD) % MOD
+    end
+  end
+  return result
+end
+
+function Parser:term()
+  local result = self:unary()
+  while self:peek() == "star" or self:peek() == "slash" or self:peek() == "percent" do
+    local op = self:peek()
+    self.pos = self.pos + 1
+    local rhs = self:unary()
+    if op == "star" then
+      result = (result * rhs) % MOD
+    elseif op == "slash" then
+      result = rhs == 0 and 0 or result // rhs
+    else
+      result = rhs == 0 and 0 or result % rhs
+    end
+  end
+  return result
+end
+
+function Parser:unary()
+  if self:peek() == "minus" then
+    self.pos = self.pos + 1
+    local v = self:unary()
+    return (MOD - v) % MOD
+  end
+  return self:primary()
+end
+
+function Parser:primary()
+  local t = self.toks[self.pos]
+  if t.kind == "number" then
+    self.pos = self.pos + 1
+    return t.value % MOD
+  elseif t.kind == "lparen" then
+    self.pos = self.pos + 1
+    local v = self:expr()
+    self:expect("rparen")
+    return v
+  elseif t.kind == "ident" then
+    self.pos = self.pos + 1
+    if self:peek() == "lparen" then
+      self.pos = self.pos + 1
+      local args = {}
+      if self:peek() ~= "rparen" then
+        args[#args + 1] = self:expr()
+        while self:peek() == "comma" do
+          self.pos = self.pos + 1
+          args[#args + 1] = self:expr()
+        end
+      end
+      self:expect("rparen")
+      local fn = self.builtins[t.text]
+      if not fn then
+        error("unknown function " .. t.text)
+      end
+      return fn(args)
+    end
+    return self.vars[t.text] or 0
+  end
+  error("unexpected token '" .. t.text .. "'")
+end
+
+------------------------------------------------------------------ main
+
+local rng = Rng.new(20261212)
+local sources = {}
+local total_bytes = 0
+for _ = 1, PROGRAMS do
+  local src = gen_program(rng, STATEMENTS)
+  sources[#sources + 1] = src
+  total_bytes = total_bytes + #src
+end
+print(string.format("exprcalc: %d programs, %d bytes of source", #sources, total_bytes))
+
+print("begin")
+local token_count = 0
+local ident_bytes = 0
+local print_count = 0
+local checksum = 0
+local var_total = 0
+for round = 0, ROUNDS - 1 do
+  for _, src in ipairs(sources) do
+    local toks = tokenize(src)
+    token_count = token_count + #toks
+    for _, t in ipairs(toks) do
+      if t.kind == "ident" then
+        ident_bytes = ident_bytes + #t.text
+      end
+    end
+    local p = Parser.new()
+    p.vars["seed"] = round
+    p:run(toks)
+    print_count = print_count + p.printed
+    checksum = (checksum * 131 + p.hash) % HASH_MOD
+    for name, value in pairs(p.vars) do
+      var_total = (var_total + value * #name) % HASH_MOD
+    end
+  end
+end
+print("end")
+print(string.format("checksum %d tokens %d ident_bytes %d prints %d vars %d", checksum, token_count, ident_bytes, print_count, var_total))

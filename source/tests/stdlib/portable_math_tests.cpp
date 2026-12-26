@@ -5,6 +5,7 @@
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
+#include <jaiscript/detail/math_intrinsics.hpp>
 #include <jaiscript/detail/portable_math.hpp>
 #include <bit>
 #include <cmath>
@@ -776,6 +777,82 @@ public:
 			engine->execute(source.str());
 			const std::string printed = out->str();
 			check(printed.find("portable math: PASS") != std::string::npos, printed);
+		});
+
+		test("min_max_and_saturate_choose_alike_on_every_compiler", []() {   // cl /O2 folds `a <= b ? a : b` into minsd, which takes the second of two opposite zeros, where the call is inlined
+			const auto inlined = [](int row, double x, double y) { return row == 0 ? detail::min_value(x, y) : row == 1 ? detail::max_value(x, y) : x * y + row; };   // the register loop's shape
+			volatile int rows[2] = {0, 1};
+			volatile double zero = 0.0, minus = -0.0, one = 1.0, none = std::numeric_limits<double>::quiet_NaN();
+			const double pairs[4][2] = {{zero, minus}, {minus, zero}, {none, one}, {one, none}};
+			const std::uint64_t lesser[4] = {0, std::uint64_t{1} << 63, bits_of(1.0), bits_of(none)};
+			for (int i = 0; i < 4; ++i) {
+				for (const auto& [fn, name] : {std::pair{detail::math_fn::min_, "min"}, std::pair{detail::math_fn::max_, "max"}}) {
+					const double got = detail::vec_component_value(fn, pairs[i]);
+					check_true(got != got ? lesser[i] == bits_of(none) : bits_of(got) == lesser[i], std::string(name) + ", pair " + std::to_string(i) + ": the first operand where it compares, else the second");
+					const double also = inlined(rows[fn == detail::math_fn::max_], pairs[i][0], pairs[i][1]);
+					check_true(also != also ? lesser[i] == bits_of(none) : bits_of(also) == lesser[i], std::string(name) + " inlined, pair " + std::to_string(i));
+				}
+			}
+			check_eq(std::uint64_t{1} << 63, bits_of(detail::saturate_value(minus)), "saturate keeps a value inside its range, a negative zero too");
+			check_true(bits_of(detail::saturate_value(none)) == bits_of(1.0) && bits_of(detail::saturate_value(zero)) == 0 && detail::saturate_value(-one) == 0.0 && detail::saturate_value(one + one) == 1.0, "a NaN saturates to one");
+		});
+		test("the_rows_over_numbers_keep_their_recorded_bits", []() {
+			struct row { const char* fn; int operands; std::uint64_t recorded; };
+			const row rows[] = {
+				{"clamp", 3, 0x410D53E759B70B0Dull}, {"lerp", 3, 0x85DB31B95F4E22E9ull}, {"mix", 3, 0x85DB31B95F4E22E9ull}, {"unmix", 3, 0x6521E78AFAD3D729ull}, {"wrap", 3, 0xE32E3CAE11DFE275ull}, {"remap", 5, 0xE92D6A6286FCBD6Cull},
+				{"mix_in", 4, 0xDCF5F4680657E396ull}, {"mix_out", 4, 0xD2FA39336B6C329Eull}, {"mix_in_out", 4, 0x2860F51B836EA068ull}, {"mix_out_in", 4, 0x775C82B04790D552ull},
+				{"unmix_in", 4, 0xF21A951E8A7D4009ull}, {"unmix_out", 4, 0xF09EB499128CFF7Bull}, {"unmix_in_out", 4, 0x9F39525EA062BF66ull}, {"unmix_out_in", 4, 0x8C4D9F19FDC769ECull},
+				{"distance", 4, 0x9FA3CCAE690AB1DDull}, {"distance_squared", 4, 0xDCF516962416D10Dull}, {"round", 1, 0xDDA235194007F074ull}, {"sign", 1, 0xA71D8B07D0F94972ull},
+			};
+			const auto scrambled = [](std::uint64_t k) {
+				k = (k ^ k >> 33) * 0xFF51AFD7ED558CCDull;
+				k = (k ^ k >> 33) * 0xC4CEB9FE1A85EC53ull;
+				return k ^ k >> 33;
+			};
+			const auto drawn_float = [scrambled](std::int64_t operand, std::int64_t i) {
+				static constexpr double special[] = {0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, 2.5, -2.5, 4.9e-324, 2.2e-308, 1.7976931348623157e308, std::numeric_limits<double>::infinity(),
+				                                     -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN(), 0.49999999999999994, 4503599627370497.5, 9007199254740993.0, 1e-9, 100.0};
+				const std::uint64_t u = scrambled(static_cast<std::uint64_t>(i * 8 + operand));
+				return i % 3 == 0 ? special[u % std::size(special)] : i % 3 == 1 ? static_cast<double>(u >> 11) * 0x1p-53 : (static_cast<double>(u >> 11) * 0x1p-53 - 0.5) * 200.0;
+			};
+			const auto drawn_int = [scrambled](std::int64_t operand, std::int64_t i) {
+				static constexpr std::int64_t odd[] = {0, 1, -1, 2, 7, INT64_MAX, INT64_MIN, INT64_MAX - 1, (std::int64_t{1} << 53) + 1, -(std::int64_t{1} << 53) - 1};
+				const std::uint64_t u = scrambled(static_cast<std::uint64_t>(i * 8 + operand + 5));
+				return i % 2 == 0 ? odd[u % std::size(odd)] : static_cast<std::int64_t>(u % 41) - 20;
+			};
+			std::ostringstream differing;
+			for (const row& r : rows) {
+				for (const char* form : {"typed", "var", "function"}) {
+					std::uint64_t folded = 0;
+					auto e = make_engine();
+					stdlib::register_all(*e);
+					e->add_function("drawn_float", drawn_float);
+					e->add_function("drawn_int", drawn_int);
+					e->add_function("fold", [&](const script_value& v) {   // one NaN for every NaN: which payload an operation keeps is the processor's
+						const std::uint64_t bits = v.is_int() ? static_cast<std::uint64_t>(v.as_int()) : v.as_float() != v.as_float() ? bits_of(NAN_BITS) : bits_of(v.as_float());
+						folded = scrambled(folded ^ (bits + (v.is_int() ? 1 : 2) * 0x9E3779B97F4A7C15ull));
+					});
+					std::string names, parameters, body;
+					for (int k = 0; k < r.operands; ++k) {
+						const std::string name(1, static_cast<char>('a' + k));
+						names += (k ? ", " : "") + name;
+						parameters += (k ? ", auto " : "auto ") + name;
+					}
+					const std::string call = std::string("math::") + r.fn + "(" + names + ")";
+					const bool declared = form != std::string("var");
+					for (const char* kinds : {"f", "i", "fi", "iff"}) {
+						body += "for (int i = 0; i < 300; ++i) { ";
+						for (int k = 0; k < r.operands; ++k) {
+							const bool integer = kinds[k % std::char_traits<char>::length(kinds)] == 'i';
+							body += std::string(!declared ? "var " : integer ? "int " : "float ") + static_cast<char>('a' + k) + (integer ? " = drawn_int(" : " = drawn_float(") + std::to_string(k) + ", i); ";
+						}
+						body += "fold(" + (form == std::string("function") ? "answer(" + names + ")" : call) + "); } ";
+					}
+					(void)e->execute("auto answer(" + parameters + ") { return " + call + "; } void run() { " + body + "} run();");
+					if (folded != r.recorded) { differing << call << ", " << form << ": 0x" << std::hex << folded << "\n"; }
+				}
+			}
+			check_eq(std::string(), differing.str(), "rows whose bits are not the recorded ones");
 		});
 	}
 };

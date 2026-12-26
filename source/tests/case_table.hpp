@@ -3,7 +3,10 @@
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
+#include <jaiscript/testing/temporary_directory.hpp>
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -40,13 +43,23 @@ void check_each(const Cases& a_cases, Check&& a_check) {
     check_true(failures.empty(), failures);
 }
 
+// Runs a program whose text marks where its next unit begins with `@@`: each unit is an execute() of its own on a_engine, which is
+// how a text declares a class or an enum again. The result is the last unit's.
+inline script_value execute_units(jai::engine& a_engine, std::string_view a_program) {
+    for (size_t cut = a_program.find("@@"); cut != std::string_view::npos; cut = a_program.find("@@")) {
+        a_engine.execute(std::string(a_program.substr(0, cut)));
+        a_program.remove_prefix(cut + 2);
+    }
+    return a_engine.execute(std::string(a_program));
+}
+
 // What a_code prints with trailing newlines trimmed, or "ERROR <what>" when it throws.
 inline std::string printed_output(jai::engine& a_engine, const std::string& a_code) {
     auto out = std::make_shared<std::ostringstream>();
     a_engine.set_output_stream(out);
     std::string result;
     try {
-        a_engine.execute(a_code);
+        execute_units(a_engine, a_code);
         result = out->str();
     } catch (const std::exception& error) {
         result = std::string("ERROR ") + error.what();
@@ -55,8 +68,24 @@ inline std::string printed_output(jai::engine& a_engine, const std::string& a_co
     return result;
 }
 
+// A directory of script files on the include path of the engines it runs code with.
+struct script_folder {
+    std::filesystem::path at;
+    explicit script_folder(const std::string& a_name) : at(jai::foundry::test_temp_directory() / a_name) { std::filesystem::create_directories(at); }
+    void write(const std::string& a_name, const std::string& a_text) const {
+        std::filesystem::create_directories((at / a_name).parent_path());
+        std::ofstream(at / a_name, std::ios::binary | std::ios::trunc) << a_text;
+    }
+    std::string run(const std::string& a_code) const {
+        auto e = make_engine();
+        jai::stdlib::register_all(*e);
+        e->add_include_path(at.string());
+        return printed_output(*e, a_code);
+    }
+};
+
 // Each {code, expected} runs a_prelude + code on a fresh make_engine(); expected is the printed output, or "ERROR <text>"
-// for a run that throws an error whose message holds <text>. a_stdlib registers the standard library first.
+// for a run that throws an error whose message holds <text>. A code of several units marks them (execute_units). a_stdlib registers the standard library first.
 template<typename Cases>
 void check_outputs(const Cases& a_cases, const std::string& a_prelude = {}, bool a_stdlib = false) {
     check_each(a_cases, [&](const auto& c) {

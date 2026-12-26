@@ -1,0 +1,147 @@
+-- A* pathfinding: shortest 4-way paths between random cells of a grid with random walls, each query searched with
+-- a binary-heap open list and a Manhattan heuristic.
+local WIDTH <const> = 160
+local HEIGHT <const> = 160
+local WALL_PERCENT <const> = 25
+local QUERIES <const> = 40
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+	return setmetatable({state = seed}, Rng)
+end
+
+function Rng:next()
+	self.state = (self.state * 1103515245 + 12345) & 0x7FFFFFFF
+	return self.state >> 16
+end
+
+local MinHeap = {}
+MinHeap.__index = MinHeap
+
+function MinHeap.new()
+	return setmetatable({items = {}, count = 0}, MinHeap)
+end
+
+function MinHeap:push(priority, cell)
+	local items = self.items
+	local item = {priority = priority, cell = cell}
+	self.count = self.count + 1
+	local i = self.count
+	while i > 1 do
+		local parent = i // 2
+		if items[parent].priority <= priority then
+			break
+		end
+		items[i] = items[parent]
+		i = parent
+	end
+	items[i] = item
+end
+
+function MinHeap:pop()
+	local items = self.items
+	local top = items[1]
+	local last = items[self.count]
+	items[self.count] = nil
+	self.count = self.count - 1
+	local count = self.count
+	if count > 0 then
+		local i = 1
+		while true do
+			local child = 2 * i
+			if child > count then
+				break
+			end
+			if child + 1 <= count and items[child + 1].priority < items[child].priority then
+				child = child + 1
+			end
+			if last.priority <= items[child].priority then
+				break
+			end
+			items[i] = items[child]
+			i = child
+		end
+		items[i] = last
+	end
+	return top
+end
+
+local Grid = {}
+Grid.__index = Grid
+
+function Grid.new(width, height, rng)
+	local walls = {}
+	for i = 1, width * height do
+		walls[i] = rng:next() % 100 < WALL_PERCENT
+	end
+	return setmetatable({width = width, height = height, walls = walls, expanded = 0}, Grid)
+end
+
+function Grid:open_cell(rng)
+	while true do
+		local cell = rng:next() % (self.width * self.height) + 1
+		if not self.walls[cell] then
+			return cell
+		end
+	end
+end
+
+local DX = {0, 0, -1, 1}
+local DY = {-1, 1, 0, 0}
+
+function Grid:find_path(start, goal)
+	local width, height, walls = self.width, self.height, self.walls
+	local goal_x, goal_y = (goal - 1) % width, (goal - 1) // width
+	local function distance(cell)
+		return math.abs((cell - 1) % width - goal_x) + math.abs((cell - 1) // width - goal_y)
+	end
+	local cost = {}
+	local closed = {}
+	local open = MinHeap.new()
+	cost[start] = 0
+	open:push(distance(start), start)
+	while open.count > 0 do
+		local cell = open:pop().cell
+		if not closed[cell] then
+			closed[cell] = true
+			self.expanded = self.expanded + 1
+			if cell == goal then
+				return cost[cell]
+			end
+			local x = (cell - 1) % width
+			local y = (cell - 1) // width
+			local next_cost = cost[cell] + 1
+			for d = 1, 4 do
+				local nx = x + DX[d]
+				local ny = y + DY[d]
+				if nx >= 0 and ny >= 0 and nx < width and ny < height then
+					local nxt = ny * width + nx + 1
+					if not walls[nxt] and not closed[nxt] then
+						local known = cost[nxt]
+						if known == nil or next_cost < known then
+							cost[nxt] = next_cost
+							open:push(next_cost + distance(nxt), nxt)
+						end
+					end
+				end
+			end
+		end
+	end
+	return -1
+end
+
+local start_time = os.clock()
+local rng = Rng.new(20261126)
+local grid = Grid.new(WIDTH, HEIGHT, rng)
+local result = 0
+for _ = 1, QUERIES do
+	local start = grid:open_cell(rng)
+	local goal = grid:open_cell(rng)
+	result = (result * 31 + grid:find_path(start, goal) + 1) & 0xFFFFFFFF
+end
+result = (result * 31 + grid.expanded) & 0xFFFFFFFF
+local elapsed = (os.clock() - start_time) * 1000.0
+print(string.format("result %d", result))
+print(string.format("time_ms %.3f", elapsed))

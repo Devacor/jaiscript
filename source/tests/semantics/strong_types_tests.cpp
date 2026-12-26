@@ -1,3 +1,4 @@
+#include "../agreed_answer.hpp"
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
@@ -675,9 +676,21 @@ public:
 
         // These tests verify that custom assignment operators enable type conversions
 
-        // TODO: Parser doesn't support "function operator=(Type arg)" syntax yet
-        // This test is commented out until parser support is added
-        // test("script_class_assignment_operator_conversion") - needs parser update for operator=(Type)
+        test("script_class_assignment_operator_conversion", [this]() {
+            auto eng = make_engine();
+            // operator= taking another class converts what a store hands it
+            auto result = eng->execute(R"(
+                class Meters { float value = 0.0; Meters(float v) { value = v; } }
+                class Feet {
+                    float value = 0.0;
+                    function operator=(Meters m) { value = m.value * 3.0; }
+                }
+                auto f = Feet();
+                f = Meters(2.0);
+                f.value
+            )");
+            check_eq(6.0, result.as<double>());
+        });
 
         test("script_class_constructor_conversion", [this]() {
             auto eng = make_engine();
@@ -733,10 +746,6 @@ public:
             check(result.as<double>() > 103.0 && result.as<double>() < 104.0,
                   "Expected ~103.14, got " + std::to_string(result.as<double>()));
         });
-
-        // TODO: These C++ dynamic_binder tests require assignment_from<T> API to be implemented
-        // test("cpp_class_assignment_operator_conversion") - needs dynamic_binder::assignment_from<T>
-        // test("cpp_class_assignment_from_script_class") - needs dynamic_binder::assignment_from_script
 
         test("script_class_implicit_conversion_via_constructor", [this]() {
             auto eng = make_engine();
@@ -855,7 +864,7 @@ public:
                 {"var fm = {\"k\": 2.5}; map<string, int> m = fm;", "Cannot store float in map<string,int>"},
                 {"var v = 1; by_ref(v);", "Cannot assign float to 'p' (declared int&)"},
                 {"var v = 1; int& r = v; r = f;", "Cannot assign float to 'r' (declared int&)"},
-                {"int x = 10; auto& r = x; r += f;", "Cannot assign float to 'r' (declared int)"},
+                {"int x = 10; auto& r = x; r += f;", "Cannot assign float to 'r' (declared int&)"},
                 {"int x = cast<int>(L(1e300));", "Cannot convert float to integer: non-finite or out of range"},
             };
             for (const auto& [body, text] : run_rows) {
@@ -865,6 +874,159 @@ public:
             check_both("to_string(cast<int>(2.5)) + \",\" + to_string(cast<int>(-2.5)) + \",\" + to_string(cast<int>(5 - 7.5)) + \",\" + to_string(cast<int>(10 % 4.5))", "2,-2,-2,1", "cast<int> truncates toward zero");
             check_both("to_string(math::itrunc(-2.5)) + \",\" + to_string(math::ifloor(-2.5)) + \",\" + reflect::type_of(math::ifloor(2.5))", "-2,-3,int", "math::itrunc and math::ifloor return ints");
             check_both("function f(int v) { return \"int\"; } function f(float v) { return \"float\"; } f(1.5) + f(1)", "floatint", "a float argument never picks f(int)");
+        });
+
+        test("a_typed_variable_keeps_its_type_after_a_var_stores_into_it", [this]() {
+            const std::string prelude = "var out = \"\"; void note(string m) { out += m + \";\"; } var gi() { return 7; } var gs() { return \"s\"; } ";
+            const std::pair<const char*, const char*> rows[] = {
+                {R"JAI(void locals() {
+                    var vi = 7; var vf = 2.5; var vs = "s"; var vb = true; var vc = 'q';
+                    int x = 1; x = vi; try { x = vf; } catch (e) { note(e.message); } try { x = vs; } catch (e) { note(e.message); } x = vb; var tx = x; note(reflect::type_of(tx) + to_string(tx));
+                    float f = 1.0; f = vf; try { f = vs; } catch (e) { note(e.message); } f = vi; var tf = f; note(reflect::type_of(tf) + to_string(tf));
+                    bool b = false; b = vb; try { b = vs; } catch (e) { note(e.message); } b = vi; var tb = b; note(reflect::type_of(tb) + to_string(tb));
+                    string s = "a"; s = vs; try { s = vi; } catch (e) { note(e.message); } var ts = s; note(reflect::type_of(ts) + ts);
+                    char c = 'a'; c = vc; try { c = vi; } catch (e) { note(e.message); } var tc = c; note(reflect::type_of(tc) + to_string(tc));
+                    auto u = 1; u = vi; try { u = vf; } catch (e) { note(e.message); } var tu = u; note(reflect::type_of(tu) + to_string(tu));
+                } locals(); out)JAI",
+                 "Cannot assign float to 'x' (declared int);Cannot assign string to 'x' (declared int);int1;Cannot assign string to 'f' (declared float);float7.0;"
+                 "Cannot assign string to 'b' (declared bool);booltrue;Cannot assign int to 's' (declared string);strings;Cannot assign int to 'c' (declared char);charq;"
+                 "Cannot assign float to 'u' (declared int);int7;"},
+                {R"JAI(var vi = 7; var vf = 2.5;
+                int g = 1; g = vi; try { g = vf; } catch (e) { note(e.message); }
+                int h = 1; void set_h() { h = vi; try { h = vf; } catch (e) { note(e.message); } }
+                namespace ns { int k = 1; } void set_k() { ns::k = vi; try { ns::k = vf; } catch (e) { note(e.message); } }
+                var set_s() { static int s = 1; s = vi; try { s = vf; } catch (e) { note(e.message); } var t = s; return reflect::type_of(t); }
+                set_h(); set_k(); var ts = set_s(); var tg = g; var th = h; var tk = ns::k;
+                out + reflect::type_of(tg) + reflect::type_of(th) + reflect::type_of(tk) + ts)JAI",
+                 "Cannot assign float to 'g' (declared int);Cannot assign float to 'h' (declared int);Cannot assign float to 'k' (declared int);"
+                 "Cannot assign float to 's' (declared int);intintintint"},
+                {R"JAI(void caps() {
+                    var vi = 7; var vf = 2.5; var vs = "s";
+                    int x = 1; auto f = [&]() { x = vi; }; f(); try { x = vf; } catch (e) { note(e.message); }
+                    int y = 1; auto g = [&]() { y = vi; try { y = vs; } catch (e) { note(e.message); } }; g();
+                    int z = 1; auto h = [&]() { return z; }; z = vi; try { z = vf; } catch (e) { note(e.message); }
+                    var tx = x; var ty = y; var tz = h(); note(reflect::type_of(tx) + reflect::type_of(ty) + reflect::type_of(tz));
+                } caps(); out)JAI",
+                 "Cannot assign float to 'x' (declared int);Cannot assign string to 'y' (declared int);Cannot assign float to 'z' (declared int);intintint;"},
+                {R"JAI(void param(int x, var vf) { x = gi(); try { x = vf; } catch (e) { note(e.message); } }
+                void ret() { int x = 1; x = gi(); try { x = gs(); } catch (e) { note(e.message); } int y = 0; for (int i = 0; i < 2; ++i) { y = y + x; } note(to_string(y)); }
+                int loop() { var v = 1; int x = 0; int acc = 0; for (int i = 0; i < 4; ++i) { if (i == 2) { v = "s"; } x = v; acc = acc + x; } return acc; }
+                void autos() { var vi = 7; var vs = "s"; int x = 1; x = vi; auto b = x; try { b = vs; } catch (e) { note(e.message); } }
+                class C { int f = 1; void bare(var a) { f = a; } }
+                void fields() { var vi = 7; var vs = "s"; C c = C(); c.bare(vi); auto z = c.f; try { z = vs; } catch (e) { note(e.message); } }
+                param(1, 2.5); ret(); try { loop(); } catch (e) { note(e.message); } autos(); fields(); out)JAI",
+                 "Cannot assign float to 'x' (declared int);Cannot assign string to 'x' (declared int);14;Cannot assign string to 'x' (declared int);"
+                 "Cannot assign string to 'b' (declared int);Cannot assign string to 'z' (declared int);"},
+                {R"JAI(int twice(int x) { return x * 2; }
+                math::vec2 rv() { var v = math::vec2(1.0, 2.0); return v; }
+                void kinds(math::vec2 p, function q) {
+                    var vi = 3; var vu = cast<utf8_string>("e"); var vv = math::vec2(1.0, 2.0); var viv = math::ivec2(3, 4); var vf2 = math::vec2(1.5, 2.5);
+                    var vt = twice;
+                    utf8_string u = "a"; u = vu; try { u = vi; } catch (e) { note(e.message); }
+                    math::vec2 v = math::vec2(0.0, 0.0); v = vv; try { v = vi; } catch (e) { note(e.message); }
+                    math::ivec2 iv = math::ivec2(1, 2); iv = viv; try { iv = vf2; } catch (e) { note(e.message); }
+                    function<int(int)> fn = null; fn = vt; try { fn = vi; } catch (e) { note(e.message); }
+                    try { p = vi; } catch (e) { note(e.message); }
+                    try { q = vi; } catch (e) { note(e.message); }
+                    auto r = rv(); try { r = vi; } catch (e) { note(e.message); }
+                    note(to_string(fn(4)));
+                }
+                var pv = math::vec2(1.0, 1.0); var pq = twice; kinds(pv, pq); out)JAI",
+                 "Cannot assign int to 'u' (declared utf8_string);Cannot assign int to 'v' (declared math::vec2);Cannot assign math::vec2 to 'iv' (declared math::ivec2);"
+                 "Cannot assign int to 'fn' (declared function<int(int)>);"
+                 "Cannot assign int to 'p' (declared math::vec2);Cannot assign int to 'q' (declared function);Cannot assign int to 'r' (declared math::vec2);8;"},
+            };
+            for (const auto& [body, expected] : rows) {
+                auto e = make_engine();
+                jai::stdlib::register_all(*e);
+                std::string got;
+                try { got = e->execute(prelude + body).to_string(); } catch (const std::exception& ex) { got = std::string("ERROR: ") + ex.what(); }
+                check_eq(std::string(expected), got, body);
+            }
+        });
+
+        test("a_function_variable_holds_a_var_callable_to_its_signature", [this]() {
+            const std::string program = R"JAI(var out = ""; void note(string m) { out += m + ";"; }
+                float half(int x) { return x / 2.0; } int twice(int x) { return x * 2; }
+                namespace ns { function<int(int)> fn = twice; }
+                void stores() {
+                    var vh = half; var vt = twice;
+                    function<int(int)> fn = twice; try { fn = vh; } catch (e) { note(e.message); }
+                    function<int(int)> fb = null; auto held = [&]() { return fb; }; fb = vt; try { fb = vh; } catch (e) { note(e.message); }
+                    try { ns::fn = vh; } catch (e) { note(e.message); }
+                    note(to_string(fn(4)) + to_string(held()(4)) + to_string(ns::fn(4)));
+                }
+                stores(); out)JAI";
+            const std::string misfit = "Cannot use 'half' as function<int(int)>: it returns float, the signature returns int;";
+            auto e = make_engine();
+            jai::stdlib::register_all(*e);
+            std::string got;
+            try { got = e->execute(program).to_string(); } catch (const std::exception& ex) { got = std::string("ERROR: ") + ex.what(); }
+            check_eq(misfit + misfit + misfit + "888;", got, "a local, a captured local and a namespace variable");
+        });
+
+        // an element of a typed container and a constructor's initializer are slots like the others: the store says why, and changes nothing
+        test("a_function_element_and_an_initialized_field_hold_a_var_callable_to_its_signature", [this]() {
+            const std::string misfit = "Cannot use 'half' as function<int(int)>: it returns float, the signature returns int";
+            const std::string head = R"JAI(float half(int x) { return x / 2.0; } int twice(int x) { return x * 2; }
+                class Init { function<int(int)> f; Init(var g) : f(g) {} }
+                class InitList { array<function<int(int)>> fs; InitList(var g) : fs([g]) {} }
+                class Pair { function<int(int)> f; array<function<int(int)>> fs; }
+                int count(array<function<int(int)>> fs) { return fs.size(); }
+                array<function<int(int)>> listed(var g) { return [g]; }
+                string drive(var h, var t) {
+                    array<function<int(int)>> a = [twice]; map<string, function<int(int)>> m = {"k": twice}; array<array<function<int(int)>>> aa; array<var> loose = [h]; string said = "taken";
+                    try { )JAI";
+            const std::string tail = R"JAI( } catch (e) { said = to_string(e); }
+                    return `${said} ${a.size()}${a[0](4)} ${m.size()}${m["k"](4)} ${aa.size()}`;
+                }
+                )JAI";
+            const char* const stores[] = {
+                "a.push(h);", "a[0] = h;", "a.insert(0, h);", "a.append([h]);", "a.append(loose);", "a.resize(3, h);", "a.assign(1, h);", "a = [h];", "a = loose;", "auto& r = a[0]; r = h;",
+                "for (auto& f : a) { f = h; }", "m[\"k\"] = h;", "m[\"n\"] = h;", "m = {\"k\": h};", "m.merge({\"n\": h});", "for (auto& [k, f] : m) { f = h; }", "aa.push([h]);", "aa = [[h]];",
+                "array<function<int(int)>> b = [twice, h];", "map<string, function<int(int)>> b = {\"a\": twice, \"b\": h};", "count([h]);", "listed(h);", "Init i(h);", "InitList i(h);", "Pair p{h};", "Pair p{twice, [h]};",
+                "auto p = make_shared<Init>(h);", "function<int(int)> f = h;",
+            };
+            for (const std::string store : stores) {
+                const auto run = [&](const char* given) {
+                    auto e = make_engine();
+                    jai::stdlib::register_all(*e);
+                    try { return e->execute(head + store + tail + "drive(" + given + ", twice);").to_string(); } catch (const std::exception& ex) { return std::string("ERROR: ") + ex.what(); }
+                };
+                check_eq(misfit + " 18 18 0", run("half"), store);
+                const std::string taken = run("twice");
+                check_true(taken.find("taken ") == 0, store + " -> " + taken);
+            }
+        });
+
+        test("a_function_return_holds_a_var_callable_to_its_signature", [this]() {
+            const std::string program = R"JAI(var out = ""; void note(string m) { out += m + ";"; }
+                float half(int x) { return x / 2.0; } int twice(int x) { return x * 2; }
+                var g = half;
+                function<int(int)> mk_local() { var f = half; return f; }
+                function<int(int)> mk_param(var f) { return f; }
+                function<int(int)> mk_global() { return g; }
+                function<int(int)> mk_try() { var f = half; try { return f; } catch (e) { note("inside " + e.message); } return twice; }
+                function<int(int)> mk_fit() { var f = twice; return f; }
+                function<int(int)> mk_lambda() { var l = [](int x) -> string { return "s"; }; return l; }
+                function<int(int)> mk_int() { var f = 5; return f; }
+                class K { var h = half; function<int(int)> get() { return h; } }
+                try { mk_local(); } catch (e) { note(e.message); }
+                try { mk_param(half); } catch (e) { note(e.message); }
+                try { mk_global(); } catch (e) { note(e.message); }
+                try { K k; k.get(); } catch (e) { note(e.message); }
+                note(to_string(mk_try()(4)) + to_string(mk_fit()(4)));
+                try { mk_lambda(); } catch (e) { note(e.message); }
+                try { mk_int(); } catch (e) { note(e.message); }
+                out)JAI";
+            const std::string misfit = "Cannot use 'half' as function<int(int)>: it returns float, the signature returns int;";
+            auto e = make_engine();
+            jai::stdlib::register_all(*e);
+            std::string got;
+            try { got = e->execute(program).to_string(); } catch (const std::exception& ex) { got = std::string("ERROR: ") + ex.what(); }
+            check_eq(misfit + misfit + misfit + misfit + "inside " + misfit + "88;" +
+                     "Cannot use a lambda as function<int(int)>: it returns string, the signature returns int;" +
+                     "Cannot return int from 'mk_int' (declared -> function<int(int)>);", got, "a local, a parameter, a global and a field returned");
         });
 
         test("a_class_value_slot_is_never_null", [this, check_both, both]() {
@@ -1423,6 +1585,8 @@ public:
             check_both("class C { int n = 0; } C c = C(); cast<int&>(c.n) = 7; cast<int&>(c.n) *= 3; to_string(c.n)", "21", "a field");
             check_both("class C { int n = 0; void go() { cast<int&>(n) = 4; cast<int&>(this.n) += 1; } } C c = C(); c.go(); to_string(c.n)", "5", "a bare field and this.field");
             check_both("class W { static int s = 1; } cast<int&>(W::s) = 6; cast<int&>(W::s) += 1; to_string(W::s)", "7", "a static");
+            check_both("string f(int z) { array<int> a = [0, 0]; cast<int&>(a[z]) += 5; cast<int&>(a[z])++; int& q = cast<int&>(a[z]); q *= 2; return `${a}`; } f(1)", "[0, 12]", "a typed element in a function");
+            check_both("class C { int n = 0; } void w(int& x) { x += 3; } string f(int z) { array<C> a = [C(), C()]; array<float> d = [1.0]; cast<int&>(a[z].n) += 5; cast<C&>(a[z]).n += 1; w(cast<int&>(a[z].n)); cast<float&>(d[0]) = 4; return `${a[0].n} ${a[1].n} ${d}`; } f(1)", "0 9 [4.0]", "a class element's field, and a T& argument");
             check_both("array<float> a = [1.0, 2.0]; int i = 1; cast<float&>(a[i]) += 1; cast<float&>(a[0]) = 4; to_string(a[0]) + \",\" + to_string(a[1])", "4.0,3.0", "a typed element");
             check_both("var a = [1, 2]; cast<int&>(a[1]) = 9; to_string(a[1])", "9", "an untyped element");
             check_both("map<string, int> m = {\"a\": 1}; cast<int&>(m[\"a\"]) += 4; to_string(m[\"a\"])", "5", "a map entry");
@@ -1455,7 +1619,7 @@ public:
             check_both("float x = 10; auto& r = x; r += 2; reflect::type_of(x) + \":\" + to_string(x)", "float:12.0", "auto& to a float");
             check_both("function f(float& r) { r += 2; } float x = 10; f(x); reflect::type_of(x) + \":\" + to_string(x)", "float:12.0", "a float& parameter");
             check_both("float x = 10; var& r = x; r -= 1; reflect::type_of(x) + \":\" + to_string(x)", "float:9.0", "var& to a float");
-            check_both("int x = 10; var& r = x; var h = 0.5; var c = \"\"; try { r -= h; } catch (e) { c = e; } c + \"|\" + reflect::type_of(x) + \":\" + to_string(x)", "Cannot assign float to 'r' (declared int)|int:10", "var& to an int refuses a float");
+            check_both("int x = 10; var& r = x; var h = 0.5; var c = \"\"; try { r -= h; } catch (e) { c = e; } c + \"|\" + reflect::type_of(x) + \":\" + to_string(x)", "Cannot assign float to 'r' (declared int&)|int:10", "var& to an int refuses a float");
             const std::string cnt = "class Cnt { int n = 0; function operator=(int v) { n = v * 10; } } ";
             check_both((cnt + "Cnt c = Cnt(); auto& r = c; r = 3; to_string(c.n)").c_str(), "30", "a reference to a class variable runs its operator=");
             check_both((cnt + "class H { Cnt k = Cnt(); } H h = H(); auto& r = h.k; r = 4; to_string(h.k.n)").c_str(), "40", "a reference to a class field runs its operator=");
@@ -1478,7 +1642,6 @@ public:
             check_both("class W { array<int> d = [1, 2, 3]; int& operator[](int i) { return d[i]; } } W w = W(); w[2] = 30; ++w[1]; to_string(w.d[1]) + \",\" + to_string(w.d[2])", "3,30", "a user operator[] returning int&");
             check_both("var log = \"\"; int g = 0; function f() -> int& { log += \"f\"; return g; } function v() -> int { log += \"v\"; return 1; } f() = v(); f() += v(); log + to_string(g)", "vfvf2", "the right side runs before the call");
             check_both("int a = 1; int b = 2; bool t = true; (t ? a : b) = 5; (!t ? a : b) += 10; to_string(a) + \",\" + to_string(b)", "5,12", "a conditional of variables");
-            check_both("int a = 1; float b = 2; bool t = true; (t ? a : b) = 3; (!t ? a : b) = 3; to_string(a) + \",\" + to_string(b)", "3,3.0", "each arm stores by its own table");
             check_both("class P { int x = 0; } P p = P(); array<int> arr = [0, 0]; int i = 1; bool t = false; (t ? p.x : arr[i]) = 7; ++(t ? p.x : arr[i]); (!t ? p.x : arr[i])--; to_string(p.x) + \",\" + to_string(arr[1])", "-1,8", "a conditional of a field and an element");
             check_both("int a = 0; int b = 0; int c = 0; bool t = false; bool u = true; (t ? a : (u ? b : c)) = 3; to_string(a) + to_string(b) + to_string(c)", "030", "a nested conditional");
             check_both("var log = \"\"; function cond() -> bool { log += \"c\"; return true; } function v() -> int { log += \"v\"; return 1; } int a = 0; int b = 0; (cond() ? a : b) = v(); log + to_string(a)", "vc1", "the right side, then the condition once");
@@ -1495,6 +1658,11 @@ public:
             auto [ti, tv] = both("int a = 1; int b = 2; (true ? a : b) = \"s\";");
             check_eq(ti, tv, "static rejection parity: a string into a conditional of ints");
             check(ti.find("ERROR: ") == 0 && ti.find("cannot assign 'string'") != std::string::npos, "a string into a conditional of ints is rejected at load: " + ti);
+            for (const char* store : {"(t ? a : b) = 3;", "(t ? a : b) += 3;", "(t ? a : (t ? a : b)) = 3;", "++(t ? a : b);"}) {
+                auto [mi, mv] = both((std::string("int a = 1; float b = 2; bool t = true; ") + store).c_str());
+                check_eq(mi, mv, "static rejection parity: a store to a conditional of two types");
+                check(mi.find("ERROR: ") == 0 && mi.find("cannot bind a reference to a conditional of 'int' and 'float': its arms must have one type") != std::string::npos, std::string(store) + " is rejected at load: " + mi);
+            }
         });
 
         test("a_non_lvalue_target_names_what_was_written", [this, both, both_in]() {
@@ -1508,17 +1676,20 @@ public:
                 {"int x = 1; x++ = 5;", "Cannot assign to x++: it yields the old value"},
                 {"array<int> a = [1]; a[0]-- = 5;", "Cannot assign to a[0]--: it yields the old value"},
                 {"int a = 1; (true ? a : 5) = 2;", "Cannot assign to a conditional: its arm '5' names no storage"},
+                {"int a = 1; (false ? 5 : a) = 2;", "Cannot assign to a conditional: its arm '5' names no storage"},
+                {"int a = 1; (true ? a : (5)) = 2;", "Cannot assign to a conditional: its arm '5' names no storage"},
                 {"function h() -> int { return 1; } h() = 2;", "Cannot assign to a call result: 'h' returns by value"},
-                {"class P { int v = 0; } P() = P();", "Cannot assign to a call result: 'P' returns by value"},
+                {"P() = P();", "Cannot assign to a call result: 'P' returns by value"},
                 {"[1, 2] = 3;", "Cannot assign to an array literal"},
             };
             for (const auto& [src, text] : rows) {
                 std::string lower = text;
                 lower[0] = 'c';
-                auto [si, sv] = both(src);
+                const std::string declared = "class P { int v = 0; } ";
+                auto [si, sv] = both((declared + src).c_str());
                 check_eq(si, sv, std::string("static parity: ") + src);
                 check(si.find("ERROR: ") == 0 && si.find(lower) != std::string::npos, std::string("load error for ") + src + ": " + si);
-                const std::string caught = std::string("var c = \"\"; try { ") + src + " } catch (e) { c = e; } c";
+                const std::string caught = declared + "var c = \"\"; try { " + src + " } catch (e) { c = e; } c";
                 auto [oi, ov] = both_in(true, caught.c_str());
                 check_eq(std::string(text), oi, std::string("interp run-time text: ") + src);
                 check_eq(std::string(text), ov, std::string("vm run-time text: ") + src);
@@ -1534,7 +1705,7 @@ public:
             // keep the referent's own rule
             check_both("var v = 1; cast<int&>(v) = true; reflect::type_of(v) + \":\" + to_string(v)", "int:1", "cast<int&> over a var");
             check_both("var v = 1; int& r = v; r = true; reflect::type_of(v) + \":\" + to_string(v)", "int:1", "int& over a var");
-            check_both("var v = 1; int& r = v; var h = 0.5; var c = \"\"; try { r += h; } catch (e) { c = e; } c + \"|\" + reflect::type_of(v) + \":\" + to_string(v)", "Cannot assign float to a variable declared int|int:1", "a float compound through int& over a var is refused where the var alone would take it");
+            check_both("var v = 1; int& r = v; var h = 0.5; var c = \"\"; try { r += h; } catch (e) { c = e; } c + \"|\" + reflect::type_of(v) + \":\" + to_string(v)", "Cannot assign float to 'r' (declared int&)|int:1", "a float compound through int& over a var is refused where the var alone would take it");
             check_both("var v = 1; int& r = v; v = 1.5; var c = \"\"; try { r++; } catch (e) { c = e; } c + \"|\" + reflect::type_of(v) + \":\" + to_string(v)", "Reference to an 'int' now names a 'float'|float:1.5", "++ through int& over a var that now holds a float raises: the reference keeps its type");
             check_both("var v = 1; cast<int&>(v) += 1; cast<int&>(v)++; reflect::type_of(v) + \":\" + to_string(v)", "int:3", "compound and ++ through cast<int&>");
             check_both("var a = [1, 2]; int& r = a[0]; r = true; reflect::type_of(a[0]) + \":\" + to_string(a[0])", "int:1", "int& over an untyped element");
@@ -1546,7 +1717,7 @@ public:
             // a function's `T& name` is decided at its stores from the name; one whose reference reaches another binding carries
             // the declared type with it, so every route agrees
             check_both("function f() -> string { var v = 1; int& q = v; q = false; return reflect::type_of(v) + to_string(v); } f()", "int0", "a slot-resident int& over a var");
-            check_both("function f() -> string { var v = 1; int& q = v; var h = 0.5; var c = \"\"; try { q += h; } catch (e) { c = e; } q += 1; q++; return c + \"|\" + reflect::type_of(v) + to_string(v); } f()", "Cannot assign float to a variable declared int|int3", "compound and ++ through a slot-resident int&");
+            check_both("function f() -> string { var v = 1; int& q = v; var h = 0.5; var c = \"\"; try { q += h; } catch (e) { c = e; } q += 1; q++; return c + \"|\" + reflect::type_of(v) + to_string(v); } f()", "Cannot assign float to 'q' (declared int&)|int3", "compound and ++ through a slot-resident int&");
             check_both("function g(var& p) { p = false; } function f() -> string { var v = 1; int& q = v; g(q); return reflect::type_of(v) + to_string(v); } f()", "int0", "passed on to a var& parameter");
             check_both("function f() -> string { var v = 1; int& q = v; auto& r = q; r = false; return reflect::type_of(v) + to_string(v); } f()", "int0", "aliased by auto&");
             check_both("function f() -> string { var v = 1; int& q = v; var h = [&]() { q = false; }; h(); return reflect::type_of(v) + to_string(v); } f()", "int0", "captured by reference");
@@ -1598,7 +1769,7 @@ public:
         test("a_reference_parameter_stores_by_its_declared_type", [this, check_both]() {
             // `void f(int& p)` over a var stores ints, decided at the stores from the parameter's declared type
             check_both("function f(int& p) { p = false; } var v = 1; f(v); reflect::type_of(v) + \":\" + to_string(v)", "int:0", "a converting store");
-            check_both("function f(int& p, var h) { p += h; } var v = 1; var c = \"\"; try { f(v, 0.5); } catch (e) { c = e; } c + \"|\" + reflect::type_of(v) + \":\" + to_string(v)", "Cannot assign float to a variable declared int|int:1", "a float compound is refused where the var alone would take it");
+            check_both("function f(int& p, var h) { p += h; } var v = 1; var c = \"\"; try { f(v, 0.5); } catch (e) { c = e; } c + \"|\" + reflect::type_of(v) + \":\" + to_string(v)", "Cannot assign float to 'p' (declared int&)|int:1", "a float compound is refused where the var alone would take it");
             check_both("function f(int& p) { p = p + 1; p += 2; p++; } var v = 1; f(v); reflect::type_of(v) + \":\" + to_string(v)", "int:5", "matching kinds");
             check_both("function f(float& p) { p = 2; p += 1; } var v = 1.5; f(v); reflect::type_of(v) + \":\" + to_string(v)", "float:3.0", "an int stored through float& into a var");
             check_both("class Cnt { int n = 0; function operator=(int x) { n = x * 10; } } function f(Cnt& c) { c = 3; } var c = Cnt(); f(c); to_string(c.n)", "30", "a class's operator=");
@@ -1654,8 +1825,7 @@ public:
         });
 
         test("compound_fused_mixed_type_bails_to_the_general_path", [this, check_both]() {
-            // VM: x += f * 2.0 compiles to op_compound_fused; the int-only fast path must
-            // bail (float operand) and the general path refuses the float, the int untouched
+            // VM: x += f * 2.0: the int-only fast path leaves the float operand to the general path, which refuses it, the int untouched
             check_both(R"(
                 function h() {
                     int x = 0;
@@ -1764,7 +1934,7 @@ public:
                 e->set_backend(use_vm ? jai::backend_type::vm : jai::backend_type::interpreter);
                 e->execution_budget(0);
                 jai::stdlib::register_all(e);
-                try { out[idx] = e->execute(src).to_string(); }
+                try { out[idx] = execute_units(*e, src).to_string(); }
                 catch (const std::exception& ex) { out[idx] = std::string("ERROR: ") + ex.what(); }
                 ++idx;
             }
@@ -1878,8 +2048,8 @@ public:
             check_quad("class P { int a = 1; P() { a = 9; } } class C : P { int a = 4; C() : super() {} } C x = C(); to_string(x.a)", "4", "child re-declares a field the parent ctor wrote: child initializer wins after the parent body");
             check_quad("class D { int a = 1; int b = 2; D() : this(10) {} D(int v) { a = v; } } D x = D(); to_string(x.a) + \",\" + to_string(x.b)", "10,2", "this(...) delegation keeps the target ctor as the field authority");
             check_quad("int g = 5; class N { int a = g + 1; int b = 2; } N x = N(); g = 100; N y = N(); to_string(x.a) + \",\" + to_string(y.a) + \",\" + to_string(y.b)", "6,101,2", "a non-literal initializer re-evaluates per construction");
-            check_quad("class R { int a = 1; } R x = R(); class R { int a = 2; int z = 3; } R y = R(); to_string(x.a) + \",\" + to_string(y.a) + \",\" + to_string(y.z)", "1,2,3", "a reload rebuilds the plan (new default, new slot)");
-            check_quad("class P { int a = 1; } class C : P { int c = 2; } C x = C(); class P { int a = 50; } C y = C(); to_string(x.a) + \",\" + to_string(y.a)", "1,50", "a PARENT reload invalidates the child's plan");
+            check_quad("class R { int a = 1; } R x = R(); @@ class R { int a = 2; int z = 3; } R y = R(); to_string(x.a) + \",\" + to_string(y.a) + \",\" + to_string(y.z)", "1,2,3", "a reload rebuilds the plan (new default, new slot)");
+            check_quad("class P { int a = 1; } class C : P { int c = 2; } C x = C(); @@ class P { int a = 50; } C y = C(); to_string(x.a) + \",\" + to_string(y.a)", "1,50", "a PARENT reload invalidates the child's plan");
             check_quad("class V { float x = 0; float y = 0; V(float px, float py) { x = px; y = py; } } float s = 0.0; for (int i = 0; i < 100; ++i) { auto v = V(1.0, 2.0); s += v.x + v.y; } to_string(s)", "300.0", "the hot ctor shape across many constructions");
             check_quad("class K { int a = 1; shared_ptr<K> next; } K x = K(); to_string(x.a) + \",\" + to_string(x.next == null)", "1,true", "handle-typed field defaults to a typed null");
             check_quad("class E { int a = 1; int b; } E x = E(); to_string(x.a) + \",\" + to_string(x.b)", "1,0", "an uninitialized typed field is its type's zero");
@@ -1912,8 +2082,8 @@ public:
             check_quad(q("m.add(1); var x = 2.9; var caught = \"\"; try { m.add(x); } catch (e) { caught = e; } caught + \"|\" + to_string(m.acc)").c_str(), "Cannot pass float to parameter 'v' of 'add' (declared int)|1", "a var-sourced float raises the parameter's text after memo hits");
             check_quad(q("m.add(1); var x = \"x\"; var caught = \"\"; try { m.add(x); } catch (e) { caught = e; } caught").c_str(), "Cannot pass string to parameter 'v' of 'add' (declared int)", "a var-sourced rejected argument raises the parameter's text after memo hits");
             check_quad(q("to_string(m.scale(2.0, 3)) + \",\" + to_string(m.scale(2, 3))").c_str(), "6.0,6.0", "two-parameter memo: exact then int-to-float conversion");
-            check_quad(q("m.add(1); m.add(2); class M { int acc = 0; int add(float v) { acc += cast<int>(v * 10.0); return acc; } } m.add(3); to_string(m.acc)").c_str(), "33", "a retyping reload invalidates the memo (the new overload runs)");
-            check_quad(q("m.add(1); class M { int acc = 0; int add(int v) { acc += v; return acc; } int add(string s) { return -1; } } to_string(m.add(2)) + \",\" + to_string(m.add(\"s\"))").c_str(), "3,-1", "a reload adding an overload leaves the single-overload memo behind");
+            check_quad(q("m.add(1); m.add(2); @@ class M { int acc = 0; int add(float v) { acc += cast<int>(v * 10.0); return acc; } } m.add(3); to_string(m.acc)").c_str(), "33", "a retyping reload invalidates the memo (the new overload runs)");
+            check_quad(q("m.add(1); @@ class M { int acc = 0; int add(int v) { acc += v; return acc; } int add(string s) { return -1; } } to_string(m.add(2)) + \",\" + to_string(m.add(\"s\"))").c_str(), "3,-1", "a reload adding an overload leaves the single-overload memo behind");
             check_quad_error(q("var n = null; m.add(n)").c_str(), "var-sourced null into a typed int parameter raises identically");
         });
 
@@ -1982,21 +2152,21 @@ public:
                 auto e = jai::foundry::make_default_engine();
                 e->set_backend(use_vm ? jai::backend_type::vm : jai::backend_type::interpreter);
                 jai::stdlib::register_all(e);
-                e->add_function("==", [](const jai::script_value&, const jai::script_value&) { return true; });
-                out[use_vm ? 1 : 0] = e->execute("class N { int a = 1; } auto n = N(); int hits = 0; if (n == null) { hits += 1; } if (null == null) { hits += 10; } to_string(hits) + \",\" + to_string(n == null)").to_string();
+                struct marker { int64_t a = 1; };
+                jai::dynamic_binder<marker>(*e, "N").constructor<>().property("a", &marker::a).build();
+                e->add_function("==", [](const marker&, const jai::script_value&) { return true; });
+                out[use_vm ? 1 : 0] = e->execute("auto n = N(); int hits = 0; if (n == null) { hits += 1; } if (null == null) { hits += 10; } to_string(hits) + \",\" + to_string(n == null)").to_string();
             }
             check_eq(out[0], out[1], "backends agree under a global == overload");
         });
 
-        test("truthiness_battery", [check_quad]() {
-            // Object truthiness (`if (x)` / `if (!x)` / ternary) on both backends: rows are
-            // the exact pre-change outputs. A class with no to_bool() anywhere in its chain
-            // answers from a class-level memo; `!e` in branch position compiles to an
-            // inverted jump on the vm (same is_truthy, one op fewer)
+        test("truthiness_battery", [check_quad, check_quad_error]() {
+            // Object truthiness (`if (x)` / `if (!x)` / ternary) on both backends. A class with no to_bool() anywhere in its chain
+            // is no condition; `!e` in branch position compiles to an inverted jump on the vm (same is_truthy, one op fewer)
             const std::string P = "class T { int a = 1; } class B { int a = 1; bool to_bool() { return a > 5; } } class D : B { int b = 2; } class Q { bool to_bool() { throw \"qbang\"; } } auto t = T(); auto b = B(); auto d = D(); auto sp = shared_ptr<T>(); shared_ptr<T> e; var v; int i0 = 0; float f0 = 0.0; string s0 = \"\"; array<var> a0 = []; auto qq = Q(); ";
             auto q = [&](const char* tail) { return P + tail; };
-            check_quad(q("t ? 1 : 2").c_str(), "1", "plain object is truthy");
-            check_quad(q("!t").c_str(), "false", "!object");
+            check_quad_error(q("var vt = t; vt ? 1 : 2").c_str(), "a class without to_bool is no condition");
+            check_quad_error(q("var vt = t; !vt").c_str(), "nor an operand of !");
             check_quad(q("b ? 1 : 2").c_str(), "2", "to_bool() decides (false)");
             check_quad(q("!b").c_str(), "true", "!object with to_bool() false");
             check_quad(q("b.a = 9; b ? 1 : 2").c_str(), "1", "to_bool() decides (true)");
@@ -2009,10 +2179,12 @@ public:
             check_quad(q("!e").c_str(), "true", "!unset shared_ptr");
             check_quad(q("v ? 1 : 2").c_str(), "2", "unset var is falsy");
             check_quad(q("!v").c_str(), "true", "!unset var");
-            check_quad(q("int r = 0; if (t) { r += 1; } if (!t) { r += 10; } if (!e) { r += 100; } if (e) { r += 1000; } if (!b) { r += 10000; } r").c_str(), "10101", "if guards: object, !object, !unset shared_ptr, unset shared_ptr, !to_bool object");
+            check_quad(q("int r = 0; if (!e) { r += 100; } if (e) { r += 1000; } if (!b) { r += 10000; } r").c_str(), "10100", "if guards: !unset shared_ptr, unset shared_ptr, !to_bool object");
             check_quad(q("int w = 0; while (!e) { w += 1; e = shared_ptr<T>(); } w").c_str(), "1", "while (!ptr) exits once assigned");
-            check_quad(q("to_string(!i0) + \",\" + to_string(!f0) + \",\" + to_string(!s0) + \",\" + to_string(!a0) + \",\" + to_string(!'c') + \",\" + to_string(!true) + \",\" + to_string(!null)").c_str(), "true,true,true,true,false,false,true", "!primitive value forms");
-            check_quad(q("int r2 = 0; if (!i0) { r2 += 1; } if (!f0) { r2 += 2; } if (!s0) { r2 += 4; } if (!a0) { r2 += 8; } if (!'c') { r2 += 16; } if (!null) { r2 += 32; } if (!(t && e)) { r2 += 64; } if (!t || !e) { r2 += 128; } r2").c_str(), "239", "if (!x) over every primitive kind, && and || operands");
+            check_quad(q("to_string(!i0) + \",\" + to_string(!f0) + \",\" + to_string(!'c') + \",\" + to_string(!true) + \",\" + to_string(!null)").c_str(), "true,true,false,false,true", "!primitive value forms");
+            check_quad(q("int r2 = 0; if (!i0) { r2 += 1; } if (!f0) { r2 += 2; } if (!'c') { r2 += 16; } if (!null) { r2 += 32; } if (!(sp && e)) { r2 += 64; } if (!sp || !e) { r2 += 128; } r2").c_str(), "227", "if (!x) over every primitive kind, && and || operands");
+            check_quad_error(q("var vs = s0; !vs").c_str(), "a string is no operand of !");
+            check_quad_error(q("var va = a0; !va").c_str(), "nor an array");
             check_quad(q("string msg = \"none\"; try { if (!qq) { msg = \"neg\"; } else { msg = \"pos\"; } } catch (err) { msg = err; } msg").c_str(), "qbang", "a throwing to_bool() under if (!x) propagates");
             check_quad(q("string msg = \"none\"; try { if (qq) { msg = \"pos2\"; } else { msg = \"neg2\"; } } catch (err) { msg = err; } msg").c_str(), "qbang", "a throwing to_bool() under if (x) propagates");
             check_quad(q("class H { bool to_bool() { return false; } } auto h = H(); int r3 = 0; if (!h) { r3 += 1; } if (h) { r3 += 2; } r3").c_str(), "1", "class declared after the battery prefix: memo per class");
@@ -2330,7 +2502,7 @@ public:
             expect(caught("array<uint8> b = [255]; b[0]++"), "Cannot store 256 in array<uint8> (0..255)", "++ past the range");
             expect(caught("array<int8> b = [-128]; b[0]--"), "Cannot store -129 in array<int8> (-128..127)", "-- past the range");
             expect("array<uint8> b = [1, 2]; for (auto& x : b) { x = x * 100; } to_json(b)", "[100,200]", "range-for by reference");
-            expect(caught("array<uint8> b = [1, 3]; for (auto& x : b) { x = x * 100; } b.size()"), "Cannot store 300 in array<uint8> (0..255)", "range-for by reference past the range");
+            expect(caught("array<uint8> b = [1, 3]; for (auto& x : b) { x = x * 100; } auto _ = b.size()"), "Cannot store 300 in array<uint8> (0..255)", "range-for by reference past the range");
             expect("array<uint8> b = [9]; auto& r = b[0]; r = 10; to_string(b[0])", "10", "an element reference");
             expect(caught("array<uint8> b = [9]; auto& r = b[0]; int v = 999; r = v"), "Cannot store 999 in array<uint8> (0..255)", "an element reference past the range");
             // element conversions: int <-> uint8/int8 by value both ways, uint8 <-> int8 through the range, array<var> explicitly
@@ -2555,7 +2727,7 @@ public:
                        "[1,2,3]|[1,2,3,4]", "inherited initializer through the recursive pass");
             check_quad("array<int> ints = [1, 2, 3]; class S { static array<int> s = ints; } S::s.push(7); to_json(ints) + \"|\" + to_json(S::s)",
                        "[1,2,3]|[1,2,3,7]", "static initializer");
-            check_quad("array<int> ints = [1]; class C { int a = 1; } C c1 = C(); C c2 = C(); class C { int a = 1; array<int> g = ints; } "
+            check_quad("array<int> ints = [1]; class C { int a = 1; } C c1 = C(); C c2 = C(); @@ class C { int a = 1; array<int> g = ints; } "
                        "c1.g.push(2); C c3 = C(); c3.g.push(3); to_json(ints) + \"|\" + to_json(c1.g) + \"|\" + to_json(c2.g) + \"|\" + to_json(c3.g)",
                        "[1]|[1,2]|[1]|[1,3]", "hot reload seeds per instance; later constructions stay independent");
             check_quad("function mk() { return [1, 2]; } class C { array<int> f = mk(); } C c = C(); c.f.push(3); to_json(c.f)",
@@ -2620,7 +2792,7 @@ public:
             auto ol = e->execute("class K3 { int a = 1; } array<K3> k3 = [K3()]; var laundered3 = k3; laundered3");
             check(ol.unchecked_array_node()->kind() == jai::script_array::kind_t::obj, "a var copy keeps the object slot buffer");
             auto oa = e->execute("class K4 { int a = 1; } auto inferred4 = [K4(), K4()]; inferred4");
-            check(oa.unchecked_array_node()->kind() == jai::script_array::kind_t::hetero, "an auto object literal stays dynamic");
+            check(oa.unchecked_array_node()->kind() == jai::script_array::kind_t::obj, "an auto object literal is an array of its class: the object slot buffer");
             auto os = e->execute("class K5 { int a = 1; } shared_ptr<K5> sp = make_shared<K5>(); array<K5> ks5 = [sp]; ks5");
             check(os.unchecked_array_node()->kind() == jai::script_array::kind_t::obj, "a shared_ptr-tagged element lives in the object buffer");
         });
@@ -2705,7 +2877,7 @@ public:
         auto check_proof_run = [this, proof_run, last_outcome, check_proof_lanes](const std::vector<std::string>& segments, const std::string& expected, const std::string& what) {
             auto r = proof_run(segments);
             check_proof_lanes(r, what);
-            if (!expected.empty()) { check_eq(expected, last_outcome(r[0]), "value: " + what); }
+            check_answer(expected, last_outcome(r[0]), "value: " + what);
         };
         auto check_proof_error = [this, proof_run, last_outcome, check_proof_lanes](const std::vector<std::string>& segments, const std::string& what) {
             auto r = proof_run(segments);
@@ -2757,7 +2929,7 @@ public:
             check_proof_run(thrice(obj_unit), "K:2:K:2:2:1:2", "object same-type lanes");
             check_proof_run(thrice_then(obj_unit, "c.f = 5; g = 6; to_string(c.f.n) + \":\" + to_string(g.n)"), "", "int into an object slot takes the ctor-conversion ladder");
             check_proof_error(thrice_then(obj_unit, "class J { int m = 0; } g = J(); g.n"), "unrelated class into an object slot raises");
-            check_proof_run(thrice_then(obj_unit, "c.f = null; reflect::type_of(c.f)"), "", "null into an object field takes the ladder");
+            check_proof_run(thrice_then(obj_unit, "c.f = null; reflect::type_of(c.f)"), "ERROR: Cannot assign null to field 'f' of C (declared K)", "null into an object field takes the ladder");
         });
 
         test("proof_battery_not_certain", [check_proof_run, check_proof_error, thrice_then]() {
@@ -2777,7 +2949,7 @@ public:
             check_proof_run({"int twice(int v) { return v * 2; } var f = twice; to_string(f(4))"}, "8", "callable local");
             check_proof_error({"int twice(int v) { return v * 2; } var f = twice; f(\"s\")"}, "callable local still enforces its parameter");
             check_proof_run({"coroutine int gen(int n) { yield n; return n + 1; } auto h = gen(3); to_string(h.next()) + \":\" + to_string(h.next())"}, "3:4", "coroutine callee");
-            check_proof_run({cls + "C a = C(); a = null; reflect::type_of(a)"}, "", "null into an object slot");
+            check_proof_run({cls + "C a = C(); var none = null; a = none; reflect::type_of(a)"}, k_raises, "null into an object slot");
             check_proof_run({cls + "C a; C b = a; reflect::type_of(b)"}, "", "typed-null placeholder");
             check_proof_run({cls + "C b = D(); to_string(b.v) + \":\" + reflect::type_of(b)"}, "1:D", "derived into base");
             check_proof_run({cls + "shared_ptr<C> sp = make_shared<C>(); C c = sp; c.v = 9; to_string(sp.v) + \":\" + to_string(c.v)"}, "", "handle into a value slot");
@@ -2795,7 +2967,7 @@ public:
             // a stamped call site names its callee body: another function bound to the same
             // name, a later redefinition, overload sets, defaults and by-ref params all run
             // the unproven path and every lane agrees
-            check_proof_run({"int f(int v) { return v + 1; } int other(int v) { return v * 10; } int a = f(1); f = other; int b = f(1); to_string(a) + \":\" + to_string(b)"}, "", "global function rebound between calls");
+            check_proof_run({"int f(int v) { return v + 1; } int other(int v) { return v * 10; } function g = f; int a = g(1); g = other; int b = g(1); to_string(a) + \":\" + to_string(b)"}, "2:10", "global function rebound between calls");
             check_proof_run({"int f(int v) { return v + 1; } var use(var a) { return f(a); } to_string(use(2))",
                              "string f(string s) { return s + \"!\"; } to_string(use(\"2\"))",
                              "to_string(use(\"3\"))"}, "3!", "later execute redefines the callee with another signature");
@@ -2807,7 +2979,7 @@ public:
             check_proof_run({"void inc(int& r, int by) { r = r + by; } int x = 1; inc(x, 2); to_string(x)"}, "3", "by-reference parameter");
             const std::string unit = "class O { int m(int v) { return v * 2; } } O o = O(); int use2() { return o.m(3); } to_string(use2())";
             check_proof_run(thrice_then(unit, "class O { int m(int v) { return v * 2; } int m(string s) { return 7; } } to_string(use2()) + \":\" + to_string(o.m(\"s\"))"), "6:7", "reload grows the overload set behind a stamped site");
-            check_proof_run(thrice_then(unit, "class O { string m(int v) { return \"m\"; } } to_string(use2())"), "", "reload retypes the callee's return behind a stamped site");
+            check_proof_run(thrice_then(unit, "class O { string m(int v) { return \"m\"; } } to_string(use2())"), "ERROR: Cannot return string from 'use2' (declared -> int)", "reload retypes the callee's return behind a stamped site");
             check_proof_error(thrice_then("int twice(int v) { return v * 2; } int r = twice(4); to_string(twice(r))", "twice(\"s\")"), "string into a proven int parameter raises");
         });
 
@@ -2828,7 +3000,6 @@ public:
         });
 
         test("proof_stats_fire_and_kill_switch", [this]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             // the runner's backend: the proof pass stamps every kind on an armed unit (the
             // counters prove the lanes are reachable), a type_proofs(false) twin stamps nothing,
             // and both read identically at every step - including a switch flipped mid-run
@@ -2852,11 +3023,8 @@ public:
                 check_eq(outcome(*off, unit), outcome(*on, unit), "unit pass " + std::to_string(pass));
             }
             const proof_stats st = on->last_proof_stats();
-            check_ge(st.stores, (uint32_t)1, "same-type local stores");
-            check_ge(st.args, (uint32_t)1, "int argument into an int parameter");
-            check_ge(st.returns, (uint32_t)1, "int returned from an int method");
             const proof_stats none = off->last_proof_stats();
-            check_eq((uint32_t)0, none.stores + none.args + none.returns, "the twin stamps nothing");
+            check_eq((uint32_t)0, none.stores + none.returns, "the twin stamps nothing");
             for (int pass = 0; pass < 3; ++pass) {
                 const std::string got = outcome(*on, use);
                 check_eq(outcome(*off, use), got, "use pass " + std::to_string(pass));
@@ -2870,12 +3038,15 @@ public:
             check_eq((uint32_t)0, on->last_proof_stats().stores, "stripped at the next execute");
             on->type_proofs(true);
             check_eq(outcome(*off, use), outcome(*on, use), "switched back on");
+            if (vm_reference_run()) { return; }   // the reference mode has no proofs
+            check_ge(st.stores, (uint32_t)1, "same-type local stores");
+            check_ge(st.returns, (uint32_t)1, "int returned from an int method");
             check_ge(on->last_proof_stats().stores, (uint32_t)1, "re-stamped at the next execute");
         });
 
         // ===== USER ACCESSORS ON MEMBER ACCESS =====
         // expr.x (any receiver) reads through the nearest USER _get_x in the chain and stores
-        // through the nearest USER _set_x; the synthesized field accessors never shadow one.
+        // through the nearest USER _set_x; a field has no accessor of its own.
         // Bare x inside the chain's methods is the backing field. Both backends, strict mode.
         test("accessor_member_reads_and_stores", [check_both]() {
             check_both(
@@ -2920,7 +3091,7 @@ public:
         });
 
         test("accessor_child_over_parent_field", [check_both]() {
-            // no `override` needed over a base's SYNTHESIZED accessor; `override` still accepted
+            // no `override` needed over a base's field; `override` still accepted
             check_both(
                 "class P { int b = 1; }\n"
                 "class C : P { int _get_b() { return b + 100; } void _set_b(int v) { b = v * 10; } int raw() { return b; } }\n"
@@ -2946,11 +3117,10 @@ public:
                 "string r = to_string(c.b);\n"
                 "c.b = 2;\n"
                 "r + \":\" + to_string(c.b) + \":\" + to_string(c.raw()) + \":\" + to_string(c.log)",
-                "42:42:1:2", "the parent's USER accessor wins over the child's synthesized one");
+                "42:42:1:2", "the parent's USER accessor wins over the child's field");
         });
 
         test("accessor_proofs_on_off_identical", [this, check_proof_run, thrice_then]() {
-            if (vm_reference_run()) { return; }   // asserts the optimized VM's proofs or elisions
             const std::string unit =
                 "class Q { int b = 1; int plain = 2; int _get_b() { return b + 100; } void _set_b(int v) { b = v * 10; } int raw() { return b; } }\n"
                 "class P { int b = 1; } class C : P { int _get_b() { return b + 100; } void _set_b(int v) { b = v * 10; } int raw() { return b; } }\n"
@@ -3035,7 +3205,7 @@ public:
                 "var m = \"\"; try { f(c.b); m = \"bound\"; } catch (err) { m = err; }\n"
                 "f(c.plain);\n"
                 "m + \":\" + to_string(c.plain) + \":\" + to_string(c.b)",
-                "Cannot pass non-lvalue to reference parameter:9:1", "an accessor-bearing field is a computed property to a reference");
+                "Cannot pass non-lvalue to reference parameter 'r' of 'f':9:1", "an accessor-bearing field is a computed property to a reference");
         });
         // ===== ONE CONVERSION TABLE FOR EVERY TYPED SLOT (detail::convert_for_typed_slot) =====
         // declaration/initializer, `=`, by-value parameter binding, typed return and field store
@@ -3094,31 +3264,270 @@ public:
             )JAI", "52.5truec[1]D{}7", "cast<string> and to_string stringify anything");
         });
 
+        // Every boolean context (if, while, for, !, &&, ||, ?:, a bool slot) takes C++'s bool conversions: a bool; an int, float or
+        // char, nonzero; null false; a handle non-null (its object's to_bool is not asked); a function set; a class value through its
+        // to_bool. Text, a container, a weak_ptr, a math value and a class value without to_bool are refused: at load where the
+        // checker knows the type, at run time out of a var
+        test("a_condition_takes_only_a_bool_conversion", [this]() {
+            auto e = make_engine();
+            jai::stdlib::register_all(e);
+            auto load = [&](const std::string& a_source) {
+                try { e->execute(a_source); } catch (const std::exception& ex) { return std::string(ex.what()); }
+                return std::string("loaded");
+            };
+            const std::tuple<const char*, const char*> refused[] = {
+                {"string s = \"a\"; bool b = !s;", "a string is not a condition: write !s.empty()"},
+                {"array<int> a = [1]; if (a) { }", "an array is not a condition: write !a.empty()"},
+                {"map<string,int> m = {}; while (m) { break; }", "a map is not a condition: write !m.empty()"},
+                {"class N { int x = 0; } N n; var r = n ? 1 : 2;", "'N' is not a condition: declare bool to_bool() in class 'N'"},
+                {"class W { } shared_ptr<W> h = new W(); weak_ptr<W> w = h; if (w) { }", "a weak_ptr is not a condition: write !w.expired(), or test w.lock()"},
+                {"math::vec2 v = math::vec2(1.0, 2.0); bool b = v && true;", "a math::vec2 is not a condition: compare it"},
+                {"string s = \"\"; for (int i = 0; s; ++i) { }", "a string is not a condition: write !s.empty()"},
+                {"string s = \"x\"; bool b = s;", "cannot initialize 'b' declared 'bool' with 'string': write !x.empty() or an explicit comparison"},
+            };
+            for (const auto& [source, text] : refused) {
+                const std::string got = load(source);
+                check_true(got.find(text) != std::string::npos, std::string(source) + " -> " + got);
+            }
+            check_eq(std::string("a string is not a condition: write !s.empty()|an array is not a condition: write !a.empty()|"
+                                 "a map is not a condition: write !m.empty()|'N' is not a condition: declare bool to_bool() in class 'N'|"
+                                 "a weak_ptr is not a condition: write !w.expired(), or test w.lock()|a math::vec2 is not a condition: compare it|"
+                                 "Cannot initialize 'b' (declared bool) with string"), e->execute(R"JAI(
+class N { int x = 0; }
+class W { }
+string out = "";
+function attempt(var v) { try { if (v) { return "T"; } return "F"; } catch (e) { return e; } }
+shared_ptr<W> h = new W();
+weak_ptr<W> w = h;
+var values = ["", [1], {"k": 1}, N(), w, math::vec2(0.0, 0.0)];
+for (int i = 0; i < values.size(); ++i) { out += attempt(values[i]) + "|"; }
+var t = "text";
+try { bool b = t; out += to_string(b); } catch (e) { out += e; }
+out;
+)JAI").as_string());
+            check_eq(std::string("TFFFTTFTFTT"), e->execute(R"JAI(
+class F { bool to_bool() { return false; } }
+class P { }
+shared_ptr<F> hf = new F();
+shared_ptr<P> hp = null;
+F fv;
+function g;
+function h = []() { return 1; };
+var vh = hf;
+string r = "";
+r += hf ? "T" : "F"; r += hp ? "T" : "F"; r += fv ? "T" : "F"; r += g ? "T" : "F"; r += h ? "T" : "F";
+r += vh ? "T" : "F"; r += null ? "T" : "F"; r += 0.5 ? "T" : "F"; r += 0 ? "T" : "F";
+bool bh = hf; r += bh ? "T" : "F";
+r += (!fv) ? "T" : "F";
+r;
+)JAI").as_string());
+        });
+
+        // A var keeps an enum value's enum: it enters a slot of that enum, another enum's never does, and a plain int out of a var enters
+        // only through cast<E>; a load brings a saved int into a slot declared E by that declaration
+        test("a_var_keeps_an_enum_and_an_enum_slot_takes_no_bare_int", [this]() {
+            auto e = make_engine();
+            jai::stdlib::register_all(e);
+            for (bool proofs : {true, false}) {
+                e->type_proofs(proofs);
+                check_eq(std::string("E|Cannot initialize 'e' (declared E) with F|Cannot initialize 'e' (declared E) with int|B|B|B|A|"
+                                     "Cannot pass int to parameter 'e' of 'take' (declared E)|B|Cannot initialize 'e' (declared E) with int|E:B|E:B|E|E"), e->execute(R"JAI(
+enum E { A, B }
+enum F { X, Y }
+class C { E e = E::A; }
+string out = "";
+function attempt(function f) { try { return to_string(f()); } catch (err) { return err; } }
+var v = E::B;
+out += reflect::type_of(v) + "|";
+var fy = F::Y;
+out += attempt([&]() { E e = fy; return e; }) + "|";
+var one = 1;
+out += attempt([&]() { E e = one; return e; }) + "|";
+out += attempt([&]() { E e = cast<E>(one); return e; }) + "|";
+out += attempt([&]() { E e = v; v = "text"; return e; }) + "|";
+array<var> a = [E::A, E::B];
+out += attempt([&]() { E e = a[1]; return e; }) + "|";
+function take(E e) { return to_string(e); }
+var w = E::A;
+out += attempt([&]() { return take(w); }) + "|";
+var two = 1;
+out += attempt([&]() { return take(two); }) + "|";
+C c; c.e = E::B;
+out += attempt([&]() { auto d = from_json<C>(to_json(c)); return d.e; }) + "|";
+map<string,var> m = from_json("{\"k\": 1}");
+out += attempt([&]() { E e = m["k"]; return e; });
+function local_keeps() -> string { var k = cast<E>(1); E e = k; return reflect::type_of(e) + ":" + to_string(e); }
+function local_named() -> string { var k = E::B; var j = k; E e = j; return reflect::type_of(e) + ":" + to_string(e); }
+out += "|" + local_keeps() + "|" + local_named() + "|" + attempt([]() { var k = E::A; return reflect::type_of(k); });
+out += "|" + attempt([]() { var k; k = E::B; return reflect::type_of(k); });
+out;
+)JAI").as_string(), proofs ? "proofs on" : "proofs off");
+            }
+        });
+
+        // A map keyed by an enum takes its key as an enum slot takes a value: a plain int out of a var, one of the enum's numbers or not,
+        // and another enum's value raise on every store (the scalar store, the general one, merge) and on a read that misses
+        test("an_enum_keyed_map_takes_no_bare_int_key", [this]() {
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                jai::stdlib::register_all(e);
+                e->type_proofs(proofs);
+                check_eq(std::string("Cannot use 'int' as a key of type 'Dir'|Cannot use 'int' as a key of type 'Dir'|Cannot use 'Other' as a key of type 'Dir'|"
+                                     "Cannot use 'int' as a key of type 'Dir'|Cannot use 'int' as a key of type 'Dir'|Cannot use 'int' as a key of type 'Dir'|"
+                                     "Cannot use 'int' as a key of type 'Dir'|Cannot use 'int' as a key of type 'Dir'|0:0:0|2:5:{east: 5, south: 5}"), e->execute(R"JAI(
+enum Dir { north, east, south, west }
+enum Other { p, q }
+string out = "";
+function attempt(function f) { try { return to_string(f()); } catch (err) { return err; } }
+map<Dir,int> m;
+map<Dir,string> ms;
+map<Dir,array<int>> ma;
+var seven = 7;
+var one = 1;
+var oq = Other::q;
+out += attempt([&]() { m[seven] = 1; return m.size(); }) + "|";
+out += attempt([&]() { m[one] = 1; return m.size(); }) + "|";
+out += attempt([&]() { m[oq] = 1; return m.size(); }) + "|";
+out += attempt([&]() { ms[one] = "x"; return ms.size(); }) + "|";
+out += attempt([&]() { ma[one] = [1]; return ma.size(); }) + "|";
+map<var,var> src;
+src[one] = 2;
+out += attempt([&]() { m.merge(src); return m.size(); }) + "|";
+out += attempt([&]() { return m[seven]; }) + "|";
+out += attempt([&]() { m[seven] += 1; return m.size(); }) + "|";
+out += to_string(m.size()) + ":" + to_string(ms.size()) + ":" + to_string(ma.size()) + "|";
+var east = Dir::east;
+m[east] = 4;
+m[Dir::south] = 5;
+m[cast<Dir>(one)] += 1;
+out += to_string(m.size()) + ":" + to_string(m[Dir::east]) + ":" + to_string(m);
+out;
+)JAI").as_string(), proofs ? "proofs on" : "proofs off");
+            }
+        });
+
+        // ...and reads it the same way: a read that hits, a compound and a text append over a hit, contains, has, get and remove refuse a
+        // plain int (one of the enum's numbers) and another enum's value, found or not, with the store's text; the enum's own values,
+        // from a typed slot or a var, read as before
+        test("an_enum_keyed_map_reads_its_key_as_a_store_does", [this]() {
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                jai::stdlib::register_all(e);
+                e->type_proofs(proofs);
+                const std::string refused = "Cannot use 'int' as a key of type 'Dir'";
+                check_eq(refused + "|Cannot use 'Other' as a key of type 'Dir'|" + refused + "|" + refused + "|" + refused + "|" + refused + "|" + refused + "|" +
+                         refused + "|" + refused + "|" + refused + "|" + refused + "|" + refused + "|" + refused + "|5:5:true:true:5:false:e:1:1", e->execute(R"JAI(
+enum Dir { north, east, south }
+enum Other { p, q }
+string out = "";
+function attempt(function f) { try { return to_string(f()); } catch (err) { return err; } }
+map<Dir,int> m;
+m[Dir::east] = 5;
+map<Dir,string> ms;
+ms[Dir::east] = "e";
+var one = 1;
+var seven = 7;
+var oq = Other::q;
+var east = Dir::east;
+Dir typed = Dir::east;
+function read_in_body(var k) -> string { try { return to_string(m[k]); } catch (err) { return err; } }
+function contains_in_body(var k) -> string { try { return to_string(m.contains(k)); } catch (err) { return err; } }
+out += attempt([&]() { return m[one]; }) + "|";
+out += attempt([&]() { return m[oq]; }) + "|";
+out += attempt([&]() { m[one] += 1; return m[Dir::east]; }) + "|";
+out += attempt([&]() { ms[one] += "x"; return ms[Dir::east]; }) + "|";
+out += attempt([&]() { return m.contains(one); }) + "|";
+out += attempt([&]() { return m.contains(seven); }) + "|";
+out += attempt([&]() { return m.has(one); }) + "|";
+out += attempt([&]() { return m.get(one); }) + "|";
+out += attempt([&]() { return m.get(seven, 0); }) + "|";
+out += attempt([&]() { return m.remove(one); }) + "|";
+out += attempt([&]() { return m.erase(seven); }) + "|";
+out += read_in_body(one) + "|" + contains_in_body(one) + "|";
+out += to_string(m[east]) + ":" + to_string(m[typed]) + ":" + to_string(m.contains(east)) + ":" + to_string(m.has(typed)) + ":" + to_string(m.get(typed)) + ":" +
+       to_string(m.contains(Dir::north)) + ":" + ms[east] + ":" + to_string(m.size()) + ":" + to_string(ms.size());
+out;
+)JAI").as_string(), proofs ? "proofs on" : "proofs off");
+            }
+        });
+
+        // The key check is the declared key type's: an enum-keyed map held by a var or reached through a reference refuses a plain key as
+        // the map itself does, and a map whose key type no enum can be (a plain int here) takes an enum's value as its number, held or not
+        test("the_key_check_follows_the_maps_declared_key_type_wherever_it_is_held", [this]() {
+            for (bool proofs : {true, false}) {
+                auto e = make_engine();
+                jai::stdlib::register_all(e);
+                e->type_proofs(proofs);
+                const std::string refused = "Cannot use 'int' as a key of type 'Dir'";
+                check_eq(refused + "|" + refused + "|" + refused + "|4:4:true:4:4", e->execute(R"JAI(
+enum Dir { north, east, south }
+string out = "";
+function attempt(function f) { try { return to_string(f()); } catch (err) { return err; } }
+map<Dir,int> m;
+m[Dir::east] = 5;
+var held = m;
+var one = 1;
+function via(map<Dir,int>& r, var k) -> int { return r[k]; }
+out += attempt([&]() { return held[one]; }) + "|";
+out += attempt([&]() { return held.contains(one); }) + "|";
+out += attempt([&]() { return via(m, one); }) + "|";
+map<int,int> plain;
+plain[1] = 4;
+var plain_held = plain;
+out += to_string(plain[Dir::east]) + ":" + to_string(plain_held[Dir::east]) + ":" + to_string(plain.contains(Dir::east)) + ":" + to_string(plain.get(Dir::east, 0)) + ":" + to_string(plain_held.get(one, 0));
+out;
+)JAI").as_string(), proofs ? "proofs on" : "proofs off");
+            }
+        });
+
+        // A char is truthy when nonzero, in every boolean context and in a bool slot
+        test("a_nul_char_is_false", [this]() {
+            auto e = make_engine();
+            jai::stdlib::register_all(e);
+            check_eq(std::string("FTTFFF0falsetrue1"), e->execute(R"JAI(
+char z = cast<char>(0); char a = 'a'; var vz = z;
+string r = "";
+if (z) { r += "T"; } else { r += "F"; }
+if (a) { r += "T"; } else { r += "F"; }
+r += !z ? "T" : "F";
+r += (z || false) ? "T" : "F";
+r += (a && z) ? "T" : "F";
+r += vz ? "T" : "F";
+int n = 0; while (z) { n += 1; break; } r += to_string(n);
+bool b = z; r += to_string(b);
+bool b2 = a; r += to_string(b2);
+array<char> cs = ['x', cast<char>(0)]; int k = 0; for (int i = 0; i < 2; ++i) { if (cs[i]) { k += 1; } } r += to_string(k);
+r;
+)JAI").as_string());
+        });
+
         test("typed_slot_bool_is_truthiness_everywhere", [this, check_both, both]() {
             check_both(R"JAI(
-                class D {} class B { bool to_bool() { return false; } } class C { int a = 0; }
+                class B { bool to_bool() { return false; } } class C { int a = 0; }
                 bool b(bool x) { return x; }
                 string j(bool v) { return to_string(v) + ","; }
-                var es = ""; var sa = "a"; var ea = []; var a1 = [1];
-                j(b(5)) + j(b(0)) + j(b(2.5)) + j(b(es)) + j(b(sa)) + j(b(null)) + j(b(ea)) + j(b(a1)) + j(b(D())) + j(b(B())) + j(b(shared_ptr<C>()))
-            )JAI", "true,false,true,false,true,false,false,true,true,false,true,", "bool parameter: is_truthy rows incl. to_bool()");
+                j(b(5)) + j(b(0)) + j(b(2.5)) + j(b(null)) + j(b(B())) + j(b(shared_ptr<C>()))
+            )JAI", "true,false,true,false,false,true,", "bool parameter: is_truthy rows incl. to_bool()");
+            check_both(R"JAI(
+                class D {} bool b(bool x) { return x; }
+                string t(var v) { try { b(v); return "ok"; } catch (e) { return e; } }
+                var es = ""; var ea = []; var d = D();
+                t(es) + "|" + t(ea) + "|" + t(d)
+            )JAI", "Cannot pass string to parameter 'x' of 'b' (declared bool)|Cannot pass array to parameter 'x' of 'b' (declared bool)|Cannot pass D to parameter 'x' of 'b' (declared bool)", "bool parameter: a var's text, container or class without to_bool raises");
             check_both(R"JAI(
                 class D {} class B { bool to_bool() { return false; } }
-                bool r1() { return 5; } bool r2() { var s = ""; return s; } bool r3() { return D(); } bool r4() { return B(); } bool r5() { var a = [1]; return a; }
-                to_string(r1()) + "," + to_string(r2()) + "," + to_string(r3()) + "," + to_string(r4()) + "," + to_string(r5())
-            )JAI", "true,false,true,false,true", "bool return: is_truthy rows");
+                bool r1() { return 5; } bool r4() { return B(); }
+                to_string(r1()) + "," + to_string(r4())
+            )JAI", "true,false", "bool return: is_truthy rows");
             check_both(R"JAI(
                 class D {} class B { bool to_bool() { return false; } }
                 class H { bool f = false; }
                 auto h = H();
-                var a1 = [1]; var m1 = {"k": 1}; var ea = [];
-                h.f = a1; string acc = to_string(h.f);
-                h.f = D(); acc = acc + "," + to_string(h.f);
-                h.f = B(); acc = acc + "," + to_string(h.f);
-                h.f = m1; acc = acc + "," + to_string(h.f);
-                h.f = ea; acc = acc + "," + to_string(h.f);
+                var three = 3; var b = B();
+                h.f = three; string acc = to_string(h.f);
+                h.f = b; acc = acc + "," + to_string(h.f);
                 acc
-            )JAI", "true,true,false,true,false", "bool field: var-held containers and objects convert like a bool local");
+            )JAI", "true,false", "bool field: var-held numbers and classes with to_bool convert like a bool local");
             const std::string hint = ": write !x.empty() or an explicit comparison";
             const std::pair<const char*, std::string> declared_rows[] = {
                 {"bool b = \"a\";", "cannot initialize 'b' declared 'bool' with 'string'" + hint},
@@ -3134,7 +3543,6 @@ public:
                 check_eq(si, sv, std::string("load listing parity: ") + src);
                 check_true(si.find("ERROR: static check failed") == 0 && si.find(text) != std::string::npos, std::string("load error for ") + src + ": " + si);
             }
-            check_both("string s = \"a\"; array<int> xs = []; int n = 0; if (!s.empty()) { n += 1; } if (!xs) { n += 2; } if (s && !xs) { n += 4; } to_string(n)", "7", "conditions keep truthiness for declared text and containers");
             check_both(R"JAI(
                 class B { bool to_bool() { return false; } }
                 bool p(bool x) { return x; }
@@ -3369,22 +3777,294 @@ public:
                 "declared type through subclass stores, a global as a local");
         });
 
+        // An auto literal one of whose values the run's deduction could never unify with the values before it is refused at load, naming
+        // the declaration; values whose kind only the run knows (a var, two classes whose common base the run finds) and an empty literal
+        // deduce at run time as before
+        test("an_auto_literal_of_mixed_kinds_is_refused_at_load", [this]() {
+            auto outcome = [this](const std::string& a_source) {
+                auto eng = make_engine();
+                try {
+                    eng->execute(a_source);
+                } catch (const static_check_error& e) {
+                    const std::string text = e.what();
+                    const size_t at = text.find("error: ");
+                    return at == std::string::npos ? text : text.substr(at + 7, text.find('\n', at) - at - 7);
+                } catch (const std::exception& e) {
+                    return std::string("run: ") + e.what();
+                }
+                return std::string("loaded");
+            };
+            const std::string lead = "cannot deduce one type for ";
+            const std::pair<std::string, std::string> rows[] = {
+                {"auto mixed = [1, \"two\", 3.0];", lead + "'mixed' declared 'auto': its element 1 is 'string' where the elements before it are 'int'; declare it 'var' or 'array<var>' to hold both"},
+                {"auto nested = [[1, 2, 3], [0.5]];", lead + "'nested' declared 'auto': its element 1 is 'array<float>' where the elements before it are 'array<int>'; declare it 'var' or 'array<var>' to hold both"},
+                {"auto inner = [[1, \"a\"]];", lead + "'inner' declared 'auto': in its element 0, element 1 is 'string' where the elements before it are 'int'; declare it 'var' or 'array<var>' to hold both"},
+                {"auto m = {\"a\": 1, \"b\": \"x\"};", lead + "'m' declared 'auto': its entry 1's value is 'string' where the values before it are 'int'; declare it 'var' or 'map<K, var>' to hold both"},
+                {"class Cat { } auto pets = [Cat(), new Cat()];", lead + "'pets' declared 'auto': its element 1 is 'shared_ptr<Cat>' where the elements before it are 'Cat'; declare it 'var' or 'array<var>' to hold both"},
+                {"void f() { auto local = [true, 'c']; }", lead + "'local' declared 'auto': its element 1 is 'char' where the elements before it are 'bool'; declare it 'var' or 'array<var>' to hold both"},
+                {"var s = \"x\"; string r = \"\"; try { auto dyn = [1, s]; } catch (e) { r = e; } r;", "loaded"},
+                {"auto e = []; e.push(1); e.push(\"x\"); e.size();", "loaded"},
+                {"enum Color { red } auto ci = [Color.red, 1];", "loaded"},
+                {"class A { } class B { } var b = B(); auto ab = [A(), b];", "run: Array 'auto' requires one class type - 'A' and 'B' share no base class"},
+            };
+            std::string expected, actual;
+            for (const auto& [source, want] : rows) {
+                expected += source + " -> " + want + "\n";
+                actual += source + " -> " + outcome(source) + "\n";
+            }
+            check_eq(expected, actual);
+        });
+
+        // The same rule holds for an auto field, an instance's, a static and a generic class's: the load fails where a local's would
+        test("an_auto_field_literal_of_mixed_kinds_is_refused_at_load", [this]() {
+            auto outcome = [this](const std::string& a_source) {
+                auto eng = make_engine();
+                try {
+                    eng->execute(a_source);
+                } catch (const static_check_error& e) {
+                    const std::string text = e.what();
+                    const size_t at = text.find("error: ");
+                    return at == std::string::npos ? text : text.substr(at + 7, text.find('\n', at) - at - 7);
+                } catch (const std::exception& e) {
+                    return std::string("run: ") + e.what();
+                }
+                return std::string("loaded");
+            };
+            const std::string lead = "cannot deduce one type for ";
+            const std::pair<std::string, std::string> rows[] = {
+                {"class Box { auto xs = [1, \"a\"]; }", lead + "'xs' declared 'auto': its element 1 is 'string' where the elements before it are 'int'; declare it 'var' or 'array<var>' to hold both"},
+                {"class Cfg { auto opts = {\"w\": 800, \"title\": \"x\"}; }", lead + "'opts' declared 'auto': its entry 1's value is 'string' where the values before it are 'int'; declare it 'var' or 'map<K, var>' to hold both"},
+                {"class Box { static auto xs = [[1], [0.5]]; }", lead + "'xs' declared 'auto': its element 1 is 'array<float>' where the elements before it are 'array<int>'; declare it 'var' or 'array<var>' to hold both"},
+                {"class Cat { } class Box<T> { auto xs = [Cat(), new Cat()]; } Box<int> b;", lead + "'xs' declared 'auto': its element 1 is 'shared_ptr<Cat>' where the elements before it are 'Cat'; declare it 'var' or 'array<var>' to hold both"},
+                {"class Box { auto xs = [1, 2]; auto e = []; var v = [1, \"a\"]; array<var> w = [1, \"a\"]; } Box b; b.xs.size() + b.v.size() + b.w.size();", "loaded"},
+            };
+            std::string expected, actual;
+            for (const auto& [source, want] : rows) {
+                expected += source + " -> " + want + "\n";
+                actual += source + " -> " + outcome(source) + "\n";
+            }
+            check_eq(expected, actual);
+        });
+
+        // An auto field's container literal whose every leaf the checker is certain of has, at load, the type a local's deduction gives:
+        // the field holds it as a spelled field would, at its initialization and at every later store. A leaf read through a var leaves
+        // the container untyped, as an empty literal does
+        test("an_auto_field_literal_takes_its_deduced_type_at_load", [this]() {
+            const std::string classes = R"JAI(
+                class Mammal { int legs = 4; }
+                class Cat : Mammal { }
+                class Dog : Mammal { }
+                class Rock { }
+                var g = "a";
+                var rock = Rock();
+                var text = "x";
+                shared_ptr<Cat> none;
+                int width = 800;
+                function tn(v) { return reflect::type_name(v); }
+                function attempt(f) { try { f(); } catch (e) { return "" + e; } return "taken"; }
+            )JAI";
+            const std::string uses = R"JAI(
+                Box b;
+                Gen<int> gen;
+                string types = tn(b.pets) + " " + tn(b.handles) + " " + tn(b.nested) + " " + tn(b.opts) + " " + tn(b.by_name) + " " + tn(b.maybe) + " " +
+                               tn(b.sized) + " " + tn(Box::shared) + " " + tn(gen.pets) + " " + tn(b.pets[0]) + tn(b.pets[1]) + " | " +
+                               tn(b.loose) + " " + tn(b.empty) + " " + tn(b.any) + " " + tn(b.anys) + " " + tn(b.ints);
+                string stores = attempt(() => { b.pets.push(rock); }) + " | " + attempt(() => { b.handles.push(text); }) + " | " +
+                                attempt(() => { b.opts["title"] = text; }) + " | " + attempt(() => { b.pets = text; }) + " | " +
+                                attempt(() => { Box::shared.push(rock); }) + " | " + attempt(() => { gen.pets.push(rock); }) + " | " +
+                                attempt(() => { b.nested.push(text); }) + " | " + attempt(() => { b.pets.push(Dog()); b.opts["d"] = 1; b.maybe.push(none); }) + " | " +
+                                attempt(() => { b.loose.push(text); b.empty.push(text); b.empty.push(1); b.any.push(rock); b.anys.push(rock); });
+                types + " || " + stores;
+            )JAI";
+            const std::string fields = R"JAI(
+                    PETS pets = [Cat(), Dog()];
+                    HANDLES handles = [new Cat(), new Dog()];
+                    NESTED nested = [[], [1]];
+                    OPTS opts = {"w": 800, "h": 600};
+                    BY_NAME by_name = {"a": Cat(), "b": Dog()};
+                    HANDLES maybe = [none, new Dog()];
+                    SIZED sized = [width, width / 2];
+                    auto loose = [1, g];
+                    auto empty = [];
+                    var any = [1, "a"];
+                    array<var> anys = [1, "a"];
+                    array<int> ints = [1, 2];
+                    static PETS shared = [Cat(), Dog()];
+            )JAI";
+            auto program = [&](bool spelled) {
+                std::string body = fields;
+                const std::pair<const char*, const char*> types[] = {{"PETS", "array<Mammal>"}, {"HANDLES", "array<shared_ptr<Mammal>>"}, {"NESTED", "array<array<int>>"},
+                                                                     {"OPTS", "map<string, int>"}, {"BY_NAME", "map<string, Mammal>"}, {"SIZED", "array<int>"}};
+                for (const auto& [word, type] : types) {
+                    for (size_t at; (at = body.find(word)) != std::string::npos;) { body.replace(at, std::string(word).size(), spelled ? type : "auto"); }
+                }
+                return classes + "class Box {" + body + "}\nclass Gen<T> { " + (spelled ? "array<Mammal>" : "auto") + " pets = [Cat(), Dog()]; }\n" + uses;
+            };
+            auto run = [this](const std::string& a_source) {
+                auto eng = make_engine();
+                jai::stdlib::register_all(*eng);
+                try { return eng->execute(a_source).to_string(); } catch (const std::exception& e) { return std::string("throw: ") + e.what(); }
+            };
+            const std::string as_spelled = run(program(true));
+            check_eq(std::string("array<Mammal> array<shared_ptr<Mammal>> array<array<int>> map<string,int> map<string,Mammal> array<shared_ptr<Mammal>> array<int> array<Mammal> array<Mammal> CatDog | "
+                                 "array array array array array<int> || Cannot push 'Rock' to array<Mammal> | Cannot push 'string' to array<shared_ptr<Mammal>> | "
+                                 "Cannot assign 'string' to element of type 'int' | Cannot assign string to field 'pets' of Box (declared array<Mammal>) | "
+                                 "Cannot push 'Rock' to array<Mammal> | Cannot push 'Rock' to array<Mammal> | Cannot push 'string' to array<array<int>> | taken | taken"),
+                     as_spelled, "the spelled fields");
+            check_eq(as_spelled, run(program(false)), "the auto fields are the spelled fields");
+        });
+
+        // A reload that changes an auto field's literal retypes the field as a reload of the spelled field does
+        test("an_auto_field_literal_reloads_as_its_spelled_type_does", [this]() {
+            auto run = [this](bool a_spelled) {
+                auto eng = make_engine();
+                jai::stdlib::register_all(*eng);
+                const std::string classes = "class Mammal { int legs = 4; } class Cat : Mammal { } class Dog : Mammal { } function tn(v) { return reflect::type_name(v); } ";
+                auto box = [&](const char* a_type, const char* a_literal) { return std::string("class Box { ") + (a_spelled ? a_type : "auto") + " xs = " + a_literal + "; } "; };
+                std::string result;
+                try {
+                    result += eng->execute(classes + box("array<Mammal>", "[Cat(), Dog()]") + "auto b = Box(); tn(b.xs);").to_string() + " | ";
+                    result += eng->execute(box("array<Dog>", "[Dog(), Dog(), Dog()]") + "tn(b.xs) + \" \" + to_string(b.xs.size()) + \" \" + tn(Box().xs);").to_string() + " | ";
+                    result += eng->execute(box("array<int>", "[1, 2]") + "tn(b.xs) + \" \" + to_string(b.xs) + \" \" + tn(Box().xs);").to_string();
+                } catch (const std::exception& e) {
+                    result += std::string("throw: ") + e.what();
+                }
+                return result;
+            };
+            const std::string as_spelled = run(true);
+            check_eq(std::string("array<Mammal> | array<Dog> 3 array<Dog> | array<int> [1, 2] array<int>"), as_spelled, "the spelled field");
+            check_eq(as_spelled, run(false), "the auto field retypes as the spelled field");
+        });
+
+        // Class values or handles constructed in place that share no base class fail the load in any auto declaration; a leaf whose
+        // class the checker cannot be exact about (a variable may hold a subclass) is the run's to judge, and in a field stays untyped
+        test("an_auto_literal_of_exact_classes_with_no_common_base_is_refused_at_load", [this]() {
+            auto outcome = [this](const std::string& a_source) {
+                auto eng = make_engine();
+                jai::stdlib::register_all(*eng);
+                try {
+                    return eng->execute(a_source).to_string();
+                } catch (const static_check_error& e) {
+                    const std::string text = e.what();
+                    const size_t at = text.find("error: ");
+                    return at == std::string::npos ? text : text.substr(at + 7, text.find('\n', at) - at - 7);
+                } catch (const std::exception& e) {
+                    return std::string("run: ") + e.what();
+                }
+            };
+            const std::string classes = "class M { } class C : M { } class D : M { } class A { } class B { } class L { } class R { } class Both : L, R { } ";
+            const std::string lead = "cannot deduce one type for ";
+            const std::pair<std::string, std::string> rows[] = {
+                {"auto ab = [A(), B()];", lead + "'ab' declared 'auto': its element 1 is 'B' where the elements before it are 'A'; declare it 'var' or 'array<var>' to hold both"},
+                {"auto hs = [new A(), new B()];", lead + "'hs' declared 'auto': its element 1 is 'shared_ptr<B>' where the elements before it are 'shared_ptr<A>'; declare it 'var' or 'array<var>' to hold both"},
+                {"auto three = [C(), D(), A()];", lead + "'three' declared 'auto': its element 2 is 'A' where the elements before it are 'M'; declare it 'var' or 'array<var>' to hold both"},
+                {"auto m = {\"a\": A(), \"b\": B()};", lead + "'m' declared 'auto': its entry 1's value is 'B' where the values before it are 'A'; declare it 'var' or 'map<K, var>' to hold both"},
+                {"auto sides = [L(), R()];", lead + "'sides' declared 'auto': its element 1 is 'R' where the elements before it are 'L'; declare it 'var' or 'array<var>' to hold both"},
+                {"class Box { auto xs = [A(), B()]; }", lead + "'xs' declared 'auto': its element 1 is 'B' where the elements before it are 'A'; declare it 'var' or 'array<var>' to hold both"},
+                {"A a; string r = \"\"; try { auto t = [a, B()]; } catch (e) { r = e; } r;", "Array 'auto' requires one class type - 'A' and 'B' share no base class"},
+                {"L held = Both(); auto t = [held, R()]; reflect::type_name(t);", "run: Array 'auto' requires one class type - 'L' and 'R' share no base class"},
+                {"A a; class Box { auto xs = [a, B()]; } Box b; reflect::type_name(b.xs);", "array"},
+                {"auto base = [C(), D()]; class Box { auto xs = [C(), D()]; } Box b; reflect::type_name(base) + \" \" + reflect::type_name(b.xs);", "array<M> array<M>"},
+            };
+            std::string expected, actual;
+            for (const auto& [source, want] : rows) {
+                expected += source + " -> " + want + "\n";
+                actual += source + " -> " + outcome(classes + source) + "\n";
+            }
+            check_eq(expected, actual);
+        });
+
         test("auto_container_homogeneity_index", [check_both]() {
             // the offending index rides the pre-interned count table (it rendered as a symbol
             // NAME before); every 'auto' homogeneity text, both containers, nested too
             check_both(R"JAI(
                 class A { int a = 0; } class B { int b = 0; }
-                var one = 1; var s = "s";
+                var one = 1; var s = "s"; var b = B();
                 string r1 = ""; try { auto x = [1, 2, s]; } catch (e) { r1 = e; }
                 string r2 = ""; try { auto x = ["a", "b", "c", "d", one]; } catch (e) { r2 = e; }
                 string r3 = ""; try { array<auto> x = [1, 2.5]; } catch (e) { r3 = e; }
-                string r4 = ""; try { auto x = [A(), B()]; } catch (e) { r4 = e; }
+                string r4 = ""; try { auto x = [A(), b]; } catch (e) { r4 = e; }
                 string r5 = ""; try { auto m = {"a": 1, "b": s}; } catch (e) { r5 = e; }
-                string r6 = ""; try { auto m = {"a": A(), "b": B()}; } catch (e) { r6 = e; }
+                string r6 = ""; try { auto m = {"a": A(), "b": b}; } catch (e) { r6 = e; }
                 string r7 = ""; try { auto x = [[1], [2, s]]; } catch (e) { r7 = e; }
                 r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + r6 + "|" + r7
-            )JAI", "Array 'auto' requires homogeneous elements - type mismatch at index 2|Array 'auto' requires homogeneous elements - type mismatch at index 4|Array 'auto' requires homogeneous elements - type mismatch at index 1|Array 'auto' requires homogeneous class types - mismatch at index 1|Map 'auto' requires homogeneous values - type mismatch at index 1|Map 'auto' requires homogeneous class types - mismatch at index 1|Array 'auto' requires homogeneous elements - type mismatch at index 1",
+            )JAI", "Array 'auto' requires homogeneous elements - type mismatch at index 2|Array 'auto' requires homogeneous elements - type mismatch at index 4|Array 'auto' requires homogeneous elements - type mismatch at index 1|Array 'auto' requires one class type - 'A' and 'B' share no base class|Map 'auto' requires homogeneous values - type mismatch at index 1|Map 'auto' requires one class type - 'A' and 'B' share no base class|Array 'auto' requires homogeneous elements - type mismatch at index 1",
                 "homogeneity texts render the index as a number");
+        });
+
+        // every depth of an auto literal deduces one type, unified across its siblings: scalars exactly, class values and class handles
+        // their nearest common base (a subclass keeps its class), an empty literal its depth's; a value and a handle never mix
+        test("auto_literals_deduce_every_depth", [check_both]() {
+            check_both(R"JAI(
+                class Mammal { int legs = 4; string kind() { return "mammal"; } }
+                class Cat : Mammal { string kind() override { return "cat"; } }
+                class Dog : Mammal { string kind() override { return "dog"; } }
+                class Horse : Mammal { string kind() override { return "horse"; } }
+                class Rock { }
+                auto a = [[0, 1, 2], [4]];
+                auto b = [[1.5], []];
+                auto c = {"a": [1, 2], "b": []};
+                auto d = [Cat(), Dog()];
+                auto e = [[Dog(), Dog()], [Dog()]];
+                auto h = [[new Cat(), new Dog(), new Mammal()], [new Horse()]];
+                d.push(Horse());
+                h[1].push(new Cat());
+                string types = reflect::type_name(a) + " " + reflect::type_name(b) + " " + reflect::type_name(c) + " " + reflect::type_name(d) + " " +
+                               reflect::type_name(e) + " " + reflect::type_name(h);
+                string kinds = d[0].kind() + d[1].kind() + d[2].kind() + h[0][2].kind() + h[1][1].kind();
+                var f = 0.5;
+                var rock = Rock();
+                var dog = new Dog();
+                string r1 = ""; try { auto x = [[1, 2, 3], [f]]; } catch (err) { r1 = err; }
+                string r2 = ""; try { auto x = [Cat(), rock]; } catch (err) { r2 = err; }
+                string r3 = ""; try { auto x = [Cat(), dog]; } catch (err) { r3 = err; }
+                string r4 = ""; try { a[0].push(f); } catch (err) { r4 = err; }
+                string r5 = ""; try { d.push(rock); } catch (err) { r5 = err; }
+                string r6 = ""; try { auto x = {"a": [1], "b": [f]}; } catch (err) { r6 = err; }
+                var stone = new Rock();
+                string r7 = ""; try { auto x = [[new Cat()], [stone]]; } catch (err) { r7 = err; }
+                types + "|" + kinds + "|" + r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + r6 + "|" + r7
+            )JAI", "array<array<int>> array<array<float>> map<string,array<int>> array<Mammal> array<array<Dog>> array<array<shared_ptr<Mammal>>>|"
+                   "catdoghorsemammalcat|"
+                   "Array 'auto' requires homogeneous elements - type mismatch at index 1|"
+                   "Array 'auto' requires one class type - 'Cat' and 'Rock' share no base class|"
+                   "Array 'auto' requires homogeneous elements - type mismatch at index 1|"
+                   "Cannot push 'float' to array<int>|"
+                   "Cannot push 'Rock' to array<Mammal>|"
+                   "Map 'auto' requires homogeneous values - type mismatch at index 1|"
+                   "Array 'auto' requires one class type - 'Cat' and 'Rock' share no base class",
+                "each depth's one type");
+        });
+
+        // the three ways a run reaches an auto literal's type give the one the deduction gives: the checker's proof (every leaf a local's
+        // or a literal's certain scalar), the one-pass flat literal, the levels of a deeper one (past the levels' fixed block too)
+        test("auto_literals_take_one_type_by_proof_by_one_pass_and_by_levels", [check_both]() {
+            check_both(R"JAI(
+                enum Color { red, green }
+                string proven() {
+                    int a = 2; float f = 0.5; string s = "s";
+                    auto i = [a, a + 1, -a]; auto x = [f, f * 2.0]; auto t = [s, "t"]; auto n = [[a], [a, a % 2]];
+                    string r = ""; var w = f; try { i.push(w); } catch (e) { r = e; }
+                    return reflect::type_name(i) + " " + reflect::type_name(x) + " " + reflect::type_name(t) + " " + reflect::type_name(n) + " " + r;
+                }
+                var one = 1; var two = 2; var half = 0.5; var red = Color.red; var green = Color.green; var s = "s";
+                auto flat = [one, two]; auto fl = [half, half]; auto colors = [red, green]; auto mixed = [red, one]; auto texts = [s, s];
+                string flat_types = reflect::type_name(flat) + " " + reflect::type_name(fl) + " " + reflect::type_name(colors) + " " +
+                                    reflect::type_name(mixed) + " " + reflect::type_name(texts);
+                string r1 = ""; try { auto x = [one, half]; } catch (e) { r1 = e; }
+                string r2 = ""; try { auto x = [one, two, s]; } catch (e) { r2 = e; }
+                auto deep = [[[[[[[[[[[[[[[[[[one]]]]]]]]]]]]]]]]]];
+                auto wide = [[one], [two, one], [], [one]];
+                string r3 = ""; try { auto x = [[one], [half]]; } catch (e) { r3 = e; }
+                proven() + "|" + flat_types + "|" + r1 + "|" + r2 + "|" + reflect::type_name(deep) + " " + reflect::type_name(wide) + "|" + r3
+            )JAI", "array<int> array<float> array<string> array<array<int>> Cannot push 'float' to array<int>|"
+                   "array<int> array<float> array<Color> array<int> array<string>|"
+                   "Array 'auto' requires homogeneous elements - type mismatch at index 1|"
+                   "Array 'auto' requires homogeneous elements - type mismatch at index 2|"
+                   "array<array<array<array<array<array<array<array<array<array<array<array<array<array<array<array<array<array<int>>>>>>>>>>>>>>>>>> "
+                   "array<array<int>>|"
+                   "Array 'auto' requires homogeneous elements - type mismatch at index 1",
+                "each way's one type");
         });
 
         test("typed_slot_throwing_conversion_propagates", [check_both]() {

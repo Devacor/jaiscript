@@ -3,9 +3,9 @@
 // Parallel band (jaiscript_fuzz --parallel-band, and the suite's Parallel For generated_bodies_run_as_the_serial_loop): data-parallel
 // bodies drawn from the shapes ordinary code writes (captured scalars, tables, grids, objects, tables of objects and maps, ::names,
 // const references, computed chain roots, lvalue conditionals, script calls with value, const T& and writing T& parameters, format,
-// math, local containers, switch, try, do-while), each run as the serial `for` and as `parallel_for` at several worker counts on the
+// print, math, local containers, switch, try, do-while), each run as the serial `for` and as `parallel_for` at several worker counts on the
 // interpreter, the vm and the vm's reference mode. An admitted body's output is the serial loop's, byte for byte. A hazard body (a
-// write to captured state, through a reference, a default, a ::name or a conditional's arm, a serial call) is refused before any
+// write to captured state, through a reference, a default, a ::name or a conditional's arm) is refused before any
 // element runs, with a parallel_for error naming what the body wrote, never a node the parser inserted.
 
 #include "fuzz_harness.hpp"
@@ -82,6 +82,7 @@ namespace jai::fuzz::parallel {
 			"switch (i % 3) { case 0: acc += 1; break; case 1: acc += 2; fallthrough; default: acc += 3; }",
 			"try { if (i % 5 == 0) { throw \"e\"; } acc += 1; } catch (e) { acc += 7; }",
 			"{ int k = 0; do { k += 1; } while (k < i % 3); acc += k; }",
+			"print(\"e\", i, \" \", acc);",
 			"acc += cast<int>(math::sqrt(cast<float>(i * i))) + math::abs(-i) + cast<int>(F);",
 			"{ P q = PS[" + pi + "]; q.bump(); acc += q.a; }",
 			"acc += (i > " + ci + " ? PS[0] : PC).a;",
@@ -95,7 +96,7 @@ namespace jai::fuzz::parallel {
 				{ "T[0] = acc;", "T" }, { "K = acc;", "K" }, { "PC.a = acc;", "PC" }, { "PS[0].a = acc;", "PS" },
 				{ "inc(K);", "K" }, { "inc(PC.a);", "PC" }, { "setd();", "K" }, { "::K = acc;", "K" },
 				{ "{ int b = 0; (i > 0 ? K : b) = 1; }", "K" }, { "T.push(acc);", "T" }, { "PS[0].bump();", "PS" },
-				{ "PC.bump();", "PC" }, { "print(acc);", "print" }, { "{ int b = 0; auto& r = i > 0 ? K : b; r = 2; }", "K" },
+				{ "PC.bump();", "PC" }, { "{ int b = 0; auto& r = i > 0 ? K : b; r = 2; }", "K" },
 				{ "for (auto& v : T) { v = 0; }", "T" }, { "{ int b = 0; inc(i > 0 ? K : b); }", "K" },
 			};
 			const planted& h = hazards[rng.below(static_cast<uint32_t>(sizeof(hazards) / sizeof(hazards[0])))];
@@ -104,7 +105,20 @@ namespace jai::fuzz::parallel {
 		}
 		body += "\tout[i] = acc;\n\touts[i] = format(\"{0}:{1}\", i, acc) + tag(i) + S.substr(0, 2) + PS[" + pi + "].s;\n";
 		p += "PFOR (int i : idx) {\n" + body + "}\n";
-		p += "to_json(out) + \" \" + to_json(outs) + \" \" + to_json(T) + \" \" + to_string(K) + \" \" + to_string(PC.a) + \" \" + to_string(PS[0].a);\n";
+		if (!hazard) {   // elements whose maps share the program's arrays as keys: each lane works on copies, the maps hold the arrays again after the loop. Such keys walk by address: only sums are compared
+			p += "class E { map<array<int>, int> am; map<array<int>, int> bm; int id = 0; int n = 0; }\narray<E> es;\n";
+			p += "for (int k = 0; k < " + std::to_string(n) + "; ++k) { es.push(E()); es[k].id = k; es[k].am[T] = k; es[k].am[G[0]] = 2; if (k % 3 == 0) { es[k].bm[T] = 1; } }\n";
+			const std::vector<std::string> keyed = {
+				"e.n += (e.am.has(T) ? 1 : 0) + (e.bm.has(T) ? 2 : 0);", "e.n += e.am.get(T, -1) + e.am.get(G[1], -3);", "for (const auto& [k, v] : e.am) { e.n += k.size() * v + k[0]; }",
+				"for (auto& [k, v] : e.am) { v += e.id; }", "e.am[T] = e.id * " + ci + ";", "e.am.erase(T);", "e.bm.clear();", "e.bm[G[0]] = e.id;", "{ auto own = e.am; own[G[1]] = 1; e.n += own.size(); }",
+				"{ map<array<int>, int> l; l[T] = 2; e.am = l; }", "e.bm = e.am;", "{ E c = e; c.am.clear(); e.n += c.bm.size(); }", "for (const auto& [k, v] : e.am) { e.bm[k] = v; }",
+			};
+			p += "for (int lap = 0; lap < " + std::to_string(rng.range(1, 2)) + "; ++lap) { PFOR (E& e : es) {\n";
+			const int uses = static_cast<int>(rng.range(1, 5));
+			for (int s = 0; s < uses; ++s) { p += "\t" + rng.pick(keyed) + "\n"; }
+			p += "} }\nstring keyed = \"\"; T.push(1); for (const E& e : es) { keyed += `${e.n} ${e.am.size()} ${e.am.has(T)} ${e.am.has(G[0])} ${e.bm.size()} ${e.bm.has(T)} ${e.am.get(T, -1)}`; int sum = 0; for (const auto& [k, v] : e.am) { sum += k.size() * (v + 3); } keyed += ` ${sum};`; }\n";
+		}
+		p += "to_json(out) + \" \" + to_json(outs) + \" \" + to_json(T) + \" \" + to_string(K) + \" \" + to_string(PC.a) + \" \" + to_string(PS[0].a)" + std::string(hazard ? "" : " + keyed") + ";\n";
 		return result;
 	}
 

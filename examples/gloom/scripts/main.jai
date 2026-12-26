@@ -81,7 +81,7 @@ function gloom_respawn_test() -> int {
 	G.finish_map();
 	int hexcasters = 0;
 	for (auto& it : G.items) {
-		if (it.kind == 9 && dist2(it.x, it.y, G.player.px, G.player.py) < 16.0) { hexcasters = hexcasters + 1; }
+		if (it.kind == 9 && math::distance_squared(it.x, it.y, G.player.px, G.player.py) < 16.0) { hexcasters = hexcasters + 1; }
 	}
 	G.player.ammo = [2, 0, 0];
 	G.player.damage(999, "the test");

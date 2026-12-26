@@ -7,6 +7,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 
 using namespace jai::foundry;
 
@@ -32,14 +33,13 @@ public:
         class Token { string name = ""; Token() {} Token(string n) { name = n; } ~Token() { LOG = LOG + name; } }
     )";
 
-    // The program's last expression is the log; both the default engine and one with proofs and passes off run it
+    // The program's last expression is the log; both the default engine and one with proofs off run it
     void expect_log(const std::string& program, const std::string& expected) {
         for (int variant = 0; variant < 2; ++variant) {
             auto eng = make_engine();
             jai::stdlib::register_all(eng);
             if (variant == 1) {
                 eng->type_proofs(false);
-                eng->ir_passes(false);
             }
             std::string got;
             try {
@@ -47,7 +47,7 @@ public:
             } catch (const std::exception& e) {
                 got = std::string("threw: ") + e.what();
             }
-            check_eq(expected, got, variant == 0 ? "default engine" : "proofs and passes off");
+            check_eq(expected, got, variant == 0 ? "default engine" : "proofs off");
         }
     }
 
@@ -59,7 +59,6 @@ public:
             jai::stdlib::register_all(eng);
             if (variant == 1) {
                 eng->type_proofs(false);
-                eng->ir_passes(false);
             }
             std::string got;
             try {
@@ -67,9 +66,53 @@ public:
             } catch (const std::exception& e) {
                 got = std::string("threw: ") + e.what();
             }
-            check_eq(expected, got, variant == 0 ? "default engine" : "proofs and passes off");
+            check_eq(expected, got, variant == 0 ? "default engine" : "proofs off");
         }
     }
+
+    // A row's program after the prelude, its last expression the log: the default engine and one with proofs off
+    struct temp_row { const char* name; const char* program; const char* expected; };
+    void expect_rows(const char* prelude, std::initializer_list<temp_row> rows) {
+        for (const temp_row& row : rows) {
+            for (int variant = 0; variant < 2; ++variant) {
+                auto eng = make_engine();
+                jai::stdlib::register_all(eng);
+                if (variant == 1) {
+                    eng->type_proofs(false);
+                }
+                std::string got;
+                try {
+                    got = eng->execute(std::string(prelude) + row.program).as_string();
+                } catch (const std::exception& e) {
+                    got = std::string("threw: ") + e.what();
+                }
+                check_eq(std::string(row.expected), got, std::string(row.name) + (variant == 0 ? ": default engine" : ": proofs off"));
+            }
+        }
+    }
+
+    // a class whose destructor logs its id, a source of them through a reference (so the checker leaves the call's type to the run),
+    // a free function of them and a program-scope array
+    static constexpr const char* k_temps = R"JAI(
+        string LOG = "";
+        class Tok {
+            int id = 0;
+            Tok() {}
+            Tok(int i) { id = i; }
+            ~Tok() { LOG = LOG + "~" + to_string(id) + " "; }
+            int val() { return id; }
+            Tok operator*(int k) { return Tok(id * k); }
+        }
+        class Gen {
+            int c = 0;
+            Tok make() { c = c + 1; return Tok(c); }
+            string name() { c = c + 1; return "n" + to_string(c); }
+            int boom() { throw "boom"; return 0; }
+        }
+        int NEXT = 100;
+        Tok fresh() { NEXT = NEXT + 1; return Tok(NEXT); }
+        array<Tok> POOL = [];
+    )JAI";
 
     static constexpr const char* k_observed = R"(
         class P { int v = 3; }
@@ -79,6 +122,22 @@ public:
     )";
 
     void forge_tests() override {
+        test("a_loop_is_left_though_destructors_on_the_way_out_run_loops_of_their_own", [this]() {
+            auto engine = make_engine();
+            check_eq(std::string(".~0~1 .~0~1.~2 .~0~11 ~0~1~2 ~0~1|~0~1| ~9"), engine->execute(R"jai(
+                string log = "";
+                class C { int n = 0; C(int k) { n = k; } ~C() { for (int x : [1, 2]) { if (x == 1) { continue; } } log += `~${n}`; } }
+                void leave() { for (int i = 0; i < 4; ++i) { C c(i); if (i == 1) { break; } log += "."; } }
+                void skip() { for (int i = 0; i < 3; ++i) { C c(i); if (i == 1) { continue; } log += "."; } }
+                int answer() { for (int i = 0; i < 4; ++i) { C c(i); if (i == 1) { return i; } log += "."; } return -1; }
+                void forever() { int i = 0; while (true) { C c(i); i += 1; if (i == 3) { break; } if (i > 6) { log += "!"; break; } } }
+                void nested() { for (int i = 0; i < 2; ++i) { for (int j = 0; j < 3; ++j) { C c(j); if (j == 1) { break; } } log += "|"; } }
+                void choose(int k) { switch (k) { case 1: { C c(9); break; } case 2: log += "fell"; break; default: log += "d"; } }
+                leave(); log += " "; skip(); log += " "; log += `${answer()}`; log += " "; forever(); log += " "; nested(); log += " "; choose(1);
+                log
+            )jai").as<std::string>());
+        });
+
         test("locals_die_as_control_leaves_their_scope_innermost_first", [this]() {
             const std::pair<std::string, std::string> cases[] = {
                 {R"(
@@ -198,6 +257,57 @@ public:
 
         // C++ [except.ctor]: a throw out of a constructor destroys every fully constructed subobject in reverse order; the
         // throwing level's own destructor body never runs, its members (all constructed before its body) do die
+        test("a_reference_keeps_no_local_past_the_locals_block", [this]() {
+            check_each(std::vector<std::pair<std::string, std::string>>{
+                {"void f() { { Token b(\"b\"); auto& r = b; } LOG += \"|\"; } f();", "b|."},
+                {"void f() { { Token b(\"b\"); Token& p = b; var& q = p; } LOG += \"|\"; } f();", "b|."},
+                {"void f() { { Token a(\"a\"); Token b(\"b\"); auto& r = a; Token c(\"c\"); } LOG += \"|\"; } f();", "cba|."},
+                {"Token& same(Token& t) { return t; } void f() { { Token b(\"b\"); auto& r = same(b); } LOG += \"|\"; } f();", "b|."},
+                {"Token& made() { Token b(\"b\"); return b; } void f() { { auto& r = made(); LOG += \",\"; } LOG += \"|\"; } f();", ",b|."},
+                {"void f(bool c) { { Token a(\"a\"); Token b(\"b\"); Token& r = c ? a : b; } LOG += \"|\"; } f(true);", "ba|."},
+                {"void f() { for (int i = 0; i < 2; ++i) { Token b(`${i}`); auto& r = b; LOG += r.name + \",\"; } LOG += \"|\"; } f();", "0,01,1|."},
+                {"void f() { int i = 0; while (true) { Token b(`${i}`); auto& r = b; if (i++ == 0) { continue; } break; } LOG += \"|\"; } f();", "01|."},
+                {"void f() { for (int i : [1, 2]) { Token b(`${i}`); auto& r = b; } LOG += \"|\"; } f();", "12|."},
+                {"void f() { { Token b(\"b\"); for (auto& r = b; false;) { } LOG += \",\"; } LOG += \"|\"; } f();", ",b|."},
+                {"void f() { if (true) { Token b(\"b\"); auto& r = b; } LOG += \"|\"; switch (1) { case 1: { Token c(\"c\"); auto& r = c; } } LOG += \"|\"; } f();", "b|c|."},
+                {"void f() { try { { Token b(\"b\"); auto& r = b; throw 1; } } catch (e) { LOG += \"e\"; } LOG += \"|\"; } f();", "be|."},
+                {"int f() { Token a(\"a\"); { Token b(\"b\"); auto& r = b; return 1; } } LOG += to_string(f());", "ba1."},
+                {"void f() { { array<Token> a = [Token(\"x\")]; auto& r = a; auto& e = r[0]; } LOG += \"|\"; } f();", "x|."},
+                {"class H { Token t = Token(\"t\"); } void f() { { H h; H& r = h; Token& p = r.t; } LOG += \"|\"; } f();", "t|."},
+                {"void f() { { auto h = make_shared<Token>(\"h\"); auto& r = h; } LOG += \"|\"; } f();", "h|."},
+                {"void f() { { auto [x, y] = [make_shared<Token>(\"x\"), make_shared<Token>(\"y\")]; auto& r = x; } LOG += \"|\"; } f();", "yx|."},
+                {"coroutine int f() { { Token b(\"b\"); auto& r = b; yield 1; } LOG += \"|\"; yield 2; } for (auto v : f()) { LOG += to_string(v); }", "1b|2."},
+                {"void f() { { Token b(\"b\"); Token& p = b; auto l = [&]() { return p.name; }; LOG += l() + \",\"; } LOG += \"|\"; } f();", "b,b|."},
+                {"var kept = null; void f() { { Token b(\"b\"); Token& p = b; kept = [&]() { return p.name; }; } LOG += \"|\"; } f(); LOG += kept() + \",\"; kept = null;", "|b,b."},
+                {"void f() { Token b(\"b\"); { auto& r = b; } LOG += \"|\"; } f();", "|b."},
+                {"void f() { { Token b(\"b\"); if (auto& r = b; true) { } LOG += \",\"; } LOG += \"|\"; } f();", ",b|."},
+                {"void f() { try { throw Token(\"t\"); } catch (Token& e) { auto& r = e; LOG += \",\"; } LOG += \"|\"; } f();", ",t|."},
+                {"Token g(\"g\"); void f() { { auto& r = g; } LOG += \"|\"; } f();", "|."},
+                {"void f() { { Token b(\"b\"); auto& r = b; string& p = r.name; string& q = p; auto& s = r.name; } LOG += \"|\"; } f();", "b|."},
+                {"void f() { { Token b(\"b\"); auto l = [&]() { return b.name; }; string& p = b.name; LOG += l() + \",\"; } LOG += \"|\"; } f();", "b,b|."},
+                {"class H { math::vec2 v = math::vec2(1, 2); array<Token> ts = [Token(\"e\")]; ~H() { LOG += \"H\"; } } void f() { { H h; H& r = h; float& x = r.v.x; string& p = r.ts[0].name; } LOG += \"|\"; } f();", "He|."},
+                {"void f(bool c) { { Token a(\"a\"); Token b(\"b\"); Token& r = c ? a : b; string& p = r.name; } LOG += \"|\"; } f(true);", "ba|."},
+                {"Token& same(Token& t) { return t; } void f() { { Token b(\"b\"); auto& r = same(b); string& p = r.name; } LOG += \"|\"; } f();", "b|."},
+                {"void f() { for (int i = 0; i < 2; ++i) { Token b(`${i}`); auto& r = b; string& p = r.name; if (i == 0) { continue; } break; } LOG += \"|\"; } f();", "01|."},
+                {"void f() { try { Token b(\"b\"); auto& r = b; string& p = r.name; throw 1; } catch (e) { LOG += \"e\"; } LOG += \"|\"; } f();", "be|."},
+                {"void f() { try { throw Token(\"t\"); } catch (Token& e) { auto l = [&]() { return e.name; }; string& p = e.name; LOG += l() + \",\"; } LOG += \"|\"; } f();", "t,t|."},
+                {"void f() { { auto [x, y] = [make_shared<Token>(\"x\"), make_shared<Token>(\"y\")]; auto l = [&]() { return x.name; }; string& p = x.name; LOG += l() + \",\"; } LOG += \"|\"; } f();", "x,yx|."},
+                {"void f() { { array<shared_ptr<Token>> ts = [make_shared<Token>(\"a\"), make_shared<Token>(\"b\")]; for (auto t : ts) { auto l = [&]() { return t.name; }; string& p = t.name; LOG += l(); } ts.clear(); } LOG += \"|\"; } f();", "abba|."},
+                {"void f() { { Token b(\"b\"); auto& r = b; for (int i = 0; i < 5000; ++i) { string& p = r.name; } } LOG += \"|\"; } f();", "b|."},
+                {"void f(Token& t) { { string& p = t.name; } LOG += \"|\"; } { Token b(\"b\"); f(b); LOG += \",\"; }", "|,b."},
+                {"void f() { { var x = 1; int& p = x; p = 2; x = Token(\"t\"); } LOG += \"|\"; } f();", "t|."},
+                {"void f() { { var x = 1; var& r = x; int& p = r; p = 2; x = Token(\"t\"); } LOG += \"|\"; } f();", "t|."},
+                {"void f() { { var x = 1; auto put = [&x]() { x = Token(\"t\"); }; int& p = x; put(); } LOG += \"|\"; } f();", "t|."},
+                {"int& same(var& v) { return v; } void f() { { var x = 1; int& p = same(x); x = Token(\"t\"); } LOG += \"|\"; } f();", "t|."},
+                {"void f(bool c) { { var x = 1; var y = 2; int& p = c ? x : y; x = Token(\"t\"); } LOG += \"|\"; } f(true);", "t|."},
+                {"void f() { { array<Token> a = [Token(\"a\")]; string& p = a[0].name; p = \"b\"; } LOG += \"|\"; } f();", "b|."},
+                {"void f() { { array<Token> a = [Token(\"a\")]; Token& t = a[0]; string& p = t.name; } LOG += \"|\"; } f();", "a|."},
+                {"void f() { { map<string, array<Token>> m = {\"k\": [Token(\"a\")]}; string& p = m[\"k\"][0].name; } LOG += \"|\"; } f();", "a|."},
+                {"array<Token> g = [Token(\"a\")]; void f() { { string& p = g[0].name; g = [Token(\"b\")]; } LOG += \"|\"; } f(); g.clear();", "a|b."},
+                {"string& first(array<Token>& a) { return a[0].name; } void f() { { array<Token> a = [Token(\"a\")]; string& p = first(a); } LOG += \"|\"; } f();", "a|."},
+            }, [&](const auto& row) { expect_log(row.first + " LOG += \".\"; LOG", row.second); });
+        });
+
         test("a_throw_out_of_construction_destroys_exactly_the_constructed_subobjects", [this]() {
             const std::pair<std::string, std::string> cases[] = {
                 {R"(
@@ -441,6 +551,106 @@ public:
             )", "|ahhahtfalse|cq'cr'|inttrue|~t~r'~q'~r~q~t~h~a~h~h~a~h~a");
         });
 
+        // The same through any name of the object: a const T&, a T&, an element or a field reached through one, a var, a reference
+        // to a class derived from it, a const reference to a handle
+        test("an_object_a_reference_names_is_copied_by_every_construction", [this]() {
+            const std::string program = R"(
+                class Ray { float a = 0.0; float b = 0.0; Ray(float a_a, float a_b) : a(a_a), b(a_b) {} }
+                class Beam : Ray { Beam(float x) : Ray(x, x) {} }
+                class Hall { array<Ray> rays = [Ray(1.0, 2.0)]; Ray one = Ray(1.0, 2.0); }
+                class Gaze { Ray ray; Gaze(const Ray& a_ray) : ray(a_ray) {} }
+                class Open { Ray ray; Open(Ray& a_ray) : ray{a_ray} {} }
+                class Pick { Ray ray; Pick(const Hall& h) : ray(h.rays[0]) {} Pick(const Gaze& g) : ray(g.ray) {} Pick(const Beam& b) : ray(b) {} }
+                class Loose { Ray ray; Loose(const auto& a_ray) : ray(a_ray) {} }
+                class Own { Ray ray; Own(var v) : ray(v) {} }
+                namespace sky { class Arc { float b = 0.0; Arc(float x, float y) : b(y) {} } }
+                class Lens { class Ring { float b = 0.0; Ring(float x, float y) : b(y) {} } }
+                class Box<T> { T b; Box(T x, T y) : b(y) {} }
+                void note(float b) { LOG = LOG + to_string(b) + " "; }
+                Ray made(const Ray& r) { return Ray(r); }
+                void f(const Ray& r) {
+                    Ray c1(r); note(c1.b); Ray c2{r}; note(c2.b); auto c3 = Ray(r); note(c3.b); note(Ray(r).b); note((new Ray(r)).b); note(make_shared<Ray>(r).b);
+                    array<Ray> xs = [Ray(r), r]; xs.push(Ray(r)); note(xs[0].b + xs[1].b + xs[2].b); note(made(r).b); auto g = [](const Ray& k) { return Ray(k); }; note(g(r).b);
+                }
+                void h(const sky::Arc& a, const Lens::Ring& r, const Box<float>& b, const shared_ptr<Ray>& p, const Hall& w) {
+                    sky::Arc a1(a); note(a1.b); note(sky::Arc(a).b); Lens::Ring r1(r); note(r1.b); Box<float> b1(b); note(b1.b); Ray p1(p); note(p1.b); Ray w1(w.one); note(w1.b);
+                    for (const Ray& k : w.rays) { Ray c(k); note(c.b); } for (const auto& k : w.rays) { Ray c(k); note(c.b); }
+                }
+                Ray k(1.0, 2.0); Gaze gaze(k); Open open(k); k.b = 9.0; note(gaze.ray.b); note(open.ray.b); k.b = 2.0;
+                note(Pick(Hall()).ray.b); note(Pick(gaze).ray.b); note(Pick(Beam(3.0)).ray.b); note(Loose(k).ray.b); note(Own(k).ray.b);
+                f(k); h(sky::Arc(1.0, 4.0), Lens::Ring(1.0, 5.0), Box<float>(1.0, 6.0), make_shared<Ray>(1.0, 7.0), Hall());
+                var v = k; array<var> vs = [k]; Ray v1(v); note(v1.b); Ray v2(vs[0]); note(v2.b);
+                LOG;
+            )";
+            expect_log(program, "2.0 2.0 2.0 2.0 3.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 6.0 2.0 2.0 4.0 4.0 5.0 6.0 7.0 2.0 2.0 2.0 2.0 2.0 ");
+            // what a reference names is no Ray: refused at load, as its value is
+            const std::string ray = "class Ray { float a = 0.0; float b = 0.0; Ray(float a_a, float a_b) : a(a_a), b(a_b) {} } class Dot { float x = 0.0; }\n";
+            for (const char* source : { "class G { Ray ray; G(const string& s) : ray(s) {} }", "class G { Ray ray; G(const float& s) : ray(s) {} }", "class G { Ray ray; G(float& s) : ray(s) {} }",
+                                        "class G { Ray ray; G(const Dot& d) : ray(d) {} }", "class G { Ray ray; G(const Dot& d) : ray(d.x) {} }", "void f(const array<Dot>& ds) { Ray r(ds[0]); }",
+                                        "void f(const Dot& d) { auto r = new Ray(d); }", "void f(const weak_ptr<Ray>& d) { Ray r(d); }" }) {
+                auto eng = make_engine();
+                jai::stdlib::register_all(eng);
+                std::string got = "loaded";
+                try { eng->execute(ray + source); } catch (const std::exception& e) { got = e.what(); }
+                check_true(got.find("'Ray' expects 2 argument(s), got 1") != std::string::npos, std::string(source) + ": " + got);
+            }
+        });
+
+        // C++ [class.copy.ctor]: a base an initializer list names with one object of the base is built by the base's copy constructor, the
+        // implicit one member by member when it declares none, and so is the object a constructor delegates to with one of its class
+        test("a_base_named_with_an_object_of_it_is_a_copy", [this]() {
+            const std::string program = R"(
+                class C { string n = ""; C(string s) { n = s; } C(const C& o) { n = o.n + "'"; LOG = LOG + "c" + n; } ~C() { LOG = LOG + "~" + n; } }
+                class Ray { C m; float b = 0.0; Ray(float x, string s) : m(C(s)), b(x) {} ~Ray() { LOG = LOG + "~R"; } }
+                class Plain { float v = 1.0; C q = C("p"); }
+                class Sun : Ray { Sun(const Ray& r) : Ray(r) { LOG = LOG + "S"; } }
+                class Star : Ray { Star(Ray& r) : super(r) {} Star(shared_ptr<Ray> h, int k) : Ray(h) {} }
+                class Side : Plain { Side(const Plain& p) : Plain(p) {} }
+                class Both : Ray, Plain { Both(const Ray& r, const Plain& p) : Ray(r), Plain(p) {} }
+                class Self : Ray { float x = 3.0; Self(int k) : Ray(1.0, "s") {} Self(const Self& o) : Ray(o), x(o.x + 1.0) {} }
+                class Two { C m = C("t"); float x = 0.0; Two(float v) : x(v) {} Two(const Two& o, float k) : Two(o) { x += k; LOG = LOG + "D"; } }
+                class Top { string t = "t"; Top() {} Top(const Top& o) : t(o.t + "'") { LOG = LOG + "T"; } ~Top() { LOG = LOG + "~T"; } }
+                class Mid : Top { C m = C("m"); int k = 1; Mid(int x, int y) : k(x + y) {} }
+                class Low : Mid { Low(const Mid& o) : Mid(o) { LOG = LOG + "L"; } }
+                void bar() { LOG = LOG + "|"; }
+                void named() { Ray r(2.0, "a"); Sun s(r); bar(); s.b += 1.0; LOG = LOG + s.m.n + to_string(s.b) + to_string(r.b); bar(); }
+                void super_named() { Ray r(2.0, "a"); Star s(r); bar(); LOG = LOG + s.m.n; bar(); }
+                void handle() { auto h = new Ray(4.0, "h"); Star s(h, 1); bar(); LOG = LOG + s.m.n + to_string(s.b); bar(); }
+                void further() { Sun s(Ray(2.0, "a")); bar(); Sun t(s); bar(); LOG = LOG + t.m.n; bar(); }
+                void plain() { Plain p; p.v = 7.0; Side s(p); bar(); LOG = LOG + s.q.n + to_string(s.v); bar(); }
+                void both() { Ray r(2.0, "a"); Plain p; p.v = 7.0; Both b(r, p); bar(); LOG = LOG + b.m.n + b.q.n + to_string(b.b + b.v); bar(); }
+                void self() { Self a(1); a.b = 7.0; Self b = a; bar(); LOG = LOG + b.m.n + to_string(b.b) + to_string(b.x); bar(); }
+                void delegated() { Two a(5.0); Two b(a, 1.0); bar(); LOG = LOG + b.m.n + to_string(b.x); bar(); }
+                void above() { Mid a(3, 4); Low b(a); bar(); LOG = LOG + b.t + b.m.n + to_string(b.k); bar(); }
+            )";
+            const std::vector<std::pair<const char*, const char*>> rows = {
+                { "named", "ca'S|a'3.02.0|~R~a'~R~a" },
+                { "super_named", "ca'|a'|~R~a'~R~a" },
+                { "handle", "ch'|h'4.0|~R~h'~R~h" },
+                { "further", "ca'S~R~a|ca''|a''|~R~a''~R~a'" },
+                { "plain", "cp'|p'7.0|~p'~p" },
+                { "both", "ca'cp'|a'p'9.0|~p'~R~a'~p~R~a" },
+                { "self", "cs'|s'7.04.0|~R~s'~R~s" },
+                { "delegated", "ct'D|t'6.0|~t'~t" },
+                { "above", "Tcm'L|t'm'7|~m'~T~m~T" },
+            };
+            for (const auto& [name, expected] : rows) { expect_log(program + name + "(); LOG;", expected); }
+            // a constructor of the base that takes the object, a nocopy base, what a copied closure is bound to
+            expect_log(R"(
+                class Ray { float b = 0.0; Ray(float x) : b(x) {} }
+                class Q { float b = 0.0; Q(float x) : b(x) {} Q(const Ray& r) : b(r.b + 1.0) {} }
+                class W : Q { W(const Q& q) : Q(q) {} W(float f) : Q(f) {} W(const Ray& r, int k) : Q(r) {} }
+                nocopy class N { int x = 1; N(int a, int b) {} }
+                class O : N { O(const N& n) : N(n) {} }
+                class Btn { function<int()> f; int n = 1; Btn(int a, int b) { f = [this]() { return n; }; } }
+                class Big : Btn { Big(const Btn& o) : Btn(o) { n = 5; } }
+                LOG = `${W(Q(2.0)).b} ${W(3.0).b} ${W(Ray(4.0), 1).b}`;
+                N n(1, 2); try { O o(n); } catch (e) { LOG = LOG + (`${e}`.contains("Cannot copy an instance of nocopy class 'N'") ? " nocopy" : `${e}`); }
+                Btn b(1, 2); Big g(b); LOG = LOG + ` ${g.f()} ${b.f()}`;
+                LOG;
+            )", "2.0 3.0 5.0 nocopy 5 1");
+        });
+
         // this names the object, an lvalue (C++'s *this): a declaration and an assignment copy it; a T& return and a T& declaration
         // bind it
         test("this_is_copied_where_a_value_is_made_and_bound_where_a_reference_is", [this]() {
@@ -519,8 +729,7 @@ public:
                 function f() -> void { Token x = make(); LOG = LOG + "|"; }
                 f(); LOG;
             )", "|m");
-            // a member read off a call's result moves when the read was its last hold (C++'s xvalue), and copies a member another
-            // owner keeps
+            // a member read off a call's result is copied, and the result dies with the return, ahead of the locals
             expect_log(R"(
                 class Box { Token m; Box(string s) { m.name = s; } }
                 shared_ptr<Box> G = new Box("g");
@@ -529,7 +738,7 @@ public:
                 function off_kept() -> Token { return shared_box().m; }
                 function f() -> void { Token y = off_temporary("x"); LOG = LOG + "|"; Token z = off_kept(); z.name = "c"; LOG = LOG + "|"; }
                 f(); LOG = LOG + "|" + G.m.name; LOG;
-            )", "l||cx|g");
+            )", "xl||cx|g");
             // read through the handle's last owner the member is still an lvalue: returned or passed, it is copied
             expect_log(R"(
                 class Box { Token m; Box(string s) { m.name = s; } }
@@ -538,7 +747,22 @@ public:
                 function take(Token t) -> void { LOG = LOG + "t"; }
                 function f() -> void { Token y = off_last("h"); LOG = LOG + "|"; take(last("a").m); LOG = LOG + "|"; }
                 f(); LOG;
-            )", "h|ata|h");
+            )", "h|taa|h");
+            // the object lives for the call, whichever parameter takes the part
+            const std::string box = "class Box { Token m; int v = 1; Box(string s) { m.name = s; } } function make(string s) -> shared_ptr<Box> { return new Box(s); } ";
+            const std::pair<const char*, const char*> calls[] = {
+                {"void take(int n) { LOG = LOG + \"t\"; } void f() { take(make(\"a\")->v); }", "ta"},
+                {"void take(var n) { LOG = LOG + \"t\"; } void f() { take(make(\"a\")->v); }", "ta"},
+                {"void take(string n) { LOG = LOG + \"t\"; } void f() { take(make(\"a\")->m.name); }", "ta"},
+                {"void take(int n, int k = 2) { LOG = LOG + \"t\"; } void f() { take(make(\"a\")->v); }", "ta"},
+                {"void take(int n, int k) { LOG = LOG + \"t\"; } void f() { take(make(\"a\")->v, make(\"b\")->v); }", "tba"},
+                {"void take(int& n, int k) { LOG = LOG + \"t\"; } void f() { take(make(\"a\")->v, make(\"b\")->v); }", "tba"},
+                {"void take(int& n) { LOG = LOG + \"t\"; } void f() { take(make(\"a\")->v); }", "ta"},
+                {"class Q { Q(int n) { LOG = LOG + \"t\"; } void m(Token n) { LOG = LOG + \"m\"; } } void f() { Q q = Q(make(\"a\")->v); q.m(make(\"b\")->m); }", "tambb"},
+                {"class Q { static void take(int n) { LOG = LOG + \"t\"; } } void f() { Q::take(make(\"a\")->v); }", "ta"},
+                {"void f() { auto take = [](Token n) { LOG = LOG + \"t\"; }; take(make(\"a\")->m); }", "taa"},
+            };
+            for (const auto& [program, expected] : calls) { expect_log(box + program + " f(); LOG;", expected); }
         });
 
         test("members_die_after_their_class_body_and_before_the_base", [this]() {
@@ -564,7 +788,7 @@ public:
                 std::string log;
                 {
                     auto eng = make_engine();
-                    if (variant == 1) { eng->type_proofs(false); eng->ir_passes(false); }
+                    if (variant == 1) { eng->type_proofs(false); }
                     eng->add_function("note", [&log](std::string s) { log += s; });
                     eng->execute(R"(
                         class T { string n = ""; T(string s) { n = s; } ~T() { note(n); } }
@@ -697,8 +921,8 @@ public:
                 {"a cycle through a bound method", "auto a = new TYPE(\"a\"); a.act = reflect::bind(a, \"get\");", "a;"},
                 {"a cycle through a coroutine frame", "auto a = new TYPE(\"a\"); a.act = a.steps(); a.act.next();", "a;"},
                 {"a cycle through a coroutine never started", "auto a = new TYPE(\"a\"); a.act = a.steps();", "a;"},
-                {"the members of an object that holds itself", "auto a = new TYPE(\"a\"); a.other = a; a.kids.push(new TYPE(\"kid\")); a.kids.push(new TYPE(\"last\")); a.named[\"m\"] = new TYPE(\"mapped\");",
-                 "a;mapped;last;kid;"},
+                {"the members of an object that holds itself", "auto a = new TYPE(\"a\"); a.other = a; a.kids.push(new TYPE(\"kid\")); a.kids.push(new TYPE(\"last\")); a.named[\"m\"] = new TYPE(\"mapped\"); a.named[\"n\"] = new TYPE(\"next\");",
+                 "a;next;mapped;last;kid;"},
                 {"an object two members of a cycle share", "auto a = new TYPE(\"a\"); auto b = new TYPE(\"b\"); auto shared = new TYPE(\"shared\"); a.other = b; b.other = a; a.kids.push(shared); b.kids.push(shared);",
                  "shared;b;a;"},
                 {"an object made before the cycle that shares it", "auto shared = new TYPE(\"shared\"); auto a = new TYPE(\"a\"); auto b = new TYPE(\"b\"); a.other = b; b.other = a; a.kids.push(shared); b.kids.push(shared);",
@@ -917,7 +1141,7 @@ public:
                 coroutine gen(Token p) -> int { Token a = Token("a"); Token b = Token("b"); yield 1; yield 2; }
                 function f() -> void { var g = gen(Token("p")); LOG = LOG + "<"; g.next(); LOG = LOG + "|"; g = null; LOG = LOG + "|"; }
                 f(); LOG;
-            )", "p<|bap|");
+            )", "<|bap|");
         });
 
         // C++ destroys the exception object as its handler exits; a rethrow carries it to the next handler
@@ -941,6 +1165,39 @@ public:
                 function f() -> void { r(); for (int i = 0; i < 2; i++) { try { throw Token("u"); } catch (e) { Token m = Token("m"); break; } } }
                 f(); LOG;
             )", "ltmu");
+            // and when an error leaves the handler: a new throw to an outer handler, or out of the function from a nested block
+            expect_log(R"(
+                function f() -> void { try { try { throw Token("n"); } catch (e) { Token h = Token("h"); throw "new"; } } catch (e) { LOG = LOG + "c"; } }
+                function g() -> void { try { throw Token("x"); } catch (e) { Token w = Token("w"); { Token y = Token("y"); throw "out"; } } }
+                f(); try { g(); } catch (e) { LOG = LOG + "|"; }
+                LOG;
+            )", "hncywx|");
+            // the error thrown two frames down, a rethrow (the caught object lives on in the outer handler), nested handlers the error
+            // leaves together, and a handler local whose own destructor throws (its error goes to the script error handler)
+            expect_log(R"(
+                class Bad { string name; Bad(string n) { name = n; } ~Bad() { LOG = LOG + name; throw "dtor " + name; } }
+                function deeper() -> int { throw "deep"; }
+                function deep() -> int { Token d = Token("d"); return deeper(); }
+                function c1() -> void { try { try { throw Token("a"); } catch (e) { Token h = Token("h"); deep(); } } catch (e) { LOG = LOG + "c"; } }
+                function c2() -> void { try { try { throw Token("r"); } catch (e) { Token h = Token("h"); throw; } } catch (e) { LOG = LOG + "o"; } }
+                function c3() -> void { for (int i = 0; i < 2; i++) { try { throw Token("u"); } catch (e) { Token m = Token("m"); if (i == 0) { continue; } break; } } }
+                function c5() -> void { try { try { throw Token("p"); } catch (e) { Token h1 = Token("1"); try { throw Token("q"); } catch (f) { Token h2 = Token("2"); throw "both"; } } } catch (e) { LOG = LOG + "n"; } }
+                function c6() -> void { try { try { throw Token("s"); } catch (e) { Bad b = Bad("b"); Token k = Token("k"); throw "new"; } } catch (e) { LOG = LOG + "z"; } }
+                c1(); LOG = LOG + "|"; c2(); LOG = LOG + "|"; c3(); LOG = LOG + "|"; c5(); LOG = LOG + "|"; c6();
+                LOG;
+            )", "dhac|hor|mumu|2q1pn|kbsz");
+            // a coroutine's handler across a yield, then a new throw: the handler's local, then the caught object, then the outer handler
+            expect_log(R"(
+                coroutine int gen() {
+                    try { try { throw Token("g"); } catch (e) { Token h = Token("h"); yield 1; throw "after"; } } catch (e) { LOG = LOG + "c"; }
+                    yield 2;
+                }
+                var co = gen();
+                var first = co.next();
+                LOG = LOG + "y";
+                var second = co.next();
+                LOG;
+            )", "yhgc");
             // at program scope too, where the handler's scopes are environments: a break, a continue from a nested block, a new
             // throw and a rethrow each close the handler's scopes, then the thrown object dies
             expect_log(R"(
@@ -1135,6 +1392,50 @@ public:
             )", "strue:s|");
         });
 
+        // A store's own call result that nothing else holds is the slot's object, whatever spells the slot (o.f, this.f, C::s, a
+        // setter's parameter, a bare name, an element); a named object is copied, a class field copy-assigns
+        test("a_field_store_takes_a_call_result_and_copies_a_named_object", [this]() {
+            static constexpr const char* k_copied = R"(
+                class C { string n = ""; C(string s) { n = s; } C(const C& o) { n = o.n + "2"; LOG = LOG + "c"; } ~C() { LOG = LOG + n; } }
+                function make(string s) -> C { return C(s); }
+            )";
+            expect_log(std::string(k_copied) + R"(
+                class HV { var f = 0; }
+                class HD { C f = C("i"); }
+                function f() -> void {
+                    C k = C("k"); HV w; w.f = k; LOG = LOG + "|";
+                    HV v; v.f = make("v"); LOG = LOG + "|";
+                    HD d; d.f = make("d"); LOG = LOG + "|";
+                    var x = 0; x = make("x"); LOG = LOG + "|";
+                    var a = [0]; a[0] = make("a"); LOG = LOG + "|";
+                }
+                f(); LOG;
+            )", "c||d|||axdvk2k");
+            expect_log(std::string(k_copied) + R"(
+                class HT { var f = 0; function put() -> void { this.f = make("t"); } }
+                class HS { static var s = 0; }
+                class HP { var f = 0; function _set_f(var v) -> void { f = v; } }
+                function f() -> void {
+                    HT t; t.put(); LOG = LOG + "|";
+                    HS::s = make("s"); LOG = LOG + "|";
+                    HP p; p.f = make("p"); LOG = LOG + "|";
+                }
+                f(); LOG;
+            )", "||cp|p2t");
+            // an = into a var element or a var map value, replacing one or a fresh entry, as into an untyped array's element
+            expect_log(std::string(k_copied) + R"(
+                function f() -> void {
+                    C k = C("k");
+                    array<var> a = [0]; a[0] = make("a"); LOG = LOG + "|";
+                    map<string, var> m; m["r"] = 0; m["r"] = make("r"); LOG = LOG + "|";
+                    m["f"] = make("f"); LOG = LOG + "|";
+                    m["n"] = k; LOG = LOG + "|";
+                    var u = [0]; u[0] = make("u"); LOG = LOG + "|";
+                }
+                f(); LOG;
+            )", "|||c||urk2fak");
+        });
+
         test("a_fresh_element_takes_the_temporary_and_a_pushed_one_copies", [this]() {
             expect_log(R"(
                 function f() -> void { map<string, Token> m; m["k"] = Token("m"); LOG = LOG + "|"; }
@@ -1318,6 +1619,54 @@ public:
             }
         });
 
+        // An array of class values dies in its map's order as an array<var> does; an ending map orders its entries only where something in
+        // them can run a destructor, at whatever depth
+        test("a_map_lets_go_of_its_last_key_first_whatever_holds_the_objects", [this]() {
+            const std::string program = R"(
+                string LOG = "";
+                string take() { string s = LOG; LOG = ""; return s; }
+                class N { string name; N(const string& n) : name(n) {} ~N() { LOG += name + " "; } };
+                class Has { string name; array<N> in; Has(const string& n) : name(n) {} };
+                string key(int i) { return `k${(i * 5) % 8}`; }
+                void values() { map<string, array<N>> m; for (int i = 0; i < 8; ++i) { array<N> a; a.push(N(key(i) + ".0")); a.push(N(key(i) + ".1")); m[key(i)] = a; } LOG = ""; }
+                void cleared() { map<string, array<N>> m; for (int i = 0; i < 8; ++i) { array<N> a; a.push(N(key(i))); m[key(i)] = a; } LOG = ""; m.clear(); LOG += "| "; m["z"] = [N("z")]; m["y"] = [N("y")]; LOG += "| "; }
+                void assigned() { map<string, array<N>> m; for (int i = 0; i < 8; ++i) { m[key(i)] = [N(key(i))]; } LOG = ""; m = {"a": [N("a")]}; LOG += "| "; }
+                void inside() { map<string, Has> m; for (int i = 0; i < 8; ++i) { Has h = Has(key(i)); h.in.push(N(key(i))); m[key(i)] = h; } LOG = ""; }
+                void deep() { var m = {}; for (int i = 0; i < 8; ++i) { m[key(i)] = {"list": [1, [2, {"n": N(key(i))}], "t"], "a": {"b": {"c": i}}, "z": N(key(i) + "z")}; } LOG = ""; }
+                void last_only() { var m = {}; for (int i = 0; i < 8; ++i) { m[key(i)] = {"x": {"y": [i, i, i]}}; } m["k3"]["x"]["y"][2] = N("three"); m["k6"]["x"]["w"] = N("six"); m["k1"]["n"] = N("one"); LOG = ""; }
+                void refilled() { map<string, var> m; for (int turn = 0; turn < 3; ++turn) { for (int i = 0; i < 8; ++i) { if (turn == 1) { m[key(i)] = {"n": N(key(i))}; } else { m[key(i)] = {"n": i}; } } LOG += `${turn}: `; m.clear(); } }
+                void inner_cleared() { map<string, map<string, var>> m; for (int turn = 0; turn < 2; ++turn) { m["in"] = {}; for (int i = 0; i < 4; ++i) { m["in"][key(i)] = turn == 0 ? 1 : 2; } m["in"].clear(); for (int i = 0; i < 4; ++i) { m["in"][key(i)] = N(key(i)); } LOG += "- "; m.clear(); } }
+                void shared() { var inner = {"n": N("inner"), "a": N("first")}; map<string, var> m; m["b"] = inner; m["a"] = inner; m["c"] = N("c"); LOG = ""; }
+                void functions() { map<string, var> m; for (int i = 0; i < 5; ++i) { N held = N(key(i)); m[key(i)] = {"f": [held]() { return held.name; }}; } LOG = ""; }
+                void nested(int depth) { var m = N("bottom"); for (int i = 0; i < depth; ++i) { m = {"in": m, "n": N(`${i}`), "z": i}; } LOG = ""; }
+                void quiet() { var m = {}; for (int i = 0; i < 8; ++i) { m[key(i)] = {"a": {"b": {"c": [1, 2, {"d": 3}]}}, "p": 2.5, "s": "text"}; } LOG = ""; }
+                void writer() { map<string, var> m; for (int i = 0; i < 4; ++i) { m[key(i)] = {"q": [1, 2]}; } m["w"] = W(m); LOG = ""; }
+                class W { map<string, var> other; W(const map<string, var>& m) : other(m) {} ~W() { other["k0"]["q"].push(N("late")); LOG += `w${other.size()} `; } };
+                void erased() { map<string, array<N>> m; for (int i = 0; i < 4; ++i) { m[key(i)] = [N(key(i)), N(key(i) + "'")]; } LOG = ""; m.erase("k5"); LOG += "| "; }
+                void walked() { map<int, array<N>> m; for (int i = 0; i < 6; ++i) { m[(i * 5) % 6] = [N(`${(i * 5) % 6}`)]; } LOG = ""; for (auto& [k, v] : m) { if (k == 2) { break; } } LOG += "| "; }
+            )";
+            for (const auto& [call, expected] : std::initializer_list<std::pair<std::string, std::string>>{
+                {"values()", "k7.1 k7.0 k6.1 k6.0 k5.1 k5.0 k4.1 k4.0 k3.1 k3.0 k2.1 k2.0 k1.1 k1.0 k0.1 k0.0 "},
+                {"cleared()", "k7 k6 k5 k4 k3 k2 k1 k0 | | z y "},
+                {"assigned()", "k7 k6 k5 k4 k3 k2 k1 k0 | a "},
+                {"inside()", "k7 k6 k5 k4 k3 k2 k1 k0 "},
+                {"deep()", "k7z k7 k6z k6 k5z k5 k4z k4 k3z k3 k2z k2 k1z k1 k0z k0 "},
+                {"last_only()", "six three one "},
+                {"refilled()", "0: 1: k7 k6 k5 k4 k3 k2 k1 k0 2: "},
+                {"inner_cleared()", "- k7 k5 k2 k0 - k7 k5 k2 k0 "},
+                {"shared()", "c inner first inner first inner first "},
+                {"functions()", "k7 k5 k4 k2 k0 "},
+                {"nested(3)", "2 1 0 bottom "},
+                {"nested(12)", "11 10 9 8 7 6 5 4 3 2 1 0 bottom "},
+                {"quiet()", ""},
+                {"writer()", "late w4 late "},
+                {"erased()", "k5' k5 | k7' k7 k2' k2 k0' k0 "},
+                {"walked()", "| 5 4 3 2 1 0 "},
+            }) {
+                expect_outcome({program + call + "; LOG;"}, expected);
+            }
+        });
+
         test("nested_containers_release_without_native_recursion", [this]() {
             auto eng = make_engine();
             jai::script_value nested = jai::script_value::make_array(nullptr, eng.get());
@@ -1456,6 +1805,92 @@ public:
             }
         });
 
+        // A chain of coroutines, each held by the frame, the arguments or the result of the next: what a frame holds twice, what its closures
+        // share and what a destructor asks or resumes is as it was without the stack
+        test("the_release_stack_keeps_a_coroutine_chains_order", [this]() {
+            const std::string classes = R"(
+                class Tag { string n = ""; Tag() {} Tag(string s) { n = s; } ~Tag() { LOG = LOG + n + " "; } }
+                class Leaf { int v = 1; }
+                shared_ptr<Leaf> LEAF = make_shared<Leaf>();
+                class Count { shared_ptr<Leaf> held = LEAF; ~Count() { LOG = LOG + to_string(LEAF.use_count()) + " "; } }
+                class Owner { string n; var held; array<var> all; Owner(string s, var x) : n(s), held(x) {} ~Owner() { LOG = LOG + "~" + n + " "; } }
+                coroutine int numbers() { Tag t("numbers"); yield 1; yield 2; yield 3; yield 4; yield 5; yield 6; yield 7; yield 8; yield 9; }
+                var NUMBERS;
+                class Resumer { ~Resumer() { LOG = LOG + to_string(NUMBERS.next()) + " "; } }
+            )";
+            const std::vector<std::string> bodies {
+                "Tag a(`a${i}`); { Tag b(`b${i}`); yield 1; Tag never(\"never\"); }",
+                "Tag a(`a${i}`); Count c; Owner o(`o${i}`, prev); shared_ptr<Leaf> leaf = LEAF; Count d; o.all.push(prev); o.all.push(Tag(`x${i}`)); yield 1;",
+                "Tag a(`a${i}`); if (i == 0) { yield 1; yield 2; } else { for (int v : prev) { Tag b(`b${i}`); Count c; yield v; } }",
+                "Tag a(`a${i}`); for (var x : [Tag(`x${i}`), prev, Tag(`y${i}`)]) { Tag b(`b${i}`); yield 1; }",
+                "Tag a(`a${i}`); if (i % 3 == 1) { return 1; } if (i % 3 == 2) { throw Owner(`t${i}`, prev); } yield 1;",
+                "Tag a(`a${i}`); try { throw Owner(`t${i}`, prev); } catch (var e) { Tag c(`c${i}`); yield 1; }",
+                "Tag a(`a${i}`); function f; f = [&](int k) { return k == 0 ? a.n.size() : f(k - 1); }; function g = [&]() { return f(2); }; Tag b(`b${i}`); yield g();",
+                "Tag a(`a${i}`); Resumer r; auto p = prev; Resumer s; yield 1;",
+            };
+            for (const std::string& body : bodies) {
+                std::string oracle;
+                for (uint32_t limit : {1000000u, 0u, 1u, 2u, 5u}) {
+                    auto eng = make_engine();
+                    jai::stdlib::register_all(eng);
+                    detail::engine_access::release_recursion_limit(*eng, limit);
+                    const std::string got = eng->execute("string LOG = \"\";" + classes + "coroutine int link(int i, var prev, Tag t) { " + body + R"( }
+                        void run(bool begun) {
+                            var last;
+                            for (int i = 0; i < 8; ++i) {
+                                auto c = link(i, last, Tag(`t${i}`));
+                                if (begun || i % 2 == 0) { try { c.next(); } catch (var e) { } }
+                                last = c;
+                            }
+                            LOG = LOG + "| ";
+                        }
+                        NUMBERS = numbers();
+                        NUMBERS.next();
+                        run(true);
+                        LOG = LOG + "| ";
+                        run(false);
+                        LOG = LOG + "| " + to_string(LEAF.use_count());
+                        LOG;)").as_string();
+                    if (oracle.empty()) {
+                        oracle = got;
+                        check(oracle.size() > 100 && oracle.ends_with("| 1") && oracle.find("never") == std::string::npos, body + ": " + oracle);
+                    } else {
+                        check_eq(oracle, got, "limit " + std::to_string(limit) + ": " + body);
+                    }
+                }
+            }
+        });
+
+        // A field ends before the ones declared ahead of it, a handle others share among them: the destructor of a field ahead of it
+        // counts one owner less, however deep in a chain it runs
+        test("a_shared_handle_is_let_go_before_the_fields_ahead_of_it_end", [this]() {
+            const std::string program = R"(
+                class Leaf { int v = 1; }
+                shared_ptr<Leaf> LEAF = new Leaf();
+                class Probe { ~Probe() { LOG = LOG + to_string(LEAF.use_count()) + " "; } }
+                class After { Probe p; shared_ptr<Leaf> s = LEAF; int n = 1; }
+                class Ahead { int n = 1; shared_ptr<Leaf> s = LEAF; Probe p; }
+                class Link { Probe p; shared_ptr<Leaf> s = LEAF; string n = "n"; shared_ptr<Link> next = null; }
+                function chain(int n) -> shared_ptr<Link> {
+                    shared_ptr<Link> head = null;
+                    for (int i = 0; i < n; i++) { shared_ptr<Link> c = new Link(); c.next = head; head = c; }
+                    return head;
+                }
+                function run() -> void {
+                    { After a; }
+                    { Ahead b; }
+                    { shared_ptr<Link> h = chain(8); }
+                }
+                run(); LOG;
+            )";
+            for (uint32_t limit : {1000000u, 0u, 1u, 2u, 5u}) {
+                auto eng = make_engine();
+                jai::stdlib::register_all(eng);
+                detail::engine_access::release_recursion_limit(*eng, limit);
+                check_eq(std::string("1 2 8 7 6 5 4 3 2 1 "), eng->execute("string LOG = \"\";" + program).as_string(), "limit " + std::to_string(limit));
+            }
+        });
+
         // C++ [class.base.init]: every base constructs in declaration order (each with its own bases first), then the members, then
         // the body; destruction runs the reverse
         test("every_base_constructs_in_declaration_order_and_dies_in_reverse", [this]() {
@@ -1569,7 +2004,6 @@ public:
                 jai::stdlib::register_all(eng);
                 if (variant == 1) {
                     eng->type_proofs(false);
-                    eng->ir_passes(false);
                 }
                 std::string got;
                 try {
@@ -1590,17 +2024,17 @@ public:
                 } catch (const std::exception& e) {
                     got = std::string("threw: ") + e.what();
                 }
-                check_eq(std::string("cnewnew|k'copy|k"), got, variant == 0 ? "default engine" : "proofs and passes off");
+                check_eq(std::string("cnewnew|k'copy|k"), got, variant == 0 ? "default engine" : "proofs off");
             }
             // a callee another unit redefines to return an instance: the compiled caller's condition temporary still dies before the body
             for (int variant = 0; variant < 2; ++variant) {
                 auto eng = make_engine();
-                if (variant == 1) { eng->type_proofs(false); eng->ir_passes(false); }
+                if (variant == 1) { eng->type_proofs(false); }
                 std::string got;
                 try {
                     eng->execute(R"(
                         string LOG = "";
-                        class T { string n; T(string a) { n = a; } ~T() { LOG = LOG + "-" + n; } }
+                        class T { string n; T(string a) { n = a; } ~T() { LOG = LOG + "-" + n; } bool to_bool() { return true; } }
                         int mk() { return 1; }
                         void h() { if (mk()) { LOG = LOG + "in"; } LOG = LOG + "|"; }
                         h();
@@ -1610,7 +2044,7 @@ public:
                 } catch (const std::exception& e) {
                     got = std::string("threw: ") + e.what();
                 }
-                check_eq(std::string("in|-xin|"), got, variant == 0 ? "a reloaded callee, default engine" : "a reloaded callee, proofs and passes off");
+                check_eq(std::string("in|-xin|"), got, variant == 0 ? "a reloaded callee, default engine" : "a reloaded callee, proofs off");
             }
         });
 
@@ -1623,6 +2057,7 @@ public:
                 "}\n"
                 "g();\n";
             std::string got;
+            std::string reported;
             auto thrower = make_engine();
             try {
                 thrower->execute(program);
@@ -1632,7 +2067,6 @@ public:
             check_true(got.find("teardown") != std::string::npos, got);
             check_eq(std::string("at ~Bad (<script>:1);at g (<script>:3);at <script> (<script>:5);"), trace_frames(thrower->format_stack_trace()));
 
-            std::string reported;
             auto eng = make_engine();
             eng->set_script_error_handler([&reported](const std::string& message) { if (reported.empty()) { reported = message; } });
             try {
@@ -1642,6 +2076,28 @@ public:
             }
             check_true(reported.find("nowhere") != std::string::npos, reported);
             check_eq(std::string("at ~Worse (<script>:1);at h (<script>:3);at <script> (<script>:5);"), trace_frames(reported));
+        });
+
+        // What a call was made on belongs to the caller's expression: where the call ends its last hold, no frame of the callee is in the trace
+        test("a_receivers_or_a_functions_destructor_traces_from_the_caller", [this]() {
+            const std::string classes =
+                "bool armed = false; class C { int v = 1; ~C() { if (armed) { throw \"teardown\"; } } int operator+(int o) { return v + o; } "
+                "bool operator<(int o) { return v < o; } int operator()(int o) { return v + o; } int m(int o) { g = null; return v + o; } } "
+                "shared_ptr<C> g = null; C mc() { return C(); } var f = null; "
+                "var mk() { auto c = make_shared<C>(); return [c](int o) { f = null; return o; }; } "
+                "class D : C { int operator-(int o) { string s = `${o} and more than a short string`; return s.size() + v; } } D md() { return D(); } int via() { return mc() + 3; }\n";
+            struct row { const char* held; const char* use; const char* between = ""; };
+            const row uses[] = {
+                {"", "mc() + 3"}, {"", "mc() < 2 ? 1 : 0"}, {"", "mc()(1)"}, {"", "mc().m(1)"}, {"g = make_shared<C>();", "g->m(1)"},
+                {"g = make_shared<C>();", "g.m(1)"}, {"", "mk()(1)"}, {"f = mk();", "f(1)"}, {"", "md() - 3"}, {"", "via()", "at via (<script>:1);"}};
+            for (const auto& [held, use, between] : uses) {
+                auto eng = make_engine();
+                try {
+                    eng->execute(classes + "int go(int i) {\n    " + held + "\n    armed = i == 5;\n    int r = " + use +
+                                 ";\n    armed = false;\n    return r;\n}\nfor (int i = 0; i < 6; ++i) { go(i); }\n");
+                } catch (const std::exception&) {}
+                check_eq(std::string("at ~C (<script>:1);") + between + "at go (<script>:5);at <script> (<script>:9);", trace_frames(eng->format_stack_trace()), use);
+            }
         });
 
         // A member initializer's own error leaves the constructor as raised, at every level: what a catch receives is what was thrown
@@ -1910,7 +2366,7 @@ public:
                 w.remove(1);
                 try { LOG = LOG + to_string(w2); } catch (e) { LOG = LOG + e; } LOG = LOG + "|";
                 try { LOG = LOG + to_string(w1); } catch (e) { LOG = LOG + e; } LOG;
-            )", "10|Reference to a moved array element|Reference to a moved array element|Reference to a removed array element"},
+            )", "10|30|3|Reference to a removed array element"},
                 {R"(
                 array<int> v = [3, 1, 2]; int& first = v[0];
                 for (int i = 0; i < 64; ++i) { v.push(9); }
@@ -1918,7 +2374,7 @@ public:
                 array<int> f = [1, 2, 3, 4]; int& last = f[3]; int& zero = f[0];
                 f.filter([](int x) { return x != 2; });
                 try { LOG = LOG + to_string(last); } catch (e) { LOG = LOG + e; } LOG = LOG + "|" + to_string(zero); LOG;
-            )", "1|Reference to a moved array element|1"},
+            )", "1|4|1"},
                 {R"(
                 map<string, int> m = {"a": 1}; int& e = m["a"];
                 m.erase("a"); m["a"] = 77;
@@ -1958,6 +2414,267 @@ public:
             )", "b|bb|b"},
             };
             for (const auto& [program, expected] : cases) { expect_log(program, expected); }
+        });
+
+        test("a_const_reference_keeps_the_part_of_a_temporary_it_names", [this]() {
+            // the element, entry or field a const T& names lives as long as it, the rest of the temporary dies ahead of the name; what another owner
+            // keeps is bound where it lives
+            const std::string prelude = R"(
+                array<Token> mk() { return [Token("a"), Token("b"), Token("c")]; }
+                map<string, Token> table() { return {"x": Token("m"), "y": Token("n")}; }
+                array<array<Token>> grid() { return [[Token("p")], [Token("q"), Token("r")]]; }
+                class Box { Token t = Token("t"); array<Token> ts = [Token("1"), Token("2")]; math::vec2 at = math::vec2(3, 4); }
+                class One { Token t = Token("o"); Token& named() { return t; } Token& through() { Token& r = t; return r; } One& self() { return this; } }
+                array<Box> boxes() { return [Box()]; }
+                array<shared_ptr<Token>> handles() { return [make_shared<Token>("h"), make_shared<Token>("i")]; }
+                array<Token> G = [Token("x"), Token("y")];
+                array<Token>& all() { return G; }
+                void say(string s) { LOG += "[" + s + "]"; }
+            )";
+            const std::pair<std::string, std::string> cases[] = {
+                {"void f() { { const Token& r = mk().back(); say(r.name); } LOG += \"|\"; const Token& q = mk().front(); say(q.name); } f(); LOG;", "ba[c]c|cb[a]a"},
+                {"void f() { const auto& r = mk().last(); say(r.name); } f(); LOG;", "ba[c]c"},
+                {"const Token& r = mk().back(); say(r.name); LOG;", "ba[c]"},
+                {"void f() { const Token& e = table().get(\"y\"); say(e.name); } f(); LOG;", "m[n]n"},
+                {"void f() { const Token& g = grid().back()[0]; say(g.name); const Token& h = grid().back().back(); say(h.name); } f(); LOG;", "rp[q]qp[r]rq"},
+                {"void f() { const array<Token>& g = grid().back(); say(to_string(g.size())); } f(); LOG;", "p[2]rq"},
+                {"void f() { const Token& r = boxes().back().t; say(r.name); } f(); LOG;", "21[t]t"},
+                {"void f() { const array<Token>& r = boxes().back().ts; say(to_string(r.size())); } f(); LOG;", "t[2]21"},
+                {"void f() { const Token& r = Box().ts.back(); say(r.name); } f(); LOG;", "1t[2]2"},
+                {"void f() { const Token& r = Box().ts[1]; say(r.name); } f(); LOG;", "1t[2]2"},
+                {"void f() { const string& s = mk().back().name; say(s); const float& x = boxes().back().at.x; say(x == 3.0 ? \"3\" : \"?\"); } f(); LOG;", "cba[c]21t[3]"},
+                // a method's T&, which names a field directly or through a reference of its own
+                {"void f() { const Token& r = One().named(); say(r.name); } f(); LOG;", "[o]o"},
+                {"void f() { const Token& r = One().through(); say(r.name); } f(); LOG;", "[o]o"},
+                {"void f() { const Token& r = One().self().t; say(r.name); } f(); LOG;", "[o]o"},
+                // a handle's object, a handle, and each arm of a conditional
+                {"void f() { const Token& r = handles().back(); say(r.name); const shared_ptr<Token>& p = handles().front(); say(p->name); } f(); LOG;", "h[i]i[h]hi"},
+                {"void f(bool mine) { const Token& r = mine ? mk().back() : all().back(); say(r.name); } f(true); f(false); LOG;", "ba[c]c[y]"},
+                {"void f() { const Token& r = cast<Token&>(mk().back()); say(r.name); } f(); LOG;", "ba[c]c"},
+                {"void f() { if (const Token& r = mk().back(); true) { say(r.name); } LOG += \"|\"; } f(); LOG;", "ba[c]c|"},
+                {"coroutine int co() { const Token& r = mk().back(); yield 1; say(r.name); } for (int i : co()) { LOG += \".\"; } LOG;", "ba.[c]c"},
+                {"namespace ns { const Token& r = mk().back(); } say(ns::r.name); LOG;", "ba[c]"},
+                {"void f() { const Token& r = all().back(); G[1].name = \"z\"; say(r.name); const string& s = all().front().name; G[0].name = \"w\"; say(s); } f(); LOG;", "[z][w]"},
+            };
+            for (const auto& [program, expected] : cases) { expect_log(prelude + program, expected); }
+        });
+
+        test("an_element_of_a_temporary_a_const_reference_names_dies_with_its_block", [this]() {
+            const std::string prelude = R"(
+                array<Token> mk() { return [Token("a"), Token("b"), Token("c")]; }
+                map<string, Token> table() { return {"x": Token("m"), "y": Token("n")}; }
+            )";
+            const std::pair<std::string, std::string> cases[] = {
+                {"void f() { { const Token& x = mk()[1]; LOG += \"|\"; } LOG += \".\"; } f(); LOG;", "ca|b."},
+                {"void f() { { const auto& x = table()[\"y\"]; LOG += \"|\"; } LOG += \".\"; } f(); LOG;", "m|n."},
+                {"void f() { for (int i = 0; i < 2; ++i) { const Token& x = mk()[1]; LOG += \"|\"; } LOG += \".\"; } f(); LOG;", "ca|bca|b."},
+                {"void f(bool b) { if (b) { const Token& x = mk()[1]; LOG += \"|\"; if (b) { return; } } } f(true); LOG += \".\"; LOG;", "ca|b."},
+                {"{ const Token& x = mk()[1]; LOG += \"|\"; } LOG += \".\"; LOG;", "ca|b."},
+                {"for (int i = 0; i < 2; ++i) { const Token& x = mk()[1]; LOG += \"|\"; } LOG += \".\"; LOG;", "ca|bca|b."},
+                {"void f() { array<Token> held = mk(); { const Token& x = held[1]; LOG += \"|\"; } LOG += \".\"; } f(); LOG;", "|.cba"},
+            };
+            for (const auto& [program, expected] : cases) { expect_log(prelude + program, expected); }
+        });
+
+        // k_parts makes a fresh Q, its parts told as they die; what a const T& conversion or a var takes of it is the row's
+        const std::string k_parts = "string L = \"\"; class P { int n = 0; P() { } P(int a) { n = a; } P(const P& o) { n = o.n; L += `copy${n} `; } ~P() { L += `~${n} `; } } "
+            "class M { int n = 0; M(int a) { n = a; } ~M() { L += `~${n} `; } } "
+            "class B { int k = 0; B(const P& p) { k = p.n; L += `B(${k}) `; } B(int i) { k = i; L += `B(int ${i}) `; } ~B() { L += `~B${k} `; } } "
+            "class Q { P q = P(3); M m = M(4); shared_ptr<P> h = make_shared<P>(5); array<P> ps = [P(1), P(2)]; map<string, P> at = {\"k\": P(9)}; int n = 7; } "
+            "Q mk() { L = \"\"; return Q(); } int c = 1; ";
+        test("an_instance_read_out_of_a_temporary_is_copied_into_a_variable", [k_parts]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"void t() { var p; p = mk().q; L += \". \"; } t(); print(L);", "copy3 ~9 ~2 ~1 ~5 ~4 ~3 . ~3 "},
+                {"var p; p = mk().q; L += \". \"; print(L);", "copy3 ~9 ~2 ~1 ~5 ~4 ~3 . "},
+                {"void t() { var p; int k = 0; auto l = [&p, &k]() { p = mk().q; k = 1; }; l(); L += \". \"; } t(); print(L);", "copy3 ~9 ~2 ~1 ~5 ~4 ~3 . ~3 "},
+                {"void t() { var p; p = mk().m; L += \". \"; } t(); print(L);", "~9 ~2 ~1 ~5 ~4 ~3 . ~4 "},
+                {"void t() { var p; p = mk().ps[1]; L += \". \"; } t(); print(L);", "copy2 ~9 ~2 ~1 ~5 ~4 ~3 . ~2 "},
+                {"void t() { var p; p = mk().at[\"k\"]; L += \". \"; } t(); print(L);", "copy9 ~9 ~2 ~1 ~5 ~4 ~3 . ~9 "},
+                // a handle is shared, a container moves, and a temporary of the class is the variable's
+                {"void t() { var p; p = mk().h; L += \". \"; } t(); print(L);", "~9 ~2 ~1 ~4 ~3 . ~5 "},
+                {"void t() { var p; p = mk().ps; L += \". \"; } t(); print(L);", "~9 ~5 ~4 ~3 . ~2 ~1 "},
+                {"void t() { var p; L = \"\"; p = P(6); L += \". \"; p = [P(8)]; L += \". \"; p = c > 0 ? P(7) : p; L += \". \"; } t(); print(L);", ". ~6 . ~8 . ~7 "},
+            }, k_parts);
+        });
+
+        // C++ [class.temporary]: `~M` prints what it finds in its object
+        const std::string k_whole = R"JAI(string L = ""; void say(string s) { L += s + " "; } )JAI"
+                R"JAI(class E { int n = 0; E(int i) { n = i; } E(const E& o) { n = o.n; say(`copy${n}`); } ~E() { say(`~${n}`); } } )JAI"
+                R"JAI(class M { array<E> xs = [E(1), E(2)]; map<string, E> at = {"k": E(3)}; E e = E(4); array<int> ns = [5, 6]; string s = "text"; ~M() { say(`~M(${xs.size()},${at.size()},${e.n},${ns.size()},${s})`); } } )JAI"
+                R"JAI(class Q { array<E> xs = [E(1), E(2)]; E e = E(4); array<E>& all() { return xs; } )JAI"
+                R"JAI(array<E>& operator[](int i) { return xs; } Q& self() { return this; } } M make() { M m; return m; } Q plain() { Q q; return q; } )JAI"
+                R"JAI(void take(array<E> a) { say(`take${a.size()}`); } void see(const array<E>& a) { say(`see${a.size()}`); } )JAI";
+        const auto check_bodies = [](const std::string& a_prelude, const std::vector<std::pair<std::string, std::string>>& a_rows) {
+            std::vector<std::pair<std::string, std::string>> programs;
+            for (const auto& [body, log] : a_rows) { programs.emplace_back("void t() { " + body + " } t(); print(L);", log); }
+            check_outputs(programs, a_prelude);
+        };
+        test("a_temporary_a_part_is_read_from_lives_to_the_end_of_its_full_expression", [k_whole, check_bodies]() {
+            const std::string whole = "~M(2,1,4,2,text) ~4 ~3 ~2 ~1 ";
+            check_bodies(k_whole + R"JAI(int mark() { say("mark"); return 1; } int boom() { throw "boom"; return 0; } int one(var sent) { return 1; } )JAI"
+                R"JAI(M other; class V { int n = 0; V(int i) { n = i; } V operator+(const V& o) { return V(n + o.n); } ~V() { say(`~v${n}`); } } )JAI"
+                R"JAI(coroutine void steps() { int n = make().e.n + one(yield 1); say("end"); } )JAI", {
+                {R"JAI(for (auto& x : make().xs) { say(`b${x.n}`); } say("|");)JAI", "b1 b2 " + whole + "| "},
+                {R"JAI(for (const E& x : plain().xs) { say(`b${x.n}`); } say("|");)JAI", "b1 b2 ~4 ~2 ~1 | "},
+                {R"JAI(for (E x : make().xs) { say(`b${x.n}`); } say("|");)JAI", "copy1 b1 ~1 copy2 b2 ~2 " + whole + "| "},
+                {"const auto& a = make().xs; say(`|${a.size()}`);", "~M(2,1,4,2,text) ~4 ~3 |2 ~2 ~1 "},
+                {"int n = make().xs[1].n; say(`|${n}`);", whole + "|2 "},
+                {"int n = make().xs.size(); say(`|${n}`);", whole + "|2 "},
+                {"int n = make().ns[1]; say(`|${n}`);", whole + "|6 "},
+                {R"JAI(see(make().xs); say("|");)JAI", "see2 " + whole + "| "},
+                {R"JAI(var f = see; f(make().xs); say("|");)JAI", "see2 " + whole + "| "},
+                {R"JAI(say(`${make().e.n}`); say("|");)JAI", "4 " + whole + "| "},
+                {R"JAI(int n = make().e.n + mark(); say("|");)JAI", "mark " + whole + "| "},
+                {"int n = plain().xs[mark()].n; say(`|${n}`);", "mark ~4 ~2 ~1 |2 "},
+                {R"JAI(if (make().e.n == 4) { say("in"); } say("|");)JAI", whole + "in | "},
+                {R"JAI(while (make().e.n == mark()) { } say("|");)JAI", "mark " + whole + "| "},
+                {"int n = E(1).n + E(2).n; say(`|${n}`);", "~2 ~1 |3 "},
+                {"int n = (V(1) + V(2)).n + mark(); say(`|${n}`);", "~v2 ~v1 mark ~v3 |4 "},
+                {"int n = [E(1), E(2)][0].n + mark(); say(`|${n}`);", "mark ~2 ~1 |2 "},
+                {"bool c = true; int n = (c ? make() : M()).e.n + mark(); say(`|${n}`);", "mark " + whole + "|5 "},
+                {"auto l = []() { return make().e.n + mark(); }; int n = l(); say(`|${n}`);", "mark " + whole + "|5 "},
+                // a throw, a loop's next pass and a coroutine's end let go of it once
+                {R"JAI(try { int n = make().e.n + boom(); } catch (e) { say("caught"); } say("|");)JAI", whole + "caught | "},
+                {R"JAI(for (int i = 0; i < 2; ++i) { try { int n = make().e.n + (i == 0 ? boom() : mark()); say("on"); } catch (e) { say("caught"); } })JAI", whole + "caught mark " + whole + "on "},
+                {R"JAI(Q q; for (int i = 0; i < 3; ++i) { int n = (i == 1 ? make() : other).e.n + mark(); say("on"); })JAI", "mark on mark " + whole + "on mark on ~4 ~2 ~1 "},
+                {R"JAI(auto run = steps(); run.next(); say("on"); run.next(); say("|");)JAI", "on " + whole + "end | "},
+                {R"JAI({ auto run = steps(); run.next(); say("on"); } say("|");)JAI", "on " + whole + "| "},
+            });
+            // whatever its class: a handle in a field can tell as well
+            check_bodies(R"JAI(string L = ""; void say(string s) { L += s + " "; } class N { int v = 1; } )JAI"
+                R"JAI(weak_ptr<N> w; class G { shared_ptr<N> h = make_shared<N>(); int n = 3; G() { w = h; } } int look() { return w.expired() ? 0 : 1; } )JAI"
+                R"JAI(int lookv(int a) { return look(); } int lookr(const int& a) { return look(); } )JAI", {
+                {"int k = G().n + look(); say(`${k}`);", "4 "},
+                {"say(`${lookv(G().n)}${lookr(G().n)}`);", "11 "},
+                {"int k = G().n; say(`${k}${look()}`);", "30 "},
+            });
+        });
+
+        // `~V` and `~N` write the parts read
+        test("a_temporary_a_cast_an_assignment_or_a_step_makes_lives_as_a_calls_result_does", [check_bodies]() {
+            check_bodies(R"JAI(string L = ""; void say(string s) { L += s + " "; } int f() { say("f"); return 1; } int same(int i) { return i; } )JAI"
+                R"JAI(class P { int k = 3; int add(int o) { return k + o; } ~P() { say("~P"); } } )JAI"
+                R"JAI(class V { int n = 0; P q; array<int> a = [10]; V(int i) { n = i; } V(const V& o) { n = o.n; say(`copy${n}`); } )JAI"
+                R"JAI(~V() { say(`~${n}`); q.k = 0; a[0] = 0; } V operator++(int d) { V old = V(n); n += 1; return old; } } )JAI"
+                R"JAI(class N { int c = 0; P q; N() { } N(const N& o) { c = o.c; say("copyN"); } N operator++() { c += 1; return this; } ~N() { say(`~N${c}`); q.k = 0; } } )JAI"
+                R"JAI(shared_ptr<V> made() { return make_shared<V>(5); } class H { shared_ptr<V> h; } )JAI", {
+                {"V v = V(1); int n = cast<V>(v).a[0] + f(); say(`|${n}`);", "copy1 f ~1 ~P |11 ~1 ~P "},
+                {"V v = V(1); int n = cast<V>(v).q.add(f()); say(`|${n}`);", "copy1 f ~1 ~P |4 ~1 ~P "},
+                {"V v = V(1); int n = same(cast<V>(v).q.k); say(`|${n}`);", "copy1 ~1 ~P |3 ~1 ~P "},
+                {"V v = V(1); for (int i = 0; i < 2; ++i) { int n = cast<V>(v).q.k + f(); say(`|${n}`); }", "copy1 f ~1 ~P |4 copy1 f ~1 ~P |4 ~1 ~P "},
+                {"int n = cast<shared_ptr<V>>(made()).a[0] + f(); say(`|${n}`);", "f ~5 ~P |11 "},
+                {"int n = dynamic_cast<V>(made()).q.k + f(); say(`|${n}`);", "f ~5 ~P |4 "},
+                {"V v = V(1); V w = V(2); int n = (v = w).q.k + f(); say(`|${n}`);", "copy2 f ~2 ~P |4 ~2 ~P ~2 ~P "},
+                {"V v = V(1); int n = (v++).q.k + f(); say(`|${n}`);", "f ~1 ~P |4 ~2 ~P "},
+                {"N m; int n = (++m).q.k + f(); say(`|${n}`);", "copyN f ~N1 ~P |4 ~N1 ~P "},
+                {"bool c = true; V v = V(1); int n = (c ? cast<V>(v) : v).a[0] + f(); say(`|${n}`);", "copy1 f ~1 ~P |11 ~1 ~P "},
+                {"bool c = true; V v = V(1); V w = V(2); int n = (c ? v : w).q.k + f(); say(`|${n}`);", "f |4 ~2 ~P ~1 ~P "},
+                // a handle stored is its target's: the object ends where the target lets it go
+                {"shared_ptr<V> h; auto go = [&h]() { h = null; say(`gone`); return 1; }; int n = (h = made()).n + go(); say(`|${n}`);", "~5 ~P gone |6 "},
+                {"H o; auto go = [&o]() { o.h = null; say(`gone`); return 1; }; int n = (o.h = made()).q.k + go(); say(`|${n}`);", "~5 ~P gone |4 "},
+                {"map<string, var> m; auto go = [&m]() { m.clear(); say(`gone`); return 1; }; int n = (m[`a`] = made()).n + go(); say(`|${n}`);", "~5 ~P gone |6 "},
+            });
+        });
+
+        test("a_container_leaves_a_temporary_where_a_value_takes_it_and_nothing_else_sees_it", [k_whole, check_bodies]() {
+            const std::string whole = "~M(2,1,4,2,text) ~4 ~3 ~2 ~1 ";
+            check_bodies(k_whole + R"JAI(array<E> part() { return plain().xs; } void preset(array<E> a = plain().xs) { say(`preset${a.size()}`); } array<E> two() { return [E(1), E(2)]; } )JAI"
+                R"JAI(void preset2(array<E> a = two()) { say(`preset${a.size()}`); } bool b() { return true; } class In { array<E> xs = [E(1), E(2)]; } )JAI"
+                R"JAI(class Out { In in; E e = E(4); } Out outer() { Out o; return o; } class Holder { array<E> a = plain().xs; } )JAI"
+                R"JAI(class GIn { array<E> xs = [E(1), E(2)]; ~GIn() { say(`~In${xs.size()}`); } } class GOut { GIn in; } GOut guarded() { GOut o; return o; } )JAI"
+                R"JAI(shared_ptr<Q> shared() { auto q = make_shared<Q>(); return q; } class G { array<E> items = [E(1), E(2)]; array<E> _get_items() { return items; } } )JAI"
+                R"JAI(G got() { G g; return g; } )JAI"
+                R"JAI(function<int()> keeper; class K { array<E> xs = [E(1), E(2)]; K& keep_me() { keeper = () => xs.size(); return this; } K& locked() { lock = weak.lock(); return this; } } )JAI"
+                R"JAI(weak_ptr<K> weak; shared_ptr<K> lock; K kept() { K k; return k; } K lent() { K k; k.keep_me(); return k; } )JAI"
+                R"JAI(shared_ptr<K> held() { auto k = make_shared<K>(); weak = k; return k; } )JAI", {
+                {R"JAI(array<E> a = plain().xs; say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(auto a = plain().xs; say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(var a = plain().xs; say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(array<E> a; a = plain().xs; say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(array<array<E>> a; a.push(plain().xs); say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(var a = [plain().xs]; say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(auto f = [a = plain().xs]() { return 1; }; say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(bool c = true; auto a = c ? plain().xs : array<E>(); say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(bool c = true; auto a = (c ? plain() : plain()).xs; say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(auto a = part(); say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(take(plain().xs); say("|");)JAI", "take2 ~2 ~1 ~4 | "},
+                {R"JAI(preset(); say("|");)JAI", "copy1 copy2 ~4 ~2 ~1 preset2 ~2 ~1 | "},
+                {R"JAI(preset2(); say("|");)JAI", "preset2 ~2 ~1 | "},
+                {R"JAI(array<E> a = outer().in.xs; say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(Holder h; say("|");)JAI", "~4 | ~2 ~1 "},
+                {R"JAI(for (int i = 0; i < 2; ++i) { auto a = plain().xs; say("|"); })JAI", "~4 | ~2 ~1 ~4 | ~2 ~1 "},
+                {R"JAI(take(b() ? plain().xs : array<E>()); say("|");)JAI", "take2 ~2 ~1 ~4 | "},
+                // a destructor finds its object whole, and what a handle, a T& or a lambda reaches stays: a copy
+                {R"JAI(array<E> a = make().xs; say("|");)JAI", "copy1 copy2 " + whole + "| ~2 ~1 "},
+                {R"JAI(auto a = make().at; say("|");)JAI", "copy3 " + whole + "| ~3 "},
+                {R"JAI(array<E> a; a = make().xs; say("|");)JAI", "copy1 copy2 " + whole + "| ~2 ~1 "},
+                {R"JAI(take(make().xs); say("|");)JAI", "copy1 copy2 take2 ~2 ~1 " + whole + "| "},
+                {R"JAI(array<E> a = guarded().in.xs; say("|");)JAI", "copy1 copy2 ~In2 ~2 ~1 | ~2 ~1 "},
+                {R"JAI(auto a = shared()->xs; say("|");)JAI", "copy1 copy2 ~4 ~2 ~1 | ~2 ~1 "},
+                {R"JAI(auto a = plain().all(); say("|");)JAI", "copy1 copy2 ~4 ~2 ~1 | ~2 ~1 "},
+                {R"JAI(auto a = plain()[0]; say("|");)JAI", "copy1 copy2 ~4 ~2 ~1 | ~2 ~1 "},
+                {R"JAI(auto a = plain().self().xs; say("|");)JAI", "copy1 copy2 ~4 ~2 ~1 | ~2 ~1 "},
+                {R"JAI(auto a = got().items; say("|");)JAI", "copy1 copy2 ~2 ~1 | ~2 ~1 "},
+                {"auto a = lent().xs; say(`| ${keeper()}`);", "copy1 copy2 | 2 ~2 ~1 "},
+                {"auto a = kept().keep_me().xs; say(`| ${keeper()}`);", "copy1 copy2 | 2 ~2 ~1 "},
+                {"auto a = held()->locked().xs; say(`| ${lock->xs.size()}`);", "copy1 copy2 | 2 ~2 ~1 "},
+                {R"JAI(var f = take; f(plain().xs); say("|");)JAI", "copy1 copy2 take2 ~2 ~1 ~4 ~2 ~1 | "},
+                {R"JAI(E a = make().e; say("|");)JAI", "copy4 " + whole + "| ~4 "},
+                {R"JAI(E a = plain().e; say("|");)JAI", "copy4 ~4 ~2 ~1 | ~4 "},
+                {R"JAI(string a = make().s; say("|");)JAI", whole + "| "},
+                {R"JAI(E a = make().xs[0]; say("|");)JAI", "copy1 " + whole + "| ~1 "},
+                // an element is an lvalue in C++: copied
+                {R"JAI(auto a = [part(), [E(3)]][0]; say("|");)JAI", "~4 copy1 copy2 ~3 ~2 ~1 | ~2 ~1 "},
+                {R"JAI(var a = {"k": two()}["k"]; say("|");)JAI", "copy1 copy2 ~2 ~1 | ~2 ~1 "},
+            });
+        });
+
+        test("an_element_leaves_a_temporary_where_it_holds_no_object", []() {
+            const std::string rows = "class E { int n = 1; void note() { f = () => n; } } function<int()> f; array<array<E>> make() { array<array<E>> r; r.push([E()]); r[0][0].note(); return r; } ";
+            const std::string seen = "function<int()> f; %R% make() { array<array<int>> r = [[1, 2]]; int& e = r[0][0]; f = [&e]() { return e; }; return r; } ";
+            const auto returning = [&seen](std::string_view a_type) { std::string result = seen; return result.replace(result.find("%R%"), 3, a_type); };
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                // what a lambda holds is the temporary's object, not the copy, as from a named array
+                {rows + "auto a = make()[0]; a[0].n = 5; print(f(), a[0].n);", "15"},
+                {rows + "auto r = make(); auto a = r[0]; a[0].n = 5; print(f(), a[0].n);", "15"},
+                {"class E { int n = 1; void note() { f = () => n; } } function<int()> f; class Q { array<E> xs = [E()]; } Q make() { Q q; q.xs[0].note(); return q; } "
+                 "auto a = make().xs; a[0].n = 5; print(f(), a[0].n);", "55"},
+                // an object held by value has no weak owner that could tell, one held by a handle stays the same object
+                {"class E { int n = 1; E() { w = weak_from_this(); } } weak_ptr<E> w; try { E e; } catch (e) { print(e.message); }",
+                 "weak_from_this() needs an object reached through a shared_ptr, and this one is a class value"},
+                {"class E { int n = 1; E() { w = weak_from_this(); } } weak_ptr<E> w; array<array<shared_ptr<E>>> make() { array<array<shared_ptr<E>>> r; r.push([make_shared<E>()]); return r; } "
+                 "auto a = make()[0]; print(w.expired(), a[0].use_count());", "false1"},
+                // plain data moves whether or not its type is known: a reference follows its element
+                {returning("array<array<int>>") + "auto a = make()[0]; a[0] = 5; print(f(), a[0]);", "55"},
+                {returning("var") + "var a = make()[0]; a[0] = 5; print(f(), a[0]);", "55"},
+                {"var a = {\"a\": {\"rows\": [1, 2]}, \"b\": 3}[\"a\"][\"rows\"]; a.push(3); print(a);", "[1, 2, 3]"},
+            });
+        });
+
+        test("a_const_reference_converts_a_part_while_its_temporary_lives", [k_parts]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"void t() { const B& x = mk().ps.back(); L += \". \"; } t(); print(L);", "B(2) ~9 ~2 ~1 ~5 ~4 ~3 . ~B2 "},
+                {"void t() { const B& x = mk().ps[1]; L += \". \"; } t(); print(L);", "B(2) ~9 ~2 ~1 ~5 ~4 ~3 . ~B2 "},
+                {"void t() { const B& x = mk().q; L += \". \"; } t(); print(L);", "B(3) ~9 ~2 ~1 ~5 ~4 ~3 . ~B3 "},
+                {"void t() { const B& x = mk().at.get(\"k\"); L += \". \"; } t(); print(L);", "~2 ~1 ~5 ~4 ~3 B(9) ~9 . ~B9 "},
+                {"void t() { const B& x = c > 0 ? mk().ps.back() : P(8); L += \". \"; } t(); print(L);", "B(2) ~9 ~2 ~1 ~5 ~4 ~3 . ~B2 "},
+                {"const B& x = mk().ps.back(); L += \". \"; print(L);", "B(2) ~9 ~2 ~1 ~5 ~4 ~3 . "},
+                {"namespace ns { const B& x = mk().ps.back(); } L += \". \"; print(L);", "B(2) ~9 ~2 ~1 ~5 ~4 ~3 . "},
+                {"coroutine int co() { const B& x = mk().ps.back(); yield 1; L += \"y \"; } for (int i : co()) { L += \". \"; } print(L);", "B(2) ~9 ~2 ~1 ~5 ~4 ~3 . y ~B2 "},
+            }, k_parts);
+        });
+
+        test("a_member_initializers_receiver_lives_to_its_end", [this]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"class H { int n; H() : n(make(1).p.get()) { say(\"H\"); } } H h; print(L, h.n);", "get ~M1 H 7"},
+                {"class H { int n = make(1).p.get(); H() { say(\"H\"); } } H h; print(L, h.n);", "get ~M1 H 7"},
+                {"class H { W n; H() : n(make(1).p.get()) { say(\"H\"); } } H h; print(L, h.n.n);", "get ~M1 H 7"},
+                {"class H { int n; H() : n(make(1).xs.size()) { say(\"H\"); } } H h; print(L, h.n);", "~M1 H 2"},
+                {"class H { int n; H() : n(make(1).p.me().a) { say(\"H\"); } } H h; print(L, h.n);", "~M1 H 7"},
+                {"class H { array<int> n; H() : n{make(1).p.get(), make(2).p.get()} { say(\"H\"); } } H h; print(L, h.n);", "get get ~M2 ~M1 H [7, 7]"},
+            }, "string L = \"\"; void say(string s) { L += s + \" \"; } class P { int a = 7; int get() { say(\"get\"); return a; } P& me() { return this; } } "
+               "class M { int id; P p; array<int> xs = [1, 2]; M(int i) { id = i; } ~M() { say(`~M${id}`); p.a = -1; xs.clear(); } } "
+               "M make(int i) { return M(i); } class W { int n; W(int k) { n = k; } } ");
         });
 
         test("a_reference_never_keeps_an_element_its_container_let_go", [this]() {
@@ -2016,6 +2733,1017 @@ public:
             )", "x|x"},
             };
             for (const auto& [program, expected] : cases) { expect_log(program, expected); }
+        });
+
+        test("a_receiver_its_method_lets_go_lives_until_the_method_returns", [this]() {
+            // the developer's ruling: a method whose receiver loses its last owner during the call keeps it until the method returns, then
+            // the destructor runs if nothing owns it (the receiver's own count inside the method is unspecified, never compared)
+            const std::pair<std::string, std::string> cases[] = {
+                // a global owner, the field passed bare by const T&
+                {R"(
+                class T { int hp = 4; ~T() { LOG = LOG + "~"; } string f() { string r = to_string(rd(hp)); LOG = LOG + "in" + r + "," + to_string(hp) + "|"; return r; } }
+                shared_ptr<T> G = null;
+                int rd(const int& p) { G = null; LOG = LOG + "drop|"; return p; }
+                G = new T(); string x = G.f(); LOG = LOG + "|caller" + x; LOG;
+            )", "drop|in4,4|~|caller4"},
+                // the same through this.hp
+                {R"(
+                class T { int hp = 4; ~T() { LOG = LOG + "~"; } string f() { string r = to_string(rd(this.hp)); LOG = LOG + "in" + r + "," + to_string(this.hp) + "|"; return r; } }
+                shared_ptr<T> G = null;
+                int rd(const int& p) { G = null; LOG = LOG + "drop|"; return p; }
+                G = new T(); string x = G.f(); LOG = LOG + "|caller" + x; LOG;
+            )", "drop|in4,4|~|caller4"},
+                // a field owner
+                {R"(
+                class T { int hp = 4; ~T() { LOG = LOG + "~"; } string f() { string r = to_string(rd(hp)); LOG = LOG + "in" + r + "|"; return r; } }
+                class H { shared_ptr<T> t = null; }
+                H h;
+                int rd(const int& p) { h.t = null; LOG = LOG + "drop|"; return p; }
+                h.t = new T(); string x = h.t.f(); LOG = LOG + "|caller" + x; LOG;
+            )", "drop|in4|~|caller4"},
+                // an element owner
+                {R"(
+                class T { int hp = 4; ~T() { LOG = LOG + "~"; } string f() { string r = to_string(rd(hp)); LOG = LOG + "in" + r + "|"; return r; } }
+                array<shared_ptr<T>> all = [];
+                int rd(const int& p) { all[0] = null; LOG = LOG + "drop|"; return p; }
+                all.push(new T()); string x = all[0].f(); LOG = LOG + "|caller" + x; LOG;
+            )", "drop|in4|~|caller4"},
+                // a namespace variable owner
+                {R"(
+                class T { int hp = 4; ~T() { LOG = LOG + "~"; } string f() { string r = to_string(rd(hp)); LOG = LOG + "in" + r + "|"; return r; } }
+                namespace ns { shared_ptr<T> g = null; }
+                int rd(const int& p) { ns::g = null; LOG = LOG + "drop|"; return p; }
+                ns::g = new T(); string x = ns::g.f(); LOG = LOG + "|caller" + x; LOG;
+            )", "drop|in4|~|caller4"},
+                // a raise after the drop: the destructor runs at the unwinding pop, after the method's statements
+                {R"(
+                class T { int hp = 4; ~T() { LOG = LOG + "~"; } string f() { int r = rd(hp); LOG = LOG + "in" + to_string(r) + "|"; throw "boom"; return ""; } }
+                shared_ptr<T> G = null;
+                int rd(const int& p) { G = null; LOG = LOG + "drop|"; return p; }
+                G = new T(); try { G.f(); } catch (e) { LOG = LOG + "|caught " + e; } LOG;
+            )", "drop|in4|~|caught boom"},
+                // a coroutine method: its frame holds the receiver while the coroutine lives
+                {R"(
+                class C { int hp = 4; ~C() { LOG = LOG + "~"; } coroutine walk() -> int { CG = null; LOG = LOG + "drop|"; yield hp; LOG = LOG + "resumed" + to_string(hp) + "|"; yield hp + 1; } }
+                shared_ptr<C> CG = null;
+                CG = new C(); var co = CG.walk(); int a = co.next(); LOG = LOG + "first" + to_string(a) + "|"; int b = co.next(); LOG = LOG + "second" + to_string(b) + "|"; co = null; LOG = LOG + "gone"; LOG;
+            )", "drop|first4|resumed4|second5|~gone"},
+            };
+            for (const auto& [program, expected] : cases) { expect_log(program, expected); }
+        });
+
+        // C++ [class.temporary]: what is stored into, or called on, a part of a call's object runs while the object lives; it dies at the end of
+        // the full expression, the last made first. Each row in the program and in a function
+        test("an_object_a_call_returns_outlives_what_is_done_to_a_part_of_it", [this]() {
+            const std::string classes = R"(
+                class C { int cost = 1; string name = "a"; array<int> xs = [1, 2]; math::vec3 at; void put(int v) { cost = v; LOG += "put "; } int get() { LOG += "get "; return cost; } }
+                class D { C cell; array<C> cells = [C(), C()]; string id = ""; D(string i) { id = i; } C& c() { return cell; }
+                    ~D() { LOG += "~" + id + ":" + to_string([cell.cost, cells[1].cost]) + cell.name + to_string(cell.xs) + to_string(cell.at.x) + " "; } }
+                shared_ptr<D> mk(string i) { return new D(i); }
+                D val(string i) { return D(i); }
+                int next() { LOG += "next "; return 1; }
+                int seven(var sent) { return 7; }
+                coroutine int steps() { mk("a")->cell.put(seven(yield 1)); LOG += "end "; }
+            )";
+            const std::string a = "~a:[1, 1]a[1, 2]0.0 ", b = "~b:[1, 1]a[1, 2]0.0 ", c = "~c:[1, 1]a[1, 2]0.0 ", put = "put ~a:[7, 1]a[1, 2]0.0 ";
+            for (const auto& [code, log] : std::vector<std::pair<std::string, std::string>>{
+                {"mk(\"a\")->cell.cost = 5;", "~a:[5, 1]a[1, 2]0.0 "},
+                {"mk(\"a\")->cell.cost += 5;", "~a:[6, 1]a[1, 2]0.0 "},
+                {"++mk(\"a\")->cell.cost; mk(\"a\")->cell.cost--;", "~a:[2, 1]a[1, 2]0.0 ~a:[0, 1]a[1, 2]0.0 "},
+                {"mk(\"a\")->cell.name = \"b\";", "~a:[1, 1]b[1, 2]0.0 "},
+                {"mk(\"a\")->cell.name += \"b\";", "~a:[1, 1]ab[1, 2]0.0 "},
+                {"mk(\"a\")->cell.at.x = 5;", "~a:[1, 1]a[1, 2]5.0 "},
+                {"mk(\"a\")->cell.xs.push(9);", "~a:[1, 1]a[1, 2, 9]0.0 "},
+                {"mk(\"a\")->cell.xs[1] = 7;", "~a:[1, 1]a[1, 7]0.0 "},
+                {"mk(\"a\")->cell.xs[0] += next();", "next ~a:[1, 1]a[2, 2]0.0 "},
+                {"mk(\"a\")->cells[next()].cost = 7;", "next ~a:[1, 7]a[1, 2]0.0 "},
+                {"mk(\"a\")->cells[next()].at.x += 7; LOG += \"end\";", "next " + a + "end"},
+                {"mk(\"a\")->cells[next()].put(7);", "next put ~a:[1, 7]a[1, 2]0.0 "},
+                {"mk(\"a\")->cell.put(7);", put},
+                {"val(\"a\").cell.put(7);", put},
+                {"D(\"a\").cell.put(7);", put},
+                {"make_shared<D>(\"a\")->cell.put(7);", put},
+                {"(new D(\"a\"))->cell.put(7);", put},
+                {"(next() == 1 ? mk(\"a\") : mk(\"b\"))->cell.put(7);", "next " + put},
+                {"mk(\"a\")->c().xs.push(9);", "~a:[1, 1]a[1, 2, 9]0.0 "},
+                {"mk(\"a\")->cell.put(mk(\"b\")->cell.get()); LOG += \"end\";", "get put " + b + a + "end"},
+                {"int n = mk(\"a\")->cell.get() + mk(\"b\")->cells[0].get(); LOG += \"end\";", "get get " + b + a + "end"},
+                {"if (mk(\"a\")->cell.get() == 1) { LOG += \"in\"; }", "get " + a + "in"},
+                {"for (int i = 0; i < 2; ++i) { mk(\"a\")->cell.put(i + 5); }", "put ~a:[5, 1]a[1, 2]0.0 put ~a:[6, 1]a[1, 2]0.0 "},
+                {"auto run = steps(); run.next(); LOG += \"on \"; run.next();", "on " + put + "end "},
+                {"var d = mk(\"a\"); d->cell.put(7); LOG += \"end \"; d = null;", "put end ~a:[7, 1]a[1, 2]0.0 "},
+                {"int n = 1 + mk(\"a\")->cells[mk(\"b\")->cells[mk(\"c\")->cell.cost].cost].cost; LOG += to_string(n);", c + b + a + "2"},   // a read chain in the index of another
+            }) {
+                expect_log(classes + code + " LOG", log);
+                expect_log(classes + "void run_it() { " + code + " } run_it(); LOG", log);
+            }
+        });
+
+        // ... and what a statement's last call gives was made last: it goes ahead of the objects its methods were called on
+        test("a_statements_own_value_dies_ahead_of_what_its_methods_were_called_on", [this]() {
+            const std::string classes = R"(
+                class V { int n = 0; V(int k) { n = k; } ~V() { LOG += "~" + to_string(n) + " "; } V neg() { return V(-n); } V plus(int by) { return V(n + by); } V& self() { return this; } int num() { return n; } }
+                class H { shared_ptr<V> v = make_shared<V>(9); shared_ptr<V> give() { return v; } V copy() { return V(3); } ~H() { LOG += "~H "; } }
+                V make() { return V(7); }
+                H hold() { return H(); }
+                int seven(var sent) { return 7; }
+                coroutine int steps() { make().plus(seven(yield 1)); LOG += "end "; }
+            )";
+            for (const auto& [code, log] : std::vector<std::pair<std::string, std::string>>{
+                {"make().neg();", "~-7 ~7 "},
+                {"make().neg().neg();", "~7 ~-7 ~7 "},
+                {"make().self().neg();", "~-7 ~7 "},
+                {"hold().copy();", "~3 ~H ~9 "},
+                {"hold().give().neg();", "~-9 ~H ~9 "},
+                {"make().plus(make().num());", "~14 ~7 ~7 "},
+                {"{ make().neg(); } LOG += \"end\";", "~-7 ~7 end"},
+                {"for (int i = 0; i < 2; ++i) { make().plus(i); }", "~7 ~7 ~8 ~7 "},
+                {"function<void()> f = () => { make().neg(); }; f();", "~-7 ~7 "},
+                {"auto run = steps(); run.next(); LOG += \"on \"; run.next();", "on ~14 ~7 end "},
+            }) {
+                expect_log(classes + code + " LOG", log);
+                expect_log(classes + "void run_it() { " + code + " } run_it(); LOG", log);
+            }
+        });
+
+        test("a_switchs_subject_lives_to_the_switchs_end", [this]() {
+            // A switch's subject is one value: its cases read it and it dies where the switch ends (a break, a continue or a return out of
+            // it), whatever its bodies evaluate meanwhile. Each text is the interpreter's
+            expect_rows(k_temps, {
+                {"a_body_temp_lands", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            switch (g.make()) { default: LOG = LOG + "in "; acc = acc + k * 3 + i * 5; LOG = LOG + "mid "; acc += g.make().val(); LOG = LOG + "late "; }
+                            LOG = LOG + "out ";
+                        }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "in mid ~2 late ~1 out in mid ~4 late ~3 out end returned"},
+                {"a_body_temp_then_continue", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            switch (g.make()) { default: LOG = LOG + "in "; acc = acc + k * 3 + i * 5; LOG = LOG + "mid "; continue; }
+                            LOG = LOG + "unreached ";
+                        }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "in mid ~1 in mid ~2 end returned"},
+                {"a_body_temp_then_break", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            switch (g.make()) { default: LOG = LOG + "in "; acc = acc + k * 3 + i * 5; LOG = LOG + "mid "; break; }
+                            LOG = LOG + "out ";
+                        }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "in mid ~1 out in mid ~2 out end returned"},
+                {"a_body_temp_then_return", R"JAI(
+                    int pick(Gen& g, int k) {
+                        int acc = 0;
+                        switch (g.make()) { default: LOG = LOG + "in "; acc = acc + k * 3 + 7; LOG = LOG + "mid "; return acc; }
+                        return 0;
+                    }
+                    Gen gen;
+                    int r = pick(gen, -1);
+                    LOG = LOG + "out ";
+                    r = pick(gen, -1);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "in mid ~1 out in mid ~2 returned"},
+                {"an_inner_switch", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            switch (g.make()) { default: LOG = LOG + "in "; switch (g.make()) { default: acc = acc + k * 3 + i * 5; LOG = LOG + "inner "; } LOG = LOG + "between "; acc = acc + k * 2 + i; }
+                            LOG = LOG + "out ";
+                        }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "in inner ~2 between ~1 out in inner ~4 between ~3 out end returned"},
+                {"a_string_subject_is_read_by_its_cases", R"JAI(
+                    int run(Gen& g, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            switch (g.name()) { case "n1": acc = acc + i * 3 + 1; break; case "n2": acc = acc + i * 5 + 2; break; default: acc = acc + 100; }
+                        }
+                        return acc;
+                    }
+                    Gen gen;
+                    LOG = to_string(run(gen, 3));
+                    LOG;
+                )JAI",
+                 "108"},
+            });
+        });
+
+        test("a_parallel_chunks_destructor_failure_in_an_unwind_reaches_the_host_in_element_order", [this]() {
+            // Each element raises in its own try; the dying local's destructor throws during that unwind, where nothing can catch it, and is
+            // reported. A chunk's report waits for the join: the host's handler runs on the host's thread, once per element, in element order
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            eng->parallel_thread_count(4);
+            const std::thread::id host = std::this_thread::get_id();
+            std::string reported;
+            bool off_thread = false;
+            eng->set_script_error_handler([&](const std::string& a_message) {
+                off_thread = off_thread || std::this_thread::get_id() != host;
+                reported += a_message.substr(0, a_message.find('\n')) + "|";
+            });
+            eng->execute("class D { string n; D(string s) { n = s; } ~D() { throw \"from \" + n; } }\n"
+                         "function work() { array<int> xs = [0, 1, 2, 3]; parallel_for (int x : xs) { try { D w = D(\"w\" + to_string(x)); throw \"body\"; } catch (e) { } } }\n"
+                         "work();");
+            check_false(off_thread, "the handler ran on a worker thread");
+            check_eq(std::string("from w0|from w1|from w2|from w3|"), reported);
+        });
+
+        // A switch's subject is a local of the switch's scope (C++17's switch (init; cond)): it dies after every owner its body made and
+        // before every owner made ahead of the switch, whether a raise caught here, in a caller or inside the switch ends them, or a return
+        // or the switch's end; in a function and at program scope. Each text is the interpreter's
+        // a class with two class-typed fields dies body first, then its members in reverse declaration order, whether a scope ends, a
+        // handle lets go or a raise unwinds past it
+        test("a_class_with_class_fields_dies_body_then_members_in_reverse_on_every_exit", [this]() {
+            expect_log(R"(
+                class Holder { Token first = Token("1"); Token second = Token("2"); ~Holder() { LOG = LOG + "H"; } }
+                { Holder h; } LOG = LOG + "|";
+                shared_ptr<Holder> p = make_shared<Holder>(); p = null; LOG = LOG + "|";
+                try { Holder u; throw 7; } catch (e) { LOG = LOG + "!"; }
+                LOG;
+            )", "H21|H21|H21!");
+        });
+
+        test("a_switch_subject_dies_as_a_local_of_its_switch", [this]() {
+            const std::string prelude = R"JAI(string LOG = "";
+class Tok { int id = 0; Tok() {} Tok(int i) { id = i; } ~Tok() { LOG = LOG + "~" + to_string(id) + " "; } int val() { return id; } }
+class Gen { int c = 0; Tok make() { c = c + 1; return Tok(c); } int boom() { throw "boom"; return 0; } }
+class Src { int c = 0; array<Tok> pool() { c = c + 1; array<Tok> r = [Tok(c * 100 + 1), Tok(c * 100 + 2)]; return r; } }
+)JAI";
+            struct row { const char* name; const char* body; const char* want; };
+            const row rows[] = {
+                {"switch__range__catch_here", R"JAI(int run(Gen& g, Src& s) { int acc = 0; try { switch (g.make()) { default: for (auto t : s.pool()) { LOG = LOG + "body "; acc += g.boom(); } } } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~101 ~102 ~101 ~1 caught end returned"},
+                {"switch__block__catch_here", R"JAI(int run(Gen& g, Src& s) { int acc = 0; try { switch (g.make()) { default: { Tok i = g.make(); LOG = LOG + "body "; acc += g.boom(); } } } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~2 ~1 caught end returned"},
+                {"switch__block__catch_caller", R"JAI(int inner_fn(Gen& g, Src& s) { int acc = 0; switch (g.make()) { default: { Tok i = g.make(); LOG = LOG + "body "; acc += g.boom(); } } LOG = LOG + "fell "; return acc; }
+int run(Gen& g, Src& s) { int acc = 0; try { acc = inner_fn(g, s); } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~2 ~1 caught end returned"},
+                {"switch__block__return", R"JAI(int inner_fn(Gen& g, Src& s) { int acc = 0; switch (g.make()) { default: { Tok i = g.make(); LOG = LOG + "body "; return acc; } } LOG = LOG + "fell "; return acc; }
+int run(Gen& g, Src& s) { int acc = 0; try { acc = inner_fn(g, s); } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~2 ~1 end returned"},
+                {"switch__counted__return", R"JAI(int inner_fn(Gen& g, Src& s) { int acc = 0; switch (g.make()) { default: for (int k = 0; k < 2; ++k) { Tok i = g.make(); LOG = LOG + "body "; return acc; } } LOG = LOG + "fell "; return acc; }
+int run(Gen& g, Src& s) { int acc = 0; try { acc = inner_fn(g, s); } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~2 ~1 end returned"},
+                {"switch__nested__catch_mid", R"JAI(int inner_fn(Gen& g, Src& s) { int acc = 0; switch (g.make()) { default: try { for (auto t : s.pool()) { for (auto u : s.pool()) { LOG = LOG + "body "; acc += g.boom(); } } } catch (e) { LOG = LOG + "caught-in "; } } LOG = LOG + "fell "; return acc; }
+int run(Gen& g, Src& s) { int acc = 0; try { acc = inner_fn(g, s); } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~201 ~202 ~201 ~101 ~102 ~101 caught-in ~1 fell end returned"},
+                {"switch__range__return", R"JAI(int inner_fn(Gen& g, Src& s) { int acc = 0; switch (g.make()) { default: for (auto t : s.pool()) { LOG = LOG + "body "; return acc; } } LOG = LOG + "fell "; return acc; }
+int run(Gen& g, Src& s) { int acc = 0; try { acc = inner_fn(g, s); } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~101 ~102 ~101 ~1 end returned"},
+                {"switchrange__stmttemp__catch_here", R"JAI(int run(Gen& g, Src& s) { int acc = 0; try { switch (g.make()) { default: for (auto o : s.pool()) { LOG = LOG + "body "; acc += g.make().val() + g.boom(); } } } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~2 ~101 ~102 ~101 ~1 caught end returned"},
+                {"switchrange__handler__catch_here", R"JAI(int run(Gen& g, Src& s) { int acc = 0; try { switch (g.make()) { default: for (auto o : s.pool()) { try { LOG = LOG + "body "; acc += g.boom(); } catch (e2) { Tok h = g.make(); LOG = LOG + "h "; acc += g.boom(); } } } } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body h ~2 ~101 ~102 ~101 ~1 caught end returned"},
+                {"switchrange__block__catch_caller", R"JAI(int inner_fn(Gen& g, Src& s) { int acc = 0; switch (g.make()) { default: for (auto o : s.pool()) { { Tok i = g.make(); LOG = LOG + "body "; acc += g.boom(); } } } LOG = LOG + "fell "; return acc; }
+int run(Gen& g, Src& s) { int acc = 0; try { acc = inner_fn(g, s); } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~2 ~101 ~102 ~101 ~1 caught end returned"},
+                {"range__switch__catch_caller", R"JAI(int inner_fn(Gen& g, Src& s) { int acc = 0; for (auto o : s.pool()) { switch (g.make()) { default: LOG = LOG + "body "; acc += g.boom(); } } LOG = LOG + "fell "; return acc; }
+int run(Gen& g, Src& s) { int acc = 0; try { acc = inner_fn(g, s); } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~1 ~101 ~102 ~101 caught end returned"},
+                {"range__switch__return", R"JAI(int inner_fn(Gen& g, Src& s) { int acc = 0; for (auto o : s.pool()) { switch (g.make()) { default: LOG = LOG + "body "; return acc; } } LOG = LOG + "fell "; return acc; }
+int run(Gen& g, Src& s) { int acc = 0; try { acc = inner_fn(g, s); } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "end "; return acc; }
+Src SRC; Gen gen; run(gen, SRC); LOG = LOG + "returned"; LOG;)JAI", "body ~1 ~101 ~102 ~101 end returned"},
+                {"top_switch__block__catch_here", R"JAI(Gen g; Src s; int acc = 0;
+try { switch (g.make()) { default: { Tok i = g.make(); LOG = LOG + "body "; acc += g.boom(); } } } catch (e) { LOG = LOG + "caught "; }
+LOG;)JAI", "body ~2 ~1 caught "},
+                {"top_switch__range__catch_here", R"JAI(Gen g; Src s; int acc = 0;
+try { switch (g.make()) { default: for (auto t : s.pool()) { LOG = LOG + "body "; acc += g.boom(); } } } catch (e) { LOG = LOG + "caught "; }
+LOG;)JAI", "body ~101 ~102 ~101 ~1 caught "},
+            };
+            for (const row& r : rows) {
+                auto eng = make_engine();
+                jai::stdlib::register_all(eng);
+                std::string got;
+                try { got = eng->execute(prelude + r.body).as_string(); } catch (const std::exception& ex) { got = std::string("throw: ") + ex.what(); }
+                check_eq(std::string(r.want), got, r.name);
+            }
+        });
+
+        // A raise caught inside a switch leaves the subject alive for the rest of its switch: the subject handle still counts after the catch
+        test("a_raise_caught_inside_a_switch_leaves_its_subject_alive", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            const std::string script = R"JAI(string LOG = "";
+class Tok { int id = 0; Tok() {} Tok(int i) { id = i; } ~Tok() { LOG = LOG + "~" + to_string(id) + " "; } int val() { return id; } }
+class Gen { int c = 0; Tok make() { c = c + 1; return Tok(c); } int boom() { throw "boom"; return 0; } }
+class Src { int c = 0; array<Tok> pool() { c = c + 1; array<Tok> r = [Tok(c * 100 + 1), Tok(c * 100 + 2)]; return r; } }
+shared_ptr<Tok> h = make_shared<Tok>(7);
+shared_ptr<Tok> same(shared_ptr<Tok> x) { return x; }
+int run(Src& s, Gen& g) {
+	int acc = 0;
+	switch (same(h)) {
+		default: {
+			try { for (auto t : s.pool()) { acc += g.boom(); } } catch (e) { LOG = LOG + "caught-in "; }
+			LOG = LOG + "uc" + to_string(h.use_count()) + " ";
+		}
+	}
+	LOG = LOG + "after uc" + to_string(h.use_count()) + " ";
+	return acc;
+}
+Src SRC; Gen gen; run(SRC, gen); LOG;)JAI";
+            check_eq(std::string("~101 ~102 ~101 caught-in uc2 after uc1 "), eng->execute(script).as_string());
+        });
+
+        // the condition of a ternary, && and || is its truth: what it read may be let go of by the branch, and dies there
+        test("a_condition_holds_nothing_while_its_branch_runs", [this]() {
+            expect_log(R"(
+                shared_ptr<Token> h; var v;
+                shared_ptr<Token> make(string n) { return make_shared<Token>(n); }
+                int drop() { h = nullptr; v = null; LOG = LOG + "-"; return 1; }
+                h = make("a"); int a = h ? drop() : 0;
+                h = make("b"); bool b = h && drop() == 1;
+                h = make("c"); bool c = !h || drop() == 1;
+                h = make("d"); int d = !h ? 0 : drop();
+                h = make("e"); if (h) { drop(); }
+                v = make("f"); int f = v ? drop() : 0;
+                v = make("g"); bool g = v && drop() == 1;
+                int i = make("i") ? drop() : 0;
+                bool j = make("j") && drop() == 1;
+                for (int k = 0; k < 3; ++k) { h = make(`${k}`); d += h && drop() == 1 ? 1 : 0; }
+                LOG;
+            )", "a-b-c-d-e-f-g-i-j-0-1-2-");
+        });
+        test("a_returns_temporaries_die_inside_the_try_it_leaves", [this]() {
+            // C++ [class.temporary], [stmt.return]: they die once the result is made, ahead of the locals the return leaves. What a destructor
+            // throws there is the try's around the return, and the function has not returned
+            const char* const prelude = R"JAI(
+                string LOG = "";
+                class T { int id = 0; T(int i) : id(i) {} ~T() { LOG += `~${id} `; if (id < 10) { throw `boom${id}`; } } int val() { return id * 10; } }
+                class L { string n = ""; L(string s) { n = s; } ~L() { LOG += `~${n} `; } }
+                class W { int v = 0; W(int x) : v(x) { LOG += `W${v} `; } }
+                T make(int i) { return T(i); } var made = make;
+            )JAI";
+            expect_rows(prelude, {
+                {"the_catch_returns", R"JAI(
+                    int f() { try { return make(1).val(); } catch (e) { LOG += `caught ${e} `; return -1; } }
+                    int r = f(); `${LOG}${r}`;
+                )JAI", "~1 caught boom1 -1"},
+                {"the_catch_falls_through", R"JAI(
+                    int f() { L a = L("a"); try { L b = L("b"); return make(1).val(); } catch (e) { LOG += `caught ${e} `; } LOG += "after "; return 42; }
+                    int r = f(); `${LOG}${r}`;
+                )JAI", "~1 ~b caught boom1 after ~a 42"},
+                {"a_callee_found_at_run_time", R"JAI(
+                    int f() { try { return made(1).id; } catch (e) { LOG += `caught ${e} `; } return 42; }
+                    int r = f(); `${LOG}${r}`;
+                )JAI", "~1 caught boom1 42"},
+                {"in_a_catch", R"JAI(
+                    int f() { try { throw L("x"); } catch (e) { L l = L("l"); return make(11).val(); } }
+                    int r = f(); `${LOG}${r}`;
+                )JAI", "~11 ~l ~x 110"},
+                {"in_a_catch_inside_a_try", R"JAI(
+                    int f() { try { try { throw L("x"); } catch (e) { L l = L("l"); return make(1).val(); } } catch (e) { LOG += `caught ${e} `; } return 42; }
+                    int r = f(); `${LOG}${r}`;
+                )JAI", "~1 ~l ~x caught boom1 42"},
+                {"two_temporaries", R"JAI(
+                    int f() { try { return make(1).val() + make(11).val(); } catch (e) { LOG += `caught ${e} `; } return 42; }
+                    int r = f(); `${LOG}${r}`;
+                )JAI", "~11 ~1 caught boom1 42"},
+                {"behind_the_results_conversion", R"JAI(
+                    W f() { try { return make(1).val(); } catch (e) { LOG += `caught ${e} `; } return W(42); }
+                    W r = f(); `${LOG}${r.v}`;
+                )JAI", "W10 ~1 caught boom1 W42 42"},
+                {"a_loop_goes_on", R"JAI(
+                    int f() { for (int i = 8; i < 12; ++i) { try { return make(i).val(); } catch (e) { LOG += `caught ${e} `; } } return 42; }
+                    int r = f(); `${LOG}${r}`;
+                )JAI", "~8 caught boom8 ~9 caught boom9 ~10 100"},
+                {"a_coroutine", R"JAI(
+                    coroutine int g() { yield 5; try { return make(1).val(); } catch (e) { LOG += `caught ${e} `; } return 42; }
+                    auto c = g(); c.next(); int r = c.next(); `${LOG}${r}`;
+                )JAI", "~1 caught boom1 42"},
+            });
+        });
+        test("a_refused_calls_arguments_die_last_made_first", [this]() {
+            // a parameter that refuses, a conversion that throws, an argument that raises, a wrong count: whatever was bound by then
+            const std::string prelude = R"JAI(string L = ""; void say(string s) { L += s + " "; } int boom() { throw "boom"; return 0; } array<var> v = ["text", 5]; )JAI"
+                R"JAI(class P { int n = 0; P(int i) { n = i; } P(const P& o) { n = o.n; say(`copy${n}`); } ~P() { say(`~${n}`); } } shared_ptr<P> make(int i) { return make_shared<P>(i); } )JAI"
+                R"JAI(class W { int w = 0; W(int a) { throw "conv"; } } void t(function<void()> f) { try { f(); say("ran"); } catch (e) { say("|"); } } )JAI";
+            const std::vector<std::pair<std::string, std::string>> shapes = {   // the parameters, the arguments
+                {"int c, const P& a, const P& b", "v[0], P(1), P(2)"},
+                {"const P& a, int c, const P& b", "P(1), v[0], P(2)"},
+                {"P a, P b, int c", "make(1), P(2), v[0]"},
+                {"const P& a, W w, const P& b", "P(1), v[1], P(2)"},
+                {"P a, const P& b, W w", "P(1), make(2), v[1]"},
+                {"const P& a, P b, int c", "P(1), P(2), boom()"},
+                {"const P& a", "P(1), P(2)"},
+                {"const P& a, P b, int c", "P(1), P(2)"},
+                {"P& a, const P& b", "P(1), P(2)"},
+            };
+            const std::vector<std::pair<std::string, std::string>> forms = {   // P the parameters, A the arguments
+                {"void f(@P) { say(\"body\"); }", "var g = f; g(@A);"}, {"", "var g = [](@P) { say(\"body\"); }; g(@A);"},
+                {"class C { void m(@P) { say(\"body\"); } } C c;", "var u = c; u.m(@A);"}, {"class C { void operator()(@P) { say(\"body\"); } } C c;", "var u = c; u(@A);"},
+                {"class C { C(@P) { say(\"body\"); } }", "C made(@A);"}, {"class C { C(@P) { say(\"body\"); } }", "auto made = make_shared<C>(@A);"},
+                {"class C { C(@P) { say(\"body\"); } } class D : C { D() : C(@A) { } }", "D made;"}, {"class C { C(@P) { say(\"body\"); } C() : this(@A) { } }", "C made;"}};
+            const auto filled = [](std::string text, const std::pair<std::string, std::string>& shape) {
+                for (size_t at = 0; (at = text.find('@', at)) != std::string::npos;) { text.replace(at, 2, text[at + 1] == 'P' ? shape.first : shape.second); }
+                return text;
+            };
+            std::vector<std::pair<std::string, std::string>> programs;
+            for (size_t f = 0; f < forms.size(); ++f) {
+                for (size_t s = 0; s < shapes.size(); ++s) {
+                    if ((f >= 4 && (s == 6 || s == 7)) || (s == 8 && f != 1)) { continue; }   // no constructor takes them, a load error; a T& only a lambda refuses a temporary
+                    programs.emplace_back(filled(forms[f].first, shapes[s]) + " t([]() { " + filled(forms[f].second, shapes[s]) + " }); print(L);", "~2 ~1 | ");
+                }
+            }
+            check_outputs(programs, prelude);
+            // a handle's object is the parameter where a later argument is a variable, as where none is
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"void f(P a, int c) { say(\"body\"); } f(make(1), v[1]); print(L);", "body ~1 "},
+                {"void f(P a, P b) { say(\"body\"); } P l(2); f(make(1), l); print(L);", "copy2 body ~2 ~1 "},
+                {"void f(P a, P b, int c) { say(\"body\"); } f(make(1), make(2), v[1]); print(L);", "body ~2 ~1 "},
+                {"class C { C(P a, int c) { say(\"body\"); } } C made(make(1), v[1]); print(L);", "body ~1 "},
+            }, prelude);
+        });
+        test("a_raise_caught_in_its_frame_ends_the_try_bodys_temporaries", [this]() {
+            // A statement's temporaries die with the statement, also when it raises and the same function catches: ahead of the handler's
+            // body, the temporaries first, then the try's locals. A value a temporary held (a class value, a handle, a function value, an
+            // array's elements, the array a read was guarded with, the element a failed accessor was read from) is not kept to the next
+            // pass or to the frame's end. Each text is the interpreter's
+            expect_rows(k_temps, {
+                {"a_compound_operand", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next end returned"},
+                {"a_compound_onto_a_var", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        var acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next end returned"},
+                {"three_passes", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 3);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next ~3 ~30 caught next end returned"},
+                {"in_a_method_body", R"JAI(
+                    class W {
+                        int acc = 0;
+                        int run(Gen& g, int n) {
+                            for (int i = 0; i < n; ++i) {
+                                try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                                LOG = LOG + "next ";
+                            }
+                            LOG = LOG + "end ";
+                            return acc;
+                        }
+                    }
+                    Gen gen; W w;
+                    w.run(gen, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next end returned"},
+                {"in_a_lambda_body", R"JAI(
+                    Gen gen;
+                    auto run = [](Gen& g, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return acc;
+                    };
+                    run(gen, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next end returned"},
+                {"in_a_grafted_callee", R"JAI(
+                    int inner(Gen& g) {
+                        int acc = 0;
+                        acc |= g.make() * 10;
+                        LOG = LOG + "unreached ";
+                        return acc;
+                    }
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc += inner(g); } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next end returned"},
+                {"a_callee_with_its_own_try", R"JAI(
+                    int safe(Gen& g) {
+                        int acc = 0;
+                        try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "inner "; }
+                        return acc;
+                    }
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc += safe(g); acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 inner ~2 ~20 caught next ~3 ~30 inner ~4 ~40 caught next end returned"},
+                {"the_compounds_operator_throws", R"JAI(
+                    class Acc {
+                        int n = 0;
+                        Acc operator+(Tok t) { if (t.id > 0) { throw "operator threw"; } return this; }
+                    }
+                    int run(Gen& g, int n) {
+                        var acc = Acc();
+                        for (int i = 0; i < n; ++i) {
+                            try { acc += g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next end returned"},
+                {"in_a_catch_block", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { try { acc += g.boom(); } catch (inner) { LOG = LOG + "inner "; acc |= g.make() * 10; } } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "inner ~1 ~10 caught next inner ~2 ~20 caught next end returned"},
+                {"a_rethrow_from_the_handler", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { try { acc |= g.make() * 10; } catch (inner) { LOG = LOG + "inner "; throw; } } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 inner caught next ~2 ~20 inner caught next end returned"},
+                {"a_throw_of_another_value_from_the_handler", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { try { acc |= g.make() * 10; } catch (inner) { LOG = LOG + "inner "; acc |= g.make() * 100; } } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 inner ~2 ~200 caught next ~3 ~30 inner ~4 ~400 caught next end returned"},
+                {"scalar_temps_after_the_catch", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0; int m = 3;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            acc = acc + i * m + k * m; LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next end returned"},
+                {"it_does_not_live_to_the_frames_end", R"JAI(
+                    int run(Gen& g, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            if (i == 0) { try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; } }
+                            acc += i;
+                            LOG = LOG + "pass ";
+                        }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    Gen gen;
+                    run(gen, 3);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught pass pass pass end returned"},
+                {"a_handle_is_not_held", R"JAI(
+                    class Ref { shared_ptr<Tok> p = null; Ref(shared_ptr<Tok> q) { p = q; } Ref operator*(int k) { return Ref(p); } }
+                    shared_ptr<Tok> H = make_shared<Tok>(500);
+                    class Src { int c = 0; Ref wrap() { c = c + 1; return Ref(H); } }
+                    Src SRC;
+                    int run(Src& s, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc |= s.wrap() * 10; } catch (e) { LOG = LOG + "caught:" + to_string(H.use_count()) + " "; }
+                            LOG = LOG + "next:" + to_string(H.use_count()) + " ";
+                        }
+                        LOG = LOG + "end:" + to_string(H.use_count()) + " ";
+                        return acc;
+                    }
+                    run(SRC, 2);
+                    LOG = LOG + "returned:" + to_string(H.use_count());
+                    LOG;
+                )JAI",
+                 "caught:1 next:1 caught:1 next:1 end:1 returned:1"},
+                {"a_switch_subject_whose_body_throws", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { switch (g.make()) { default: acc += g.boom(); } } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 caught next ~2 caught next end returned"},
+                {"a_switch_around_a_try", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            switch (g.make()) { default: try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; } LOG = LOG + "after "; acc = acc + k * 3 + i; LOG = LOG + "late "; }
+                            LOG = LOG + "out ";
+                        }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~2 ~20 caught after late ~1 out ~4 ~40 caught after late ~3 out end returned"},
+                {"an_element_store_fails", R"JAI(
+                    POOL.push(Tok(60)); POOL.push(Tok(61));
+                    LOG = "";
+                    int run(Gen& g, int k, int n, array<Tok>& a) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { a[k + 100] = g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2, POOL);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next end returned"},
+                {"a_read_after_a_call_fails", R"JAI(
+                    POOL.push(Tok(60)); POOL.push(Tok(61));
+                    LOG = "";
+                    int run(Gen& g, int k, int n, array<Tok>& a) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc ^= fresh() - a[k + 100]; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2, POOL);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~101 caught next ~102 caught next end returned"},
+                {"the_temp_then_the_trys_local", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { Tok held = g.make(); acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~2 ~20 ~1 caught next ~4 ~40 ~3 caught next end returned"},
+                {"the_temp_then_the_trys_local_in_a_grafted_callee", R"JAI(
+                    int inner(Gen& g) {
+                        int acc = 0;
+                        Tok held = g.make();
+                        acc |= g.make() * 10;
+                        return acc;
+                    }
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc += inner(g); } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~2 ~20 ~1 caught next ~4 ~40 ~3 caught next end returned"},
+                {"a_local_declared_after_the_statement_that_raised_is_not_there", R"JAI(
+                    int run(Gen& g, int k, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc |= g.make() * 10; Tok late = g.make(); } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught next ~2 ~20 caught next end returned"},
+                {"a_coroutine_dropped_in_its_catch_and_one_run_to_its_end", R"JAI(
+                    coroutine int steps(Gen g) {
+                        int acc = 0;
+                        var src = g;
+                        try { acc |= src.make() * 10; } catch (e) { LOG = LOG + "caught "; yield 1; LOG = LOG + "resumed "; }
+                        LOG = LOG + "after ";
+                        yield 2;
+                        return 0;
+                    }
+                    Gen gen;
+                    {
+                        auto co = steps(gen);
+                        int a = co.next();
+                        LOG = LOG + "took ";
+                    }
+                    LOG = LOG + "dropped ";
+                    auto whole = steps(gen);
+                    while (!whole.done()) { whole.next(); LOG = LOG + "step "; }
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught took dropped ~1 ~10 caught step resumed after step step returned"},
+                {"an_element_store_of_a_string_fails", R"JAI(
+                    array<string> NAMES = ["a", "b"];
+                    int run(Gen& g, int k, int n, array<string>& a) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { a[k + 100] = g.name() + "x"; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + a[i] + " ";
+                        }
+                        return acc;
+                    }
+                    Gen gen;
+                    run(gen, -1, 2, NAMES);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "caught a caught b returned"},
+                {"an_array_of_class_values", R"JAI(
+                    class Bag { int id = 0; Bag(int i) { id = i; } array<Tok> operator*(int k) { array<Tok> r = [Tok(id * k), Tok(id * k + 1)]; return r; } }
+                    class Src { int c = 0; Bag bag() { c = c + 1; return Bag(c); } }
+                    Src SRC;
+                    int run(Src& s, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc |= s.bag() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            LOG = LOG + "next ";
+                        }
+                        LOG = LOG + "end ";
+                        return 0;
+                    }
+                    run(SRC, 2);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~11 ~10 caught next ~21 ~20 caught next end returned"},
+                {"a_function_value_over_a_handle", R"JAI(
+                    shared_ptr<Tok> H = make_shared<Tok>(500);
+                    class Fn { int id = 0; function<int()> operator*(int k) { shared_ptr<Tok> q = H; return [q]() { return q.id; }; } }
+                    class Src { int c = 0; Fn fn() { c = c + 1; return Fn(); } }
+                    Src SRC;
+                    int run(Src& s, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc |= s.fn() * 10; } catch (e) { LOG = LOG + "caught:" + to_string(H.use_count()) + " "; }
+                            LOG = LOG + "next:" + to_string(H.use_count()) + " ";
+                        }
+                        LOG = LOG + "end:" + to_string(H.use_count()) + " ";
+                        return acc;
+                    }
+                    run(SRC, 2);
+                    LOG = LOG + "returned:" + to_string(H.use_count());
+                    LOG;
+                )JAI",
+                 "caught:1 next:1 caught:1 next:1 end:1 returned:1"},
+                {"an_index_guard_snapshot_in_a_loop_inside_the_try", R"JAI(
+                    array<int> IDX = [0, 1, 99];
+                    int run(array<int>& idx, int n) {
+                        int acc = 0;
+                        try {
+                            for (int i = 0; i < n; ++i) { acc += POOL[idx[i]].val(); LOG = LOG + "read "; }
+                        } catch (e) { LOG = LOG + "caught "; POOL = []; LOG = LOG + "emptied "; }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    POOL.push(Tok(70)); POOL.push(Tok(71));
+                    LOG = "";
+                    run(IDX, 3);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "read read caught ~71 ~70 emptied end returned"},
+                {"an_index_guard_snapshot_with_the_try_inside_the_loop", R"JAI(
+                    array<int> IDX = [0, 1, 99, 0];
+                    int run(array<int>& idx, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            try { acc += POOL[idx[i]].val(); LOG = LOG + "read "; }
+                            catch (e) { LOG = LOG + "caught "; POOL = []; LOG = LOG + "emptied "; }
+                        }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    POOL.push(Tok(70)); POOL.push(Tok(71));
+                    LOG = "";
+                    run(IDX, 4);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "read read caught ~71 ~70 emptied caught emptied end returned"},
+                {"a_guarded_read_on_each_side_of_a_try", R"JAI(
+                    array<int> IDX = [0, 1, 0];
+                    int run(Gen& g, array<int>& idx, int n) {
+                        int acc = 0;
+                        for (int i = 0; i < n; ++i) {
+                            acc += POOL[idx[i]].val();
+                            try { acc |= g.make() * 10; } catch (e) { LOG = LOG + "caught "; }
+                            acc += POOL[idx[i]].val() * 2;
+                            LOG = LOG + to_string(acc) + " ";
+                        }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    POOL.push(Tok(70)); POOL.push(Tok(71));
+                    LOG = "";
+                    Gen gen;
+                    run(gen, IDX, 3);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "~1 ~10 caught 210 ~2 ~20 caught 423 ~3 ~30 caught 633 end returned"},
+                {"an_elements_accessor_fails", R"JAI(
+                    class Part {
+                        int id = 0;
+                        Part() {}
+                        Part(int i) { id = i; }
+                        ~Part() { LOG = LOG + "~" + to_string(id) + " "; }
+                        int _get_w() { return 100 / (id - 71); }
+                    }
+                    array<Part> PARTS = [];
+                    int run(int n) {
+                        int acc = 0;
+                        try {
+                            for (int i = 0; i < n; ++i) { acc += PARTS[i].w; LOG = LOG + "read "; }
+                        } catch (e) { LOG = LOG + "caught "; PARTS = []; LOG = LOG + "emptied "; }
+                        LOG = LOG + "end ";
+                        return acc;
+                    }
+                    PARTS.push(Part(70)); PARTS.push(Part(71)); PARTS.push(Part(72));
+                    LOG = "";
+                    run(3);
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "read caught ~72 ~71 ~70 emptied end returned"},
+                {"a_coroutine_suspended_in_a_try_body_then_raising_and_one_dropped_there", R"JAI(
+                    coroutine int steps(Gen g) {
+                        int acc = 0;
+                        var src = g;
+                        try {
+                            switch (src.make()) { default: LOG = LOG + "in "; yield 1; LOG = LOG + "resumed "; }
+                            acc |= src.make() * 10;
+                            LOG = LOG + "unreached ";
+                        } catch (e) { LOG = LOG + "caught "; }
+                        LOG = LOG + "after ";
+                        yield 2;
+                        return 0;
+                    }
+                    Gen gen;
+                    {
+                        auto co = steps(gen);
+                        int a = co.next();
+                        LOG = LOG + "took ";
+                    }
+                    LOG = LOG + "dropped ";
+                    auto whole = steps(gen);
+                    while (!whole.done()) { whole.next(); LOG = LOG + "step "; }
+                    LOG = LOG + "returned";
+                    LOG;
+                )JAI",
+                 "in took ~1 dropped in step resumed ~1 ~2 ~20 caught after step step returned"},
+            });
         });
     }
 

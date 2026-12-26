@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Regenerate the screenshots on the examples page (site/examples/img/*.png).
+"""Regenerate the screenshots of the example programs (site/play/img/*.png).
 
     python site_tools/capture_examples.py [--runner PATH] [--only NAME ...] [--keep DIR]
     python site_tools/capture_examples.py --render CAPTURE OUT.png [--frame N] [--size CxR] [--split home|erase]
 
 Every shot in SHOTS runs one example on the standalone runner (build/bin/jaiscript by default) in a headless capture
-mode, at a fixed seed and frame, and turns the terminal output into a PNG into site/examples/img. No shot reads the
+mode, at a fixed seed and frame, and turns the terminal output into a PNG into site/play/img. No shot reads the
 clock or the console size, so the same sources give the same images byte for byte. JaiDoom draws from its game data,
 so run it once first to fetch the WADs.
 
@@ -35,7 +35,8 @@ import zlib
 HERE = pathlib.Path(__file__).resolve().parent
 PACKAGE = HERE.parent.parent
 EXAMPLES = PACKAGE / "examples"
-OUT_DIR = PACKAGE / "docs" / "site" / "examples" / "img"
+OUT_DIR = PACKAGE / "docs" / "site" / "play" / "img"
+SANDBOX = PACKAGE / "docs" / "site" / "play" / "sandbox"
 FONT_PATH = HERE / "fonts" / "unscii-16.hex"
 
 CELL_W, CELL_H = 8, 16
@@ -64,8 +65,8 @@ def gloom(name, tick):
                                 "--dump-frame", str(tick)], "gloom_frame_shim.txt")
 
 
-def demoreel(name, scene, at):
-    return Shot(name, "demoreel", ["demoreel.jai", "--", "shot", str(scene), "at", str(at), "dump", "{out}/shot"],
+def old_reel(name, scene, at):
+    return Shot(name, "old_reel", ["old_reel.jai", "--", "shot", str(scene), "at", str(at), "dump", "{out}/shot"],
                 "shot.txt")
 
 
@@ -90,9 +91,9 @@ SHOTS = [
                                                   "{out}/run"], "run.ans", 188, (135, 37), "erase"),
     Shot("grubwell-victory", "crawler", CRAWLER + ["smoke", "god", "seed", "5", "turns", "3000", "dump", "{out}/run"],
          "run_end.ans", -1, (135, 37), "erase"),
-    demoreel("demoreel-chrome", 9, 11),
-    demoreel("demoreel-eight", 1, 23.8),
-    demoreel("demoreel-finale", 12, 24),
+    old_reel("old-reel-chrome", 9, 11),
+    old_reel("old-reel-eight", 1, 23.8),
+    old_reel("old-reel-finale", 12, 24),
     Shot("gatorquest-title", "gatorquest", ["scripts/gatorquest.jai", "--", "shot", "title", "out", "{out}"],
          "title_main.ans"),
     Shot("gatorquest-town", "gatorquest", GATORQUEST_TOUR, "01_swampton_morning.ans"),
@@ -100,6 +101,9 @@ SHOTS = [
     jaidoom("jaidoom-title", "title.ans", 105, 6),
     jaidoom("jaidoom-fight", "fight.ans", 105, 6),
     jaidoom("jaidoom-courtyard", "fight.ans", 29, 24),
+    Shot("rollback-duel", "rollback_duel", [str(PACKAGE / "docs" / "site_tools" / "capture_rollback_duel.jai")], "-", -1, (120, 40)),
+    Shot("rollback-duel-ko", "rollback_duel", [str(PACKAGE / "docs" / "site_tools" / "capture_rollback_duel.jai"), "--", "ko"], "-", -1, (120, 40)),
+    Shot("sandbox-cakewalk", "", [str(SANDBOX / "live.jai"), "--", str(SANDBOX / "cakewalk.jai"), "90"], "-", -1, (80, 17)),
 ]
 
 

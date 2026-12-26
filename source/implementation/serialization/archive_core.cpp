@@ -352,6 +352,13 @@ void archive_writer_core::open_coroutine_record(const coroutine_handle& a_corout
     open_coroutines_.push_back(&a_coroutine);
 }
 
+bool archive_writer_core::member_declares_enum(const class_definition* a_class, std::string_view a_name, const script_value& a_value) const {
+    if (!a_class || !engine_ref_) { return false; }
+    const auto id = detail::engine_access::get_symbolizer(*engine_ref_)->find(a_name);
+    const type_info_ptr declared = id ? a_class->get_field_declared_type(*id) : type_info_ptr{};
+    return declared && declared->is_enum && declared->enum_owns(a_value.type_info_raw());
+}
+
 void archive_writer_core::refuse_function_in_coroutine(const script_value& a_value) const {
     if (!open_coroutines_.empty() && a_value.is_function()) {
         detail::throw_coroutine_not_saved(*open_coroutines_.back(), "it holds a function value");

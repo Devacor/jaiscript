@@ -15,6 +15,7 @@ import "gq_game.jai";
 
 int NET_PROTO = 1;
 int NET_MAX_PLAYERS = 16;
+string NET_LISTEN_ADDRESS = "0.0.0.0";   // every address of this machine; the tests listen on 127.0.0.1
 string NET_CLOSE_WHY;       // why the interactive client's session ended (the title shows it)
 
 // ------------------------------------------------------------------ host ---
@@ -26,7 +27,7 @@ bool net_host_start(int port) {
 	NET_SLOT_OF = {};
 	NET_CID_OF = {};
 	NET_PORT = port;
-	if (!NET_SRV.listen(port)) {
+	if (!NET_SRV.listen(port, NET_LISTEN_ADDRESS)) {
 		NET_SRV = null;
 		return false;
 	}
@@ -77,7 +78,7 @@ void net_host_hello(int cid, array<string>& f) {
 		return;
 	}
 	string name = clean_name(f[2]);
-	int hue = iclamp(f[3].to_int(0), 0, 15);
+	int hue = math::clamp(f[3].to_int(0), 0, 15);
 	if (name_in_use(name)) {
 		net_send(cid, `REFUSE|a gator named ${name} is already here`);
 		NET_SRV.kick(cid);
@@ -208,7 +209,7 @@ int net_sim_delay() {
 	int d = NET_SIM_LAG / 2;
 	if (NET_SIM_JITTER > 0) { d = d + net_sim_rand(NET_SIM_JITTER * 2 + 1) - NET_SIM_JITTER; }
 	if (NET_SIM_LOSS > 0 && net_sim_rand(1000) < NET_SIM_LOSS * 10) { d = d + 250; }
-	return imax(0, d);
+	return math::max(0, d);
 }
 
 // ---------------------------------------------------------------- client ---
@@ -255,7 +256,7 @@ void net_session_send(int s, string msg) {
 		ncs_send(s, msg);
 		return;
 	}
-	int due = imax(NCS_OUT_LAST[s], NOW_MS + net_sim_delay());
+	int due = math::max(NCS_OUT_LAST[s], NOW_MS + net_sim_delay());
 	NCS_OUT_LAST[s] = due;
 	NCS_OUT_DUE[s].push(due);
 	NCS_OUT_MSG[s].push(msg);
@@ -272,7 +273,7 @@ void net_session_pump(int s) {
 	if (net_session_live(s)) { NCS_CH[s].pump(); }
 	if (net_sim_on() && NCS_INBOX[s].size() > 0) {
 		for (int i = 0; i < NCS_INBOX[s].size(); ++i) {
-			int due = imax(NCS_IN_LAST[s], NOW_MS + net_sim_delay());
+			int due = math::max(NCS_IN_LAST[s], NOW_MS + net_sim_delay());
 			NCS_IN_LAST[s] = due;
 			NCS_IN_DUE[s].push(due);
 			NCS_IN_MSG[s].push(NCS_INBOX[s][i]);

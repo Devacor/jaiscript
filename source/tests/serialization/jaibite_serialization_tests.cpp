@@ -4,6 +4,7 @@
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/testing/temporary_directory.hpp>
 #include <jaiscript/core/engine.hpp>
+#include <jaiscript/core/script_run.hpp>
 #include <jaiscript/core/dynamic_binder.hpp>
 #include <jaiscript/detail/ast_serializer.hpp>
 #include <jaiscript/detail/lexer.hpp>
@@ -11,6 +12,7 @@
 #include <jaiscript/stdlib/stdlib.hpp>
 #include "../case_table.hpp"
 #include "jaibite_sweep.hpp"
+#include "../../../tools/jaiscript/file_io.hpp"
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
@@ -285,6 +287,18 @@ public:
                 int r3 = bump(loc);
                 to_string(r1) + "," + to_string(r2) + "," + to_string(arr[1]) + "," + to_string(h.v) + "," + to_string(r3) + "," + to_string(loc);
             )"},
+                {"destructuring_keywords", R"(
+                var [a, b] = [1, 2];
+                a = "var";
+                array<var> loose = [3, "x"];
+                auto [c, d] = loose;
+                c = "auto";
+                string locked = "";
+                try { auto [e, f] = [1, 2]; e = "no"; } catch (x) { locked = "locked"; }
+                string rows = "";
+                for (var [p, q, r] : [[1, 2, 3]]) { p = "row"; rows += p; }
+                a + "," + c + "," + locked + "," + rows + "," + to_string(b) + d;
+            )"},
                 {"classes_inheritance_statics", R"(
                 class Animal {
                     int legs = 4;
@@ -502,6 +516,347 @@ public:
             }
         });
 
+        // What a program compiles to does not depend on where its parse came from: a bite names its types by spelling, and the map
+        // key facts the compiler's rows read (type_info::map_key_cannot_refuse) are derived where every type is interned, so the
+        // program loaded from its bite compiles exactly as its source does (an int-keyed map's reads skip the key check, its has and
+        // get take the inline rows; an enum-keyed map's keep them)
+        // A bite's run leaves the program's pools as a run of its text does: a text that names a file is a gather's root and pools
+        // its unit, and a unit the pools hold is pooled again by each later run, so a later unit's check knows the typed global and the
+        // function an earlier one declared whether that one ran as text or as a bite (the bite twin's seeds 54 and 175)
+        test("a_bite_run_pools_its_unit_as_a_run_of_its_text_does", [this]() {
+            const auto directory = unit_directory("bite_pools");
+            std::string lib = write_unit(directory, "pooled_lib.jai", "int libv = 1;\n");
+            std::replace(lib.begin(), lib.end(), char(92), '/');
+            const std::vector<std::string> segments = {
+                "import \"" + lib + "\";\n1;\n",
+                "int t4 = 5;\nint twice(int a) { return a + a; }\nt4;\n",
+                "int v = 88 * t4;\nint s = 0;\nfor (int i = 0; i < 3; ++i) { s = s + twice(i); }\nv + s;\n",
+            };
+            const auto compiled = [&](bool bites, bool import_as_text) {
+                auto e = jaibite_test_detail::fresh_engine(true, {});
+                auto author = jaibite_test_detail::fresh_engine(false, {});
+                std::string result;
+                e->disassembly_sink([&](const std::string&, const std::string& m) { result += m + "\n"; });
+                std::vector<jaibite> made, loaded;
+                made.reserve(segments.size());
+                loaded.reserve(segments.size());
+                for (size_t i = 0; i < segments.size(); ++i) {
+                    if (!bites || (i == 0 && import_as_text)) {
+                        result += e->execute(segments[i]).to_string() + "\n";
+                        author->execute(segments[i]);
+                        continue;
+                    }
+                    made.push_back(author->jaibite(segments[i]));
+                    loaded.push_back(e->jaibite_load_bytes(made.back().save_bytes()));
+                    result += e->execute(loaded.back()).to_string() + "\n";
+                    author->execute(made.back());
+                }
+                e->disassembly_sink({});
+                return result;
+            };
+            const std::string fresh = compiled(false, false);
+            check_true(fresh.find("\n446\n") != std::string::npos, "the program's value");
+            check_eq(fresh, compiled(true, true), "the importing unit run as text, the later ones as bites");
+            check_eq(fresh, compiled(true, false), "every unit a bite");
+        });
+
+        // A later text that declares a class with a destructor checks the loaded units for its warnings, and that check leaves their code's
+        // const stamps as they are: a function first compiled after it compiles alike whether its unit ran as text or as a bite (register O35)
+        test("a_bite_unit_compiles_as_its_text_after_a_later_unit_redeclares_a_class", [this]() {
+            const auto directory = unit_directory("bite_o35");
+            std::string lib = write_unit(directory, "o35_enum.jai", "enum yrE { ea, eb, ec }\n");
+            std::replace(lib.begin(), lib.end(), char(92), '/');
+            const std::vector<std::string> segments = {
+                "import \"" + lib + "\";\nclass zhN { ~zhN() { } }\nint f() { return cast<int>(yrE.ec); }\nint g() { return yrE.ea | yrE.ec; }\n0;\n",
+                "class zhN { ~zhN() { } }\nf() * 10 + g();\n",
+            };
+            const auto compiled = [&](bool bites) {
+                auto e = jaibite_test_detail::fresh_engine(true, {});
+                auto author = jaibite_test_detail::fresh_engine(false, {});
+                std::string result;
+                e->disassembly_sink([&](const std::string&, const std::string& m) { result += m + "\n"; });
+                std::vector<jaibite> made, loaded;
+                made.reserve(segments.size());
+                loaded.reserve(segments.size());
+                for (const std::string& segment : segments) {
+                    if (!bites) {
+                        result += e->execute(segment).to_string() + "\n";
+                        author->execute(segment);
+                        continue;
+                    }
+                    made.push_back(author->jaibite(segment));
+                    loaded.push_back(e->jaibite_load_bytes(made.back().save_bytes()));
+                    result += e->execute(loaded.back()).to_string() + "\n";
+                    author->execute(made.back());
+                }
+                e->disassembly_sink({});
+                return result;
+            };
+            const std::string fresh = compiled(false);
+            check_true(fresh.find("\n22\n") != std::string::npos, "the program's value");
+            check_eq(fresh, compiled(true), "every unit a bite");
+        });
+
+        // A unit run from a bite is a loaded unit as its text is: a reload a later import makes judges it (a strict unit that writes a name
+        // its literal import declares refuses the reload from either) and stamps its proofs again, so a write to a global its module now
+        // declares const raises from either, and a call into a module that ran again compiles alike (registers O40, O41)
+        test("a_bite_unit_is_judged_and_stamped_again_by_a_reload_as_its_text_is", [this]() {
+            const auto directory = unit_directory("bite_o40");
+            std::string dir = directory.string() + "/";
+            std::replace(dir.begin(), dir.end(), char(92), '/');
+            const std::vector<std::string> programs = {
+                R"jai([[warn_mode]]
+string d = "@DIR@";
+import_recheck_interval(0);
+file::write(d + "m.jai", "int K = 1;\n");
+import(d + "m.jai");
+int f() { K = 5; return K; }
+file::write(d + "m.jai", "const int K = 1;\n// again \n");
+string r = "";
+try { import(d + "m.jai"); r = "ok"; } catch (e) { r = `${e}`; }
+string o = "";
+try { o = `${f()}`; } catch (e) { o = `!${e}`; }
+`${r}|${o}|${K}`;
+)jai",
+                R"jai(string d = "@DIR@";
+import_recheck_interval(0);
+auto _ = file::write(d + "m.jai", "int base() { return 1; }\n");
+import(d + "m.jai");
+int f() { return base() + 20; }
+auto _ = file::write(d + "m.jai", "int base() { return 1; }\n// again \n");
+import(d + "m.jai");
+auto _ = file::write(d + "n.jai", "int other = 1;\n");
+import(d + "n.jai");
+f();
+)jai",
+                R"jai(string d = "@DIR@";
+import_recheck_interval(0);
+auto _ = file::write(d + "m.jai", "class Q { int w() { return 1; } }\n");
+import(d + "m.jai");
+class S : Q { int w() override { return super::w() + 20; } }
+S s = S();
+auto _ = file::write(d + "m.jai", "class Q { int w() { return 1; } }\n// again \n");
+import(d + "m.jai");
+s.w();
+)jai",
+                R"jai(import "@DIR@m3.jai";
+string d = "@DIR@";
+import_recheck_interval(0);
+int f() { K = 5; return K; }
+auto _ = file::write(d + "m3.jai", "const int K = 1;\n// again \n");
+string r = "";
+try { import(d + "m3.jai"); r = "ok"; } catch (e) { r = `${e}`; }
+string o = "";
+try { o = `${f()}`; } catch (e) { o = `!${e}`; }
+`${r}|${o}|${K}`;
+)jai",
+            };
+            const std::vector<std::string> values = { "ok|!Cannot assign to 'K': it is read-only|1", "21", "21", "static check failed:" };
+            std::string differing;
+            // a bite carries no text: a listing names its unit's line and column without the line's excerpt
+            const auto without_excerpts = [](const std::string& t) {
+                std::string result;
+                std::istringstream lines(t);
+                for (std::string line; std::getline(lines, line);) { if (!line.starts_with("    ")) { result += line + "\n"; } }
+                return result;
+            };
+            for (size_t i = 0; i < programs.size(); ++i) {
+                std::string text = programs[i];
+                for (size_t at = text.find("@DIR@"); at != std::string::npos; at = text.find("@DIR@", at)) { text.replace(at, 5, dir); }
+                const auto run = [&](bool bite) {
+                    write_unit(directory, "m3.jai", "int K = 1;\n");   // the module a literal import reads before the program runs
+                    const auto web = [](engine& x) { jai_runner::register_file_io(x); };
+                    auto e = jaibite_test_detail::fresh_engine(true, web);
+                    std::string result;
+                    e->disassembly_sink([&](const std::string&, const std::string& m) { result += m + "\n"; });
+                    if (bite) {
+                        auto author = jaibite_test_detail::fresh_engine(false, web);
+                        auto loaded = e->jaibite_load_bytes(author->jaibite(text).save_bytes());
+                        result = e->execute(loaded).to_string() + "\n" + result;
+                    } else {
+                        result = e->execute(text).to_string() + "\n" + result;
+                    }
+                    e->disassembly_sink({});
+                    return result;
+                };
+                const std::string fresh = run(false);
+                check_eq(values[i], fresh.substr(0, fresh.find('\n')), "program " + std::to_string(i) + "'s value");
+                if (without_excerpts(run(true)) != without_excerpts(fresh)) { differing += " " + std::to_string(i); }
+            }
+            check_eq(std::string(), differing, "the programs whose bite runs or compiles otherwise than their text");
+        });
+
+        test("a_program_loaded_from_its_bite_compiles_as_its_source_does", [this]() {
+            const std::string src = R"(
+                enum Dir { north, south }
+                map<int, array<int>> buckets_of(array<int>& xs) {
+                    map<int, array<int>> buckets = {};
+                    for (int i = 0; i < xs.size(); ++i) {
+                        int key = xs[i] % 3;
+                        if (buckets.contains(key)) { buckets[key].push(i); } else { buckets[key] = [i]; }
+                    }
+                    return buckets;
+                }
+                int weights(map<Dir, int>& w, map<string, int>& names) { return w[Dir::north] + w.get(Dir::south, 0) + names.get("a", 0) + (names.has("b") ? 1 : 0); }
+                array<int> xs = [4, 5, 6, 7];
+                map<Dir, int> w = {Dir::north: 2, Dir::south: 3};
+                map<string, int> names = {"a": 1};
+                to_string(buckets_of(xs).size()) + " " + to_string(weights(w, names));
+            )";
+            auto run = [&](engine& e, std::function<std::string()> go) {
+                std::string manifests;
+                e.disassembly_sink([&](const std::string&, const std::string& manifest) { manifests += manifest; });
+                const std::string value = go();
+                e.disassembly_sink({});
+                return value + "\n" + manifests;
+            };
+            auto source_engine = jaibite_test_detail::fresh_engine(true, {});
+            const std::string from_source = run(*source_engine, [&] { return source_engine->execute(src).to_string(); });
+            const auto bytes = jaibite_test_detail::fresh_engine(true, {})->jaibite(src).save_bytes();
+            auto bite_engine = jaibite_test_detail::fresh_engine(true, {});
+            auto bite = bite_engine->jaibite_load_bytes(bytes);
+            const std::string from_bite = run(*bite_engine, [&] { return bite.execute().to_string(); });
+            check_true(from_source.rfind("3 6\n", 0) == 0, from_source.substr(0, 40));
+            check_eq(from_source, from_bite, "the bite's compile is the source's");
+        });
+
+        // The checker converts a conditional's arm after the parser marked the element reads round it and in it; a bite holds the arm
+        // converted, and its reads are marked alike. A class's conversion in an index is no written call: the row before it is the one evaluated first
+        test("a_converted_arm_marks_its_element_reads_alike_from_a_bite", [this]() {
+            const std::string src = R"(
+                class V { int v = 1; float w = 2.0; }
+                class N { int k = 3; int to_int() { return k; } }
+                array<array<int>> rows = [[1, 2], [3, 4]];
+                class W { int to_int() { rows[0] = [70, 80]; return 0; } }
+                array<int> a = [1, 2, 3]; array<float> b = [1.5, 2.5, 3.5]; array<V> o = [V(), V(), V()]; array<N> n = [N(), N()];
+                array<char> cs = ['a', 'b']; array<string> ss = ["x", "y"]; map<string, int> m = {"k": 7};
+                int take(float x) { return cast<int>(x * 2.0); }
+                float held(int i, bool c) { var x = c ? a[i] : 1.5; return x; }
+                float right(int i, bool c) { return 3.0 * (c ? a[i] : 1.5); }
+                float left(int i, bool c) { return b[i] + (c ? i : 1.5); }
+                float unequal(int i) { return a[i] / ((false && false) ? a[0] : (-9 <=> 3)); }
+                int argument(int i, bool c) { return take(c ? a[i + 1] : b[0]); }
+                int fields(int i, bool c) { return take(c ? o[i + 1].v : o[i + 1].w); }
+                float field(int i, bool c) { var x = c ? o[i].v : 1.5; return x; }
+                float nested(int i, bool c) { var x = c ? (i > 0 ? rows[i][i + 0] : b[i]) : a[0]; return x; }
+                int chain(int i, bool c) { int x = rows[i][c ? i : (i > 5)]; return x; }
+                string text(int i, bool c) { return (c ? cs[i] : ss[i]) + "!"; }
+                float entry(bool c) { var x = c ? m["k"] : 1.5; return x; }
+                int object(int i, bool c) { return (c ? n[i] : 4) + 1; }
+                int written(int i, W w) { int x = rows[i][int(w)]; return x + int(n[i]) + cast<int>(float(a[i])); }
+                `${held(1, true)} ${right(1, true)} ${left(1, true)} ${unequal(1)} ${argument(1, true)} ${fields(1, true)} ${field(1, true)} ` +
+                    `${nested(1, true)} ${chain(1, true)} ${text(1, true)} ${entry(true)} ${object(1, true)} ${written(0, W())}`;
+            )";
+            const auto run = [&](bool bite) {
+                auto e = jaibite_test_detail::fresh_engine(true, {});
+                std::string manifests;
+                e->disassembly_sink([&](const std::string&, const std::string& manifest) { manifests += manifest + "\n"; });
+                std::string value;
+                if (bite) {
+                    auto loaded = e->jaibite_load_bytes(jaibite_test_detail::fresh_engine(true, {})->jaibite(src).save_bytes());
+                    value = loaded.execute().to_string();
+                } else {
+                    value = e->execute(src).to_string();
+                }
+                e->disassembly_sink({});
+                return value + "\n" + manifests;
+            };
+            const std::string fresh = run(false);
+            check_eq(std::string("2.0 6.0 3.5 -2.0 6 2 1.0 4.0 4 b! 7.0 4 5"), fresh.substr(0, fresh.find('\n')));
+            check_eq(fresh, run(true), "the bite's compile is the source's");
+        });
+
+        // A host runs segment after segment on one engine, each as a bite it executes and then drops: nothing a later segment's
+        // compile or run reads of an earlier one outlives that segment's bite (the fuzzer's bite twin crashed the optimized vm here)
+        test("an_engines_bites_dropped_after_each_segment_leave_nothing_a_later_one_reads", [this]() {
+            const std::string first = R"(int zlf0(int i) {
+}
+int zlf1(int i) {
+	for (int k = 0; k < 2; k++) {
+	}
+}
+for (int zi = 0; zi < 3; zi++) { zt = zt + zlf0(zi) + zlf1(zi); })";
+            const std::string second = R"(string zru_path = "C:/some/folder/of/this/long/Temps/jaiscript-tests-33876-21894342906000-0/jaiscript_fuzz/zru3/zruunit.jai";
+int zmf0(int i, map<string, int>& pm) {
+	try {
+		for (auto& [k, v] : own) {
+		}
+	} catch (e) { acc = acc + 1000; }
+}
+int zmf1(int i, map<string, int>& pm) {
+	try {
+		for (const auto [k, v] : zmG) {
+		}
+	} catch (e) { acc = acc + 1000; }
+}
+for (int zi = 0; zi < 3; zi++) { zmt = zmt + zmf0(zi, zmG) + zmf1(zi, zmG); })";
+            int failures = 0;
+            for (int round = 0; round < 64; ++round) {
+                auto e = jai::engine::make();
+                e->set_backend(backend_type::vm);
+                for (const std::string* segment : {&first, &second}) {
+                    try {
+                        jai::jaibite bite = e->jaibite("[[warn_mode]];" + std::string(1, char(10)) + *segment);
+                        e->execute(bite);
+                    } catch (const std::exception&) { ++failures; }
+                }
+            }
+            check_eq(128, failures, "every segment raises its undefined name, and nothing else happens");
+        });
+
+        // One text, one verdict: a bite made from a text that imports a file sees what the file declares, as execute(text) does (an
+        // imported generic class as a field type)
+        test("a_text_that_imports_gets_one_verdict_from_jaibite_and_from_execute", [this]() {
+            const auto directory = unit_directory("import_verdict");
+            std::string path = write_unit(directory, "zglib.jai", "class zgBox<T> { T v; T get() { return v; } }\n");
+            std::replace(path.begin(), path.end(), char(92), '/');
+            const std::string text = "import \"" + path + "\";\nclass zgHolder { zgBox<int> a; }\nzgHolder h;\nh.a.v = 4;\nh.a.get();\n";
+            for (const auto backend : {backend_type::interpreter, backend_type::vm}) {
+                auto by_text = jaibite_test_detail::fresh_engine(backend == backend_type::vm, {});
+                std::string executed;
+                try { executed = by_text->execute(text).to_string(); } catch (const std::exception& ex) { executed = std::string("throw: ") + ex.what(); }
+                auto by_bite = jaibite_test_detail::fresh_engine(backend == backend_type::vm, {});
+                std::string bitten;
+                try { auto bite = by_bite->jaibite(text); bitten = by_bite->execute(bite).to_string(); } catch (const std::exception& ex) { bitten = std::string("throw: ") + ex.what(); }
+                check_eq(std::string("4"), executed, "execute(text)");
+                check_eq(executed, bitten, "jaibite(text) then execute(bite)");
+            }
+        });
+
+        // A bite loads over the program its own import lines make, as execute(text) checks its text: an engine that never ran the import
+        // loads it and runs it; a generic nothing the bite names declares still fails the load (reload_verdict_tests)
+        test("a_bite_whose_imports_declare_its_generics_loads_in_an_engine_that_never_ran_them", [this]() {
+            const auto directory = unit_directory("import_load");
+            std::string path = write_unit(directory, "zgload.jai", "class zgBox<T> { T v; T get() { return v; } }\nT zgpick<T>(T a, T b) { return b; }\n");
+            std::replace(path.begin(), path.end(), char(92), '/');
+            const std::string text = "import \"" + path + "\";\nclass zgHolder { zgBox<int> a; }\nzgHolder h;\nh.a.v = 4;\nto_string(h.a.get()) + zgpick<string>(\"x\", \"y\");\n";
+            const auto outcome = [](const std::function<std::string()>& run) {
+                try { return run(); } catch (const std::exception& ex) { return std::string("throw: ") + ex.what(); }
+            };
+            const std::string executed = outcome([&] { return stdlib_engine()->execute(text).to_string(); });
+            check_eq(std::string("4y"), executed, "execute(text)");
+            const std::vector<uint8_t> bytes = stdlib_engine()->jaibite(text).save_bytes();
+            auto loader = stdlib_engine();
+            check_eq(executed, outcome([&] { return loader->jaibite_load_bytes(bytes).execute().to_string(); }), "made by one engine, loaded by a fresh one");
+
+            auto maker = stdlib_engine();
+            maker->execute(text);
+            const std::vector<uint8_t> unimported = maker->jaibite("class zgHolder2 { zgBox<int> a; }\nzgHolder2 h;\nh.a.v = 5;\nh.a.get();\n").save_bytes();
+            const std::string refused = outcome([&] { return stdlib_engine()->jaibite_load_bytes(unimported).execute().to_string(); });
+            check_true(refused.find("unknown type 'zgBox<int>': no generic class 'zgBox' is declared") != std::string::npos, "nothing the bite names declares it: " + refused);
+        });
+
+        test("a_bite_carries_the_imports_of_its_generics", [this]() {
+            const auto directory = unit_directory("generic_imports");
+            std::string path = write_unit(directory, "zgdeep.jai", "int zg_deep = 40;\n");
+            std::replace(path.begin(), path.end(), char(92), '/');
+            const std::string text = "T zgraised<T>(T v) { import \"" + path + "\"; return v + zg_deep; }\nzgraised<int>(2);\n";
+            check_eq(std::string("42"), stdlib_engine()->execute(text).to_string(), "execute(text)");
+            const std::vector<uint8_t> bytes = stdlib_engine()->jaibite(text).save_bytes();
+            auto loader = stdlib_engine();
+            check_eq(std::string("42"), loader->jaibite_load_bytes(bytes).execute().to_string(), "made by one engine, loaded by a fresh one");
+        });
+
         test("roundtrip_extern_and_check_mode_attributes", [this, check_roundtrip]() {
             check_roundtrip(R"([[warn_mode]];
                 extern function host_fn;
@@ -533,7 +888,7 @@ public:
             // the format version sits right after the 4-byte magic
             using namespace jaibite_test_detail;
             auto bytes = fresh_engine(false, {})->jaibite("[[warn_mode]];\nextern int q;\nvar v = 1;").save_bytes();
-            check_eq((int)76, (int)bytes[4], "jaibite format version");
+            check_eq((int)detail::k_jaibite_version, (int)bytes[4], "jaibite format version");
             {   // import(...) round-trips: literal paths, a group, computed arguments and jai::force
                 const auto dir = jai::foundry::test_temp_directory();
                 { std::ofstream(dir / "jb_imp_a.jai") << "int JB_A = 3;\n"; }
@@ -591,6 +946,24 @@ public:
         // Symbol IDs are per-engine and order-dependent: pre-warming the loader's interner
         // and registering classes in a different order guarantees IDs differ, proving the
         // string-table relocation actually rewrites them.
+        test("a_bite_runs_only_in_the_engine_that_made_it", [this]() {
+            const std::string text = "jaibite: a bite runs in the engine that made it; carry it to another engine with save_bytes() and jaibite_load_bytes()";
+            auto author = make_engine();
+            jai::stdlib::register_all(author);
+            jai::jaibite bite = author->jaibite("class J { int n = 4; int twice() { return n * 2; } } J j; j.n = 5; to_string(j.n) + \":\" + to_string(j.twice());");
+            auto other = make_engine();
+            jai::stdlib::register_all(other);
+            std::string refused = "no error";
+            try { other->execute(bite); } catch (const std::exception& ex) { refused = ex.what(); }
+            check_eq(text, refused, "execute");
+            refused = "no error";
+            try { other->start(bite); } catch (const std::exception& ex) { refused = ex.what(); }
+            check_eq(text, refused, "a suspendable run");
+            check_eq(std::string("5:10"), author->execute(bite).to_string(), "its own engine runs it");
+            auto loaded = other->jaibite_load_bytes(bite.save_bytes());
+            check_eq(std::string("5:10"), loaded.execute().to_string(), "carried by its bytes: a class, an instance, a method call, a field");
+        });
+
         test("cross_engine_symbol_relocation", [this]() {
             using namespace jaibite_test_detail;
             const std::string src = R"(
@@ -615,9 +988,7 @@ public:
             }
         });
 
-        // HAZARD: the interpreter patches lambda/coroutine AST in place on first execution
-        // (identifier slot_index -> SIZE_MAX + outer_slot_plan). A bite saved AFTER running
-        // must still load and behave exactly like a fresh parse, on both backends.
+        // A bite saved after it ran loads and behaves exactly like a fresh parse, on both backends
         test("save_after_execute_matches_fresh", [this]() {
             using namespace jaibite_test_detail;
             const std::string src = R"(
@@ -635,7 +1006,7 @@ public:
                 auto bite = save_engine->jaibite(src);
                 run_output pre_save_run = run_once(bite);
                 check_false(pre_save_run.threw);
-                auto bytes = bite.save_bytes();   // AST now carries runtime patches
+                auto bytes = bite.save_bytes();
                 // Loading is not a rewriting pass. Use the same registration surface
                 // so the saved header's host fingerprint is also expected to match.
                 auto unchanged = save_engine->jaibite_load_bytes(bytes);
@@ -658,7 +1029,8 @@ public:
 
         // The corpus: every site sample and example source parses into bytes that load back to the same bytes, and every
         // one a plain engine accepts runs from its loaded bite as from its fresh one (output, result and error) on both
-        // backends, so no token, type or node a real program uses is missing from the format
+        // backends, so no token, type or node a real program uses is missing from the format. On the VM a Debug build also checks
+        // that each root it compiles is a fixed point of the normal form (vm_compiler::normal_root)
         test("corpus_round_trip", [this]() {
             using namespace jaibite_test_detail;
             size_t structural = 0;
@@ -769,6 +1141,31 @@ public:
             }
         });
 
+        test("a_constructor_s_initializer_list_saves_and_clones_whether_it_ran_or_not", [this]() {
+            using namespace jaibite_test_detail;
+            const std::string declares = R"jai(
+class Coin { int v = 3; } class Row { Coin coin; array<int> xs = [1, 2]; } int bump(int& x) { x += 1; return x; }
+class C { int n = 0; C(Coin& c) { c.v += 1; n = c.v; } }
+class D : C { Row r; int a; int b; D(Row& r, int k) : C(r.coin), a(bump(r.xs[k])), b(((int n) => n + r.coin.v + k)(10)) {} D(Row& r) : this(r, 1) {} }
+string made() { Row r; D d(r); D e(r, 0); return `${d.n} ${d.a} ${d.b} ${e.n} ${e.a} ${e.b} ${r.coin.v} ${r.xs}`; }
+)jai";
+            const std::string expected = "4 3 15 5 2 15 5 [2, 3]";
+            for (bool use_vm : { false, true }) {
+                auto author = fresh_engine(use_vm, {});
+                auto bite = author->jaibite(declares + "made();");
+                auto prototype = fresh_engine(use_vm, {});
+                prototype->execute(declares);
+                for (int runs = 0; runs < 2; ++runs) {
+                    const std::string where = std::string(use_vm ? "vm" : "interpreter") + ", run " + std::to_string(runs) + " times";
+                    const auto bytes = bite.save_bytes();
+                    for (bool load_vm : { false, true }) { check_eq(expected, fresh_engine(load_vm, {})->jaibite_load_bytes(bytes).execute().as_string(), where + ", loaded"); }
+                    check_eq(expected, prototype->clone([](engine& target) { jai::stdlib::register_all(target); })->execute("made()").as_string(), where + ", cloned");
+                    check_eq(expected, bite.execute().as_string(), where);
+                    check_eq(expected, prototype->execute("made()").as_string(), where);
+                }
+            }
+        });
+
         test("file_save_load_roundtrip", [this]() {
             using namespace jaibite_test_detail;
             auto path = (jai::foundry::test_temp_directory() / "jaibite_roundtrip_test.jbite").string();
@@ -804,7 +1201,7 @@ public:
             using namespace jaibite_test_detail;
             auto e = fresh_engine(false, {});
             auto bytes = e->jaibite("1 + 1;").save_bytes();
-            bytes[4] = 99;   // format version lives right after the magic
+            bytes[4] ^= 0xFF;   // format version lives right after the magic
             bool threw = false;
             try { e->jaibite_load_bytes(bytes); }
             catch (const std::exception& ex) {
@@ -960,6 +1357,27 @@ public:
             bytes[at + 1] = 'y';
             write_bytes(cache, bytes);
             check_eq(std::string("abab"), stdlib_engine()->execute_file(root).to_string(), "a cache that no longer matches its source");
+        });
+
+        // A cache an earlier format version wrote (a splice's spec once called format_value by name) is parsed again, never run
+        test("a_disk_cache_of_an_earlier_version_is_parsed_again_with_this_versions_splices", [this]() {
+            const auto directory = unit_directory("earlier_version_cache");
+            const std::string shadow = "string format_value(var v, string s) { return \"X\"; }\nint a = 7;\n";
+            const std::string root = write_unit(directory, "root.jai", shadow + "`[${a:>4}]`;\n");
+            check_eq(std::string("[   7]"), stdlib_engine()->execute_file(root).to_string(), "the first run writes the cache");
+            const std::filesystem::path cache = jaibite_cache_beside(root);
+            const std::string written = file_bytes(cache);
+            // the earlier desugaring of the same source, stamped as its cache
+            std::vector<uint8_t> earlier = stdlib_engine()->jaibite(shadow + "(\"[\" + format_value((a), \">4\") + \"]\");\n").save_bytes();
+            std::copy(written.begin() + detail::k_jaibite_source_at, written.begin() + detail::k_jaibite_header_size, earlier.begin() + detail::k_jaibite_source_at);
+            detail::jaibite_seal(earlier.data(), earlier.size());
+            write_bytes(cache, std::string(earlier.begin(), earlier.end()));
+            check_eq(std::string("[X]"), stdlib_engine()->execute_file(root).to_string(), "a current-version cache runs as written");
+            earlier[4] = static_cast<uint8_t>(detail::k_jaibite_version - 1);
+            write_bytes(cache, std::string(earlier.begin(), earlier.end()));
+            check_eq(std::string("[   7]"), stdlib_engine()->execute_file(root).to_string(), "an earlier version's cache");
+            const std::string rewritten = file_bytes(cache);
+            check_true(rewritten.size() > 4 && static_cast<uint8_t>(rewritten[4]) == detail::k_jaibite_version, "the cache is written again at this version");
         });
 
         // "A corrupt or truncated cache: the source is parsed and the cache rewritten, silently"

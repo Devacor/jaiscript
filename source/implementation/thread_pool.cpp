@@ -234,6 +234,7 @@ namespace jai {
             task_ring pinned;
             std::atomic<bool> has_work{false};   // pinned queue non-empty: set under both locks, cleared under pinned_mutex
             bool parked = false;                 // waiting on work_cv_; read and written under mutex_
+            bool spinup = false;                 // woken by a spinup while parked; read and written under mutex_
         };
 
         struct batch_state {
@@ -339,6 +340,7 @@ namespace jai {
                     if (faults) { faults->checkpoint("pool.batch_enqueue", i); }
                     worker& w = *workers_[tasks[i].first];
                     push_pinned(w, std::move(tasks[i].second));
+                    if (w.parked) { submit_wakes_.fetch_add(1, std::memory_order_relaxed); }
                     any_parked = any_parked || w.parked;
                     ++queued;
                 }
@@ -378,6 +380,7 @@ namespace jai {
                             continue_with(std::move(batch->then), batch->where);
                         }
                     });
+                    task = nullptr;   // libc++ leaves a small callable in the function it is moved out of, which would hold it past the batch
                     outstanding_.fetch_add(1, std::memory_order_relaxed);
                     ++queued;
                 }
@@ -433,13 +436,47 @@ namespace jai {
             exception_handler_ = std::move(handler);
         }
 
+        // Opens (or extends) a window `nanoseconds` long in which no worker parks: parked ones wake, and every idle one spins until the
+        // window closes or its spindown ends, whichever is later. With none parked the call takes no lock. The window and the parked
+        // count are sequentially consistent with a parking worker's own count and check, so either it sees the window or the call
+        // sees it parked
+        void spinup(int64_t nanoseconds) {
+            if (nanoseconds <= 0) { return; }
+            const int64_t until = steady_now_ns() + nanoseconds;
+            for (int64_t open = window_until_ns_.load(std::memory_order_relaxed); open < until;) {
+                if (window_until_ns_.compare_exchange_weak(open, until, std::memory_order_seq_cst, std::memory_order_relaxed)) { break; }
+            }
+            if (parked_count_.load(std::memory_order_seq_cst) == 0) { return; }
+            bool any = false;
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (stop_) { return; }
+                for (auto& w : workers_) {
+                    if (w->parked && !w->spinup) {
+                        w->spinup = true;
+                        any = true;
+                        spinup_wakes_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            if (any) { work_cv_.notify_all(); }
+        }
+        static int64_t steady_now_ns() noexcept {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+        bool window_open() const noexcept {
+            const int64_t until = window_until_ns_.load(std::memory_order_seq_cst);
+            return until != 0 && steady_now_ns() < until;
+        }
+
         void wait_idle() {
             if (spin_allowed()) {
                 const int64_t budget = spin_budget_ns_.load(std::memory_order_relaxed);
                 const auto t0 = std::chrono::steady_clock::now();
+                uint32_t spins = 0;
                 while (outstanding_.load(std::memory_order_acquire) != 0) {
                     if (elapsed_ns(t0) > budget) { break; }
-                    cpu_relax();
+                    spin_pause(spins);
                 }
             }
             if (outstanding_.load(std::memory_order_acquire) == 0) { return; }
@@ -488,6 +525,22 @@ namespace jai {
             std::this_thread::yield();
 #endif
         }
+        // One step of a spin wait: a burst of pause hints, then a yield to the OS each step, so a spinner on an oversubscribed machine
+        // hands its core to a thread of its own priority that is ready to run (the engine's own thread among them). Windows' Sleep(0)
+        // offers the core to such threads only; SwitchToThread (std::this_thread::yield) would hand it to a lower one for its time slice
+        static void spin_pause(uint32_t& spins) noexcept {
+            if (spins < k_spin_pause_burst) {
+                ++spins;
+                cpu_relax();
+            } else {
+#if defined(_WIN32)
+                ::Sleep(0);
+#else
+                std::this_thread::yield();
+#endif
+            }
+        }
+        static constexpr uint32_t k_spin_pause_burst = 256;
         static int64_t elapsed_ns(std::chrono::steady_clock::time_point t0) noexcept {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         }
@@ -533,26 +586,35 @@ namespace jai {
                 task_type task;
                 if (!me.has_work.load(std::memory_order_acquire) || !pop_pinned(me, task)) {
                     std::unique_lock<std::mutex> guard(mutex_);
-                    if (!stop_ && !me.has_work.load(std::memory_order_relaxed) && shared_.empty() && spin_allowed()) {
+                    if (!stop_ && !me.has_work.load(std::memory_order_relaxed) && shared_.empty() && (spin_allowed() || window_open())) {
                         guard.unlock();
                         const int64_t budget = spin_budget_ns_.load(std::memory_order_relaxed);
                         const auto t0 = std::chrono::steady_clock::now();
+                        uint32_t spins = 0;
                         while (!me.has_work.load(std::memory_order_acquire) &&
                                !shared_pending_.load(std::memory_order_acquire) &&
                                !stop_flag_.load(std::memory_order_acquire)) {
-                            if (elapsed_ns(t0) > budget) { break; }
-                            cpu_relax();
+                            if (elapsed_ns(t0) > budget && !window_open()) { break; }
+                            spin_pause(spins);
                         }
                         if (me.has_work.load(std::memory_order_acquire)) { continue; }
                         guard.lock();
                     }
-                    while (!stop_ && !me.has_work.load(std::memory_order_relaxed) && shared_.empty()) {
-                        me.parked = true;
-                        work_cv_.wait(guard);
-                        me.parked = false;
+                    me.parked = true;
+                    parked_count_.fetch_add(1, std::memory_order_seq_cst);   // counted before the window check: a spinup sees it or it sees the window
+                    const auto nothing_to_leave_for = [this, &me] { return !stop_ && !me.has_work.load(std::memory_order_relaxed) && shared_.empty() && !me.spinup; };
+                    if (nothing_to_leave_for() && !window_open()) {
+                        // once waiting, a window wakes it only through the flag of the spinup that found it parked, which counts it once
+                        do {
+                            work_cv_.wait(guard);
+                        } while (nothing_to_leave_for());
                     }
+                    parked_count_.fetch_sub(1, std::memory_order_seq_cst);
+                    me.parked = false;
+                    me.spinup = false;
                     if (stop_) return;
                     if (me.has_work.load(std::memory_order_relaxed)) { continue; }   // its own queue, under its own lock
+                    if (shared_.empty()) { continue; }   // a spinup window: its next wait spins
                     task = std::move(shared_.front());
                     shared_.pop_front();
                     if (shared_.empty()) { shared_pending_.store(false, std::memory_order_relaxed); }
@@ -595,6 +657,10 @@ namespace jai {
         std::atomic<bool> stop_flag_{false};
         std::atomic<int64_t> spin_budget_ns_{1000000};   // 1 ms
         std::atomic<int64_t> last_gap_ns_{INT64_MAX};
+        std::atomic<size_t> parked_count_{0};      // changed under mutex_, read without it by spinup
+        std::atomic<int64_t> window_until_ns_{0};  // steady_clock nanoseconds the spinup window ends at; 0: none opened
+        std::atomic<uint64_t> spinup_wakes_{0};    // workers a spinup woke
+        std::atomic<uint64_t> submit_wakes_{0};    // pinned tasks that found their worker parked
         std::chrono::steady_clock::time_point last_batch_{};
         std::atomic<size_t> joiners_parked_{0};    // changed under mutex_; a count: a waiter that returns never hides one still parked
         bool stop_ = false;
@@ -651,6 +717,20 @@ namespace jai {
         void thread_pool_access::submit_batch(thread_pool& pool, std::vector<thread_pool::task_type> tasks, thread_pool::task_type then,
                                               thread_pool::then_on where, const fault_injection* faults) {
             pool.state_->submit_batch(std::move(tasks), std::move(then), where, faults);
+        }
+
+        int64_t thread_pool_access::join_spin_ns(const thread_pool& pool) noexcept {
+            return pool.state_->spin_allowed() ? pool.state_->spin_budget_ns_.load(std::memory_order_relaxed) : 0;
+        }
+
+        void thread_pool_access::spin_pause(uint32_t& spins) noexcept { thread_pool::state::spin_pause(spins); }
+
+        void thread_pool_access::spinup(thread_pool& pool, int64_t nanoseconds) { pool.state_->spinup(nanoseconds); }
+
+        thread_pool_access::wake_counts thread_pool_access::wakes(const thread_pool& pool) {
+            std::lock_guard<std::mutex> guard(pool.state_->mutex_);
+            return { pool.state_->spinup_wakes_.load(std::memory_order_relaxed), pool.state_->submit_wakes_.load(std::memory_order_relaxed),
+                     pool.state_->parked_count_.load(std::memory_order_relaxed), pool.state_->outstanding_.load(std::memory_order_acquire) };
         }
 
         std::thread::id thread_pool_access::worker_thread_id(const thread_pool& pool, size_t worker) {

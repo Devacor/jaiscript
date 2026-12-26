@@ -210,6 +210,67 @@ public:
             check_eq(std::string("add bump scaled narrow reset get_total boom label tagged pick "), lanes, "the lanes: every unguarded binding, a reference result and an overload set included");
         });
 
+        // A math parameter takes a vector of its kind in the direct lane, and a math member is read and written where it lies; another kind, a
+        // T& parameter and an overload whose kinds no argument names exactly are the ordinary call's, on both backends
+        test("math_parameters_take_the_lane", [this]() {
+            struct Body {
+                vec3 pos{1, 2, 3}; color tint{0.1f, 0.2f, 0.3f, 1.0f}; ivec2 cell{4, 5}; int calls = 0;
+                float take(const vec3& v) { ++calls; return v.x + v.y * 2 + v.z * 4; }
+                vec3 moved(vec3 by) const { return vec3{pos.x + by.x, pos.y + by.y, pos.z + by.z}; }
+                void place(const vec3& v, const ivec2& c, float k) { pos = vec3{v.x * k, v.y * k, v.z * k}; cell = c; }
+                void nudge(vec3& v) { v.x += 1.0f; }
+                std::string of2(const vec2&) { return "vec2"; }
+                std::string of3(const vec3&) { return "vec3"; }
+                std::string ofc(const color&) { return "color"; }
+                std::string ofi(const ivec2&) { return "ivec2"; }
+            };
+            auto run = [&](bool vm, const std::string& src, std::string* lanes = nullptr) {
+                auto e = jai::foundry::make_default_engine();
+                e->set_backend(vm ? backend_type::vm : backend_type::interpreter);
+                stdlib::register_all(*e);
+                dynamic_binder<Body>(*e, "Body").constructor<>()
+                    .method("take", &Body::take).method("moved", &Body::moved).method("place", &Body::place).method("nudge", &Body::nudge)
+                    .method("shifted", [](const Body& self, const vec3& by) -> vec3 { return self.moved(by); })
+                    .method("kind", &Body::of2).method("kind", &Body::of3).method("kind", &Body::ofc).method("kind", &Body::ofi)
+                    .property("pos", &Body::pos).property("tint", &Body::tint).property("cell", &Body::cell).property("calls", &Body::calls)
+                    .build();
+                if (lanes) {
+                    auto def = detail::engine_access::get_class_definition(*e, "Body");
+                    for (const char* n : { "take", "moved", "place", "nudge", "shifted", "kind" }) {
+                        if (def && def->find_native_method(detail::engine_access::symbolize(*e, n))) { *lanes += std::string(n) + " "; }
+                    }
+                }
+                std::string got;
+                try { got = e->execute(src).to_string(); } catch (const std::exception& ex) { got = std::string("throw:") + ex.what(); }
+                return got;
+            };
+            const std::string src = R"(
+                using math::vec2, math::vec3, math::ivec2, math::ivec3, math::color;
+                class Holder { vec3 at = vec3(0.1, 0.2, 0.3); array<vec3> trail = [vec3(1, 0, 0), vec3(0, 1, 0)]; }
+                string all(Body& b, const vec3& lent) {
+                    Holder h; vec3 v = vec3(0.5, 0.25, 4); var boxed = v; string out = "";
+                    for (int i = 0; i < 40; ++i) {
+                        float sum = b.take(v) + b.take(lent) + b.take(h.at) + b.take(h.trail[i % 2]) + b.take(boxed) + b.take(v + lent) + b.take(b.pos) + b.take(ivec3(1, 2, i));
+                        vec3 m = b.moved(v) + b.shifted(h.at) - b.pos;
+                        b.place(m * 0.01, ivec2(i, -i), 0.5);
+                        b.pos += vec3(1, 0, 0); b.pos.y = 2; b.tint = color(i * 0.1, 0.5, 0.25); b.cell = b.cell + ivec2(1, 1);
+                        vec3 kept = b.pos; b.pos = v; b.nudge(v);
+                        if (i % 13 == 0) { out += `${sum} ${m} ${kept} ${b.pos} ${b.tint} ${b.cell} ${v}|`; }
+                    }
+                    out += b.kind(vec2(1, 2)) + b.kind(v) + b.kind(b.tint) + b.kind(b.cell) + b.kind(boxed);
+                    var wrong = 3; try { b.take(wrong); } catch (e) { out += `|${e}`; }
+                    wrong = vec2(1, 2); try { b.take(wrong); } catch (e) { out += `|${e}`; } try { b.pos = wrong; } catch (e) { out += `|${e}`; }
+                    return out + ` ${b.calls} ${h.at} ${h.trail}`;
+                }
+                Body b; all(b, vec3(7, 8, 9));
+            )";
+            const std::string oracle = run(false, src);
+            check_true(oracle.rfind("throw:", 0) != 0 && oracle.find("vec2vec3colorivec2vec3") != std::string::npos, "the interpreter's answer: " + oracle);
+            std::string lanes;
+            check_eq(oracle, run(true, src, &lanes), "the vm's answer is the interpreter's");
+            check_eq(std::string("take moved place shifted kind "), lanes, "the lanes: every binding but the T& parameter's");
+        });
+
         // A bare call of a sibling method inside a method (`step(n - 1)`) parks the class's method on the frame's receiver without minting a
         // bound method: a subclass overriding the sibling, a redefinition of the class (hot reload), a local that shadows the name and
         // alternating receivers of two classes all call what the ordinary resolution calls, on both backends

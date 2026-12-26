@@ -4,9 +4,10 @@
 
 import "gq_tests.jai";
 
-// jaiscript gatorquest.jai -- serve [port N] [ticks N] [bots K] [seed S]
+// jaiscript gatorquest.jai -- serve [port N] [address A] [ticks N] [bots K] [seed S]
 int run_serve() {
 	int port = arg_value("port", "28777").to_int(28777);
+	NET_LISTEN_ADDRESS = arg_value("address", NET_LISTEN_ADDRESS);
 	int ticks = arg_value("ticks", "0").to_int(0);
 	int bots = arg_value("bots", "0").to_int(0);
 	SAVES_ON = !arg_flag("nosave");
@@ -35,7 +36,7 @@ int run_serve() {
 		int now = cast<int>(time::engine_elapsed() * 1000);
 		if (now < next) {
 			NET_SRV.pump();
-			sleep(imin(5, next - now) / 1000.0);
+			sleep(math::min(5, next - now) / 1000.0);
 			continue;
 		}
 		next = next + TICK_MS;
@@ -56,7 +57,7 @@ int run_serve() {
 			for (int k = 0; k < slots.size(); ++k) { names = names + (k > 0 ? ", " : "") + CHARS[slots[k]].name; }
 			print(`serve: tick ${TICK}: ${n} ${plural(n, "player", "players")} online${n > 0 ? " (" + names + ")" : ""}`);
 			players = n;
-			peak = imax(peak, n);
+			peak = math::max(peak, n);
 		}
 	}
 	net_host_stop("the host is shutting down");
@@ -102,7 +103,7 @@ int run_client() {
 				if (!others.contains(v.m_name[i])) { others.push(v.m_name[i]); }
 			}
 		}
-		max_players = imax(max_players, seen);
+		max_players = math::max(max_players, seen);
 		if (f == 20) { net_session_send(s, "M|" + to_string(walk)); }
 		if (f == 35) { net_session_send(s, "M|-1"); }
 		if (f == 60 && say != "") { net_session_send(s, "A|:" + say); }

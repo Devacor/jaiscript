@@ -4,8 +4,10 @@
 #define __JAISCRIPT_DETAIL_NAMESPACE_FUNCTION_HPP__
 
 // A namespace function's name is a cell of its namespace's scope (C++ [basic.lookup.unqual]: a body finds its namespace's
-// members by their bare names, the enclosing namespaces' next, the globals last), holding the value `ns::f` reads: the
-// overload set's dispatcher. Shared VERBATIM by the vm and the interpreter.
+// members by their bare names, the enclosing namespaces' next, the globals last). The cell holds what a program-scope declaration
+// of the same declarations holds: one declaration's function, or the overload set of several, each a function over its unit's view
+// of the namespace (namespace_view; a coroutine's declaration mints its handle over it). A call no declaration takes falls to a
+// static method of a class sharing the namespace's name, else the overload miss. Shared VERBATIM by the vm and the interpreter.
 
 #include <jaiscript/core/coroutine.hpp>
 #include <jaiscript/core/execution_backend.hpp>
@@ -17,100 +19,99 @@
 
 namespace jai::detail {
 
-	// The host entries a namespace's code reads by bare name, defined into `layer` (made over the scope on the first one): the
-	// namespace's and its enclosing ones', each unless a nearer namespace declares the name (in its scope or as a host entry)
-	inline void define_namespace_host_entries(engine& eng, script_namespace_data& own, const std::shared_ptr<environment>& scope, std::shared_ptr<environment>& layer) {
-		auto& spaces = engine_access::script_namespaces(eng);
-		std::vector<const script_namespace_data*> nearer;
-		for (const script_namespace_data* space = &own; space;) {
-			for (const auto& [var_id, var_value] : space->variables) {
-				bool hidden = space->scope && space->scope->get_own_value_ptr(var_id) != nullptr;
-				for (const script_namespace_data* inner : nearer) {
-					hidden = hidden || inner->variables.count(var_id) != 0 || (inner->scope && inner->scope->get_own_value_ptr(var_id) != nullptr);
-				}
-				if (hidden) { continue; }
-				if (!layer) {
-					layer = std::make_shared<environment>(scope, engine_access::get_symbolizer(eng));
-					layer->mark_namespace_scope();
-				}
-				layer->define(var_id, var_value);
+	// The static method of a class sharing the namespace's name that a call of its member no declaration takes runs instead, or null
+	inline const script_value* namespace_static_fallback(engine& eng, const namespace_member& home) {
+		if (auto class_var = engine_access::get_global_environment(eng)->get(home.class_var); class_var && class_var.value().is_object()) {
+			auto holder = class_var.value().get_object_holder();
+			if (holder && holder->type_name() == "class_definition") {
+				const script_value* static_method = static_cast<class_definition*>(holder->host_object().get())->find_static_method_in_chain(home.member);
+				if (static_method && static_method->is_function()) { return static_method; }
 			}
-			nearer.push_back(space);
-			auto enclosing = space->enclosing ? spaces.find(space->enclosing) : spaces.end();
-			space = enclosing != spaces.end() ? enclosing->second.get() : nullptr;
 		}
+		return nullptr;
 	}
 
-	// A call's environment: the namespace's scope (its cells, the enclosing namespaces' scopes, then the globals) under a layer of
-	// the host entries as they stand, made for the call
-	inline std::shared_ptr<environment> namespace_body_environment(engine& eng, uint64_t namespace_id) {
-		auto& spaces = engine_access::script_namespaces(eng);
-		auto ns_it = spaces.find(namespace_id);
-		if (ns_it == spaces.end() || !ns_it->second) {
-			return std::make_shared<environment>(engine_access::get_global_environment(eng), engine_access::get_symbolizer(eng));
+	// A call of a namespace's member no declaration takes: the static method namespace_static_fallback finds, else the overload miss
+	JAI_NOINLINE inline checked_result<script_value> namespace_call_miss(engine& eng, const namespace_member& home, const std::vector<script_value>& args) {
+		if (const script_value* static_method = namespace_static_fallback(eng, home)) {
+			const script_value held = *static_method;
+			const script_function& func = held.as_function();
+			return engine_access::active_run_pins(eng) ? call_function_value(func, args) : func(args);
 		}
-		script_namespace_data& own = *ns_it->second;
-		const std::shared_ptr<environment>& scope = namespace_scope(eng, own, namespace_id);
-		std::shared_ptr<environment> layer;
-		define_namespace_host_entries(eng, own, scope, layer);
-		return layer ? layer : scope;
+		return overload_miss(make_error_code(runtime_error_code::not_a_function), home.member, args.data(), args.size(), &eng);
 	}
 
-	// The environment a namespace's class declaration hands its methods, constructors and initializers: the same, with the layer
-	// kept by the namespace and refilled at each declaration and host registration (calls on any thread only read it)
-	inline std::shared_ptr<environment> namespace_class_environment(engine& eng, uint64_t namespace_id) {
-		auto& own = engine_access::script_namespaces(eng)[namespace_id];
-		if (!own) { own = std::make_shared<script_namespace_data>(); }
-		const std::shared_ptr<environment>& scope = namespace_scope(eng, *own, namespace_id);
-		define_namespace_host_entries(eng, *own, scope, own->host_layer);
-		return own->host_layer ? own->host_layer : scope;
+	// One declaration of a namespace as the function a program-scope declaration of it mints, over its unit's view of the namespace
+	inline std::shared_ptr<script_defined_function> namespace_declaration_function(const std::shared_ptr<function_decl>& decl, const std::shared_ptr<environment>& env,
+	                                                                                 const namespace_member& home) {
+		auto fn = std::make_shared<script_defined_function>(decl->name, shared_parameters_for(decl.get()), decl->return_type, decl->body, env, decl->local_count);
+		fn->unit = decl->unit;
+		fn->declared = true;
+		fn->line = decl->location.line;
+		fn->context = decl->context;
+		fn->generic_stamp = decl->instance_stamp;
+		fn->decl = decl;
+		fn->home = home;
+		return fn;
 	}
 
-	// `ns::f` and a bare `f` in the namespace's code: the overloads these arguments select through the one scorer (a tie raises),
-	// else a static method of a class sharing the namespace's name, else the overload miss
-	inline script_value namespace_function_value(engine& eng, uint64_t namespace_id, uint64_t member_id, std::vector<std::shared_ptr<function_decl>> overloads) {
-		const uint64_t class_var_id = engine_access::get_symbolizer(eng)->get_class_var_id_with_view(namespace_id).first;
-		engine* owner = &eng;
-		script_function dispatcher = [owner, overloads = std::move(overloads), namespace_id, member_id, class_var_id](const std::vector<script_value>& args) -> checked_result<script_value> {
-			execution_backend* backend = engine_access::get_execution_backend(*owner);
-			if (!backend) {
-				return checked_result<script_value>(make_error_code(runtime_error_code::engine_destroyed), "Engine backend unavailable");
+	inline script_value namespace_declaration_value(engine& eng, const std::shared_ptr<function_decl>& decl, const std::shared_ptr<script_defined_function>& fn,
+	                                                const std::shared_ptr<environment>& env, const namespace_member& home) {
+		if (decl->is_coroutine) {   // its call mints a handle over the view
+			return script_value::make_function(coroutine_mint{&eng, engine_access::symbolize(eng, "coroutine"), decl, env, home}, &eng);
+		}
+		script_callable payload;
+		payload.kind = script_callable::kind_type::function;
+		payload.fn = fn;
+		return script_value::make_function(script_function(script_callable_thunk{&eng, std::move(payload)}), &eng);
+	}
+
+	// The name's cell takes the namespace's declarations of it as they stand, each minted over its unit's view
+	inline void mint_namespace_function(engine& eng, script_namespace_data& ns, uint64_t namespace_id, uint64_t member_id) {
+		const auto held = ns.functions.find(member_id);
+		if (held == ns.functions.end() || held->second.empty()) { return; }
+		const std::vector<std::shared_ptr<function_decl>>& overloads = held->second;
+		const namespace_member home{namespace_id, member_id, engine_access::get_symbolizer(eng)->get_class_var_id_with_view(namespace_id).first};
+		script_value value(std::monostate{}, &eng);
+		if (overloads.size() == 1) {
+			const std::shared_ptr<environment> env = namespace_view(eng, namespace_id, overloads[0]->unit);
+			value = namespace_declaration_value(eng, overloads[0], namespace_declaration_function(overloads[0], env, home), env, home);
+		} else {
+			auto set = std::make_shared<function_overload_set>();
+			set->name_id = member_id;
+			set->home = home;
+			for (const auto& decl : overloads) {
+				const std::shared_ptr<environment> env = namespace_view(eng, namespace_id, decl->unit);
+				set->members.push_back(namespace_declaration_function(decl, env, home));   // a coroutine's: the parameters a call is scored against
+				set->values.push_back(namespace_declaration_value(eng, decl, set->members.back(), env, home));
 			}
-			auto selected = select_declaration(overloads, args, member_id, owner);
-			if (!selected) { return selected.error_value(); }
-			if (const std::shared_ptr<function_decl>& decl = selected.value()) {
-				std::shared_ptr<environment> body_env = namespace_body_environment(*owner, namespace_id);
-				if (decl->is_coroutine) {   // a coroutine member mints a handle over the namespace's scope
-					auto handle = std::make_shared<coroutine_handle>(owner);
-					handle->set_function(decl, args, body_env);
-					return script_value::make_coroutine_handle(engine_access::symbolize(*owner, "coroutine"), std::static_pointer_cast<void>(handle), owner);
-				}
-				script_callable payload;
-				payload.kind = script_callable::kind_type::function;
-				payload.fn = std::make_shared<script_defined_function>(decl->name, shared_parameters_for(decl.get()), decl->return_type, decl->body,
-				                                                       std::move(body_env), decl->local_count);
-				payload.fn->unit = decl->unit;
-				return backend->execute_callable(payload, args);
-			}
-			if (auto class_var = engine_access::get_global_environment(*owner)->get(class_var_id); class_var && class_var.value().is_object()) {
-				auto holder = class_var.value().get_object_holder();
-				if (holder && holder->type_name() == "class_definition") {
-					script_value static_method = std::static_pointer_cast<class_definition>(holder->host_object())->static_method_in_chain(member_id);
-					if (static_method.is_function()) {
-						const script_function& func = static_method.as_function();
-						return engine_access::active_run_pins(*owner) ? call_function_value(func, args) : func(args);
-					}
-				}
-			}
-			return overload_miss(make_error_code(runtime_error_code::not_a_function), member_id, args.data(), args.size(), owner);
-		};
-		return script_value::make_function(std::move(dispatcher), &eng);
+			script_callable payload;
+			payload.kind = script_callable::kind_type::overload_set;
+			payload.more().overloads = std::move(set);
+			value = script_value::make_function(script_function(script_callable_thunk{&eng, std::move(payload)}), &eng);
+		}
+		namespace_scope(eng, ns, namespace_id)->define(member_id, std::move(value));
+		for (const auto& decl : overloads) { note_namespace_member(eng, ns, namespace_id, member_id, decl->unit); }
 	}
 
 	// A function the namespace admitted: its name's cell takes the overload set as it stands
 	inline void publish_namespace_function(engine& eng, script_namespace_data& ns, uint64_t namespace_id, uint64_t member_id) {
-		namespace_scope(eng, ns, namespace_id)->define(member_id, namespace_function_value(eng, namespace_id, member_id, ns.functions[member_id]));
+		mint_namespace_function(eng, ns, namespace_id, member_id);
 		engine_access::bump_definition_epoch(eng);
+	}
+
+	// The cell of the value table of the enum a path names, ns::E or a class's Q::E; null where it names none
+	inline checked_result<const script_value*> qualified_enum_cell(engine& eng, const std::string& path, string_symbolizer& symbols, const class_definition* ctx) {
+		const script_value* cell = namespace_enum_cell(eng, path, symbols);
+		const size_t cut = path.rfind("::");
+		if (const auto cls = cell ? nullptr : engine_access::get_class_definition(eng, path.substr(0, cut))) {
+			if (const auto named = nested_type_named(eng, *cls, symbols.intern(path.substr(cut + 2)), std::string_view(path).substr(cut + 2), ctx)) {
+				if (!*named) { return named->error_value(); }
+				cell = engine_access::get_global_environment(eng)->get_value_ptr(named->value());
+				if (cell && !cell->deref().is_map()) { cell = nullptr; }   // a class
+			}
+		}
+		return cell;
 	}
 
 } // namespace jai::detail

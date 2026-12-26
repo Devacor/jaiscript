@@ -95,13 +95,24 @@ private:
 
 // Trailing options beside the permissions: a script statement may not drop the result (as a script declares [[nodiscard]]),
 // the call touches state other objects share, so a parallel body may not make it, and the time the call takes is the host's
-// (a load, a wait on a service), which the execution budget does not count (detail/host_time.hpp)
+// (a load, a wait on a service), which the execution budget does not count (detail/host_time.hpp).
+// jai::parallel promises that the binding can run at the same time as itself and as every other admitted call, on any worker,
+// also while others read the same receiver; the host answers for hidden state, callbacks and thread affinity
 struct nodiscard_option {};
 struct serial_option {};
+struct parallel_option {};
 struct exclude_execution_time_option {};
 inline constexpr nodiscard_option nodiscard{};
 inline constexpr serial_option serial{};
+inline constexpr parallel_option parallel{};
 inline constexpr exclude_execution_time_option exclude_execution_time{};
+
+// engine::make(jai::strict_parallel): a parallel body calls only the host bindings marked jai::parallel
+struct strict_parallel_option {};
+inline constexpr strict_parallel_option strict_parallel{};
+
+// What a host binding says about parallel bodies. unmarked is parallel, but for a host's binding in a strict_parallel engine
+enum class parallel_mark : std::uint8_t { unmarked, parallel, serial };
 
 // What a call with type arguments answers, in terms of its type arguments (docs/site/embedding/17-host-api.html "Type
 // arguments"): jai::returns<jai::type_arg> is the first type argument itself, jai::returns<jai::array_of<jai::type_arg>> an array of it,
@@ -153,14 +164,17 @@ inline constexpr type_result_option returns = detail::make_type_result<Shape>();
 struct function_options {
     permission_set required;
     bool nodiscard = false;
-    bool serial = false;
+    parallel_mark mark = parallel_mark::unmarked;
     std::uint8_t type_result = 0;   // type_result_option::shape
 };
 
 namespace detail {
+    // The options an accessor and a conversion take
+    template<typename O>
+    concept parallel_mark_option = std::is_same_v<std::remove_cvref_t<O>, serial_option> || std::is_same_v<std::remove_cvref_t<O>, parallel_option>;
     template<typename O>
     concept function_option = permission_enum<std::remove_cvref_t<O>> || std::is_same_v<std::remove_cvref_t<O>, nodiscard_option> ||
-                              std::is_same_v<std::remove_cvref_t<O>, serial_option> || std::is_same_v<std::remove_cvref_t<O>, exclude_execution_time_option> ||
+                              parallel_mark_option<O> || std::is_same_v<std::remove_cvref_t<O>, exclude_execution_time_option> ||
                               std::is_same_v<std::remove_cvref_t<O>, type_result_option>;
 
     // Whether a binding's options carry jai::exclude_execution_time: read where the binding is made, so an unmarked binding
@@ -173,7 +187,9 @@ namespace detail {
         if constexpr (std::is_same_v<O, nodiscard_option>) {
             a_options.nodiscard = true;
         } else if constexpr (std::is_same_v<O, serial_option>) {
-            a_options.serial = true;
+            a_options.mark = parallel_mark::serial;
+        } else if constexpr (std::is_same_v<O, parallel_option>) {
+            a_options.mark = parallel_mark::parallel;
         } else if constexpr (std::is_same_v<O, type_result_option>) {
             a_options.type_result = a_option.shape;
         } else if constexpr (std::is_same_v<O, exclude_execution_time_option>) {
@@ -184,6 +200,8 @@ namespace detail {
 
     template<function_option... Options>
     function_options fold_function_options(const Options&... a_options) {
+        static_assert(!((std::is_same_v<Options, serial_option> || ...) && (std::is_same_v<Options, parallel_option> || ...)),
+            "a binding is jai::serial or jai::parallel, not both");
         function_options result;
         (add_function_option(result, a_options), ...);
         return result;

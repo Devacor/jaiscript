@@ -13,6 +13,18 @@
 
 namespace jai::detail {
 
+	// A call that reaches a pure method (R name(params) = 0;): the raise its body makes, and the checker's text for a call it sees
+	inline std::string pure_method_call_text(std::string_view owner, std::string_view method) {
+		return "'" + std::string(owner) + "::" + std::string(method) + "' is pure virtual and has no body";
+	}
+	// A construction of a class that leaves a pure method without an override in it or a base between: the first such method, the class
+	// that declares it = 0, and how many it leaves
+	inline std::string abstract_construction_text(std::string_view cls, std::string_view method, std::string_view declarer, size_t count) {
+		std::string result = "cannot construct '" + std::string(cls) + "': it does not implement '" + std::string(method) + "' (declared = 0 in '" + std::string(declarer) + "')";
+		if (count > 1) { result += " and " + std::to_string(count - 1) + (count == 2 ? " other pure method" : " other pure methods"); }
+		return result;
+	}
+
 	// The receiver as written when it is a plain chain of names (player, this, team.lead), else "obj"
 	inline std::string method_value_receiver(const member_expr* e) {
 		std::string chain;

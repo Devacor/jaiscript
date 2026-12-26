@@ -168,12 +168,12 @@ public:
         });
 
         test("an_enum_value_reads_with_scope_resolution", [this]() {
-            expect("enum Dir { n, s, e } to_string(Dir::s) + to_string(Dir::e) + to_string(Dir.n);", "120", "a program-scope enum");
+            expect("enum Dir { n, s, e } to_string(Dir::s) + to_string(Dir::e) + to_string(Dir.n);", "sen", "a program-scope enum");
             expect("int pick() { enum Mode { off, on } return Mode::on; } pick();", "1", "an enum declared in a function");
             expect("enum Dir { n, s } int read() { return Dir::s; } read();", "1", "a function reads a program-scope enum");
             expect("enum Dir { n, s } var out = \"\"; try { var x = Dir::zz; } catch (e) { out += e; } out;",
                    "No value 'zz' in enum 'Dir'", "a missing value");
-            expect("enum Dir { n, s } to_string(Dir::s);", "1", "strict admits a scoped enum value", load::strict);
+            expect("enum Dir { n, s } to_string(Dir::s);", "s", "strict admits a scoped enum value", load::strict);
             expect_load_error("enum Dir { n, s } var x = Dir::zz;", "no value 'zz' in enum 'Dir'", "strict, a missing value");
         });
 
@@ -183,7 +183,7 @@ public:
             expect("class V { int a; V(int x) { a = x; } } var out = \"\"; try { V v = V(\"s\"); } catch (e) { out += e; } out;",
                    "Cannot pass string to parameter 'x' of 'V' (declared int)", "a single constructor names its parameter");
             expect("class V { int a; V(bool b) { a = 1; } V(int x, int y) { a = 2; } } V v = V(\"s\"); v.a;",
-                   "1", "the one constructor the arity admits converts its argument");
+                   "ERROR: Cannot pass string to parameter 'b' of 'V' (declared bool)", "the one constructor the arity admits takes no string for its bool");
             expect("class B { int a; B(int x) { a = x; } B(bool y) { a = 1; } } class D : B { D() : super(\"s\") {} }"
                    " var out = \"\"; try { D d = D(); } catch (e) { out += e; } out;",
                    "No constructor of 'B' takes (string)", "an ancestor initializer");
@@ -204,7 +204,9 @@ public:
                    "No overload of 'f' takes (string)", "free functions at run time", load::warn_region);
             expect_load_error("void h(bool b) { } h(\"s\");", "argument 1 of 'h': cannot pass 'string' to 'b' declared 'bool': write !x.empty() or an explicit comparison",
                               "a lone bool parameter at load");
-            expect("bool h(bool b) { return b; } var s = \"s\"; bool k = s; to_string(k) + to_string(h(s));", "truetrue", "a var's string keeps its truthiness in a lone bool slot", load::strict);
+            expect("bool h(bool b) { return b; } var s = \"s\"; bool k = s; to_string(k) + to_string(h(s));", "ERROR: Cannot initialize 'k' (declared bool) with string",
+                   "a var's string is no bool in a lone bool slot", load::strict);
+            expect("bool h(bool b) { return b; } var s = \"s\"; h(s);", "ERROR: Cannot pass string to parameter 'b' of 'h' (declared bool)", "nor in a lone bool parameter", load::strict);
             expect("class M { int m(int a) { return 1; } int m(bool b) { return 2; } } to_string(M().m(true)) + to_string(M().m(3));", "21",
                    "exact overloads still pick", load::strict);
         });
@@ -223,8 +225,8 @@ public:
 
         test("a_using_name_redeclared_spells_its_qualified_name", [this]() {
             for (const auto& [source, text] : std::vector<std::pair<std::string, std::string>>{
-                {"namespace g { int a = 1; } using g::a; int a = 2;", "<script>:1:44: error: 'a' names g::a by a using declaration; a variable cannot be declared with that name"},
-                {"namespace g { namespace h { int b = 1; } } using g::h::b; int b = 2;", "<script>:1:63: error: 'b' names g::h::b by a using declaration; a variable cannot be declared with that name"}}) {
+                {"namespace g { int a = 1; } using g::a; int a = 2;", "<script>:1:44: error: 'a' names g::a here; a variable cannot be declared with that name"},
+                {"namespace g { namespace h { int b = 1; } } using g::h::b; int b = 2;", "<script>:1:63: error: 'b' names g::h::b here; a variable cannot be declared with that name"}}) {
                 std::string failure;
                 try { make_engine()->execute(source); } catch (const std::exception& e) { failure = e.what(); }
                 check_true(failure.rfind("parse failed:\n" + text, 0) == 0, failure);

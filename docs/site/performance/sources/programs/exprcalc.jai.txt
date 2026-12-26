@@ -1,0 +1,309 @@
+// exprcalc: generate source text in a tiny arithmetic language, then tokenize,
+// parse (recursive descent) and evaluate it, many times over.
+
+const int MOD = 10007;
+const int HASH_MOD = 1000000007;
+const int PROGRAMS = 16;
+const int STATEMENTS = 40;
+const int ROUNDS = 24;
+
+enum TokKind { number, ident, plus, minus, star, slash, percent, lparen, rparen, comma, assign, semi, kw_print, end }
+
+class Token {
+    TokKind kind;
+    string text;
+    int value = 0;
+}
+
+class Rng {
+    int state = 1;
+    Rng(int seed) { state = seed; }
+    int next() {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        return state;
+    }
+    int below(int n) { return (next() / 65536) % n; }
+}
+
+array<string> VAR_NAMES = ["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "seed"];
+
+// ---------------------------------------------------------------- generation
+
+string gen_expr(Rng& rng, int depth) {
+    int r = rng.below(12);
+    if (depth <= 0 || r < 4) {
+        if (rng.below(3) == 0) {
+            return to_string(rng.below(100));
+        }
+        return VAR_NAMES[rng.below(VAR_NAMES.size())];
+    }
+    if (r == 4) {
+        return "-" + gen_expr(rng, depth - 1);
+    }
+    if (r == 5) {
+        return "(" + gen_expr(rng, depth - 1) + ")";
+    }
+    if (r == 6) {
+        string name = rng.below(2) == 0 ? "max" : "min";
+        string a = gen_expr(rng, depth - 1);
+        string b = gen_expr(rng, depth - 1);
+        return name + "(" + a + ", " + b + ")";
+    }
+    if (r == 7) {
+        string a = gen_expr(rng, depth - 1);
+        string b = gen_expr(rng, depth - 1);
+        string c = gen_expr(rng, depth - 1);
+        return "mix(" + a + ", " + b + ", " + c + ")";
+    }
+    if (r == 8) {
+        return "sq(" + gen_expr(rng, depth - 1) + ")";
+    }
+    string ops = "+-*/%";
+    char op = ops[rng.below(5)];
+    string lhs = gen_expr(rng, depth - 1);
+    string rhs = gen_expr(rng, depth - 1);
+    return lhs + " " + op + " " + rhs;
+}
+
+string gen_program(Rng& rng, int statements) {
+    string result = "";
+    for (int i = 0; i < statements; i++) {
+        if (rng.below(4) == 0) {
+            result += "print " + gen_expr(rng, 5) + ";\n";
+        } else {
+            string target = VAR_NAMES[rng.below(8)];
+            result += target + " = " + gen_expr(rng, 5) + ";\n";
+        }
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------- lexer
+
+bool is_letter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+bool is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+array<Token> tokenize(const string& src) {
+    array<Token> result;
+    int pos = 0;
+    int n = src.size();
+    while (pos < n) {
+        char c = src[pos];
+        if (c == ' ' || c == '\n') {
+            pos++;
+            continue;
+        }
+        if (is_digit(c)) {
+            int start = pos;
+            int value = 0;
+            while (pos < n && is_digit(src[pos])) {
+                value = value * 10 + (src[pos] - '0');
+                pos++;
+            }
+            result.push(Token{TokKind::number, src.substr(start, pos - start), value});
+            continue;
+        }
+        if (is_letter(c)) {
+            int start = pos;
+            while (pos < n && (is_letter(src[pos]) || is_digit(src[pos]))) {
+                pos++;
+            }
+            string word = src.substr(start, pos - start);
+            if (word == "print") {
+                result.push(Token{TokKind::kw_print, word, 0});
+            } else {
+                result.push(Token{TokKind::ident, word, 0});
+            }
+            continue;
+        }
+        TokKind kind;
+        switch (c) {
+            case '+': kind = TokKind::plus;
+            case '-': kind = TokKind::minus;
+            case '*': kind = TokKind::star;
+            case '/': kind = TokKind::slash;
+            case '%': kind = TokKind::percent;
+            case '(': kind = TokKind::lparen;
+            case ')': kind = TokKind::rparen;
+            case ',': kind = TokKind::comma;
+            case '=': kind = TokKind::assign;
+            case ';': kind = TokKind::semi;
+            default: throw "unexpected character '" + c + "' at " + to_string(pos);
+        }
+        result.push(Token{kind, src.substr(pos, 1), 0});
+        pos++;
+    }
+    result.push(Token{TokKind::end, "", 0});
+    return result;
+}
+
+// ---------------------------------------------------------------- parser + evaluator
+
+class Parser {
+    array<Token> toks;
+    int pos = 0;
+    map<string, int> vars;
+    map<string, function<int(array<int>&)>> builtins;
+    int printed = 0;
+    int hash = 0;
+
+    Parser() {
+        builtins["max"] = [](array<int>& a) -> int { return a[0] > a[1] ? a[0] : a[1]; };
+        builtins["min"] = [](array<int>& a) -> int { return a[0] < a[1] ? a[0] : a[1]; };
+        builtins["mix"] = [](array<int>& a) -> int { return (a[0] * a[1] + a[2]) % MOD; };
+        builtins["sq"] = [](array<int>& a) -> int { return (a[0] * a[0]) % MOD; };
+    }
+
+    TokKind peek() { return toks[pos].kind; }
+
+    void expect(TokKind k) {
+        if (toks[pos].kind != k) {
+            throw "expected " + to_string(k) + " but found '" + toks[pos].text + "'";
+        }
+        pos++;
+    }
+
+    void run() {
+        pos = 0;
+        while (peek() != TokKind::end) {
+            statement();
+        }
+    }
+
+    void statement() {
+        if (peek() == TokKind::kw_print) {
+            pos++;
+            int v = expr();
+            expect(TokKind::semi);
+            printed++;
+            hash = (hash * 31 + v) % HASH_MOD;
+            return;
+        }
+        string name = toks[pos].text;
+        expect(TokKind::ident);
+        expect(TokKind::assign);
+        int v = expr();
+        expect(TokKind::semi);
+        vars[name] = v;
+    }
+
+    int expr() {
+        int result = term();
+        while (peek() == TokKind::plus || peek() == TokKind::minus) {
+            TokKind op = peek();
+            pos++;
+            int rhs = term();
+            if (op == TokKind::plus) {
+                result = (result + rhs) % MOD;
+            } else {
+                result = (result - rhs + MOD) % MOD;
+            }
+        }
+        return result;
+    }
+
+    int term() {
+        int result = unary();
+        while (peek() == TokKind::star || peek() == TokKind::slash || peek() == TokKind::percent) {
+            TokKind op = peek();
+            pos++;
+            int rhs = unary();
+            switch (op) {
+                case TokKind::star: result = (result * rhs) % MOD;
+                case TokKind::slash: result = rhs == 0 ? 0 : result / rhs;
+                default: result = rhs == 0 ? 0 : result % rhs;
+            }
+        }
+        return result;
+    }
+
+    int unary() {
+        if (peek() == TokKind::minus) {
+            pos++;
+            int v = unary();
+            return (MOD - v) % MOD;
+        }
+        return primary();
+    }
+
+    int primary() {
+        const Token& t = toks[pos];
+        switch (t.kind) {
+            case TokKind::number:
+                pos++;
+                return t.value % MOD;
+            case TokKind::lparen: {
+                pos++;
+                int v = expr();
+                expect(TokKind::rparen);
+                return v;
+            }
+            case TokKind::ident: {
+                pos++;
+                if (peek() == TokKind::lparen) {
+                    pos++;
+                    array<int> args;
+                    if (peek() != TokKind::rparen) {
+                        args.push(expr());
+                        while (peek() == TokKind::comma) {
+                            pos++;
+                            args.push(expr());
+                        }
+                    }
+                    expect(TokKind::rparen);
+                    auto fn = builtins.get(t.text);
+                    if (fn == null) {
+                        throw "unknown function " + t.text;
+                    }
+                    return fn(args);
+                }
+                return vars.get(t.text, 0);
+            }
+        }
+        throw "unexpected token '" + t.text + "'";
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+Rng rng(20261212);
+array<string> sources;
+int total_bytes = 0;
+for (int i = 0; i < PROGRAMS; i++) {
+    sources.push(gen_program(rng, STATEMENTS));
+    total_bytes += sources.back().size();
+}
+print("exprcalc: {} programs, {} bytes of source", sources.size(), total_bytes);
+
+print("begin");
+int token_count = 0;
+int ident_bytes = 0;
+int print_count = 0;
+int checksum = 0;
+int var_total = 0;
+for (int round = 0; round < ROUNDS; round++) {
+    for (const auto& src : sources) {
+        Parser p;
+        p.toks = tokenize(src);
+        token_count += p.toks.size();
+        for (const auto& t : p.toks) {
+            if (t.kind == TokKind::ident) {
+                ident_bytes += t.text.size();
+            }
+        }
+        p.vars["seed"] = round;
+        p.run();
+        print_count += p.printed;
+        checksum = (checksum * 131 + p.hash) % HASH_MOD;
+        for (auto [name, value] : p.vars) {
+            var_total = (var_total + value * name.size()) % HASH_MOD;
+        }
+    }
+}
+print("end");
+print("checksum {} tokens {} ident_bytes {} prints {} vars {}", checksum, token_count, ident_bytes, print_count, var_total);

@@ -25,7 +25,7 @@ cmake --build build-debug --target jaiscript_tests
 On Windows run these from a Visual Studio developer prompt (`VsDevCmd.bat -arch=x64`). Iterate in Debug: no LTCG, so
 links take seconds, and MSVC's freed-memory fill turns a dangling reference into a crash. Finish with a Release pass;
 optimizer-dependent bugs show up only there. Other targets: `jaiscript` (library), `jaiscript_runner` (binary
-`jaiscript`), `jaiscript_fuzz`, `jaiscript_lsp`, `jai_gloom`, `jai_crawler`, `jai_demoreel`.
+`jaiscript`), `jaiscript_fuzz`, `jaiscript_lsp`, `jai_gloom`, `jai_crawler`, `jai_old_reel`.
 
 The interpreter (`source/interpreter/`) is compiled only into the programs that compare the backends: they link
 `jaiscript_interpreter` (option `JAISCRIPT_INTERPRETER`), which is `jaiscript` plus the interpreter. That is the suite,
@@ -67,8 +67,10 @@ FOUNDRY_REGISTER(my_tests)
 ```
 
 `make_engine()` applies the runner's backend and sets `import_recheck_interval(0)`; `engine::make()` gives the default
-(VM) engine in both suites and keeps the 0.2 s import window. A recoverable parse error makes `execute()` return null
-rather than throw, so "deep nesting does not crash" is tested as "execute returns and the engine still works".
+(VM) engine in both suites and keeps the 0.2 s import window. A parse error throws `jai::parse_error` listing every
+syntax error (the parser synchronizes to find them all; `execute()` never returns null for one), and source nested past
+the host stack fails the same way, so "deep nesting does not crash" is tested as "it throws the nesting error and the
+engine still works".
 
 ## Gates a change must pass
 
@@ -76,16 +78,19 @@ rather than throw, so "deep nesting does not crash" is tested as "execute return
 - The differential fuzzer: `jaiscript_fuzz --isolate` reports no new divergence (triage one as a suppression in
   `source/tests/fuzz/fuzz_harness.hpp`, naming the backend at fault; fixing it removes the entry).
 - The example hash gates and the language-server tests, exactly as CI runs them:
-  `BIN=build/bin bash tools/ci/gates.sh all` (or name gates: `tests-vm gloom crawler demoreel gatorquest lsp`).
+  `BIN=build/bin bash tools/ci/gates.sh all` (or name gates: `tests-vm gloom crawler old-reel gatorquest lsp`).
 - A library or header change: `bash tools/ci/gates.sh android` cross-compiles the library and the suites with the
   Android NDK (libc++, the standard library Apple platforms use, and 32-bit armeabi-v7a); it skips when no NDK is
   installed. It runs by hand: targeted.sh never picks it.
 - `bash tools/ci/gates.sh wasm` builds the engine with Emscripten (`tools/jaiscript_web`, a 32-bit libc++ target that runs) and
-  plays the GLOOM, crawler and demoreel shims under Node to the native gates' hashes; it skips when no Emscripten SDK
+  plays the GLOOM, crawler and old reel shims under Node to the native gates' hashes; it skips when no Emscripten SDK
   is found, and targeted.sh picks it for a library change. `bash tools/ci/gates.sh headers` compiles every public header alone and
   `tools/ci/host_warnings.cpp` under `-Wall -Wextra -Werror` with each g++ and clang++ it finds, and wants each case of
   `tools/ci/must_not_compile.cpp` (a program the headers reject) to fail with its message; targeted.sh picks it for
   any `include/jaiscript` change.
+- `bash tools/ci/gates.sh coverage` builds the suites in a `JAISCRIPT_VM_COVERAGE` tree of its own (`build-coverage`) and runs
+  Path Census and Normal Form, whose checks only that build compiles, on the three backends: the battery runs it before a
+  release; targeted.sh never picks it.
 - `bash tools/ci/gates.sh clang` builds the suites with Clang (Visual Studio's on Windows) and runs them on both backends:
   Clang names some things unlike MSVC (a function-local class is its bare name). targeted.sh picks it whenever it picks the
   suites; it skips when no clang++ is found.
@@ -100,7 +105,9 @@ rather than throw, so "deep nesting does not crash" is tested as "execute return
 - `tools/ci/targeted.sh --build <base>..HEAD` on a committed tree writes a stamp for each gate it passes, keyed by the
   tree, the gate, its configuration and the toolchain (`tools/ci/ci_lib.sh`). A landing runs `targeted.sh --landing`,
   which skips every gate stamped for the tree it lands and runs the suites on the Release build only;
-  `targeted.sh --build --landing <base>..HEAD` in a worktree stamps those Release suites as well.
+  `targeted.sh --build --landing <base>..HEAD` in a worktree stamps those Release suites as well. A mid-cycle landing sets
+  `TARGETED_SKIP="clang wasm headers amalgamation spider lsp"` (the named checks are printed, not run, not stamped and not
+  trusted); the full set runs before a release.
 - Docs: `python docs/site_tools/verify_site.py --runner <bin>/jaiscript` (links, structure, leakage, retired error texts,
   and every sample run on both backends under strict). A sample shows its real output.
 
@@ -194,7 +201,7 @@ include/jaiscript/  core/ (value, engine, dynamic_binder, class_definition)  det
 source/implementation/   library .cpp files (one TU each)       source/tests/   Foundry suites, fuzz/
 source/interpreter/      the tree-walking interpreter (jaiscript_interpreter only)
 tools/   jaiscript (runner), lsp, vscode-jaiscript, ci/gates.sh
-examples/   GLOOM, GRUBWELL (crawler), demoreel, Gator Quest, JaiDOOM, embed_quickstart
+examples/   GLOOM, GRUBWELL (crawler), old reel, Gator Quest, JaiDOOM, embed_quickstart
 docs/    BUILD.md, site/ (the specification), site_tools/
 ```
 

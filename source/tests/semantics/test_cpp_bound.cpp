@@ -520,10 +520,9 @@ public:
                 check_true(eng->execute("bstr > \"aaa\"").as_bool(), tag + "> live");
                 check_eq((int64_t)0, eng->execute("bstr <=> \"content\"").as_int(), tag + "<=> live");
                 check_eq(std::string("contentx"), eng->execute("bstr + \"x\"").as_string(), tag + "concat reads live");
-                check_false(eng->execute("!bstr").as_bool(), tag + "non-empty bound string truthy");
-                check_true(eng->execute("!bemp").as_bool(), tag + "empty bound string falsy");
-                check_eq((int64_t)1, eng->execute("var rs = 0; if (bstr) { rs = 1; } rs").as_int(), tag + "bound string in if");
+                check_throws([&]() { eng->execute("var rs = 0; if (bstr) { rs = 1; } rs"); });   // a bound string is no condition
                 check_eq((int64_t)5, eng->execute("var msk = {}; msk[bstr] = 5; msk[\"content\"]").as_int(), tag + "bound string as map key");
+                check_eq(std::string("true 5 6 1"), eng->execute("var mh = {}; mh[bstr] = 5; string at = \"content\"; string r = `${mh.has(at)} ${mh.get(at, 0)}`; mh[at] += 1; r + ` ${mh[at]} ${mh.size()}`").as_string(), tag + "found by a string of its text");
                 // same_as is not a string method (string receivers hit the builtin registry
                 // first) - a bound string errors byte-identically to a plain string
                 auto sameAsError = [&](const char* code) -> std::string {

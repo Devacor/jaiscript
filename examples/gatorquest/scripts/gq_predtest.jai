@@ -208,7 +208,7 @@ array<int> pt_rejected_move() {
 		if (PRED_CORRECTIONS > before && corrected_at < 0) { corrected_at = NOW_MS - t_press; }
 		float nx = pred_draw_x(NOW_MS);
 		float ny = pred_draw_y(NOW_MS);
-		float d = (nx - lx) * (nx - lx) + (ny - ly) * (ny - ly);
+		float d = math::distance_squared(nx, ny, lx, ly);
 		if (d > jump) { jump = d; }
 		lx = nx;
 		ly = ny;
@@ -224,6 +224,7 @@ array<int> pt_rejected_move() {
 
 int run_predtest(string base_dir) {
 	SAVE_DIR = base_dir + "/predtest";
+	NET_LISTEN_ADDRESS = "127.0.0.1";
 	array<int> rtts = [0, 60, 150, 300];
 	if (arg_value("lag", "") != "") { rtts = [NET_SIM_LAG]; }
 	int jitter_arg = NET_SIM_JITTER;

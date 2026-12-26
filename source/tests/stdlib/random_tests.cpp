@@ -24,7 +24,7 @@ public:
 
 	void forge_tests() override {
 		auto es = [this](const std::string& a_source) { auto engine = make_engine(); stdlib::register_all(*engine); return engine->execute(a_source).as<std::string>(); };
-		auto caught = [es](const std::string& a_source) { return es("string m = \"\"; try { " + a_source + " } catch (e) { m = e; } m;"); };
+		auto caught = [es](const std::string& a_source, const std::string& a_declared = "") { return es(a_declared + "string m = \"\"; try { " + a_source + " } catch (e) { m = e; } m;"); };
 
 		// Golden values from an independent implementation of the specified algorithms (xoshiro256** seeded by splitmix64,
 		// Lemire's unbounded-free ranges, the top 53 bits as a float): any drift on any platform, compiler or backend fails here
@@ -114,6 +114,17 @@ public:
 			check_eq(std::string("random::pick expects a non-empty array"), caught("random r(1); r.pick([]);"));
 			check_eq(std::string("random::next_bytes count cannot be negative"), caught("random r(1); r.next_bytes(-1);"));
 			check_eq(std::string("random::shuffle expects an array"), caught("random r(1); var s = \"text\"; r.shuffle(s);"));
+			check_eq(std::string("random::shuffle expects an array"), caught("random r(1); string s = \"text\"; r.shuffle(s);"));
+			check_eq(std::string("Cannot pass const 'xs' to a T& parameter of 'shuffle': 'shuffle' writes through it"),
+			         caught("var r = random(1); const var xs = [1, 2, 3]; r.shuffle(xs);"));
+			check_eq(std::string("Cannot pass const 'xs' to a T& parameter of 'shuffle': 'shuffle' writes through it"),
+			         caught("var r = random(1); const array<int> xs = [1, 2, 3]; r.shuffle(xs);"));
+			check_eq(std::string("[1,2,3]"), es("var r = random(3); const var xs = [1, 2, 3]; for (int i = 0; i < 4; ++i) { try { r.shuffle(xs); } catch (e) {} } to_json(xs);"));
+			for (const char* source : {"random r(1); const array<int> xs = [1, 2, 3]; r.shuffle(xs);", "random r(1); const var xs = [1, 2, 3]; r.shuffle(xs);", "random r(1); void f(const array<int>& xs) { r.shuffle(xs); }"}) {
+				std::string held;
+				try { es(source); } catch (const jai::static_check_error& e) { held = e.what(); }
+				check_true(held.find("'shuffle' writes through a T& parameter; 'xs' is const") != std::string::npos, std::string(source) + ": " + held);
+			}
 			std::string refused;
 			try { es("var f = math::random;"); } catch (const jai::static_check_error& e) { refused = e.what(); }
 			check_true(refused.find("error: no member 'random' in namespace 'math'") != std::string::npos, refused);
@@ -224,7 +235,8 @@ public:
 			               .find("parallel_for: random::seed cannot be called on captured 'g' in a parallel body (seed before the loop: each element draws its own stream from it)") != std::string::npos);
 			check_true(caught("random g(1); array<int> deck = [1, 2, 3]; array<int> ys = [1, 2]; parallel_for (auto& y : ys) { g.shuffle(deck); }")
 			               .find("parallel_for: argument passes enclosing state 'deck' by reference (captured reads are read-only)") != std::string::npos);
-			check_true(caught("class Fake { int n = 0; int next_int(int a, int b) { n = a; return a; } } Fake g; array<int> ys = [1, 2]; parallel_for (auto& y : ys) { y = g.next_int(1, 2); }")
+			check_true(caught("Fake g; array<int> ys = [1, 2]; parallel_for (auto& y : ys) { y = g.next_int(1, 2); }",
+			                  "class Fake { int n = 0; int next_int(int a, int b) { n = a; return a; } } ")
 			               .find("method 'next_int' of 'Fake' writes its object, and captured 'g' is read-only") != std::string::npos);
 		});
 	}

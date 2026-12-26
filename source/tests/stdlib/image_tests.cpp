@@ -6,6 +6,7 @@
 #include <jaiscript/stdlib/stdlib.hpp>
 #include <jaiscript/detail/image_codec.hpp>
 #include "stdlib/image_fixtures.hpp"
+#include "stdlib/image_webp_fixtures.hpp"
 #include "stdlib/image_test_support.hpp"
 #include "fuzz/image_mutation.hpp"
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace jai::foundry::tests {
@@ -27,6 +29,9 @@ namespace codec = jai::image_codec;
 // a view, not a reference: the fixture outlives any temporary name passed in
 inline const image_fixtures::fixture& fixture_named(std::string_view a_name) {
 	for (const image_fixtures::fixture& each : image_fixtures::k_fixtures) {
+		if (a_name == each.name) { return each; }
+	}
+	for (const image_fixtures::fixture& each : image_fixtures::k_webp_fixtures) {
 		if (a_name == each.name) { return each; }
 	}
 	throw std::runtime_error("no fixture " + std::string(a_name));
@@ -358,8 +363,8 @@ public:
 			png_parts damaged;
 			damaged.corrupt_data_byte = 0;
 			check_eq(std::string("PNG compressed data is invalid"), outcome(png_file(1, 1, 8, 2, 0, row, damaged)));
-			check_eq(std::string("Image data is not a JPEG, PNG or GIF (read a file with image::load(file::read(path)))"), outcome(bytes {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
-			check_eq(std::string("Image data is not a JPEG, PNG or GIF (read a file with image::load(file::read(path)))"), outcome(bytes {}));
+			check_eq(std::string("Image data is not a JPEG, PNG, GIF or WebP (read a file with image::load(file::read(path)))"), outcome(bytes {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+			check_eq(std::string("Image data is not a JPEG, PNG, GIF or WebP (read a file with image::load(file::read(path)))"), outcome(bytes {}));
 		});
 
 		test("jpeg_fixtures_decode_within_three_of_the_reference", [this]() {
@@ -826,6 +831,162 @@ public:
 			}
 		});
 
+		test("webp_fixtures_decode_to_libwebps_pixels", [this]() {
+			// VP8 decoding is exact by its specification, and the colour conversion and chroma upsampling are libwebp's, so
+			// lossy files match to the byte like lossless ones
+			for (const image_fixtures::fixture& each : image_fixtures::k_webp_fixtures) {
+				codec::header header;
+				check_eq(std::string(""), std::string(codec::status_text(codec::read_header(each.bytes, each.size, codec::limits {}, header))), each.name);
+				check_true(header.kind == codec::format::webp, each.name);
+				check_eq(each.width, header.width, each.name);
+				check_eq(each.height, header.height, each.name);
+				codec::header decoded;
+				codec::bitmap pixels;
+				check_eq(std::string(""), std::string(codec::status_text(codec::decode(each.bytes, each.size, codec::limits {}, codec::work_hook {}, decoded, pixels))), each.name);
+				check_eq(each.width, pixels.width, each.name);
+				check_eq(each.height, pixels.height, each.name);
+				std::string how_far;
+				if (each.reference) {
+					codec::header reference_header;
+					codec::bitmap reference;
+					check_true(codec::decode(each.reference, each.reference_size, codec::limits {}, codec::work_hook {}, reference_header, reference) == codec::status::ok, each.name);
+					how_far = ": " + compare(pixels, reference).describe();
+				}
+				check_eq(each.rgba_hash, fnv(pixels.rgba), std::string(each.name) + how_far);
+			}
+			check_ge(sizeof(image_fixtures::k_webp_fixtures) / sizeof(image_fixtures::fixture), size_t {36});
+		});
+
+		test("webp_exif_orientation_is_read_in_either_byte_order_marked_or_not", [this]() {
+			for (auto [name, orientation] : std::vector<std::pair<std::string, int>> {{"webp_exif_orientation_6_lossy_33x17", 6}, {"webp_exif_orientation_3_lossless_9x5", 3},
+			                                                                          {"webp_exif_marked_orientation_8_lossless_9x5", 8}, {"webp_lossy_photo_q75_64x48", 1}}) {
+				const image_fixtures::fixture& each = fixture_named(name);
+				codec::header header;
+				check_true(codec::read_header(each.bytes, each.size, codec::limits {}, header) == codec::status::ok, name);
+				check_eq(orientation, int {header.orientation}, name);
+				check_eq(orientation >= 5 ? each.height : each.width, header.oriented_width(), name);
+				codec::header decoded;
+				codec::bitmap pixels;
+				check_true(codec::decode(each.bytes, each.size, codec::limits {}, codec::work_hook {}, decoded, pixels) == codec::status::ok, name);
+				check_eq(orientation, int {decoded.orientation}, name);
+				// the decoder hands back the stored pixels; image::load turns them
+				check_eq(each.width, pixels.width, name);
+			}
+		});
+
+		test("webp_refuses_hostile_files", [this]() {
+			auto file = [](const char* a_name) {
+				const image_fixtures::fixture& each = fixture_named(a_name);
+				return bytes(each.bytes, each.bytes + each.size);
+			};
+			// a_file with a chunk's payload replaced, the sizes made right around it
+			auto with_payload = [](const bytes& a_file, const char* a_tag, const bytes& a_payload) {
+				const size_t at = webp_chunk(a_file, a_tag);
+				const size_t size = little_32(a_file, at + 4);
+				bytes result(a_file.begin(), a_file.begin() + static_cast<ptrdiff_t>(at + 8));
+				set_little(result, at + 4, static_cast<uint32_t>(a_payload.size()), 4);
+				result.insert(result.end(), a_payload.begin(), a_payload.end());
+				if (a_payload.size() & 1) { result.push_back(0); }
+				result.insert(result.end(), a_file.begin() + static_cast<ptrdiff_t>(at + 8 + size + (size & 1)), a_file.end());
+				set_little(result, 4, static_cast<uint32_t>(result.size() - 8), 4);
+				return result;
+			};
+			const std::string container = "WebP RIFF container is invalid";
+			const std::string truncated = "WebP is truncated";
+			const std::string canvas = "WebP image does not fit its canvas";
+			const std::string lossy = "WebP lossy (VP8) image data is invalid";
+			const std::string lossless = "WebP lossless (VP8L) image data is invalid";
+			const std::string alpha = "WebP alpha (ALPH) data is invalid";
+
+			// the container: a RIFF too small to hold a chunk, or longer than the file; a first chunk that is no WebP chunk;
+			// a chunk past the RIFF's end; an extended file with no bitstream; an animation frame too short for its header
+			bytes damaged = file("webp_lossy_photo_q75_64x48");
+			set_little(damaged, 4, 4, 4);
+			check_eq(container, outcome(damaged));
+			damaged = file("webp_lossy_photo_q75_64x48");
+			set_little(damaged, 4, static_cast<uint32_t>(damaged.size()), 4);
+			check_eq(truncated, outcome(damaged));
+			damaged = file("webp_lossy_photo_q75_64x48");
+			std::memcpy(damaged.data() + 12, "JUNK", 4);
+			check_eq(container, outcome(damaged));
+			damaged = file("webp_lossless_photo_64x48");
+			set_little(damaged, 16, static_cast<uint32_t>(damaged.size()), 4);
+			check_eq(truncated, outcome(damaged));
+			damaged = file("webp_unknown_chunk_lossless_9x5");
+			std::memcpy(damaged.data() + webp_chunk(damaged, "VP8L"), "ZZZZ", 4);
+			check_eq(std::string("WebP has no image"), outcome(damaged));
+			check_eq(container, outcome(with_payload(file("webp_animated_frame_offset_lossless_30x20"), "ANMF", bytes(15, 0))));
+
+			// a canvas the image does not fill, and a first frame outside its canvas
+			damaged = file("webp_unknown_chunk_lossless_9x5");
+			set_little(damaged, webp_chunk(damaged, "VP8X") + 12, 9, 3);
+			check_eq(canvas, outcome(damaged));
+			damaged = file("webp_animated_frame_offset_lossless_30x20");
+			set_little(damaged, webp_chunk(damaged, "ANMF") + 8, 10, 3);
+			check_eq(canvas, outcome(damaged));
+
+			// the lossy frame header: an interframe, a frame not to be shown, a bad start code, no width; a first partition
+			// longer than the chunk
+			const size_t vp8 = webp_chunk(file("webp_lossy_photo_q75_64x48"), "VP8 ") + 8;
+			for (auto [at, mask, value] : std::vector<std::tuple<size_t, int, int>> {{0, 0x01, 0x01}, {0, 0x10, 0x00}, {3, 0xff, 0x9c}, {6, 0xff, 0x00}}) {
+				damaged = file("webp_lossy_photo_q75_64x48");
+				damaged[vp8 + at] = static_cast<uint8_t>((damaged[vp8 + at] & ~mask) | value);
+				if (at == 6) { damaged[vp8 + 7] &= 0xc0; }
+				check_eq(lossy, outcome(damaged), "VP8 byte " + std::to_string(at));
+			}
+			damaged = file("webp_lossy_photo_q75_64x48");
+			damaged[vp8 + 2] = 0xff;
+			check_eq(truncated, outcome(damaged));
+
+			// the lossless header: its signature, its version
+			const size_t vp8l = webp_chunk(file("webp_lossless_photo_64x48"), "VP8L") + 8;
+			damaged = file("webp_lossless_photo_64x48");
+			damaged[vp8l] = 0x2e;
+			check_eq(lossless, outcome(damaged));
+			damaged = file("webp_lossless_photo_64x48");
+			damaged[vp8l + 4] |= 0x20;
+			check_eq(lossless, outcome(damaged));
+
+			// alpha: an undefined compression method, raw alpha shorter than the image, an empty chunk
+			const bytes raw = file("webp_lossy_alpha_raw_filter2_33x17");
+			const size_t alph = webp_chunk(raw, "ALPH") + 8;
+			damaged = raw;
+			damaged[alph] = static_cast<uint8_t>((damaged[alph] & ~3) | 2);
+			check_eq(alpha, outcome(damaged));
+			check_eq(alpha, outcome(with_payload(raw, "ALPH", bytes(raw.begin() + static_cast<ptrdiff_t>(alph), raw.begin() + static_cast<ptrdiff_t>(alph + 33 * 17)))));
+			check_eq(alpha, outcome(with_payload(raw, "ALPH", bytes {})));
+
+			// the pixel limit, before any pixel is decoded, on the canvas of an animation too
+			codec::limits few;
+			few.max_pixels = 500;
+			codec::header header;
+			check_eq(std::string("Image has more pixels than the pixel limit"), std::string(codec::status_text(codec::read_header(raw.data(), raw.size(), few, header))));
+			check_eq(std::string("Image has more pixels than the pixel limit"), outcome(file("webp_animated_frame_offset_lossless_30x20"), few));
+		});
+
+		test("webp_every_cut_is_caught", [this]() {
+			// each cut as it is, which the RIFF size gives away, and, where the bitstream is the last chunk, with the RIFF and that
+			// chunk made to end at the cut, which only the bitstream decoders can tell; a bool decoder may not need the last few
+			// bytes of a partition. (A cut into metadata or a later frame leaves the image whole, and it decodes.)
+			for (const image_fixtures::fixture& each : image_fixtures::k_webp_fixtures) {
+				if (each.size > 2000) { continue; }
+				const bytes whole(each.bytes, each.bytes + each.size);
+				size_t last = 12;
+				for (size_t at = 12; at + 8 <= whole.size(); at += 8 + little_32(whole, at + 4) + (little_32(whole, at + 4) & 1)) { last = at; }
+				const bool image_last = std::memcmp(whole.data() + last, "VP8 ", 4) == 0 || std::memcmp(whole.data() + last, "VP8L", 4) == 0;
+				for (size_t length = 0; length < whole.size(); ++length) {
+					bytes cut(whole.begin(), whole.begin() + static_cast<ptrdiff_t>(length));
+					const std::string as_cut = outcome(cut);
+					check_true(as_cut != "ok" && !as_cut.empty(), std::string(each.name) + " cut to " + std::to_string(length) + ": " + as_cut);
+					if (!image_last || length < last + 8) { continue; }
+					set_little(cut, 4, static_cast<uint32_t>(length - 8), 4);
+					set_little(cut, last + 4, static_cast<uint32_t>(length - last - 8), 4);
+					const std::string resized = outcome(cut);
+					check_true(!resized.empty() && (resized != "ok" || whole.size() - length < 8), std::string(each.name) + " cut and resized to " + std::to_string(length) + ": " + resized);
+				}
+			}
+		});
+
 		test("png_every_prefix_is_refused", [this]() {
 			for (const image_fixtures::fixture& each : image_fixtures::k_fixtures) {
 				if (std::strcmp(each.format, "png") != 0 || each.size > 1300) { continue; }
@@ -842,7 +1003,11 @@ public:
 		});
 
 		test("decoders_spend_the_work_budget", [this]() {
-			for (const image_fixtures::fixture& each : image_fixtures::k_fixtures) {
+			std::vector<const image_fixtures::fixture*> all;
+			for (const image_fixtures::fixture& each : image_fixtures::k_fixtures) { all.push_back(&each); }
+			for (const image_fixtures::fixture& each : image_fixtures::k_webp_fixtures) { all.push_back(&each); }
+			for (const image_fixtures::fixture* fixture : all) {
+				const image_fixtures::fixture& each = *fixture;
 				if (each.width * each.height < 1000) { continue; }
 				size_t spent = 0;
 				codec::work_hook counting {[](void* a_context, size_t a_units) { *static_cast<size_t*>(a_context) += a_units; return false; }, &spent};
@@ -1127,7 +1292,7 @@ public:
 			check_eq(std::string("64 48 png"), run(e, "image img = image::load(file::read(\"" + base + "/photo.png\")); `${img.width} ${img.height} ${img.format}`;"));
 			check_eq(std::string("64 48"), run(e, "var d = image::data(file::read(\"" + base + "/photo.png\")); `${d[\"width\"]} ${d[\"height\"]}`;"));
 			// a string is the image's bytes whatever it holds: a path is just text that is no image
-			const std::string not_an_image = "Image data is not a JPEG, PNG or GIF (read a file with image::load(file::read(path)))";
+			const std::string not_an_image = "Image data is not a JPEG, PNG, GIF or WebP (read a file with image::load(file::read(path)))";
 			check_eq(not_an_image, caught(e, "image::load(\"" + base + "/photo.png\");"));
 			check_eq(not_an_image, caught(e, "image::data(\"/etc/passwd\");"));
 			check_eq(not_an_image, caught(e, "image::load(\"\");"));
@@ -1186,13 +1351,26 @@ public:
 			check_eq(std::string("image::encode expects a quality of 1 to 100"), caught(e, "photo.encode(\"png\", 0);"));
 			check_eq(std::string("image::encode expects a quality of 1 to 100"), caught(e, "photo.encode(\"jpeg\", 0);"));
 			check_eq(std::string("image::encode expects a quality of 1 to 100"), caught(e, "photo.encode(\"jpeg\", 101);"));
-			check_eq(std::string("image: the image is empty (image::load makes one)"), caught(e, "image empty; empty.encode(\"jpeg\");"));
+			check_eq(std::string("image: the image is empty (image::load makes one)"), caught(e, "image empty; auto _ = empty.encode(\"jpeg\");"));
 		});
 
 		test("a_gif_loads_its_first_frame", [this]() {
 			auto e = image_engine();
 			check_eq(std::string("7 5 gif"), run(e, "image img = image::load(fixture(\"gif87a_two_frames_7x5\")); `${img.width} ${img.height} ${img.format}`;"));
 			check_eq(std::string("gif 20 15"), run(e, "var d = image::data(fixture_bytes(\"gif_frame_offset_transparent_20x15\")); `${d[\"format\"]} ${d[\"width\"]} ${d[\"height\"]}`;"));
+		});
+
+		test("a_webp_loads_upright_and_says_so", [this]() {
+			auto e = image_engine();
+			check_eq(std::string("64 48 webp"), run(e, "image img = image::load(fixture(\"webp_lossy_photo_q75_64x48\")); `${img.width} ${img.height} ${img.format}`;"));
+			check_eq(std::string("33 17 webp"), run(e, "auto img = image::load(fixture_bytes(\"webp_lossless_alpha_33x17\")); `${img.width} ${img.height} ${img.format}`;"));
+			// stored on its side: it loads upright, and its data says so
+			check_eq(std::string("17 33 webp"), run(e, "image img = image::load(fixture(\"webp_exif_orientation_6_lossy_33x17\")); `${img.width} ${img.height} ${img.format}`;"));
+			check_eq(std::string("webp 17 33"), run(e, "var d = image::data(fixture(\"webp_exif_orientation_6_lossy_33x17\")); `${d[\"format\"]} ${d[\"width\"]} ${d[\"height\"]}`;"));
+			// an animation is its first frame on the whole canvas
+			check_eq(std::string("30 20 webp"), run(e, "image img = image::load(fixture(\"webp_animated_frame_offset_lossless_30x20\")); `${img.width} ${img.height} ${img.format}`;"));
+			// re-encoded, as an upload is, it is the format asked for and the same size
+			check_eq(std::string("png 64 48"), run(e, "image img = image::load(image::load(fixture(\"webp_lossy_photo_q75_64x48\")).encode(\"png\")); `${img.format} ${img.width} ${img.height}`;"));
 		});
 
 		test("crop_is_bounds_checked", [this]() {
@@ -1223,7 +1401,7 @@ public:
 
 		test("mutated_files_raise_catalogued_errors_through_the_script", [this]() {
 			auto e = image_engine();
-			// 300 cases of each format: seed / 300 picks the format
+			// 300 cases of each of the four formats: seed / 300 picks the format
 			std::vector<std::vector<const image_fixtures::fixture*>> pools;
 			for (const char* format : image_mutation::k_formats) { pools.push_back(image_mutation::fixtures_of(format)); }
 			e->add_function("mutated", [pools](script_int a_seed) -> std::vector<uint8_t> {
@@ -1240,7 +1418,7 @@ public:
 				int images = 0;
 				int errors = 0;
 				string strange = "";
-				for (int seed = 0; seed < 900; ++seed) {
+				for (int seed = 0; seed < 1200; ++seed) {
 					try {
 						image img = image::load(mutated(seed));
 						if (img.width > 0 && img.height > 0) { images += 1; }
@@ -1251,7 +1429,7 @@ public:
 				}
 				`${images + errors} ${strange}`;
 			)");
-			check_eq(std::string("900 "), outcome);
+			check_eq(std::string("1200 "), outcome);
 		});
 	}
 };

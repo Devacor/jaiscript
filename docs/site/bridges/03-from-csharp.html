@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -100,7 +100,7 @@ print(`${party[0].name} ${party[0].hp}, ${party[1].name} ${party[1].hp}, ${same}
 </div>
 </div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">Ada 21, Brom 28, one Ada</code></pre></div>
-<ul><li>Every C# class variable is a reference. JaiScript spells that out: <code>new Hero(...)</code> makes a <code>shared_ptr&lt;Hero&gt;</code>, and <code>leader</code>, <code>target</code> and the elements are handles to it. Only a handle can be null, and <code>==</code> on two handles asks whether they are one object.</li><li>Without <code>new</code> and the handle type the same lines work on values that copy: <a href="#a-class-is-a-value-type">a class is a value</a> has that program.</li></ul>
+<ul><li>Every C# class variable is a reference. JaiScript spells that out: <code>new Hero(...)</code> makes a <code>shared_ptr&lt;Hero&gt;</code>, and <code>leader</code>, <code>target</code> and the elements are handles to it. Only a handle can be null, and <code>==</code> on two handles asks whether they are one object, unless the class declares <code>operator==</code> or <code>operator&lt;=&gt;</code>, which answers for two different objects.</li><li>Without <code>new</code> and the handle type the same lines work on values that copy: <a href="#a-class-is-a-value-type">a class is a value</a> has that program.</li></ul>
 <h3 id="port-b">A LINQ pipeline<a class="hlink" href="#port-b" aria-label="link">&#8203;</a></h3>
 <div class="tabs" id="port-b-tabs">
 <div class="tab-list" role="tablist" aria-label="C# and its JaiScript port" hidden>
@@ -224,7 +224,7 @@ private:
     string label;
 public:
     Shape(string l) { label = l; }
-    float area() { throw "Shape.area is abstract"; }
+    float area() = 0;
     string name() { return "shape"; }
     string to_string() { return `${label} ${name()}, area ${area():.2f}`; }
 }
@@ -257,7 +257,7 @@ print(`total ${total:.2f}`);</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">round circle, area 3.14
 boxy shape, area 7.00
 total 10.14</code></pre></div>
-<ul><li>No <code>abstract</code> and no <code>virtual</code>: the base method throws, every method is virtual, and <code>override</code> is required. <code>: base(...)</code> is <code>: super(...)</code>, and access is set by <code>private:</code> and <code>public:</code> sections.</li><li><code>to_string()</code> is <code>ToString()</code>: <code>print</code> and <code>${...}</code> call it.</li></ul>
+<ul><li>No <code>abstract</code> and no <code>virtual</code>: <code>= 0</code> declares a <a href="../guide/07-classes.html#pure-methods">pure method</a> (C#&#x27;s <code>abstract</code> one), which makes its class abstract until an override; every method is virtual, and <code>override</code> is required. <code>: base(...)</code> is <code>: super(...)</code>, and access is set by <code>private:</code> and <code>public:</code> sections.</li><li><code>to_string()</code> is <code>ToString()</code>: <code>print</code> and <code>${...}</code> call it.</li></ul>
 <h3 id="port-e">A custom exception and using<a class="hlink" href="#port-e" aria-label="link">&#8203;</a></h3>
 <div class="tabs" id="port-e-tabs">
 <div class="tab-list" role="tablist" aria-label="C# and its JaiScript port" hidden>
@@ -359,14 +359,15 @@ failed: no such slot (slot 7)</code></pre></div>
 <tr><td>class, struct</td><td>a class is a reference type, a <code>struct</code> a value type</td><td>every class is a value type; no <code>struct</code> keyword. <code>new Hero()</code> makes the shared reference</td></tr>
 <tr><td>chaining</td><td><code>: this(0, 0)</code>, <code>: base(5)</code>, <code>base.Describe()</code></td><td><code>: this(0, 0)</code>, <code>: super(5)</code>, <code>super::describe()</code></td></tr>
 <tr><td>virtual, override</td><td><code>virtual</code> in the base, <code>override</code> in the subclass</td><td>every method is virtual; <code>override</code> is required</td></tr>
-<tr><td>abstract, interface</td><td><code>abstract class Shape</code>, <code>interface IShape</code></td><td>no such keywords. For <code>abstract</code>, a base class whose methods have default bodies (or throw). For an interface, a <code>var</code> or <code>auto&amp;</code> parameter: it takes any object, and a missing method raises when called</td></tr>
+<tr><td>abstract, interface</td><td><code>abstract class Shape</code>, <code>interface IShape</code></td><td>no such keywords. For <code>abstract</code>, a method declared <code>R name(params) = 0;</code> (a <a href="../guide/07-classes.html#pure-methods">pure method</a>): the class is not constructed until a derived class overrides it. For an interface, a <code>var</code> or <code>auto&amp;</code> parameter: it takes any object, and a missing method raises when called</td></tr>
 <tr><td>access</td><td>a modifier on each member</td><td><code>public:</code> and <code>private:</code> section labels, as in C++ (<code>private int x;</code> does not parse). <code>private</code> admits subclasses, as C#'s <code>protected</code> does, and <code>protected:</code> means the same</td></tr>
 <tr><td>property</td><td><code>public int Hp { get; set; }</code></td><td>a field, or accessor methods <code>int _get_hp()</code> and <code>void _set_hp(int v)</code> that <code>obj.hp</code> goes through</td></tr>
 <tr><td>static</td><td><code>Hero.Count</code></td><td><code>Hero::count</code>; <code>Hero.count</code> and <code>hero.count</code> are load errors that name it</td></tr>
 <tr><td>ToString</td><td><code>override string ToString()</code></td><td><code>string to_string()</code>, used by <code>print(x)</code>, <code>to_string(x)</code>, <code>`${x}`</code> and <code>"text" + x</code></td></tr>
 <tr><td>equality</td><td>reference equality by default</td><td><code>==</code> compares fields; <code>operator==</code> replaces it; <code>same_object(a, b)</code> is identity</td></tr>
-<tr><td>operators</td><td><code>public static Vec operator+(Vec a, Vec b)</code></td><td><code>Vec operator+(Vec o)</code>, a method</td></tr>
-<tr><td><code>as</code></td><td><code>x as Hero</code></td><td><code>cast&lt;Hero&amp;&gt;(x)</code>, which raises a catchable error when <code>x</code> is not a <code>Hero</code></td></tr>
+<tr><td>operators</td><td><code>public static Money operator+(Money a, Money b)</code></td><td><code>Money operator+(Money o)</code>, a method</td></tr>
+<tr><td>cast</td><td><code>(Hero)x</code></td><td><code>cast&lt;Hero&amp;&gt;(x)</code>, which raises when <code>x</code> is no <code>Hero</code></td></tr>
+<tr><td>enum, <code>[Flags]</code></td><td><code>enum Dir { North, South }</code>, <code>[Flags] enum</code></td><td><code>enum Dir { north, south }</code>, <code>enum_flags Sides { left, right }</code> (<a href="../guide/11-kitchen-sink.html#flags-enums">Flags enums</a>)</td></tr>
 <tr><td><code>is</code>, <code>as</code></td><td><code>x is Hero</code>, <code>x is Hero h</code>, <code>x as Hero</code></td><td>C#&#x27;s <code>x is Hero h</code> is <code>if (auto h = dynamic_cast&lt;Hero&gt;(x))</code>: the handle typed <code>shared_ptr&lt;Hero&gt;</code>, or null, which is <code>x as Hero</code> too. <code>x is Hero</code> alone is <code>if (dynamic_cast&lt;Hero&gt;(x))</code>, or <code>reflect::is_instance_of(x, "Hero")</code> for a bool. <code>reflect::type_of(x) == "Hero"</code> is the exact class only</td></tr>
 <tr><td>using, IDisposable, finally</td><td><code>using (var f = Open())</code>, <code>finally { }</code></td><td>a destructor, <code>~File()</code>, runs when its scope ends, a throw included; no <code>finally</code></td></tr>
 </tbody></table></div>
@@ -408,7 +409,7 @@ public:
     string name;
     Hero(string n) { name = n; Hero::count += 1; }
     int _get_hp() { return hp_value; }
-    void _set_hp(int v) { hp_value = v &lt; 0 ? 0 : v; }
+    void _set_hp(int v) { hp_value = math::max(v, 0); }
     string describe() { return name; }
     string to_string() { return `${name} (${hp_value} hp)`; }
 }
@@ -430,7 +431,7 @@ caught a Hero: Ada</code></pre></div>
 </div>
 </div>
 <p>C# prints its bools capitalized and throws only an <code>Exception</code>, so its program has no third line.</p>
-<p><strong>The is-a test.</strong> C#&#x27;s <code>x as Hero</code> is <code>dynamic_cast&lt;Hero&gt;(x)</code>: a <code>shared_ptr&lt;Hero&gt;</code> for a <code>Hero</code> or a subclass, and null where the object is none. The pattern <code>if (x is Hero h)</code> is <code>if (auto h = dynamic_cast&lt;Hero&gt;(x))</code>, and <code>x is Hero</code> is the same cast as the condition, or <code>reflect::is_instance_of(x, "Hero")</code>: true or false, false for a value that is no object. Where either test stands as a condition, <code>x</code> itself is a <code>Hero</code> to the checker, and <code>if (!dynamic_cast&lt;Hero&gt;(x)) { return; }</code> narrows the rest of the block as <code>if (x is not Hero h) return;</code> does (<a href="../reference/rules.html#flow-narrowing">flow narrowing</a>); a store to <code>x</code> ends it. <code>cast&lt;Hero&amp;&gt;(x)</code> and <code>dynamic_cast&lt;Hero&amp;&gt;(x)</code> raise where the object is none, as <code>(Hero)x</code> does. A typed <code>catch (Hero h)</code> takes a <code>Hero</code> or a subclass the same way.</p>
+<p><strong>The is-a test.</strong> Where <code>dynamic_cast&lt;Hero&gt;(x)</code> or <code>reflect::is_instance_of(x, "Hero")</code> stands as a condition, <code>x</code> itself is a <code>Hero</code> to the checker, and <code>if (!dynamic_cast&lt;Hero&gt;(x)) { return; }</code> narrows the rest of the block as <code>if (x is not Hero h) return;</code> does (<a href="../reference/rules.html#flow-narrowing">flow narrowing</a>); a store to <code>x</code> ends it.</p>
 <h3 id="errors-strings-and-the-rest">Errors, strings and the rest<a class="hlink" href="#errors-strings-and-the-rest" aria-label="link">&#8203;</a></h3>
 <div class="tablewrap"><table><thead><tr><th></th><th>C#</th><th>JaiScript</th></tr></thead><tbody>
 <tr><td>throw</td><td><code>throw new InvalidOperationException("x");</code></td><td><code>throw "x";</code>: any value</td></tr>
@@ -592,7 +593,7 @@ Unit nobody = null;</code></pre></div>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

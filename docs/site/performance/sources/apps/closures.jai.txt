@@ -1,0 +1,79 @@
+// Closures and higher-order functions: functions made by factories (closures that keep their own state), composed
+// pipelines, and map, filter, reduce and sort with lambdas over an array.
+const int ITEMS = 2000;
+const int ROUNDS = 80;
+const int EVENTS = 80000;
+const int HANDLERS = 16;
+
+class Rng {
+	int state = 0;
+
+	Rng(int seed) {
+		state = seed;
+	}
+
+	int next() {
+		state = (state * 1103515245 + 12345) & 0x7FFFFFFF;
+		return state >> 16;
+	}
+}
+
+function<int(int)> make_adder(int amount) {
+	return [amount](int x) -> int { return x + amount; };
+}
+
+function<int(int)> make_scaler(int factor) {
+	return [factor](int x) -> int { return x * factor % 100003; };
+}
+
+function<int(int)> compose(function<int(int)> first, function<int(int)> second) {
+	return [first, second](int x) -> int { return second(first(x)); };
+}
+
+function<int(int)> make_counter(int step) {
+	int total = 0;
+	return [=](int x) -> int {
+		total = (total + step + x % 7) % 1000003;
+		return total;
+	};
+}
+
+time::stopwatch clock;
+clock.start();
+Rng rng = Rng(20261126);
+array<int> values;
+for (int i = 0; i < ITEMS; ++i) {
+	values.push(rng.next() % 10000);
+}
+array<function<int(int)>> pipelines = [
+	make_adder(7),
+	make_scaler(3),
+	compose(make_adder(1), make_scaler(5)),
+	compose(compose(make_scaler(2), make_adder(11)), make_scaler(7))
+];
+
+int result = 0;
+for (int round = 0; round < ROUNDS; ++round) {
+	function<int(int)> transform = pipelines[round % pipelines.size()];
+	int skipped_digit = round % 10;
+	array<int> mapped = array::map(values, transform);
+	array<int> kept = array::filter(mapped, x => x % 10 != skipped_digit);
+	int total = kept.reduce((sum, x) => (sum + x) % 1000003, 0);
+	array<int> sorted = array::sort(kept, (a, b) => a % 1000 != b % 1000 ? a % 1000 < b % 1000 : a < b);
+	result = (result * 31 + total) & 0xFFFFFFFF;
+	result = (result * 31 + kept.size()) & 0xFFFFFFFF;
+	result = (result * 31 + sorted[0]) & 0xFFFFFFFF;
+	result = (result * 31 + sorted[sorted.size() / 2]) & 0xFFFFFFFF;
+	result = (result * 31 + sorted.back()) & 0xFFFFFFFF;
+}
+
+array<function<int(int)>> handlers;
+for (int i = 0; i < HANDLERS; ++i) {
+	handlers.push(make_counter(i + 1));
+}
+for (int event = 0; event < EVENTS; ++event) {
+	result = (result * 31 + handlers[event % HANDLERS](event)) & 0xFFFFFFFF;
+}
+float elapsed = clock.elapsed() * 1000.0;
+print("result {}", result);
+print("time_ms {:.3f}", elapsed);

@@ -326,6 +326,34 @@ public:
                    "Lambda capture list does not capture enclosing name 'bonus'; name it, or use [this], [=] or [&]", "[] admits no member for a nested lambda");
         });
 
+        // a base method's bare name reaches a member its receiver's class declares, a derived class's included: its [] lambda naming
+        // one is refused for that receiver alone, whichever receiver made the lambda first
+        test("a_base_methods_capture_free_lambda_is_judged_for_each_receiver", [this, expect]() {
+            const std::string cls =
+                "enum Op { a, b, c, d }\n"
+                "class Shadow { int d = 40; }\n"
+                "class B { int lam() { auto l = []() { return Op.d; }; return l(); } int direct() { return Op.d; } }\n"
+                "class D : B { Shadow Op; }\n"
+                "class F : B { static Shadow Op; }\n"
+                "class G : B { int other = 1; }\n"
+                "string t(var o) { try { return to_string(o.lam()); } catch (e) { return e == \"Lambda capture list does not capture enclosing name 'Op'; "
+                "name it, or use [this], [=] or [&]\" ? \"E\" : e; } }\n"
+                "B b; D d; F f; G g;\n";
+            expect(cls + "`${t(d)}|${t(b)}|${t(d)}|${t(b)}|${d.direct()}|${b.direct()}`", "E|3|E|3|40|3", "the derived receiver first");
+            expect(cls + "`${t(b)}|${t(d)}|${t(b)}|${t(d)}`", "3|E|3|E", "the base receiver first");
+            expect(cls + "array<var> rs = [d, g, f, g, d, g, b, f, b];\nstring r = \"\";\nfor (int k = 0; k < 2; ++k) { for (var o : rs) { r += t(o); } r += \"|\"; }\nr",
+                   "E3403E33403|E3403E33403|", "derived receivers alternating, one without the name between two that declare it (a static needs no capture)");
+            // a class declared again with the name, its live instance migrating: the next creation is judged for the new members
+            for (bool use_vm : {false, true}) {
+                auto e = jai::foundry::make_default_engine();
+                e->set_backend(use_vm ? jai::backend_type::vm : jai::backend_type::interpreter);
+                jai::stdlib::register_all(e);
+                std::string out = e->execute(cls + "`${t(g)}${t(g)}`").to_string();
+                out += "|" + e->execute("class G : B { int other = 1; Shadow Op; }\n`${t(g)}${t(d)}${t(b)}`").to_string();
+                check_eq(std::string("33|EE3"), out, std::string("a redeclared receiver class (") + (use_vm ? "vm" : "interpreter") + ")");
+            }
+        });
+
         test("weak_this_captures_the_instance_without_keeping_it", [expect]() {
             const std::string cls =
                 "int died = 0;\n"
@@ -496,6 +524,89 @@ public:
             auto [i_val, v_val] = run_both("auto l = [nosuch]() { return 1; }; l()", true);
             check_true(i_val.find("Cannot capture undefined variable 'nosuch'") != std::string::npos, i_val);
             check_eq(i_val, v_val, "byte-identical across backends");
+        });
+
+        test("a_called_function_reads_the_programs_names_past_its_callers_captures", [expect]() {
+            const std::string reads = "int x = 5; function callee() { return x; }\n";
+            expect(reads + "function mk() { string x = \"cap\"; return [x]() { return to_string(callee()) + \"|\" + x; }; } mk()()", "5|cap", "a copied local");
+            expect(reads + "function mk() { string x = \"cap\"; return [&x]() { return to_string(callee()) + \"|\" + x; }; } mk()()", "5|cap", "a shared local");
+            expect(reads + "function run() { string x = \"cap\"; var f = () => to_string(callee()) + \"|\" + x; return f(); } run()", "5|cap", "an arrow function's shared local");
+            expect(reads + "string r = \"\"; { string x = \"blk\"; auto l = [x]() { return to_string(callee()) + \"|\" + x; }; r = l(); } r", "5|blk", "a block's local copied at top level");
+            expect(reads + "string r = \"\"; { string x = \"blk\"; auto l = [&]() { return to_string(callee()) + \"|\" + x; }; r = l();"
+                   " var g = function() { return to_string(callee()) + \"|\" + x; }; r += \"|\" + g(); } r", "5|blk|5|blk", "a block's local shared at top level");
+            expect("int level = 1; function read_level() { return level; } auto pinned = [level]() { return read_level() * 10 + level; }; level = 2; to_string(pinned())",
+                   "21", "a global pinned by [g] stays the lambda's own copy");
+            expect("int k = 3; function read_k() { return k; } auto f = [k = 40]() { return read_k() + k; }; to_string(f())", "43", "an init-capture");
+            expect("function run() { int a = 1; auto f = [a, m = (a = 9)]() { return a * 100 + m; }; return f(); } to_string(run())", "909", "init-captures run before the lambda takes the others");
+            expect("int hp = 9; function read_hp() { return hp; } class C { int v = 2; function go() { int hp = 70; var f = [this, hp]() { return read_hp() + hp + v; }; return f(); } }"
+                   " to_string(C().go())", "81", "a capture beside this");
+            expect("int total = 0; function bump() { total += 1; } function run() { int total = 100; var f = [&total]() { bump(); return total; }; return f(); }"
+                   " to_string(run()) + \"|\" + to_string(total)", "100|1", "a callee's store lands in the global");
+            expect("int x = 5; array<int> arr = [1, 2, 3]; int idx = 0; int two(int a, int b) { return a + b; } function callee() { return two(x, arr[idx]); } callee();\n"
+                   "string r = \"\"; { string x = \"blk\"; auto l = [x]() { return callee(); }; idx = 10; try { l(); } catch (e) { r = to_string(e); } idx = 0; r += \"|\" + to_string(l()); } r",
+                   "Array index 10 out of bounds for array of size 3|6", "an inlined call's arguments keep their order and their global");
+        });
+
+        test("a_reference_a_closure_declares_binds_the_enclosing_name_it_spells", [this]() {
+            // the enclosing function's names carry its slot numbers, which in the closure's own frame are its loop variable, the
+            // reference being declared or a compiler temp
+            auto expect_here = [this](const std::string& script, const std::string& expected, const std::string& label) {
+                auto eng = make_engine();
+                std::string got;
+                try { got = eng->execute(script).to_string(); } catch (const std::exception& ex) { got = std::string("throw:") + ex.what(); }
+                check_eq(expected, got, label);
+            };
+            const std::string h = "class H { int f = 2; } ";
+            expect_here(h + "function drive(int n, H& hr) -> int { int acc = 0; auto run = [&]() { for (int i = 0; i < n; ++i) { auto& r = acc; r = r + hr.f; } }; run(); return acc; } "
+                        "H hr = H(); drive(3, hr);", "6", "a local beside a captured reference parameter");
+            expect_here(h + "function drive(int n, H& hr) -> int { int acc = 0; auto run = [&]() { for (int i = 0; i < n; ++i) { int t = hr.f; auto& r = acc; r = r + t; } }; run(); return acc; } "
+                        "H hr = H(); drive(3, hr);", "6", "the captured reference parameter read a statement before");
+            expect_here(h + "function drive(int n, H self, H& hr) -> int { auto run = [&]() { for (int i = 0; i < n; ++i) { auto& r = self.f; r = r + hr.f; } }; run(); return self.f; } "
+                        "H h = H(); drive(3, H(), h);", "8", "a field of a by-value parameter beside a captured reference parameter");
+            expect_here(h + "function drive(int n, H self) -> int { auto run = [&]() { for (int i = 0; i < n; ++i) { auto& r = self.f; r = r + 1; } }; run(); return self.f; } "
+                        "drive(3, H());", "5", "a field of a by-value parameter");
+            expect_here(h + "coroutine int cdrive(int n, H hr) { int acc = 0; auto run = [&]() { for (int i = 0; i < n; ++i) { int& r = acc; int t = hr.f; r = r + t; } }; run(); yield acc; } "
+                        "auto g = cdrive(3, H()); g.next();", "6", "a closure inside a coroutine");
+            expect_here(h + "function drive(int n, H& hr) -> int { int acc = 0; auto run = [&]() { for (int i = 0; i < n; ++i) { auto& r = cast<int&>(acc); r = r + hr.f; } }; run(); return acc; } "
+                        "H hr = H(); drive(3, hr);", "6", "a reference cast of the local");
+            expect_here(h + "function drive(int& out, H& hr, int n) -> int { auto run = [&]() { for (int i = 0; i < n; ++i) { auto& r = out; r = r + hr.f; } }; run(); return out; } "
+                        "int o = 0; H h = H(); drive(o, h, 3); o;", "6", "an int& parameter");
+            expect_here(h + "class W { int v = 0; function drive(int k, H& hr, int n) -> int { auto run = [&]() { for (int i = 0; i < n; ++i) { auto& r = k; r = r + hr.f; } }; run(); return k; } } "
+                        "W w; H h = H(); w.drive(1, h, 3);", "7", "a by-value parameter, in a method");
+            expect_here(h + "class W { function drive(int n, H& hr) -> int { auto run = [=]() { for (int i = 0; i < n; ++i) { int& r = hr.f; r = r + 1; } }; run(); return hr.f; } } "
+                        "W w; H h = H(); w.drive(3, h) * 10 + h.f;", "22", "[=]: a field of a captured reference parameter's copy");
+            expect_here(h + "void call_it(var fn) { fn(); } function drive(int n, H& hr) -> int { int acc = 0; auto run = [=]() { { auto& r = acc; int t = hr.f; r = r + t; } "
+                        "{ auto& r = acc; int t = hr.f; r = r + t; } }; int pad = 7; acc = acc + pad - 7; call_it(run); return acc; } H h = H(); drive(3, h);", "0",
+                        "[=], stored and called through another function");
+            expect_here(h + "int nop(int a) { if (a < 0) { return nop(a + 1); } return 0; } function drive(int n, H& hr) -> int { int acc = 0; "
+                        "auto run = [&]() { for (int i = 0; i < n; ++i) { acc = acc + nop(i); auto& r = hr.f; r = r + 6; } }; run(); return acc + hr.f; } H h = H(); drive(3, h);",
+                        "20", "a field of a captured reference parameter after a raw call");
+        });
+
+        test("a_lambda_names_a_class_static_without_capturing_it", [this]() {
+            // a static field has no instance to capture: [] names it, and every capture list reads and writes the one static, as C++ does
+            const std::string script = R"JAI(
+class S {
+	static int z = 5;
+	static int f = 1;
+	static string h() { auto l = []() { return z; }; z = 6; return to_string(l()); }
+	static string w() { auto l = []() { z = 9; return z; }; int r = l(); return to_string(r) + "/" + to_string(S::z); }
+	static string c() { auto l = [=]() { return z; }; z = 7; return to_string(l()) + "/" + to_string(S::z); }
+	static string r() { auto l = [&]() { return z; }; z = 11; return to_string(l()) + "/" + to_string(S::z); }
+	string i() { auto l = []() { return z + f; }; z = 12; return to_string(l()); }
+}
+namespace ns { class Q { static int q = 3; static int g() { auto l = []() { return q; }; return l(); } } }
+S::h() + " " + S::w() + " " + S::c() + " " + S::r() + " " + S().i() + " " + to_string(ns::Q::g());
+)JAI";
+            for (int mode = 0; mode < 3; ++mode) {
+                auto e = jai::foundry::make_default_engine();
+                e->set_backend(mode == 0 ? jai::backend_type::interpreter : jai::backend_type::vm);
+                if (mode == 2) { e->vm_reference_mode(true); }
+                jai::stdlib::register_all(e);
+                std::string got;
+                try { got = e->execute(script).as_string(); } catch (const std::exception& ex) { got = std::string("throw:") + ex.what(); }
+                check_eq(std::string("6 9/9 7/7 11/11 13 3"), got, mode == 0 ? "interpreter" : mode == 1 ? "vm" : "vm-reference");
+            }
         });
     }
 };

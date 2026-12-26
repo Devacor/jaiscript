@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -136,7 +137,8 @@ public:
     void step_over();
     void step_into();
     void step_out();
-    void post_command(std::function<void()> fn);       // run on the parked thread; wakes it
+    // Runs fn on the parked thread (waking it); the future is ready once it ran and holds what it raised, which never reaches the script
+    std::future<void> post_command(std::function<void()> fn);
     // post_command only while the script thread is parked, decided under the park's lock: false (fn dropped) once it has left
     bool post_command_while_paused(std::function<void()> fn);
     void detach();                                     // force-resume + disarm (disconnect/shutdown)
@@ -155,8 +157,9 @@ public:
     void note_source(const std::string& path, const std::vector<std::shared_ptr<declaration>>* declarations = nullptr);
 
     // ---- inspection: call ONLY on the parked script thread (via post_command) ----
-    // A name as the stopped statement resolves it: the innermost frame's locals, then its environment chain (the top level's
-    // block scopes, a closure's captures, the program scope). Throws when nothing in scope has the name; a set never declares.
+    // A name as the stopped statement resolves it: the innermost frame's locals and enclosing scopes (the top level's block scopes, a
+    // closure's captures), then the fields of the object a method's frame holds, then the program scope. A field is stored as the
+    // script's own assignment to it stores. Throws when nothing in scope has the name; a set never declares.
     script_value get_variable(const std::string& name) const;
     void set_variable(const std::string& name, const script_value& value);
     // Runs `text` in frame `frame`'s scope (its locals, its captures, `this` and its fields bare, then the program's names) and
@@ -238,7 +241,12 @@ private:
     };
     uint32_t register_expandable(expandable entry);
     variable_info row(const std::string& name, const script_value& value, size_t frame, std::string evaluate_name);
-    std::vector<std::pair<std::string, script_value>> frame_scope(size_t frame) const;
+    // locals: how many of them are the frame's own; fields: where `this`'s fields end and the statics of the frame's class begin
+    std::vector<std::pair<std::string, script_value>> frame_names(size_t frame, size_t* locals = nullptr, size_t* fields = nullptr) const;
+    std::vector<std::pair<std::string, script_value>> frame_scope(size_t frame, size_t* statics = nullptr) const;
+    script_value run_bracketed(const std::string& source, instance_variables& names, evaluation_mode mode);
+    void store_field(const script_value& self, const std::string& name, const script_value& value);
+    void store_static(size_t frame, const std::string& name, const script_value& value);
     script_value run_evaluation(const std::string& text, size_t frame, evaluation_mode mode);
     bool breakpoint_fires(const ast_node* node, int line);
     std::string log_text(const std::string& message);
@@ -246,7 +254,7 @@ private:
     bool should_stop(const ast_node* node, int depth, std::string& reason_out);
     bool breakpoint_hit(const std::string& file, int line) const;
     void publish_breakpoints(const std::string& file, std::vector<int> lines, bool source_path, std::vector<breakpoint> rich = {});
-    script_value* variable_storage(const std::string& name) const;
+    script_value* scope_storage(const std::string& name) const;   // the innermost frame's environment chain to the program scope
 
     struct breakpoint_record {
         std::vector<int> lines;
@@ -304,7 +312,7 @@ private:
     std::condition_variable cv_;
     bool resume_requested_ = false;
     std::atomic<uint64_t> detaches_{0};   // raised under mtx_: a stop taken before a detach never parks after it
-    std::deque<std::function<void()>> commands_;
+    std::deque<std::packaged_task<void()>> commands_;
     bool in_command_ = false;   // reentrancy guard (touched only on the parked thread)
     int evaluating_ = 0;         // evaluations running (script thread): their statements never stop
     bool evaluation_read_only_ = false;

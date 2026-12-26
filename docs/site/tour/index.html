@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html" class="active" aria-current="page">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html" class="active" aria-current="page">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -46,43 +46,43 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
 <main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span>Tour</nav>
 <article class="chapter"><h1 id="tour">The Ten-Minute Tour<a class="hlink" href="#tour" aria-label="link">&#8203;</a></h1>
-<p class="lead">One small game, built a piece at a time. Every block of code on this page was run through two independent engines, a tree-walking interpreter and a bytecode VM, and the output under it is what both of them printed.</p>
+<p class="lead">Short pieces of a game, each a program of its own. Press Run, change something, and run it again. To follow along on your machine, <a href="../index.html#get-jaiscript">install the runner</a> with one line.</p>
 <h2 id="reads-like-cpp">It reads like the C++ you already write<a class="hlink" href="#reads-like-cpp" aria-label="link">&#8203;</a></h2>
 <p>Classes with typed fields, constructors, methods, operator overloading. Strings that splice values in and format them on the way. If you have written a game in C++, you can read this without a manual.</p>
-<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Vec2 {
-    float x = 0.0; float y = 0.0;
-    Vec2(float px, float py) { x = px; y = py; }
-    Vec2 operator+(Vec2 o) { return Vec2(x + o.x, y + o.y); }
-    float length() { return math::sqrt(squared()); }
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Purse {
+    int gold = 0; int silver = 0;
+    Purse(int g, int s) { gold = g + s / 100; silver = s % 100; }
+    Purse operator+(Purse o) { return Purse(gold + o.gold, silver + o.silver); }
+    float worth() { return in_silver() / 100.0; }
 private:
-    float squared() { return x * x + y * y; }
+    int in_silver() { return gold * 100 + silver; }
 }
 
-auto ship = Vec2(3.0, 4.0);
-auto next = ship + Vec2(1.0, -1.0);
-print(`ship is ${ship.length():.1f} from home, heading for (${next.x}, ${next.y})`);</code></pre></div>
-<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">ship is 5.0 from home, heading for (4.0, 3.0)</code></pre></div>
-<p><code>x</code> inside a method is the field, and <code>`${expr:.1f}`</code> formats like you think it should. JaiScript has no <code>struct</code> keyword, just classes, and since it is meant to be a simple scripting language, members are public by default; <code>private:</code> marks what only the class and its subclasses can touch.</p>
+auto purse = Purse(3, 80);
+auto after = purse + Purse(1, 45);
+print(`${purse.worth():.1f} gold before, ${after.gold} gold and ${after.silver} silver after`);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">3.8 gold before, 5 gold and 25 silver after</code></pre></div>
+<p><code>gold</code> inside a method is the field, and <code>`${expr:.1f}`</code> formats like you think it should. JaiScript has no <code>struct</code> keyword, just classes, and since it is meant to be a simple scripting language, members are public by default; <code>private:</code> marks what only the class and its subclasses can touch.</p>
 <h2 id="a-copy-is-a-copy">A copy is a copy<a class="hlink" href="#a-copy-is-a-copy" aria-label="link">&#8203;</a></h2>
 <div class="callout cpp"><p>Value semantics as in C++: <code>b = a</code> copies an object, <code>T&amp;</code> names the same one, and <code>shared_ptr&lt;T&gt;</code> shares it.</p></div>
 <p>This is the one idea that makes JaiScript feel different from Lua, Python or JavaScript: <strong>objects are values</strong>, exactly as in C++. Assigning a ship gives you a second ship. When you want two names for one ship, you ask for a reference.</p>
-<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Vec2 { float x = 0.0; float y = 0.0; }
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Ship { string name = "Wanderer"; math::vec2 pos; }
 
-Vec2 a;           // a Vec2, default-constructed
-Vec2 b = a;        // a copy, like C++: two ships, not one
-b.x = 100.0;
+Ship a;            // a Ship, default-constructed
+Ship b = a;        // a copy, like C++: two ships, not one
+b.pos.x = 100.0;
 
-Vec2&amp; pilot = a;   // a reference, when you mean it
-pilot.y = 7.0;
+Ship&amp; mine = a;    // a reference, when you mean it
+mine.pos.y = 7.0;
 
-print("a = ({}, {})   b = ({}, {})", a.x, a.y, b.x, b.y);</code></pre></div>
+print("a = {}   b = {}", a.pos, b.pos);</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">a = (0.0, 7.0)   b = (100.0, 0.0)</code></pre></div>
 <p>That is the whole spooky-action-at-a-distance category of bug, gone. A function you hand an enemy to cannot quietly teleport yours; if it should, its parameter says <code>Enemy&amp;</code> and everyone can see it.</p>
 <h2 id="mistakes-die-early">Mistakes die before the program runs<a class="hlink" href="#mistakes-die-early" aria-label="link">&#8203;</a></h2>
 <p>Types are not decoration. The checker walks the whole program before the first statement executes, and a typed mistake stops the load:</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Ship { int hull = 100; string name = "Wanderer"; }
 
-Ship s = Ship();
+Ship s;
 s.hull = "full";   // a string into an int field: caught before anything runs</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">&lt;script&gt;:4:8: error: cannot assign &#x27;string&#x27; to field &#x27;hull&#x27; declared &#x27;int&#x27; (declared at 1:18)
     s.hull = &quot;full&quot;;   // a string into an int field: caught before anything runs
@@ -108,7 +108,7 @@ for (int wave = 1; wave &lt;= 3; ++wave) {
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">wave 1: 1 standing
 wave 2: 1 standing
 wave 3: 0 standing</code></pre></div>
-<p><code>array&lt;Enemy&gt;</code> holds enemies by value: copy the array and you have a second swarm. On the VM a typed loop like this compiles into a register block that runs without leaving it.</p>
+<p><code>array&lt;Enemy&gt;</code> holds enemies by value: copy the array and you have a second swarm.</p>
 <h2 id="behavior-that-waits">Behavior that waits<a class="hlink" href="#behavior-that-waits" aria-label="link">&#8203;</a></h2>
 <p>Game logic is full of things that happen <em>over time</em>: patrols, cutscenes, attack wind-ups. A coroutine lets you write them top to bottom, and <code>yield</code> pauses right where you are until the next frame asks for more.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">coroutine string patrol(int laps) {
@@ -128,18 +128,25 @@ lap 2: scan
 lap 2: walk west</code></pre></div>
 <p>No state machine, no enum of phases, no <code>switch (state)</code> spread across a file. The loop counter <em>is</em> the state.</p>
 <h2 id="change-the-code-keep-the-world">Change the code, keep the world<a class="hlink" href="#change-the-code-keep-the-world" aria-label="link">&#8203;</a></h2>
-<p>Hot reload is not a file watcher bolted on the side. Running a class declaration again <em>is</em> the reload: every live instance keeps its data and picks up the new methods. Here is the turret as it ships,</p>
-<p>with <code>turret_v1.jai</code>:</p>
+<p>Running a class declaration again <em>is</em> the reload: every live instance keeps its data and picks up the new methods. Here is a turret as it ships, and the edit a designer makes mid-playtest:</p>
+<div class="tabs" id="turret-tabs">
+<div class="tab-list" role="tablist" aria-label="The turret before and after the edit" hidden>
+<button type="button" role="tab" id="turret-tab-v1" aria-controls="turret-v1" aria-selected="true">As it ships</button>
+<button type="button" role="tab" id="turret-tab-v2" aria-controls="turret-v2" aria-selected="false" tabindex="-1">The edit</button>
+</div>
+<div class="tab-panel" id="turret-v1" role="tabpanel" aria-labelledby="turret-tab-v1" tabindex="0">
 <div class="codeblock cb-jai" data-file="turret_v1.jai"><span class="cb-label">jaiscript &middot; turret_v1.jai</span><pre><code class="lang-jai">class Turret {
     int shots = 0;
     string fire() { shots += 1; return `pew (shot ${shots})`; }
 }</code></pre></div>
-<p>and the edit a designer makes mid-playtest,</p>
-<p>with <code>turret_v2.jai</code>:</p>
+</div>
+<div class="tab-panel" id="turret-v2" role="tabpanel" aria-labelledby="turret-tab-v2" tabindex="0">
 <div class="codeblock cb-jai" data-file="turret_v2.jai"><span class="cb-label">jaiscript &middot; turret_v2.jai</span><pre><code class="lang-jai">class Turret {
     int shots = 0;
     string fire() { shots += 3; return `BRRRT x3 (shot ${shots})`; }
 }</code></pre></div>
+</div>
+</div>
 <p>The game keeps running across the change:</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">include "turret_v1.jai";
 var t = Turret();
@@ -162,12 +169,40 @@ while (running) {
     step_world();
 }</code></pre></div>
 <p>Fix the file and save again, and the loop picks it up within about 0.2 seconds. The world never restarts. <a href="../guide/10-modules.html#reloading-from-a-running-program">Reloading from a running program</a> has the whole story.</p>
+<p>Try it here: the gator does what the file over it says. Drag <code>spd</code> or <code>slices</code>, or pick what it says, and the file reloads while the gator walks.</p>
+<div class="demo" id="gator-demo" data-engine="../play/engine/plain/jaiscript_web_worker.js" data-stage="../assets/gator/" role="group" aria-label="Hot reload demo: drag spd or slices, or pick what the gator says, and the script reloads while it runs">
+    <div class="demo-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="file">gator.jai</span><span class="demo-status idle" id="demo-status">running</span></div>
+<pre><span class="tk-com">// drag spd or slices, pick what it says: it reloads live</span>
+<span class="tk-kw">class</span> Gator : Mob {
+    <span class="tk-ty">int</span> spd = <span class="val tk-num" id="demo-spd-val">1</span>;
+    <span class="tk-ty">int</span> slices = <span class="val tk-num" id="demo-slices-val">3</span>;
+    <span class="tk-ty">void</span> <span class="tk-fn">tick</span>() {
+        <span class="tk-fn">step_toward</span>(cake, spd);
+        <span class="tk-kw">if</span> (<span class="tk-fn">beside</span>(cake)) { slices--; <span class="tk-fn">say</span>(<span class="val tk-str" id="demo-say-val">"Nom."</span>); }
+    }
+}
+Gator gator;  <span class="tk-com">// kept by every reload</span>
+<span class="tk-ty">void</span> <span class="tk-fn">hot_reload_migrate</span>(map&lt;<span class="tk-ty">string</span>, <span class="tk-ty">var</span>&gt; previous) {
+    <span class="edit" id="demo-hook">gator.spd = <span class="tk-fn">Gator</span>().spd;</span>  <span class="tk-com">// live gator takes the edit</span>
+}</pre>
+    <div class="demo-controls">
+      <label class="demo-slider"><span>spd</span><input type="range" id="demo-spd" min="0" max="6" step="1" value="1"></label>
+      <label class="demo-slider"><span>slices</span><input type="range" id="demo-slices" min="1" max="6" step="1" value="3"></label>
+      <div class="demo-say" role="radiogroup" aria-label="what the gator says">
+        <label><input type="radio" name="demo-say" value="Nom." checked><span>Nom.</span></label>
+        <label><input type="radio" name="demo-say" value="Yum."><span>Yum.</span></label>
+        <label><input type="radio" name="demo-say" value="Chomp."><span>Chomp.</span></label>
+      </div>
+    </div>
+    <div class="scene"><canvas id="demo-scene" width="640" height="108" role="img" aria-label="A pixel gator walks toward a cake at the speed spd gives it, eats a slice and says what the script tells it to; the cake refills after its last slice"></canvas><span class="scene-label" id="demo-label">gator at spd 1 &middot; slices 3</span></div>
+    <p class="demo-live" id="demo-live" role="status"></p>
+  </div>
 <h2 id="every-core">Every core, one loop<a class="hlink" href="#every-core" aria-label="link">&#8203;</a></h2>
 <p>Most scripting languages give you one thread and a lecture. <code>parallel_for</code> spreads a loop over every core, and the result is byte-identical to running it serially, at any thread count.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Particle { float x = 0.0; float vx = 0.0; float life = 1.0; }
 
 array&lt;Particle&gt; sparks = [];
-for (int i = 0; i &lt; 100000; ++i) { Particle p = Particle(); p.vx = (i % 7) - 3.0; sparks.push(p); }
+for (int i = 0; i &lt; 100000; ++i) { Particle p; p.vx = (i % 7) - 3.0; sparks.push(p); }
 
 parallel_for (auto&amp; p : sparks) {   // every core, one loop, the same answer as serial
     p.x += p.vx * 0.016;
@@ -178,33 +213,47 @@ float sum = 0.0;
 for (auto&amp; p : sparks) { sum += p.x; }
 print(`${sparks.size()} sparks stepped, drift ${sum:.3f}`);</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">100000 sparks stepped, drift -0.080</code></pre></div>
-<p>The runtime proves the body only touches its own element before it lets the workers loose; a loop that would race is rejected with an explanation instead of a heisenbug.</p>
+<p>The body may read anything and writes only its own element. A loop that would race is refused with an explanation instead of becoming a heisenbug.</p>
 <h2 id="hand-it-your-engine">Hand it your engine<a class="hlink" href="#hand-it-your-engine" aria-label="link">&#8203;</a></h2>
-<p>Embedding is a header and a few lines. Functions and whole C++ classes become script-callable, with conversions derived from their signatures.</p>
-<div class="codeblock cb-cpp"><span class="cb-label">C++</span><pre><code class="lang-cpp">#include &lt;jaiscript/core/engine.hpp&gt;
-#include &lt;jaiscript/stdlib/stdlib.hpp&gt;
+<p>Declare a field or a method once: scripts use it, saves keep it, the editor can list it. Any C++ function goes in with <code>add_function</code>, and a class you can't edit <a href="../embedding/02-dynamic-binder.html">binds from outside</a>.</p>
+<div class="codeblock cb-cpp" data-sample="tour-cannon"><span class="cb-label">C++</span><pre><code class="lang-cpp">#include &lt;jaiscript/core/registrar.hpp&gt;
+#include &lt;jaiscript/properties/macros.hpp&gt;
+#include &lt;jaiscript/serialization/convenience.hpp&gt;
+#include &lt;iostream&gt;
 
-auto eng = jai::engine::make();
-jai::stdlib::register_all(eng);
-eng-&gt;add_function(&quot;screen_shake&quot;, [](jai::script_float amount) { camera.shake(amount); });
+class Cannon : public jai::property_owner&lt;Cannon&gt; {
+public:
+    JAI_PROPERTY((int64_t), shots, 0);           // scripts read and write it, saves keep it
+    JAI_METHOD(void, fire, ()) { shots += 1; }   // scripts call it
+};
 
-jai::dynamic_binder&lt;Turret&gt;(*eng, &quot;Turret&quot;)      // your C++ class, callable from script
-    .constructor&lt;&gt;()
-    .method(&quot;fire&quot;, &amp;Turret::fire)
-    .property(&quot;shots&quot;, &amp;Turret::shots);
+int main() {
+    auto eng = jai::engine::make();
+    jai::bind_registrar(eng);                    // binds the classes declared this way
+    eng-&gt;add_function("shake", [](double amount) { std::cout &lt;&lt; "shake " &lt;&lt; amount &lt;&lt; "\n"; });
 
-eng-&gt;execute_file(&quot;scripts/level1.jai&quot;);         // scripts see screen_shake and Turret like their own</code></pre></div>
-<p>From there: step through scripts in VS Code while the game runs, cap a script&#x27;s time and memory so a bad mod cannot hang a frame, precompile scripts (<code>.jaibite</code>) so shipped builds skip parsing, and serialize script objects alongside your own. The <a href="../embedding/index.html">Embedding guide</a> walks each one.</p>
+    auto cannon = std::make_shared&lt;Cannon&gt;();
+    eng-&gt;add_global("cannon", eng-&gt;make_object(cannon));   // the live object, not a copy
+    eng-&gt;execute("cannon.fire(); cannon.fire(); shake(0.5);");
+
+    std::cout &lt;&lt; jai::to_json(eng, *cannon) &lt;&lt; "\n";
+    return 0;
+}</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">shake 0.5
+{
+  "shots": 2
+}</code></pre></div>
+<p>From there: step through scripts in VS Code while the game runs, cap a script&#x27;s time and memory so a bad mod cannot hang a frame, and precompile scripts (<code>.jaibite</code>) so shipped builds skip parsing. The <a href="../embedding/index.html">Embedding guide</a> walks each one.</p>
 <h2 id="fast-where-it-counts">Fast where it counts<a class="hlink" href="#fast-where-it-counts" aria-label="link">&#8203;</a></h2>
-<p>Typed code is where JaiScript is fastest: hot loops run as register blocks, and small functions, methods and lambdas are compiled straight into their callers. Integer arithmetic is overflow-checked and every index is bounds-checked, and the checker&#x27;s proofs remove most of that cost where the types are known.</p>
-<p>Against Lua 5.4 the VM wins or ties statements, containers and range-for. It trails on hot numeric loops (about 3&times;), call-dense recursion (about 2.8&times;), object-heavy programs (about 2.3&times; on Richards and DeltaBlue) and fully dynamic code. <a href="../embedding/11-performance.html">Performance Notes</a> has the measurements and the patterns that avoid them.</p>
+<p>Functions run in registers, and small functions, methods and lambdas are compiled straight into their callers. Integer arithmetic is overflow-checked and every index is bounds-checked; the checker&#x27;s proofs remove most of that cost where the types are known.</p>
+<p>Against Lua 5.4 on one core, <span data-perf="programs.count">22</span> whole programs come out <span data-perf="programs.average:words">1.1× faster</span> on average, from <span data-perf="programs.best:words">3.9× faster</span> to <span data-perf="programs.worst:words">1.8× slower</span>. <a href="../performance/index.html">Performance</a> has every row with its source, and the habits that make a script fast.</p>
 <h2 id="where-next">Where to go next<a class="hlink" href="#where-next" aria-label="link">&#8203;</a></h2>
-<ul><li><a href="../guide/01-hello.html">The Language Guide</a>: twenty chapters, starting from hello world.</li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a>: the chapter that saves your first hour.</li><li><a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a>: JaiScript inside your engine in one sitting.</li><li><a href="../examples/index.html">The example games</a>: a raycast shooter, a dungeon crawler, a demoscene reel, a networked terminal RPG and DOOM, written entirely in JaiScript.</li></ul>
+<ul><li><a href="../index.html#get-jaiscript">Get JaiScript</a>: one line installs the runner, then <code>jaiscript --watch hello.jai</code> re-runs your file on every save.</li><li><a href="../guide/01-hello.html">The Language Guide</a>: twenty-two chapters, starting from hello world.</li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a>: the chapter that saves your first hour.</li><li><a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a>: JaiScript inside your engine in one sitting.</li><li><a href="../play/index.html">Demos</a>: the JaiScript Intro, DOOM, a fighting game with rollback and a sandbox for your own script, all running in the page.</li></ul>
 <nav class="prevnext" aria-label="Chapter navigation"><a class="next" rel="next" href="../guide/01-hello.html"><span>next &middot; the guide &rarr;</span>Hello &amp; Basics</a></nav></article>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

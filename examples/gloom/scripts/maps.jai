@@ -183,8 +183,7 @@ public:
 	}
 }
 
-// raycast snapshot: render kinds packed 15-per-int64 (4 bits each), rebuilt
-// only when a tile changes. Kind 0 floor/open, 1-4 walls, 5 door, 6 exit,
+// raycast snapshot: a render kind per tile, rebuilt only when a tile changes. Kind 0 floor/open, 1-4 walls, 5 door, 6 exit,
 // 7 red, 8 blue; secrets render as wall kind 1 (that is the point of a secret).
 array<int> TILE_TO_KIND = [0, 1, 2, 3, 4, 5, 6, 1, 7, 8];
 
@@ -199,8 +198,8 @@ public:
 	int mw = 0;
 	int mh = 0;
 	array<int> tiles = [];
-	array<int> mappack = [];   // 15 tiles per int64, 4-bit render kinds
-	int mapgen = 0;            // bumps with every mappack rebuild
+	array<int> mapkind = [];   // a render kind per tile
+	int mapgen = 0;            // bumps with every mapkind rebuild
 
 	// parse MAPS[mi]: tiles into self, spawns into G (enemies/items/player pose)
 	void load(int mi) {
@@ -229,11 +228,12 @@ public:
 				}
 			}
 		}
-		rebuild_mappack();
+		rebuild_mapkind();
 	}
 
-	void rebuild_mappack() {
-		mappack = packed_from(tiles, mw * mh);
+	void rebuild_mapkind() {
+		mapkind = [];
+		for (int tile : tiles) { mapkind.push(TILE_TO_KIND[tile]); }
 		mapgen = mapgen + 1;
 	}
 
@@ -260,7 +260,7 @@ public:
 	bool los_clear(float ax, float ay, float bx, float by) {
 		float dx = bx - ax;
 		float dy = by - ay;
-		float len = math::sqrt(dx * dx + dy * dy);
+		float len = math::distance(ax, ay, bx, by);
 		if (len < 0.001) { return true; }
 		float inv = 1.0 / len;
 		dx = dx * inv;
@@ -275,17 +275,13 @@ public:
 
 	// wall distance along a unit ray: the renderer's DDA (pure.jai), called serially
 	float wall_dist(float ax, float ay, float dx, float dy) {
-		var rec = [ax, ay, dx, dy, mw];
-		for (auto word : mappack) { rec.push(word); }
-		var hit = gloom_ray(rec);
-		float distance = hit[0];
-		return distance;
+		return gloom_ray(ax, ay, dx, dy, mw, mapkind);
 	}
 
 	// doors and secrets open by becoming floor
 	void clear_tile(int tx, int ty) {
 		tiles[ty * mw + tx] = 0;
-		rebuild_mappack();
+		rebuild_mapkind();
 	}
 
 	// BFS distances FROM the goal, over floor + doors the given keys can open
@@ -316,23 +312,6 @@ public:
 		return field;
 	}
 
-private:
-	array<int> packed_from(array<int>& src, int n) {
-		array<int> pack = [];
-		int acc = 0;
-		int slot = 0;
-		for (int i = 0; i < n; ++i) {
-			acc = acc | (TILE_TO_KIND[src[i]] << (slot * 4));
-			slot = slot + 1;
-			if (slot == 15) {
-				pack.push(acc);
-				acc = 0;
-				slot = 0;
-			}
-		}
-		if (slot > 0) { pack.push(acc); }
-		return pack;
-	}
 }
 
 // ----------------------------------------------------------- validation -----

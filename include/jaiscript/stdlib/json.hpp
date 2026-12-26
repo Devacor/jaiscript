@@ -4,6 +4,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace jai {
 namespace stdlib {
@@ -16,6 +17,7 @@ namespace stdlib {
 		std::unordered_map<script_int, script_value> loaded;
 		std::unordered_map<script_int, script_value> payloads;
 		std::unordered_set<script_int> loading;
+		const std::unordered_map<const script_map*, std::vector<script_value>>* container_keys = nullptr;   // binary_archive_reader::written_container_keys
 		bool indexed = false;
 	};
 
@@ -29,12 +31,17 @@ namespace stdlib {
 	// other map: what a load rebuilds as an object when the program has the class, and leaves a map when it has not
 	const std::string* unread_instance_record(const script_map& map);
 
+	// What a load says of a text or an int that is no value of the enum it was saved for ('lava' is not a value of 'Dir'); empty
+	// for any other kind of value, which the slot's own refusal names
+	std::string enum_misfit_text(const type_info& a_enum, const script_value& a_given);
+
 	// handle_id: the archive id a handle's object is loading under, registered as soon as it is constructed so a cycle back to it resolves
 	script_value reconstruct_archive_value(engine* eng, const script_value& value, bool json_string_keys, archive_handles& handles,
 	                                       script_int handle_id = 0);
 
 	// One archive's script value back to live values: classes by name, handles by id
-	script_value load_archive_value(engine* eng, const script_value& value, bool json_string_keys);
+	script_value load_archive_value(engine* eng, const script_value& value, bool json_string_keys,
+	                                const std::unordered_map<const script_map*, std::vector<script_value>>* container_keys = nullptr);
 	// What from_json(text) answers: the parse, its archive records rebuilt
 	script_value parse_json_text(engine* eng, const std::string& json);
 

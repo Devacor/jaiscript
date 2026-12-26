@@ -62,10 +62,10 @@ public:
 		if (mask_w != vw || mask_h != vh) { build_mask(vw, vh); }
 		int base = 0;
 		int tint = -1;
-		if (blast_t > 0) { tint = 4; base = imin(3, blast_t); }
-		else if (hurt_t > 0) { tint = 1; base = imin(3, hurt_t / 2 + 1); }
-		else if (pickup_t > 0) { tint = 2; base = imin(2, pickup_t / 2); }
-		else if (secret_t > 0) { tint = 3; base = imin(2, secret_t / 3); }
+		if (blast_t > 0) { tint = 4; base = math::min(3, blast_t); }
+		else if (hurt_t > 0) { tint = 1; base = math::min(3, hurt_t / 2 + 1); }
+		else if (pickup_t > 0) { tint = 2; base = math::min(2, pickup_t / 2); }
+		else if (secret_t > 0) { tint = 3; base = math::min(2, secret_t / 3); }
 		else if (G.player.hp <= 25 && (G.tick % 24) < 5) { tint = 1; base = 1; }
 		shade_pass(0, 0);
 		if (tint >= 0) { shade_pass(tint, base); }
@@ -115,7 +115,7 @@ private:
 		if (GLOOM_CUES.size() < 8 && !GLOOM_CUES.contains(name)) { GLOOM_CUES.push(name); }
 	}
 
-	void kick(float amount) { trauma = fclamp(trauma + amount, 0.0, 1.0); }
+	void kick(float amount) { trauma = math::saturate(trauma + amount); }
 
 	// --------------------------------------------------------------- watching
 	void watch_flow() {
@@ -214,7 +214,7 @@ private:
 		last_key_b = player.key_b;
 		float moved = player.bob - last_bob;
 		last_bob = player.bob;
-		for (int i = 0; i < ticks; ++i) { bob_amp = moved > 0.0 ? fclamp(bob_amp + 0.25, 0.0, 1.0) : bob_amp * 0.8; }
+		for (int i = 0; i < ticks; ++i) { bob_amp = moved > 0.0 ? math::saturate(bob_amp + 0.25) : bob_amp * 0.8; }
 	}
 
 	void watch_enemies() {
@@ -253,7 +253,7 @@ private:
 			bool found = false;
 			for (int j = 0; j < G.shots.size(); ++j) {
 				auto& s = G.shots[j];
-				if (!matched[j] && s.kind == shot_kind[i] && dist2(s.x, s.y, shot_x[i], shot_y[i]) < 1.2) {
+				if (!matched[j] && s.kind == shot_kind[i] && math::distance_squared(s.x, s.y, shot_x[i], shot_y[i]) < 1.2) {
 					matched[j] = true;
 					found = true;
 					break;
@@ -268,10 +268,10 @@ private:
 			blasts.push(Blast(shot_x[i], shot_y[i], kind == 3 ? LIGHT_HEX : LIGHT_FIRE));
 			G.renderer.stain_floor(shot_x[i], shot_y[i], 0.55, TONE_SCORCH, 190);
 			G.renderer.stain_floor(shot_x[i], shot_y[i], 0.8, TONE_ASH, 40);
-			float d = math::sqrt(dist2(shot_x[i], shot_y[i], G.player.px, G.player.py));
+			float d = math::distance(shot_x[i], shot_y[i], G.player.px, G.player.py);
 			if (d < 6.0) {
 				kick(0.75 * (1.0 - d / 6.0) + 0.1);
-				blast_t = imax(blast_t, d < 3.0 ? 3 : 2);
+				blast_t = math::max(blast_t, d < 3.0 ? 3 : 2);
 			}
 			cue("boom");
 		}
@@ -362,7 +362,7 @@ private:
 				float dx = (x + 0.5 - cx) / cx;
 				float dy = (y + 0.5 - cy) / cy;
 				float e = dx * dx * 0.8 + dy * dy;
-				int level = iclamp(math::itrunc((e - 0.5) * 3.2 + BAYER4[(y & 3) * 4 + (x & 3)]), 0, 4);
+				int level = math::clamp(math::itrunc((e - 0.5) * 3.2 + BAYER4[(y & 3) * 4 + (x & 3)]), 0, 4);
 				mask_all.push(level);
 				if (level > 0) {
 					mask_px.push(y * vw + x);
@@ -390,7 +390,7 @@ private:
 			return;
 		}
 		for (int i = 0; i < pix.size(); ++i) {
-			int level = imin(4, mask_all[i] + base);
+			int level = math::min(4, mask_all[i] + base);
 			if (level > 0) { pix[i] = remapped(tint, level, pix[i]); }
 		}
 	}
@@ -399,22 +399,17 @@ private:
 		auto& table = remaps[tint * 5 + level];
 		int m = table[p];
 		if (m >= 0) { return m; }
-		int key = PAL_RGB[p];
-		float r = (key >> 16) & 255;
-		float g = (key >> 8) & 255;
-		float b = key & 255;
+		math::ivec3 rgb = PAL_RGB[p];
 		float a = level / 4.0;
 		if (tint == 0) {
-			float f = 1.0 - VIGNETTE * a;
-			m = rgb_idx(math::itrunc(r * f), math::itrunc(g * f), math::itrunc(b * f));
+			m = rgb_idx(dimmed(rgb, 1.0 - VIGNETTE * a));
 		} else if (tint == 1) {
-			m = rgb_idx(math::itrunc(r + (255.0 - r) * a * 0.55), math::itrunc(g * (1.0 - a * 0.65)), math::itrunc(b * (1.0 - a * 0.65)));
+			m = rgb_idx(math::itrunc(rgb.x + (255.0 - rgb.x) * a * 0.55), math::itrunc(rgb.y * (1.0 - a * 0.65)), math::itrunc(rgb.z * (1.0 - a * 0.65)));
 		} else {
-			array<array<float>> toward = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [255.0, 222.0, 120.0], [120.0, 255.0, 230.0],
-				[255.0, 236.0, 200.0]];
+			math::ivec3 toward = tint == 2 ? math::ivec3(255, 222, 120) : tint == 3 ? math::ivec3(120, 255, 230) : math::ivec3(255, 236, 200);
 			float k = tint == 4 ? a * 0.55 : a * 0.32;
-			m = rgb_idx(math::itrunc(r + (toward[tint][0] - r) * k), math::itrunc(g + (toward[tint][1] - g) * k),
-				math::itrunc(b + (toward[tint][2] - b) * k));
+			m = rgb_idx(math::itrunc(math::lerp(rgb.x, toward.x, k)), math::itrunc(math::lerp(rgb.y, toward.y, k)),
+				math::itrunc(math::lerp(rgb.z, toward.z, k)));
 		}
 		table[p] = m;
 		return m;
@@ -471,7 +466,7 @@ private:
 		string code = name.substr(0, 4);
 		string title = name.substr(6, name.size() - 6);
 		// a font pixel spans sx view pixels across and sy down, so letters stay square on 1:2 cells
-		int sx = imax(1, PIXW * 2 / PIXH);
+		int sx = math::max(1, PIXW * 2 / PIXH);
 		int scale = 3;
 		while (scale > 1 && lettering_width(title, scale) * sx > vw - 8) { scale = scale - 1; }
 		int top = vh / 5;
@@ -500,13 +495,13 @@ private:
 			int ink = pass == 0 ? shadow : color;
 			int off = pass == 0 ? 1 : 0;
 			for (int i = 0; i < s.size(); ++i) {
-				string ch = s.substr(i, 1);
+				char ch = s[i];
 				if (!FONT5.has(ch)) { continue; }
 				auto& glyph_rows = FONT5[ch];
 				int gx = x + i * 4 * cw;
 				for (int ry = 0; ry < 5; ++ry) {
 					for (int rx = 0; rx < 3; ++rx) {
-						if (glyph_rows[ry].substr(rx, 1) != "#") { continue; }
+						if (glyph_rows[ry][rx] != '#') { continue; }
 						for (int yy = 0; yy < sy; ++yy) {
 							int py = y + (ry + off) * sy + yy;
 							if (py < 0 || py >= vh) { continue; }

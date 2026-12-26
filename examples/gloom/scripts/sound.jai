@@ -54,14 +54,14 @@ function voice(int wave, float f0, float f1, float secs, float vol, float attack
 }
 
 // b laid over a, starting at sample offset
-function overlay_voice(array<float> a, array<float> b, int offset) -> array<float> {
+function overlay_voice(const array<float>& a, const array<float>& b, int offset) -> array<float> {
 	array<float> out = a;
 	while (out.size() < offset + b.size()) { out.push(0.0); }
 	for (int i = 0; i < b.size(); ++i) { out[offset + i] += b[i]; }
 	return out;
 }
 
-function then_voice(array<float> a, array<float> b) -> array<float> { return overlay_voice(a, b, a.size()); }
+function then_voice(const array<float>& a, const array<float>& b) -> array<float> { return overlay_voice(a, b, a.size()); }
 
 function at_secs(float secs) -> int { return math::itrunc(secs * SFX_RATE); }
 
@@ -136,11 +136,11 @@ function le_bytes(int v, int n) -> string {
 }
 
 // mono 8-bit PCM: the oldest WAV every player opens
-function wav_bytes(array<float> samples) -> string {
+function wav_bytes(const array<float>& samples) -> string {
 	string data = "";
 	for (auto s : samples) {
 		int v = 128 + math::itrunc(s * 100.0);
-		data += to_char(iclamp(v, 1, 255));
+		data += to_char(math::clamp(v, 1, 255));
 	}
 	int n = data.size();
 	return "RIFF" + le_bytes(36 + n, 4) + "WAVEfmt " + le_bytes(16, 4) + le_bytes(1, 2) + le_bytes(1, 2) + le_bytes(SFX_RATE, 4)

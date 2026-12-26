@@ -18,7 +18,7 @@ function tile_at(int x, int y) -> int {
 
 function is_walkable(int x, int y) -> bool { return tile_at(x, y) != TILE_WALL; }
 
-function carve_room(Room room) -> void {
+function carve_room(const Room& room) -> void {
 	for (int ry = room.y; ry < room.y + room.h; ++ry) {
 		for (int rx = room.x; rx < room.x + room.w; ++rx) { G.tiles[idx(rx, ry)] = TILE_FLOOR; }
 	}
@@ -37,9 +37,9 @@ function carve_corridor(int x1, int y1, int x2, int y2) -> void {
 	G.tiles[idx(cx, cy)] = TILE_FLOOR;
 }
 
-function room_center(Room room) -> Spot { return Spot{room.x + room.w / 2, room.y + room.h / 2}; }
+function room_center(const Room& room) -> Spot { return Spot{room.x + room.w / 2, room.y + room.h / 2}; }
 
-function rooms_overlap(Room a, Room b) -> bool {
+function rooms_overlap(const Room& a, const Room& b) -> bool {
 	return a.x - 1 < b.x + b.w && a.x + a.w + 1 > b.x && a.y - 1 < b.y + b.h && a.y + a.h + 1 > b.y;
 }
 
@@ -64,7 +64,7 @@ function generate_floor(int floor) -> FloorPlan {
 		int ry = 1 + RNG.next(MAP_H - rh - 2);
 		Room candidate{rx, ry, rw, rh};
 		bool blocked = false;
-		for (auto other : G.rooms) {
+		for (const auto& other : G.rooms) {
 			if (rooms_overlap(candidate, other)) {
 				blocked = true;
 				break;
@@ -90,7 +90,7 @@ function generate_floor(int floor) -> FloorPlan {
 	return plan;
 }
 
-function place_landmark(int tile, FloorPlan plan) -> void {
+function place_landmark(int tile, const FloorPlan& plan) -> void {
 	if (G.rooms.size() < 2) { return; }
 	for (int attempt = 0; attempt < 20; ++attempt) {
 		Room room = G.rooms[RNG.next(G.rooms.size())];
@@ -201,7 +201,7 @@ function bfs_step(int sx, int sy, int tx, int ty) -> var {
 		if (cur == goal) { break; }
 		int cx = cur % MAP_W;
 		int cy = cur / MAP_W;
-		for (auto d : FOUR_DIRS) {
+		for (const auto& d : FOUR_DIRS) {
 			int nx = cx + d.dx;
 			int ny = cy + d.dy;
 			if (!is_walkable(nx, ny)) { continue; }

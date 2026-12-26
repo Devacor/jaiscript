@@ -44,6 +44,15 @@ public:
 				{"std::vector<int> v;", foreign_word_text(foreign_word::std_namespace)},
 				{"std::string s = \"x\";", foreign_word_text(foreign_word::std_namespace)},
 				{"std::cout << 1;", foreign_word_text(foreign_word::std_namespace)},
+				{"int a = 1, b = 2;", foreign_word_text(foreign_word::multiple_declarators)},
+				{"int a, b;", foreign_word_text(foreign_word::multiple_declarators)},
+				{"void f() { string s = \"x\", t; }", foreign_word_text(foreign_word::multiple_declarators)},
+				{"const int A = 1, B = 2;", foreign_word_text(foreign_word::multiple_declarators)},
+				{"var a = 1, b = 2;", foreign_word_text(foreign_word::multiple_declarators)},
+				{"auto a = max(1, 2), b = 2;", foreign_word_text(foreign_word::multiple_declarators)},
+				{"class C { int a = 1, b = 2; }", foreign_word_text(foreign_word::multiple_declarators)},
+				{"class C { var a, b; }", foreign_word_text(foreign_word::multiple_declarators)},
+				{"for (int i = 0, j = 3; i < j; i++) { }", foreign_word_text(foreign_word::for_multiple_declarators)},
 				{"array<int> a; a.push_back(1);", "no member 'push_back' on 'array<int>': write a.push(v)"},
 				{"array<int> a = [1]; a.pop_back();", "no member 'pop_back' on 'array<int>': write a.pop()"},
 				{"array<int> a; a.emplace_back(1);", "no member 'emplace_back' on 'array<int>': construct the value and push it: a.push(T(args))"},
@@ -59,6 +68,36 @@ public:
 					message = error.what();
 				}
 				check(occurrences(message, r.text) == 1 && occurrences(message, "error:") <= 1, std::string(r.code) + " reported: " + message);
+			}
+			// a for loop's expression initializer keeps the generic text: it declares nothing
+			auto e = make_engine();
+			std::string message;
+			try { e->execute("int i = 0; int j = 0; for (i = 0, j = 1; i < 2; i++) { }"); } catch (const std::exception& error) { message = error.what(); }
+			check(message.find("expected ';' after for loop initializer") != std::string::npos && message.find("declares one") == std::string::npos, message);
+		});
+
+		// C++'s forward declaration names no class JaiScript needs: a class is visible everywhere in its program
+		test("a_forward_class_declaration_is_refused_by_name", [this]() {
+			const auto message = [this](const char* code) {
+				auto e = make_engine();
+				try { e->execute(code); } catch (const std::exception& error) { return std::string(error.what()); }
+				return std::string("ran");
+			};
+			const std::string world = "Hey, silly, this is a scripting language, you don't need to forward declare 'World': a class is visible everywhere in its program";
+			const std::pair<const char*, const char*> refused[] = {
+				{"class World;", "1:12"},
+				{"class World;\nclass World { int n = 0; }\nWorld w;", "1:12"},
+				{"int a = 1;\nnocopy class World;", "2:19"},
+				{"namespace ns { class World; }", "1:27"},
+			};
+			for (const auto& [code, at] : refused) {
+				const std::string got = message(code);
+				check(occurrences(got, world) == 1 && occurrences(got, "error:") == 1 && got.find(std::string(at) + ": error:") != std::string::npos, std::string(code) + " reported: " + got);
+			}
+			// every other malformed class head keeps its own text
+			for (const char* code : {"class World : Base;", "class World int n;", "class World<T>;", "struct World;"}) {
+				const std::string got = message(code);
+				check(got.find("forward declare") == std::string::npos && got.find("error:") != std::string::npos, std::string(code) + " reported: " + got);
 			}
 		});
 

@@ -1,0 +1,988 @@
+-- An incremental asset pipeline. A project of textures, shaders, meshes, materials and scenes lives on a virtual disk.
+-- The pipeline scans the files into a dependency graph, builds what is stale on a farm of cooperative workers (a build
+-- is a coroutine that yields what its steps cost) and keeps the artifacts in a cache keyed by content. A scripted artist
+-- edits the project for many rounds, sometimes breaking it. A build from nothing must then match the incremental one.
+--
+-- An object's fields are private to its class: other code goes through the methods. Plain records are the exception.
+
+local MASK31 <const> = 0x7fffffff
+
+local function class(base)
+	local new_class = {}
+	new_class.__index = new_class
+	if base then setmetatable(new_class, { __index = base }) end
+	return new_class
+end
+
+local function sorted_keys(map)
+	local keys = {}
+	for key in pairs(map) do keys[#keys + 1] = key end
+	table.sort(keys)
+	return keys
+end
+
+local function insert_sorted(keys, key)
+	local i = #keys
+	while i > 0 and key < keys[i] do i = i - 1 end
+	table.insert(keys, i + 1, key)
+end
+
+local function contains(list, value)
+	for _, item in ipairs(list) do
+		if item == value then return true end
+	end
+	return false
+end
+
+local function concat(first, second)
+	local joined = {}
+	for _, item in ipairs(first) do joined[#joined + 1] = item end
+	for _, item in ipairs(second) do joined[#joined + 1] = item end
+	return joined
+end
+
+local Random = class()
+
+function Random.new(seed) return setmetatable({ state = seed & MASK31 }, Random) end
+function Random:next()
+	self.state = (self.state * 1103515245 + 12345) & MASK31
+	return self.state // 65536
+end
+function Random:range(low, high) return low + self:next() % (high - low + 1) end
+function Random:chance(percent) return self:next() % 100 < percent end
+
+local Digest = class()
+
+function Digest.new() return setmetatable({ state = 18652613 }, Digest) end
+function Digest:add(value)
+	self.state = ((self.state ~ (value & MASK31)) * 16777619) & MASK31
+end
+function Digest:add_text(text)
+	for i = 1, #text do self.state = ((self.state ~ text:byte(i)) * 16777619) & MASK31 end
+end
+function Digest:value() return self.state end
+
+local BuildError = class()
+
+function BuildError.new(asset, reason)
+	return setmetatable({ asset = asset, reason = reason }, BuildError)
+end
+
+local VirtualDisk = class()
+
+function VirtualDisk.new() return setmetatable({ files = {}, names = {} }, VirtualDisk) end
+function VirtualDisk:write(path, text)
+	local file = self.files[path]
+	if not file then
+		self.files[path] = { text = text, revision = 1 }
+		insert_sorted(self.names, path)
+	elseif file.text ~= text then
+		file.text = text
+		file.revision = file.revision + 1
+	end
+end
+function VirtualDisk:read(path)
+	local file = self.files[path]
+	if not file then error(BuildError.new(path, "no such file")) end
+	return file.text
+end
+function VirtualDisk:revision(path)
+	local file = self.files[path]
+	return file and file.revision or 0
+end
+function VirtualDisk:paths() return self.names end
+
+-- A source file is a list of statements, one per line: a keyword and its arguments.
+local Document = class()
+
+function Document.new(text)
+	local rows = {}
+	for line in text:gmatch("[^\n]+") do
+		local words = {}
+		for word in line:gmatch("%S+") do words[#words + 1] = word end
+		if #words > 0 then rows[#rows + 1] = words end
+	end
+	return setmetatable({ rows = rows }, Document)
+end
+function Document:statements(keyword)
+	local found = {}
+	for _, row in ipairs(self.rows) do
+		if row[1] == keyword then found[#found + 1] = row end
+	end
+	return found
+end
+-- The words at one position of every statement with the keyword, each once.
+function Document:column(keyword, position)
+	local found = {}
+	for _, row in ipairs(self:statements(keyword)) do
+		if not contains(found, row[position]) then found[#found + 1] = row[position] end
+	end
+	return found
+end
+function Document:word(keyword, fallback)
+	for _, row in ipairs(self.rows) do
+		if row[1] == keyword then return row[2] end
+	end
+	return fallback
+end
+function Document:number(keyword, fallback) return tonumber(self:word(keyword, "")) or fallback end
+
+local Artifact = class()
+
+function Artifact.new(name, digest, bytes)
+	return setmetatable({ asset = name, content = digest, byte_count = bytes, facts = {} }, Artifact)
+end
+function Artifact:name() return self.asset end
+function Artifact:digest() return self.content end
+function Artifact:bytes() return self.byte_count end
+function Artifact:set_fact(key, value) self.facts[key] = value end
+function Artifact:fact(key, fallback) return self.facts[key] or fallback end
+function Artifact:all_facts() return self.facts end
+
+-- What one build sees: its own source and the finished artifacts it depends on.
+local BuildTask = class()
+
+function BuildTask.new(name, content_key, text)
+	return setmetatable({ asset = name, key = content_key, document = Document.new(text), inputs = {} }, BuildTask)
+end
+function BuildTask:cache_key() return self.key end
+function BuildTask:source() return self.document end
+function BuildTask:provide(artifact) self.inputs[artifact:name()] = artifact end
+function BuildTask:result() return self.output end
+function BuildTask:input(name)
+	local artifact = self.inputs[name]
+	if not artifact then error(BuildError.new(self.asset, "missing input " .. name)) end
+	return artifact
+end
+function BuildTask:finish(digest, bytes)
+	self.output = Artifact.new(self.asset, digest:value(), bytes)
+	return self.output
+end
+
+-- A rule knows one kind of asset: which other assets a source names (scan), and how to build it. A build is a coroutine
+-- that yields the cost of each step; each rule's run method is its body.
+local AssetRule = class()
+
+function AssetRule:kind() error("a rule names its kind") end
+function AssetRule:scan() error("a rule scans its sources") end
+function AssetRule:run() error("a rule builds its assets") end
+function AssetRule:build(task) return coroutine.wrap(function() self:run(task) end) end
+
+local TextureRule = class(AssetRule)
+
+function TextureRule.new() return setmetatable({}, TextureRule) end
+function TextureRule:kind() return "texture" end
+function TextureRule:scan() return {} end
+function TextureRule:paint(size, seed, style)
+	local noise = Random.new(seed)
+	local pixels = {}
+	for y = 0, size - 1 do
+		local row = {}
+		for x = 0, size - 1 do
+			if style == "noise" then
+				row[#row + 1] = noise:range(0, 255)
+			elseif style == "checker" then
+				row[#row + 1] = (x // 2 + y // 2) % 2 * 180 + noise:range(0, 60)
+			else
+				row[#row + 1] = (x + y) * 200 // (2 * size) + noise:range(0, 20)
+			end
+		end
+		pixels[#pixels + 1] = row
+	end
+	return pixels
+end
+function TextureRule:shrink(source)
+	local smaller = {}
+	for y = 1, #source, 2 do
+		local row = {}
+		for x = 1, #source, 2 do
+			row[#row + 1] = (source[y][x] + source[y][x + 1] + source[y + 1][x] + source[y + 1][x + 1]) // 4
+		end
+		smaller[#smaller + 1] = row
+	end
+	return smaller
+end
+function TextureRule:run(task)
+	local size = task:source():number("size", 8)
+	local level = self:paint(size, task:source():number("seed", 1), task:source():word("style", "noise"))
+	local digest = Digest.new()
+	local bytes = 0
+	local brightest = 0
+	while true do
+		for _, row in ipairs(level) do
+			for _, pixel in ipairs(row) do
+				digest:add(pixel)
+				brightest = math.max(brightest, pixel)
+			end
+		end
+		bytes = bytes + size * size
+		coroutine.yield(size * size)
+		if size == 1 then break end
+		level = self:shrink(level)
+		size = size // 2
+	end
+	local artifact = task:finish(digest, bytes)
+	artifact:set_fact("brightest", brightest)
+	artifact:set_fact("average", level[1][1])
+end
+
+-- An include file exports its operation costs, those of the files it includes among them.
+local IncludeRule = class(AssetRule)
+
+function IncludeRule.new() return setmetatable({}, IncludeRule) end
+function IncludeRule:kind() return "include" end
+function IncludeRule:scan(source) return source:column("include", 2) end
+function IncludeRule:run(task)
+	local costs = {}
+	for _, row in ipairs(task:source():statements("include")) do
+		for name, cost in pairs(task:input(row[2]):all_facts()) do costs[name] = (costs[name] or 0) + cost end
+		coroutine.yield(4)
+	end
+	for _, row in ipairs(task:source():statements("op")) do
+		costs[row[2]] = (costs[row[2]] or 0) + (tonumber(row[3]) or 1)
+		coroutine.yield(1)
+	end
+	local digest = Digest.new()
+	local names = sorted_keys(costs)
+	for _, name in ipairs(names) do
+		digest:add_text(name)
+		digest:add(costs[name])
+	end
+	local artifact = task:finish(digest, #names * 8)
+	for name, cost in pairs(costs) do artifact:set_fact(name, cost) end
+end
+
+-- A shader is compiled once for every combination of its features.
+local ShaderRule = class(AssetRule)
+
+function ShaderRule.new() return setmetatable({}, ShaderRule) end
+function ShaderRule:kind() return "shader" end
+function ShaderRule:scan(source) return source:column("include", 2) end
+function ShaderRule:compile_variant(variant, features, costs, digest)
+	local instructions = 0
+	for bit = 0, #features - 1 do
+		if (variant >> bit) & 1 ~= 0 then
+			local feature = features[bit + 1]
+			for i = 3, #feature do
+				instructions = instructions + (costs[feature[i]] or 1)
+				digest:add(instructions + bit)
+			end
+		end
+	end
+	return instructions
+end
+function ShaderRule:run(task)
+	local costs = {}
+	for _, row in ipairs(task:source():statements("include")) do
+		for name, cost in pairs(task:input(row[2]):all_facts()) do costs[name] = math.max(costs[name] or 0, cost) end
+	end
+	local features = task:source():statements("feature")
+	local digest = Digest.new()
+	local total = 0
+	local worst = 0
+	for variant = 0, (1 << #features) - 1 do
+		local instructions = self:compile_variant(variant, features, costs, digest)
+		total = total + instructions
+		worst = math.max(worst, instructions)
+		coroutine.yield(1 + instructions // 8)
+	end
+	local artifact = task:finish(digest, total * 4)
+	artifact:set_fact("instructions", worst)
+	artifact:set_fact("variants", 1 << #features)
+end
+
+local Point = class()
+
+function Point.new(x, y, z) return setmetatable({ x = x, y = y, z = z }, Point) end
+function Point:minus(other) return Point.new(self.x - other.x, self.y - other.y, self.z - other.z) end
+function Point:cross(other)
+	return Point.new(self.y * other.z - self.z * other.y, self.z * other.x - self.x * other.z, self.x * other.y - self.y * other.x)
+end
+function Point:length() return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
+
+-- A mesh is a height field: two triangles per cell, with the corners that fall on one place welded together.
+local MeshRule = class(AssetRule)
+
+function MeshRule.new() return setmetatable({}, MeshRule) end
+function MeshRule:kind() return "mesh" end
+function MeshRule:scan() return {} end
+function MeshRule:triangle_area(a, b, c) return b:minus(a):cross(c:minus(a)):length() * 0.5 end
+function MeshRule:run(task)
+	local columns = task:source():number("columns", 6)
+	local rows = task:source():number("rows", 6)
+	local step = task:source():number("step", 100) / 100.0
+	local noise = Random.new(task:source():number("seed", 1))
+	local heights = {}
+	for i = 1, (columns + 1) * (rows + 1) do heights[i] = noise:range(0, 90) end
+	local vertices = {}
+	local welded = {}
+	local indices = {}
+	local function corner(column, row)
+		local key = row * 1000 + column
+		if not welded[key] then
+			welded[key] = #vertices
+			vertices[#vertices + 1] = Point.new(column * step, row * step, heights[row * (columns + 1) + column + 1] / 30.0)
+		end
+		return welded[key]
+	end
+	for row = 0, rows - 1 do
+		for column = 0, columns - 1 do
+			local a = corner(column, row)
+			local b = corner(column + 1, row)
+			local c = corner(column, row + 1)
+			local d = corner(column + 1, row + 1)
+			for _, index in ipairs({ a, b, c, b, d, c }) do indices[#indices + 1] = index end
+		end
+		coroutine.yield(columns * 3)
+	end
+	local area = 0.0
+	local digest = Digest.new()
+	for i = 1, #indices, 3 do
+		local a, b, c = indices[i], indices[i + 1], indices[i + 2]
+		area = area + self:triangle_area(vertices[a + 1], vertices[b + 1], vertices[c + 1])
+		digest:add(a * 7 + b * 3 + c)
+	end
+	coroutine.yield(#indices // 3)
+	digest:add(math.floor(area * 1000.0))
+	local artifact = task:finish(digest, #vertices * 12 + #indices * 2)
+	artifact:set_fact("triangles", #indices // 3)
+	artifact:set_fact("area", math.floor(area * 100.0))
+end
+
+local MaterialRule = class(AssetRule)
+
+function MaterialRule.new() return setmetatable({}, MaterialRule) end
+function MaterialRule:kind() return "material" end
+function MaterialRule:scan(source) return concat(source:column("shader", 2), source:column("map", 3)) end
+function MaterialRule:run(task)
+	local shader = task:input(task:source():word("shader", "?"))
+	local digest = Digest.new()
+	digest:add(shader:digest())
+	local memory = shader:bytes()
+	local shine = 0
+	coroutine.yield(2)
+	for _, row in ipairs(task:source():statements("map")) do
+		local texture = task:input(row[3])
+		digest:add_text(row[2])
+		digest:add(texture:digest())
+		memory = memory + texture:bytes()
+		shine = shine + texture:fact("brightest", 0) - texture:fact("average", 0)
+		coroutine.yield(2)
+	end
+	local artifact = task:finish(digest, 64)
+	artifact:set_fact("memory", memory)
+	artifact:set_fact("cost", shader:fact("instructions", 0) * task:source():number("passes", 1))
+	artifact:set_fact("shine", shine)
+end
+
+-- A scene groups its placements into batches of one mesh and one material and bakes a coarse map of what covers what.
+local SceneRule = class(AssetRule)
+SceneRule.CELLS = 8
+
+function SceneRule.new() return setmetatable({}, SceneRule) end
+function SceneRule:kind() return "scene" end
+function SceneRule:scan(source) return concat(source:column("place", 2), source:column("place", 3)) end
+function SceneRule:run(task)
+	local cells = SceneRule.CELLS
+	local batch_of = {}
+	local batches = {}
+	local coverage = {}
+	for y = 1, cells do
+		coverage[y] = {}
+		for x = 1, cells do coverage[y][x] = 0 end
+	end
+	local step = 0
+	for _, row in ipairs(task:source():statements("place")) do
+		local mesh = task:input(row[2])
+		local material = task:input(row[3])
+		local key = row[2] .. "|" .. row[3]
+		local batch = batch_of[key]
+		if not batch then
+			batch = { key = key, instances = 0, cost = 0 }
+			batch_of[key] = batch
+			batches[#batches + 1] = batch
+		end
+		batch.instances = batch.instances + 1
+		batch.cost = batch.cost + mesh:fact("triangles", 0) + material:fact("cost", 0)
+		local x = tonumber(row[4]) * cells // 1000 + 1
+		local y = tonumber(row[5]) * cells // 1000 + 1
+		coverage[y][x] = coverage[y][x] + mesh:fact("area", 0) // 100
+		step = step + 1
+		if step % 4 == 0 then coroutine.yield(6) end
+	end
+	table.sort(batches, function(a, b)
+		if a.cost ~= b.cost then return a.cost > b.cost end
+		return a.key < b.key
+	end)
+	local digest = Digest.new()
+	local total = 0
+	for _, batch in ipairs(batches) do
+		digest:add_text(batch.key)
+		digest:add(batch.instances * 1000 + batch.cost)
+		total = total + batch.cost
+	end
+	coroutine.yield(#batches)
+	for _, row in ipairs(coverage) do
+		for _, cell in ipairs(row) do digest:add(cell) end
+	end
+	local artifact = task:finish(digest, step * 20 + cells * cells)
+	artifact:set_fact("batches", #batches)
+	artifact:set_fact("cost", total)
+end
+
+local AssetNode = class()
+
+function AssetNode.new(name, rule)
+	return setmetatable({
+		path = name, maker = rule, needs = {}, users = {},
+		revision = 0, stale = true, pending = 0, last_cost = 1, product = nil,
+	}, AssetNode)
+end
+function AssetNode:name() return self.path end
+function AssetNode:rule() return self.maker end
+function AssetNode:inputs() return self.needs end
+function AssetNode:dependents() return self.users end
+function AssetNode:is_stale() return self.stale end
+function AssetNode:mark_stale() self.stale = true end
+function AssetNode:artifact() return self.product end
+function AssetNode:expected_cost() return self.last_cost end
+function AssetNode:is_newer(file_revision) return file_revision ~= self.revision end
+function AssetNode:wait_for(count) self.pending = count end
+function AssetNode:fail() self.product = nil end
+function AssetNode:add_dependent(name) self.users[#self.users + 1] = name end
+function AssetNode:remove_dependent(name)
+	for i, user in ipairs(self.users) do
+		if user == name then
+			table.remove(self.users, i)
+			return
+		end
+	end
+end
+function AssetNode:set_source(file_revision, names)
+	self.revision = file_revision
+	self.needs = names
+end
+function AssetNode:input_ready()
+	self.pending = self.pending - 1
+	return self.pending == 0
+end
+function AssetNode:complete(artifact, cost)
+	self.product = artifact
+	self.stale = false
+	if cost > 0 then self.last_cost = cost end
+end
+
+local AssetGraph = class()
+
+function AssetGraph.new() return setmetatable({ nodes = {}, node_names = {}, rules = {} }, AssetGraph) end
+function AssetGraph:add_rule(folder, rule) self.rules[folder] = rule end
+function AssetGraph:find(name) return self.nodes[name] end
+function AssetGraph:names() return self.node_names end
+function AssetGraph:relink(asset, revision, names)
+	for _, name in ipairs(asset:inputs()) do
+		if self.nodes[name] then self.nodes[name]:remove_dependent(asset:name()) end
+	end
+	local known = {}
+	for _, name in ipairs(names) do
+		if self.nodes[name] then
+			self.nodes[name]:add_dependent(asset:name())
+			known[#known + 1] = name
+		end
+	end
+	asset:set_source(revision, known)
+end
+function AssetGraph:spread_stale(changed)
+	local open = { changed }
+	changed:mark_stale()
+	while #open > 0 do
+		local asset = table.remove(open)
+		for _, name in ipairs(asset:dependents()) do
+			local user = self.nodes[name]
+			if not user:is_stale() then
+				user:mark_stale()
+				open[#open + 1] = user
+			end
+		end
+	end
+end
+-- Brings the graph up to date with the disk and marks what the changed files reach.
+function AssetGraph:scan(disk)
+	local changed = {}
+	for _, path in ipairs(disk:paths()) do
+		if not self.nodes[path] then
+			self.nodes[path] = AssetNode.new(path, self.rules[path:sub(1, 3)])
+			insert_sorted(self.node_names, path)
+		end
+		if self.nodes[path]:is_newer(disk:revision(path)) then changed[#changed + 1] = self.nodes[path] end
+	end
+	for _, asset in ipairs(changed) do
+		local source = Document.new(disk:read(asset:name()))
+		self:relink(asset, disk:revision(asset:name()), asset:rule():scan(source))
+	end
+	for _, asset in ipairs(changed) do self:spread_stale(asset) end
+end
+-- Counts what each stale asset waits for and answers those that wait for nothing.
+function AssetGraph:begin_build()
+	local ready = {}
+	for _, name in ipairs(self:names()) do
+		local asset = self.nodes[name]
+		if asset:is_stale() then
+			local waiting = 0
+			for _, input in ipairs(asset:inputs()) do
+				if self.nodes[input]:is_stale() then waiting = waiting + 1 end
+			end
+			asset:wait_for(waiting)
+			if waiting == 0 then ready[#ready + 1] = asset end
+		end
+	end
+	return ready
+end
+
+local ArtifactCache = class()
+
+function ArtifactCache.new(limit)
+	return setmetatable({
+		entries = {}, held = 0, capacity = limit, clock = 0, hit_count = 0, miss_count = 0, evicted = 0,
+	}, ArtifactCache)
+end
+function ArtifactCache:evict_oldest()
+	local oldest_key
+	local oldest_use = self.clock + 1
+	for key, entry in pairs(self.entries) do
+		if entry.last_use < oldest_use then
+			oldest_use = entry.last_use
+			oldest_key = key
+		end
+	end
+	self.entries[oldest_key] = nil
+	self.held = self.held - 1
+	self.evicted = self.evicted + 1
+end
+function ArtifactCache:lookup(key)
+	self.clock = self.clock + 1
+	local entry = self.entries[key]
+	if not entry then
+		self.miss_count = self.miss_count + 1
+		return nil
+	end
+	self.hit_count = self.hit_count + 1
+	entry.last_use = self.clock
+	return entry.artifact
+end
+function ArtifactCache:store(key, artifact)
+	self.clock = self.clock + 1
+	if not self.entries[key] then self.held = self.held + 1 end
+	self.entries[key] = { artifact = artifact, last_use = self.clock }
+	if self.held > self.capacity then self:evict_oldest() end
+end
+function ArtifactCache:summary()
+	return string.format("%d hits, %d misses, %d evicted, %d held", self.hit_count, self.miss_count, self.evicted, self.held)
+end
+
+local EventBus = class()
+
+function EventBus.new() return setmetatable({ listeners = {} }, EventBus) end
+function EventBus:subscribe(topic, listener)
+	if not self.listeners[topic] then self.listeners[topic] = {} end
+	table.insert(self.listeners[topic], listener)
+end
+function EventBus:publish(topic, event)
+	for _, listener in ipairs(self.listeners[topic] or {}) do listener(event) end
+end
+
+local Telemetry = class()
+
+function Telemetry.new() return setmetatable({ kinds = {}, recent_errors = {} }, Telemetry) end
+function Telemetry:tally(kind)
+	if not self.kinds[kind] then self.kinds[kind] = { built = 0, cached = 0, failed = 0, ticks = 0 } end
+	return self.kinds[kind]
+end
+function Telemetry:attach(bus)
+	bus:subscribe("built", function(event)
+		local entry = self:tally(event.kind)
+		entry.built = entry.built + 1
+		entry.ticks = entry.ticks + event.cost
+	end)
+	bus:subscribe("cached", function(event)
+		local entry = self:tally(event.kind)
+		entry.cached = entry.cached + 1
+	end)
+	bus:subscribe("failed", function(event)
+		local entry = self:tally(event.kind)
+		entry.failed = entry.failed + 1
+		table.insert(self.recent_errors, event.asset)
+		if #self.recent_errors > 3 then table.remove(self.recent_errors, 1) end
+	end)
+end
+function Telemetry:print_table()
+	print(string.format("%-10s%8s%8s%8s%10s", "kind", "built", "cached", "failed", "ticks"))
+	for _, kind in ipairs(sorted_keys(self.kinds)) do
+		local entry = self.kinds[kind]
+		print(string.format("%-10s%8d%8d%8d%10d", kind, entry.built, entry.cached, entry.failed, entry.ticks))
+	end
+	print("last failures: " .. table.concat(self.recent_errors, ", "))
+end
+
+-- The assets that can be built now, the most expensive first (a binary heap).
+local ReadyQueue = class()
+
+function ReadyQueue.new() return setmetatable({ heap = {} }, ReadyQueue) end
+function ReadyQueue:empty() return #self.heap == 0 end
+function ReadyQueue:before(a, b)
+	if a:expected_cost() ~= b:expected_cost() then return a:expected_cost() > b:expected_cost() end
+	return a:name() < b:name()
+end
+function ReadyQueue:swap_items(i, j)
+	local heap = self.heap
+	heap[i], heap[j] = heap[j], heap[i]
+end
+function ReadyQueue:push(asset)
+	local heap = self.heap
+	heap[#heap + 1] = asset
+	local i = #heap
+	while i > 1 do
+		local parent = i // 2
+		if not self:before(heap[i], heap[parent]) then break end
+		self:swap_items(i, parent)
+		i = parent
+	end
+end
+function ReadyQueue:pop()
+	local heap = self.heap
+	local top = heap[1]
+	local last = table.remove(heap)
+	if #heap == 0 then return top end
+	heap[1] = last
+	local i = 1
+	while true do
+		local best = i
+		for child = 2 * i, 2 * i + 1 do
+			if child <= #heap and self:before(heap[child], heap[best]) then best = child end
+		end
+		if best == i then break end
+		self:swap_items(i, best)
+		i = best
+	end
+	return top
+end
+
+local Worker = class()
+
+function Worker.new()
+	return setmetatable({
+		clock = 0, busy_ticks = 0, finished = 0, job_cost = 0, job = nil, task = nil, steps = nil,
+	}, Worker)
+end
+function Worker:is_idle() return self.job == nil end
+function Worker:time() return self.clock end
+function Worker:busy() return self.busy_ticks end
+function Worker:jobs_done() return self.finished end
+function Worker:cost() return self.job_cost end
+function Worker:asset() return self.job end
+function Worker:build_task() return self.task end
+function Worker:wait_until(moment) self.clock = math.max(self.clock, moment) end
+function Worker:assign(asset, build)
+	self.job = asset
+	self.task = build
+	self.job_cost = 0
+	self.steps = asset:rule():build(build)
+end
+-- Runs the job to its next yield; false once the job has ended.
+function Worker:step()
+	local cost = self.steps()
+	if not cost then return false end
+	self.clock = self.clock + cost
+	self.busy_ticks = self.busy_ticks + cost
+	self.job_cost = self.job_cost + cost
+	return true
+end
+function Worker:release()
+	self.job = nil
+	self.task = nil
+	self.steps = nil
+	self.finished = self.finished + 1
+end
+
+local Pipeline = class()
+
+function Pipeline.new(project, worker_count, cache_size)
+	local self = setmetatable({
+		disk = project, graph = AssetGraph.new(), cache = ArtifactCache.new(cache_size), bus = EventBus.new(),
+		ready = ReadyQueue.new(), workers = {}, now = 0,
+	}, Pipeline)
+	self.graph:add_rule("tex", TextureRule.new())
+	self.graph:add_rule("inc", IncludeRule.new())
+	self.graph:add_rule("shd", ShaderRule.new())
+	self.graph:add_rule("msh", MeshRule.new())
+	self.graph:add_rule("mat", MaterialRule.new())
+	self.graph:add_rule("scn", SceneRule.new())
+	for i = 1, worker_count do self.workers[i] = Worker.new() end
+	return self
+end
+function Pipeline:events() return self.bus end
+function Pipeline:content_key(asset, text)
+	local digest = Digest.new()
+	digest:add_text(asset:rule():kind())
+	digest:add_text(asset:name())
+	digest:add_text(text)
+	for _, name in ipairs(asset:inputs()) do
+		local artifact = self.graph:find(name):artifact()
+		digest:add(artifact and artifact:digest() or 1)
+	end
+	return digest:value()
+end
+function Pipeline:complete(asset, artifact, cost)
+	asset:complete(artifact, cost)
+	for _, name in ipairs(asset:dependents()) do
+		local user = self.graph:find(name)
+		if user:is_stale() and user:input_ready() then self.ready:push(user) end
+	end
+end
+-- Takes the next ready asset: a cached one completes at once, any other goes to the worker.
+function Pipeline:start_next(worker)
+	local asset = self.ready:pop()
+	local text = self.disk:read(asset:name())
+	local key = self:content_key(asset, text)
+	local known = self.cache:lookup(key)
+	if known then
+		self.bus:publish("cached", { asset = asset:name(), kind = asset:rule():kind(), cost = 0 })
+		self:complete(asset, known, 0)
+		return
+	end
+	local task = BuildTask.new(asset:name(), key, text)
+	for _, name in ipairs(asset:inputs()) do
+		local artifact = self.graph:find(name):artifact()
+		if artifact then task:provide(artifact) end
+	end
+	worker:assign(asset, task)
+end
+function Pipeline:run_step(worker)
+	local asset = worker:asset()
+	local ok, outcome = pcall(worker.step, worker)
+	if ok and outcome then return end
+	if ok then
+		local artifact = worker:build_task():result()
+		self.cache:store(worker:build_task():cache_key(), artifact)
+		self.bus:publish("built", { asset = asset:name(), kind = asset:rule():kind(), cost = worker:cost() })
+		self:complete(asset, artifact, worker:cost())
+	elseif getmetatable(outcome) == BuildError then
+		asset:fail()
+		self.bus:publish("failed", { asset = outcome.asset, kind = asset:rule():kind(), cost = 0 })
+	else
+		error(outcome, 0)
+	end
+	self.now = worker:time()
+	worker:release()
+end
+function Pipeline:next_busy_worker()
+	local best
+	for _, worker in ipairs(self.workers) do
+		if not worker:is_idle() and (not best or worker:time() < best:time()) then best = worker end
+	end
+	return best
+end
+-- Builds everything stale and answers how many ticks the farm needed.
+function Pipeline:build()
+	local started = self.now
+	self.graph:scan(self.disk)
+	for _, asset in ipairs(self.graph:begin_build()) do self.ready:push(asset) end
+	while true do
+		for _, worker in ipairs(self.workers) do
+			while worker:is_idle() and not self.ready:empty() do
+				worker:wait_until(self.now)
+				self:start_next(worker)
+			end
+		end
+		local worker = self:next_busy_worker()
+		if not worker then break end
+		self:run_step(worker)
+	end
+	for _, worker in ipairs(self.workers) do self.now = math.max(self.now, worker:time()) end
+	return self.now - started
+end
+function Pipeline:stale_count()
+	local count = 0
+	for _, name in ipairs(self.graph:names()) do
+		if self.graph:find(name):is_stale() then count = count + 1 end
+	end
+	return count
+end
+function Pipeline:digests()
+	local result = {}
+	for _, name in ipairs(self.graph:names()) do
+		local artifact = self.graph:find(name):artifact()
+		result[name] = artifact and artifact:digest() or 0
+	end
+	return result
+end
+function Pipeline:total_fact(kind, fact)
+	local total = 0
+	for _, name in ipairs(self.graph:names()) do
+		local asset = self.graph:find(name)
+		if asset:rule():kind() == kind and asset:artifact() then total = total + asset:artifact():fact(fact, 0) end
+	end
+	return total
+end
+function Pipeline:cache_summary() return self.cache:summary() end
+function Pipeline:print_workers()
+	for i, worker in ipairs(self.workers) do
+		local share = 100.0 * worker:busy() / self.now
+		print(string.format("worker %d: %d jobs, busy %.1f%%", i, worker:jobs_done(), share))
+	end
+end
+
+-- Writes the project and plays the artist who keeps changing it.
+local Artist = class()
+Artist.TEXTURES = 36
+Artist.INCLUDES = 6
+Artist.SHADERS = 10
+Artist.MESHES = 18
+Artist.MATERIALS = 28
+Artist.SCENES = 6
+
+function Artist.new(project, seed)
+	return setmetatable({ disk = project, random = Random.new(seed), undo_paths = {}, undo_texts = {}, broken = false }, Artist)
+end
+function Artist:numbered(folder, index) return string.format("%s/item%02d", folder, index) end
+function Artist:any(folder, count) return self:numbered(folder, self.random:range(1, count)) end
+function Artist:texture_text()
+	local random = self.random
+	local styles = { "noise", "checker", "ramp" }
+	return string.format("size %d\nseed %d\nstyle %s\n", 4 << random:range(0, 2), random:range(1, 9000), styles[random:range(1, 3)])
+end
+function Artist:include_text(index)
+	local random = self.random
+	local text = ""
+	if index > 2 then text = "include " .. self:numbered("inc", random:range(1, index - 1)) .. "\n" end
+	for _, name in ipairs({ "mul", "add", "tex", "dot", "pow" }) do
+		if random:chance(60) then text = text .. string.format("op %s %d\n", name, random:range(1, 9)) end
+	end
+	return text
+end
+function Artist:shader_text()
+	local random = self.random
+	local names = { "mul", "add", "tex", "dot", "pow" }
+	local lines = { "include " .. self:any("inc", Artist.INCLUDES) }
+	for _, feature in ipairs({ "base", "shadow", "fog", "skin", "wind" }) do
+		if feature == "base" or not random:chance(30) then
+			local words = { "feature", feature }
+			for _ = random:range(2, 5), 1, -1 do words[#words + 1] = names[random:range(1, 5)] end
+			lines[#lines + 1] = table.concat(words, " ")
+		end
+	end
+	return table.concat(lines, "\n") .. "\n"
+end
+function Artist:mesh_text()
+	local random = self.random
+	return string.format("columns %d\nrows %d\nstep %d\nseed %d\n", random:range(3, 9), random:range(3, 9), random:range(50, 200), random:range(1, 9000))
+end
+function Artist:material_text()
+	local random = self.random
+	local text = "shader " .. self:any("shd", Artist.SHADERS) .. "\n"
+	for _, slot in ipairs({ "albedo", "normal", "mask" }) do
+		if random:chance(75) then text = text .. "map " .. slot .. " " .. self:any("tex", Artist.TEXTURES) .. "\n" end
+	end
+	return text .. string.format("passes %d\n", random:range(1, 3))
+end
+function Artist:scene_text()
+	local random = self.random
+	local lines = {}
+	for i = 1, random:range(30, 60) do
+		lines[i] = string.format("place %s %s %d %d\n", self:any("msh", Artist.MESHES), self:any("mat", Artist.MATERIALS), random:range(0, 999), random:range(0, 999))
+	end
+	return table.concat(lines)
+end
+function Artist:change(path, text)
+	table.insert(self.undo_paths, path)
+	table.insert(self.undo_texts, self.disk:read(path))
+	self.disk:write(path, text)
+end
+function Artist:change_include(index)
+	self:change(self:numbered("inc", index), self:include_text(index))
+end
+function Artist:create_project()
+	local disk = self.disk
+	for i = 1, Artist.TEXTURES do disk:write(self:numbered("tex", i), self:texture_text()) end
+	for i = 1, Artist.INCLUDES do disk:write(self:numbered("inc", i), self:include_text(i)) end
+	for i = 1, Artist.SHADERS do disk:write(self:numbered("shd", i), self:shader_text()) end
+	for i = 1, Artist.MESHES do disk:write(self:numbered("msh", i), self:mesh_text()) end
+	for i = 1, Artist.MATERIALS do disk:write(self:numbered("mat", i), self:material_text()) end
+	for i = 1, Artist.SCENES do disk:write(self:numbered("scn", i), self:scene_text()) end
+end
+function Artist:undo_last()
+	if #self.undo_paths == 0 then return false end
+	local path = table.remove(self.undo_paths)
+	self.disk:write(path, table.remove(self.undo_texts))
+	return true
+end
+-- Makes one change; a change that breaks the build is taken back by the next one.
+function Artist:edit()
+	local dice = self.random:range(1, 100)
+	if self.broken or dice <= 25 then self:undo_last()
+	elseif dice <= 50 then self:change(self:any("tex", Artist.TEXTURES), self:texture_text())
+	elseif dice <= 62 then self:change(self:any("msh", Artist.MESHES), self:mesh_text())
+	elseif dice <= 76 then self:change(self:any("mat", Artist.MATERIALS), self:material_text())
+	elseif dice <= 84 then self:change(self:any("shd", Artist.SHADERS), self:shader_text())
+	elseif dice <= 89 then self:change_include(self.random:range(1, Artist.INCLUDES))
+	elseif dice <= 95 then self:change(self:any("scn", Artist.SCENES), self:scene_text())
+	else self:change(self:any("mat", Artist.MATERIALS), "shader shd/missing\n") end
+	self.broken = not self.broken and dice > 95
+end
+
+local function compare_digests(expected, actual)
+	local different = 0
+	for _, name in ipairs(sorted_keys(expected)) do
+		if actual[name] ~= expected[name] then
+			print(string.format("MISMATCH in %s: %d against %d", name, expected[name], actual[name] or -1))
+			different = different + 1
+		end
+	end
+	return different
+end
+
+local function main()
+	local ROUNDS = 240
+	local disk = VirtualDisk.new()
+	local artist = Artist.new(disk, 2024)
+	artist:create_project()
+
+	local pipeline = Pipeline.new(disk, 4, 400)
+	local telemetry = Telemetry.new()
+	telemetry:attach(pipeline:events())
+
+	print(string.format("first build: %d files, %d ticks", #disk:paths(), pipeline:build()))
+	local checksum = Digest.new()
+	local broken_rounds = 0
+	local block_ticks = 0
+	for round = 1, ROUNDS do
+		for _ = 1, 1 + round % 3 do artist:edit() end
+		local ticks = pipeline:build()
+		block_ticks = block_ticks + ticks
+		if pipeline:stale_count() > 0 then broken_rounds = broken_rounds + 1 end
+		checksum:add(ticks)
+		local digests = pipeline:digests()
+		for _, name in ipairs(pipeline.graph:names()) do checksum:add(digests[name]) end
+		if round % 40 == 0 then
+			print(string.format("rounds to %3d: %6d ticks, %2d stale, scene cost %7d", round, block_ticks, pipeline:stale_count(), pipeline:total_fact("scene", "cost")))
+			block_ticks = 0
+		end
+	end
+	while artist:undo_last() do end
+	print(string.format("undo of everything: %d ticks, %d stale", pipeline:build(), pipeline:stale_count()))
+	print(string.format("rounds with failures: %d", broken_rounds))
+
+	telemetry:print_table()
+	print("cache: " .. pipeline:cache_summary())
+	pipeline:print_workers()
+	print(string.format("triangles %d, batches %d, material memory %d", pipeline:total_fact("mesh", "triangles"),
+		pipeline:total_fact("scene", "batches"), pipeline:total_fact("material", "memory")))
+
+	local fresh = Pipeline.new(disk, 2, 400)
+	local fresh_ticks = fresh:build()
+	local different = compare_digests(fresh:digests(), pipeline:digests())
+	print(string.format("clean rebuild on 2 workers: %d ticks, %d differences", fresh_ticks, different))
+	checksum:add(fresh_ticks + different)
+	print(string.format("checksum %d", checksum:value()))
+end
+
+main()

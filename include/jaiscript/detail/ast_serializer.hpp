@@ -16,9 +16,7 @@
 // u8 answer, outside name count + table indices, u64 key, '<' query count + each query's table index and u8 answer, u8
 // settled), declaration count, node tree.
 // Node encoding: u8 node_type tag (0xFF = null pointer), source_location, fields.
-// Runtime AST patches (identifier slot_index -> SIZE_MAX, outer_slot_plan, cached
-// getter_id) are serialized faithfully: patched state is self-consistent in memory on
-// both backends, so a faithful round trip preserves behavior.
+// A cached getter_id is serialized as it stands: it is self-consistent in memory on both backends.
 
 #include <jaiscript/detail/ast.hpp>
 #include <jaiscript/detail/generics.hpp>
@@ -26,13 +24,13 @@
 #include <jaiscript/detail/environment.hpp>
 #include <jaiscript/detail/map_entry_binding.hpp>
 #include <jaiscript/detail/native_stack.hpp>
+#include <jaiscript/detail/source_loading.hpp>
 #include <jaiscript/detail/string_symbolizer.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <array>
 #include <bit>
 #include <cstring>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace jai::detail {
 
@@ -40,7 +38,7 @@ namespace jai::detail {
     // BUMP THIS on any change to what a parse produces: the serialized bytes and the parse-time semantics baked into the
     // AST (slot assignment, node and token numbers, capture plans). A stale sidecar is reparsed and rewritten (the version
     // check feeds the corrupt-file fallback), so a bump is always safe and a missed one leaves stale caches.
-    inline constexpr uint32_t k_jaibite_version = 76;
+    inline constexpr uint32_t k_jaibite_version = 111;
     // Header flags (u32):
     // bit 0 = the bite was static-checked clean under the SAVING engine's surface —
     // trusted on load only when the registration fingerprint also matches.
@@ -57,29 +55,6 @@ namespace jai::detail {
     // The stamp is trusted only from this checker revision
     inline bool jaibite_stamped_clean(uint32_t flags) {
         return (flags & k_jaibite_flag_checked_clean) && (flags >> 8) == jaibite_checker_revision();
-    }
-    // The source a bite was parsed from: its byte count and a 64-bit hash of its bytes. A disk sibling is valid only for
-    // the source whose identity equals the one it records (never by an mtime ordering); a bite saved without a source
-    // records the empty identity, which no source text has.
-    struct jaibite_source_identity {
-        uint64_t size = 0;
-        uint64_t hash = 0;
-        bool operator==(const jaibite_source_identity&) const = default;
-    };
-    // Each step is a bijection of the running state for a fixed word and of the word for a fixed state, so two texts of
-    // one length that differ in a single word never collide.
-    inline jaibite_source_identity jaibite_identity_of(std::string_view source) {
-        const auto* p = reinterpret_cast<const unsigned char*>(source.data());
-        const size_t n = source.size();
-        uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
-        const auto step = [&h](uint64_t w) { h = (h ^ w) * 0xBF58476D1CE4E5B9ull; h ^= h >> 31; };
-        size_t i = 0;
-        for (; i + 8 <= n; i += 8) { uint64_t w; std::memcpy(&w, p + i, 8); step(w); }
-        uint64_t tail = uint64_t(n - i) << 56;
-        for (size_t k = 0; i + k < n; ++k) { tail |= uint64_t(p[i + k]) << (8 * k); }
-        step(tail);
-        h ^= h >> 30; h *= 0x94D049BB133111EBull; h ^= h >> 31;
-        return { uint64_t(n) + 1, h };
     }
     inline constexpr size_t k_jaibite_header_size = 44;   // magic, version, integrity value, flags, fingerprint, source size, source hash
     inline constexpr size_t k_jaibite_integrity_at = 8;
@@ -158,6 +133,8 @@ namespace jai::detail {
         // cached getter, a symbol interned on first use) is left out, so the key of running code equals the key of the same
         // code freshly parsed
         ast_writer& as_parsed() { as_parsed_ = true; return *this; }
+        // every node written, in the order it is written: the order the reader makes them (copy_body)
+        ast_writer& recording(std::vector<const ast_node*>& written) { recorded_ = &written; return *this; }
 
         // Structural key for one subtree: string table + node encoding, a deterministic
         // pure function of AST structure (symbol ids persist as first-seen table indices,
@@ -179,12 +156,15 @@ namespace jai::detail {
                                        uint32_t flags = 0, jaibite_source_identity source = {}, const jaibite_context* context = nullptr) {
             varint(decls.size());
             for (const auto& d : decls) node(d.get());
-            std::vector<uint64_t> namespace_queries, outside, less_queries;
+            std::vector<uint64_t> namespace_queries, outside, less_queries, spliced;
+            uint64_t spliced_into = 0;
             if (context && !context->empty()) {
                 flags |= k_jaibite_flag_context;
                 for (const auto& q : context->namespace_queries) { namespace_queries.push_back(table_index(q)); }
                 for (const auto& n : context->outside) { outside.push_back(table_index(n)); }
                 for (const auto& q : context->less_queries) { less_queries.push_back(table_index(q)); }
+                for (const auto& s : context->spliced) { spliced.push_back(table_index(s.path)); }
+                if (!spliced.empty()) { spliced_into = table_index(context->spliced_into); }
             }
 
             std::vector<uint8_t> out;
@@ -216,6 +196,17 @@ namespace jai::detail {
                     out.push_back(static_cast<uint8_t>(i < context->less_answers.size() ? context->less_answers[i] : k_less_nothing));
                 }
                 out.push_back(context->less_settled ? 1 : 0);
+                append_varint(out, spliced.size());
+                for (size_t i = 0; i < spliced.size(); ++i) {
+                    append_varint(out, spliced[i]);
+                    fixed_u64(out, context->spliced[i].identity.size);
+                    fixed_u64(out, context->spliced[i].identity.hash);
+                    out.push_back(context->spliced[i].text ? 1 : 0);
+                }
+                if (!spliced.empty()) {
+                    append_varint(out, spliced_into);
+                    fixed_u64(out, context->spliced_ladder);
+                }
             }
             out.insert(out.end(), body_.begin(), body_.end());
             jaibite_seal(out.data(), out.size());
@@ -262,8 +253,15 @@ namespace jai::detail {
         }
         // a program's own frame writes none: its block-scoped slots are re-derived at load (detail::program_slot_pass)
         void slot(size_t s) { varint(s == SIZE_MAX || frame_depth_ == 0 || as_parsed_ ? 0 : uint64_t(s) + 1); }
+        // the names a body takes from the frame it stands in, with their slots there
+        void taken(const std::vector<std::pair<uint64_t, size_t>>& names) {
+            varint(frame_depth_ == 0 ? 0 : names.size());
+            for (size_t i = 0; frame_depth_ != 0 && i < names.size(); ++i) { symbol(names[i].first, UINT64_MAX); slot(names[i].second); }
+        }
         int frame_depth_ = 0;   // the bodies (functions, lambdas, parallel_for) the writer is inside
         bool as_parsed_ = false;
+
+        void noted(const ast_node* n) { u8(include_locations_ && !as_parsed_ ? n->noted : 0); }   // the checker's, so no part of a key
 
         void location(const source_location& loc) {
             if (!include_locations_) {
@@ -339,16 +337,10 @@ namespace jai::detail {
             }
         }
 
-        void outer_slot_plan(const std::vector<std::pair<uint64_t, size_t>>& plan, bool built) {
-            if (as_parsed_) { return; }
-            flag(built);
-            varint(plan.size());
-            for (const auto& [sym, s] : plan) { symbol(sym, UINT64_MAX); slot(s); }
-        }
-
         void node(const ast_node* n) {
             if (!n) { u8(0xFF); return; }
             if (stack_.low()) jaibite_fail("AST nesting too deep");
+            if (recorded_) { recorded_->push_back(n); }
             u8(uint8_t(n->get_type()));
             location(n->location);
             if (n->get_type() >= node_type::expression_stmt) u8(static_cast<const statement*>(n)->check_mode_attr);
@@ -502,8 +494,10 @@ namespace jai::detail {
             auto* e = static_cast<const identifier_expr*>(n);
             str(e->name);
             symbol(e->symbol_id, UINT64_MAX);
-            slot(e->slot_index);
-            flag(e->global_qualified);   // ::name is pure syntax - not re-derivable
+            slot(e->binding.slot_index);
+            // ::name is pure syntax, and whose local the name is the parser's answer: neither is re-derivable
+            u8(uint8_t(int(e->binding.global_qualified) | e->binding.enclosing << 1 | e->binding.region_read << 2));
+            noted(e);
         }
 
         JAI_NOINLINE void write_binary_expr(const ast_node* n) {
@@ -511,6 +505,7 @@ namespace jai::detail {
             node(e->left.get());
             tok(e->op);
             node(e->right.get());
+            noted(e);
         }
 
         JAI_NOINLINE void write_unary_expr(const ast_node* n) {
@@ -530,10 +525,13 @@ namespace jai::detail {
 
         JAI_NOINLINE void write_call_expr(const ast_node* n) {
             auto* e = static_cast<const call_expr*>(n);
+            if (e->stores_argument && as_parsed_) { node(e->arguments[0].get()); return; }
             node(e->callee.get());
             varint(e->arguments.size());
             for (const auto& a : e->arguments) node(a.get());
             u8(e->type_argument_count);
+            u8(static_cast<uint8_t>((e->stores_argument ? 1 : 0) | (e->first_string_literal ? 2 : 0)));
+            noted(e);
         }
 
         JAI_NOINLINE void write_member_expr(const ast_node* n) {
@@ -546,11 +544,11 @@ namespace jai::detail {
             flag(e->is_static);
             flag(e->null_safe);
             flag(e->on_caught);   // the escape-mark pass's, kept for a body copied on its own (a converted closure)
+            noted(e);
         }
 
         JAI_NOINLINE void write_lambda_expr(const ast_node* n) {
             auto* e = static_cast<const lambda_expr*>(n);
-            ++frame_depth_;
             u8(uint8_t(e->default_capture));
             varint(e->captures.size());
             for (const auto& c : e->captures) {
@@ -560,18 +558,15 @@ namespace jai::detail {
                 slot(c.outer_slot);
                 node(c.initializer.get());
             }
+            ++frame_depth_;
             parameters(e->parameters);
             type(e->contextual_return ? type_info_ptr{} : e->return_type);
             node(e->body.get());
+            --frame_depth_;
             varint(e->local_count);
-            outer_slot_plan(e->outer_slot_plan, e->outer_slot_plan_built);
-            varint(e->chained_outer_slots.size());
-            for (const auto& [sym, s] : e->chained_outer_slots) { symbol(sym, UINT64_MAX); slot(s); }
-            varint(e->chained_outer_names.size());
-            for (uint64_t sym : e->chained_outer_names) symbol(sym, UINT64_MAX);
+            taken(e->outer_slots);
             str(e->saved_source);
             flag(e->null_chain);
-            --frame_depth_;
         }
 
         JAI_NOINLINE void write_new_expr(const ast_node* n) {
@@ -615,7 +610,7 @@ namespace jai::detail {
             auto* e = static_cast<const cast_expr*>(n);
             type(e->target);
             u8(static_cast<uint8_t>((e->by_reference ? 1 : 0) | (e->implicit_ref ? 2 : 0) | (e->binding_ref ? 4 : 0) | (e->dynamic ? 8 : 0) |
-                (e->type_value ? 16 : 0) | (e->truth_read ? 32 : 0)));
+                (e->type_value ? 16 : 0) | (e->truth_read ? 32 : 0) | (e->arm_conversion ? 64 : 0)));
             node(e->operand.get());
         }
 
@@ -662,6 +657,7 @@ namespace jai::detail {
             flag(s->is_const);
             node(s->container.get());
             node(s->body.get());
+            noted(s);
         }
 
         JAI_NOINLINE void write_parallel_for_stmt(const ast_node* n) {
@@ -672,8 +668,7 @@ namespace jai::detail {
             parameters(all);
             --frame_depth_;
             varint(s->local_count);
-            varint(s->frame_captures.size());
-            for (const auto& [sym, slot] : s->frame_captures) { symbol(sym, UINT64_MAX); varint(slot); }
+            taken(s->frame_captures);
             node(s->container.get());
             varint(s->extra_containers.size());
             for (const auto& c : s->extra_containers) node(c.get());
@@ -702,9 +697,11 @@ namespace jai::detail {
         JAI_NOINLINE void write_switch_stmt(const ast_node* n) {
             auto* s = static_cast<const switch_stmt*>(n);
             node(s->condition.get());
+            slot(s->subject_slot);
             varint(s->cases.size());
             for (const auto& c : s->cases) node(c.get());
             node(s->default_case.get());
+            varint(s->default_at);
         }
 
         JAI_NOINLINE void write_case_stmt(const ast_node* n) {
@@ -743,6 +740,7 @@ namespace jai::detail {
             parameters(d->parameters);
             type(d->return_type);
             node(d->body.get());
+            --frame_depth_;   // an initializer list stands outside the body's frame, as it is read: the slots the VM's compiler puts into its names are not the parser's
             varint(d->initializers.size());
             for (const auto& init : d->initializers) {
                 str(init.target);
@@ -756,15 +754,17 @@ namespace jai::detail {
             flag(d->is_static);
             flag(d->is_coroutine);
             flag(d->is_nodiscard);
+            flag(d->is_pure);
+            node(d->pure_default.get());
+            varint(d->conversion_spelling);
+            flag(d->is_explicit);
             varint(d->local_count);
-            outer_slot_plan(d->outer_slot_plan, d->outer_slot_plan_built);
             flag(d->instance_stamp != 0);
             if (d->instance_stamp != 0) {
                 fixed_u64(body_, d->instance_stamp);
                 str(d->instance_name);
                 flag(d->method_instance);
             }
-            --frame_depth_;
         }
 
         JAI_NOINLINE void write_class_decl(const ast_node* n) {
@@ -772,6 +772,9 @@ namespace jai::detail {
             str(d->name);
             symbol(d->name_id, UINT64_MAX);
             u8(d->nocopy ? 1 : 0);
+            flag(d->nested);
+            varint(d->nested_types.size());
+            for (const auto& t : d->nested_types) { str(t.name); location(t.location); u8(uint8_t(t.visibility)); }
             varint(d->base_classes.size());
             for (const auto& b : d->base_classes) str(b);
             varint(d->members.size());
@@ -876,6 +879,10 @@ namespace jai::detail {
             for (const auto name : g.member_functions) str(name);
             varint(g.bases.size());
             for (const auto& name : g.bases) str(name);
+            varint(g.imports.size());
+            for (const auto& path : g.imports) str(path);
+            varint(g.class_answers.size());
+            for (const auto& [asked, answer] : g.class_answers) { str(asked); str(answer); }
             location(g.location);
             u8(g.check_mode);
         }
@@ -911,6 +918,7 @@ namespace jai::detail {
             auto* d = static_cast<const enum_decl*>(n);
             str(d->name);
             symbol(d->name_id, UINT64_MAX);
+            u8(d->is_flags ? 1 : 0);
             varint(d->values.size());
             for (size_t i = 0; i < d->values.size(); ++i) {
                 str(d->values[i].first);
@@ -926,12 +934,14 @@ namespace jai::detail {
             varint(d->slot_indices.size());
             for (size_t s : d->slot_indices) slot(s);
             flag(d->is_const);
+            flag(d->is_var);   // the spelling: an auto stays auto, and the checker decides again at load whether its names are vars
             node(d->initializer.get());
         }
 
         const string_symbolizer& symbols_;
         bool include_locations_ = true;
         std::string own_path_;
+        std::vector<const ast_node*>* recorded_ = nullptr;
         std::vector<uint8_t> body_;
         std::vector<std::string> table_;
         std::unordered_map<std::string, uint64_t> table_lookup_;
@@ -969,6 +979,10 @@ namespace jai::detail {
 
         // the function frames the read entered (the context's own frame included): a copied body holding a nested function has more
         size_t frame_count() const noexcept { return frames_.size(); }
+        // every node made, in the order the writer wrote them (copy_body)
+        void recording(std::vector<ast_node*>& made) { recorded_ = &made; }
+        // In-memory engine::clone() round-trip of trusted live ASTs (skips untrusted-file checks)
+        void trusted() noexcept { untrusted_ = false; }
 
         std::vector<declaration_ptr> deserialize(uint64_t& fingerprint_out, uint32_t* flags_out = nullptr, jaibite_context* context_out = nullptr) {
             if (size_ < 8) jaibite_fail("truncated header");
@@ -1026,6 +1040,25 @@ namespace jai::detail {
                     }
                     context.less_settled = flag();
                 }
+                const auto table_name = [this]() {
+                    const uint64_t index = varint();
+                    if (index >= table_.size()) jaibite_fail("context name out of range");
+                    return std::string(table_[size_t(index)]);
+                };
+                const uint64_t spliced = varint();
+                check_count(spliced);
+                for (uint64_t i = 0; i < spliced; ++i) {
+                    source_stamp file;
+                    file.path = table_name();
+                    file.identity.size = fixed_u64();
+                    file.identity.hash = fixed_u64();
+                    file.text = flag();
+                    context.spliced.push_back(std::move(file));
+                }
+                if (spliced) {
+                    context.spliced_into = table_name();
+                    context.spliced_ladder = fixed_u64();
+                }
                 if (context_out) *context_out = std::move(context);
             }
 
@@ -1044,34 +1077,31 @@ namespace jai::detail {
         struct frame_record {
             size_t parent = 0;
             size_t local_count = 0;
-            std::unordered_set<uint64_t> declared;
-            bool allows_parent_slots = true;
             bool supplied = false;   // the copier's context frame, whose count the caller knows
             size_t slots_read = 0;   // the slots the frame's own syntax names
+            size_t names_at = 0;     // where the frame's slots start in validate_program's list
             frame_kind kind = frame_kind::program;
             bool yields = false;     // a yield stands in the frame's own code
         };
         struct slot_record {
             size_t index;
             size_t frame;
-            uint64_t symbol;
-            bool identifier;
+            uint64_t symbol;   // the name that declares the slot or is read from it, UINT64_MAX for none
+            bool declares;
         };
 
-        void track_slot(size_t index, uint64_t symbol, bool identifier = false, bool declares = false) {
+        void track_slot(size_t index, uint64_t symbol, bool declares = false) {
             if (index == SIZE_MAX) { return; }
             ++frames_[current_frame_].slots_read;
-            slots_.push_back({index, current_frame_, symbol, identifier});
-            if (declares) { frames_[current_frame_].declared.insert(symbol); }
+            slots_.push_back({index, current_frame_, symbol, declares});
         }
 
         void enter_frame(const std::vector<parameter>& params, frame_kind kind) {
             const size_t parent = current_frame_;
             current_frame_ = frames_.size();
-            // a named function captures nothing: of a file's frames only a lambda's names a slot of the function around it
-            frames_.push_back({parent, 0, {}, untrusted_ ? kind == frame_kind::lambda : kind != frame_kind::parallel});
+            frames_.push_back({parent});
             frames_.back().kind = kind;
-            for (const auto& p : params) { track_slot(p.slot_index, p.symbol_id, false, true); }
+            for (const auto& p : params) { track_slot(p.slot_index, p.symbol_id, true); }
         }
 
         // As the parser admits it: in a coroutine function's own code (a parallel_for body there included), never in a lambda's,
@@ -1109,7 +1139,8 @@ namespace jai::detail {
 
         // The traversal records every slot with its lexical frame; counts follow bodies on the wire, so the records are
         // validated together, before any marking, checking or compiling pass.
-        checked_result<void> validate_program() const {
+        checked_result<void> validate_program() {
+            size_t named = 0;
             for (size_t i = 1; i < frames_.size(); ++i) {
                 // Each parser-allocated slot is named by encoded syntax; the slack admits the synthetic slots a lowering adds, so a
                 // count never claims storage the file does not describe
@@ -1117,21 +1148,16 @@ namespace jai::detail {
                     return checked_result<void>(make_error_code(runtime_error_code::invalid_operation),
                         "invalid program: local count exceeds encoded storage");
                 }
+                if (untrusted_) { frames_[i].names_at = std::exchange(named, named + frames_[i].local_count); }
+            }
+            // a name's slot is the one its own frame declares it in, so a file names no slot across a function, a lambda or a parallel body
+            std::vector<uint64_t> names(named, UINT64_MAX);
+            for (const auto& slot : slots_) {
+                if (untrusted_ && slot.declares && slot.index < frames_[slot.frame].local_count) { names[frames_[slot.frame].names_at + slot.index] = slot.symbol; }
             }
             for (const auto& slot : slots_) {
-                size_t frame = slot.frame;
-                if (slot.identifier && frames_[frame].declared.find(slot.symbol) == frames_[frame].declared.end()) {
-                    // A parallel body crosses the parser's slot lookup boundary and a named function captures nothing:
-                    // foreign names use environments, never the caller's slots.
-                    if (!frames_[frame].allows_parent_slots) {
-                        return checked_result<void>(make_error_code(runtime_error_code::invalid_operation),
-                            "invalid program: local slot out of range");
-                    }
-                    // As the callable/capture classifier reads it: an identifier not declared in this frame may carry its
-                    // immediate parent's slot (a saved SIZE_MAX patch is never tracked)
-                    frame = frames_[frame].parent;
-                }
-                if (slot.index >= frames_[frame].local_count) {
+                const frame_record& frame = frames_[slot.frame];
+                if (slot.index >= frame.local_count || (untrusted_ && slot.symbol != UINT64_MAX && names[frame.names_at + slot.index] != slot.symbol)) {
                     return checked_result<void>(make_error_code(runtime_error_code::invalid_operation),
                         "invalid program: local slot out of range");
                 }
@@ -1225,6 +1251,18 @@ namespace jai::detail {
             if (v == 0) { return SIZE_MAX; }
             const size_t slot = size_t(v - 1);
             return slot >= remap_from_ ? slot + remap_shift_ : slot;
+        }
+
+        std::vector<std::pair<uint64_t, size_t>> taken() {
+            const uint64_t count = varint();
+            check_count(count);
+            std::vector<std::pair<uint64_t, size_t>> names(count);
+            for (auto& [sym, slot] : names) {
+                sym = symbol_req(symbol(UINT64_MAX));
+                slot = slot_val();
+                track_slot(slot, sym);
+            }
+            return names;
         }
 
         JAI_NOINLINE source_location location() {
@@ -1336,7 +1374,9 @@ namespace jai::detail {
                 p.untyped = flag();
                 p.symbol_id = symbol_req(symbol_beside(name_at, UINT64_MAX));
                 p.slot_index = slot_val();
+                enter_frame({}, frame_kind::parallel);   // a default runs in its call's frame: none of the slots around it is its own
                 p.default_value = expr_opt();
+                leave_frame(0);
                 params.push_back(std::move(p));
             }
             return params;
@@ -1346,18 +1386,6 @@ namespace jai::detail {
         void check_parameter_slots(const std::vector<parameter>& params) const {
             for (size_t i = 0; untrusted_ && i < params.size(); ++i) {
                 if (params[i].slot_index != i) jaibite_fail("invalid program: a parameter's slot does not match its position");
-            }
-        }
-
-        void outer_slot_plan(std::vector<std::pair<uint64_t, size_t>>& plan, bool& built) {
-            built = flag();
-            uint64_t n = varint();
-            check_count(n);
-            for (uint64_t i = 0; i < n; ++i) {
-                uint64_t sym = symbol_req(symbol(UINT64_MAX));
-                size_t s = slot_val();
-                plan.emplace_back(sym, s);
-                track_slot(s, sym);
             }
         }
 
@@ -1478,7 +1506,10 @@ namespace jai::detail {
             if (check_mode_attr > check_mode_attr_strict) jaibite_fail("corrupt check mode attribute");
             static constexpr std::array<construct_reader, k_construct_tags> readers = construct_readers();
             if (tag >= k_construct_tags || !readers[tag]) corrupt_node_tag(static_cast<node_type>(tag));
+            const size_t recorded_at = recorded_ ? recorded_->size() : 0;
+            if (recorded_) { recorded_->push_back(nullptr); }
             ast_node_ptr result = (this->*readers[tag])(loc);
+            if (recorded_) { (*recorded_)[recorded_at] = result.get(); }
             if (check_mode_attr && result) static_cast<statement*>(result.get())->check_mode_attr = check_mode_attr;
             return result;
         }
@@ -1487,12 +1518,12 @@ namespace jai::detail {
         [[noreturn]] JAI_NOINLINE static void corrupt_node_tag(node_type kind) { jaibite_fail("corrupt node tag " + std::to_string(int(kind))); }
 
         JAI_NOINLINE ast_node_ptr read_break_stmt(const source_location& loc) {
-            if (breakable_ == 0) jaibite_fail("invalid program: 'break' outside a loop or switch");
+            if (breakable_ == 0 && untrusted_) jaibite_fail("invalid program: 'break' outside a loop or switch");
             return std::make_shared<break_stmt>(loc);
         }
 
         JAI_NOINLINE ast_node_ptr read_continue_stmt(const source_location& loc) {
-            if (continuable_ == 0) jaibite_fail("invalid program: 'continue' outside a loop");
+            if (continuable_ == 0 && untrusted_) jaibite_fail("invalid program: 'continue' outside a loop");
             return std::make_shared<continue_stmt>(loc);
         }
 
@@ -1523,18 +1554,23 @@ namespace jai::detail {
             std::string_view name = interned(name_at).second;
             uint64_t sym = symbol_req(symbol_beside(name_at, UINT64_MAX));
             auto e = std::make_shared<identifier_expr>(loc, name, sym);
-            e->slot_index = slot_val();
-            e->global_qualified = flag();
-            if (capture_slots_ && !e->global_qualified) {
-                if (auto it = capture_slots_->find(sym); it != capture_slots_->end()) { e->slot_index = it->second; }
+            e->binding.slot_index = slot_val();
+            const uint8_t whose = flags(7);
+            e->binding.global_qualified = whose & 1;
+            e->binding.enclosing = whose & 2;
+            e->binding.region_read = whose & 4;
+            e->noted = u8();
+            if (capture_slots_ && e->binding.slot_index == SIZE_MAX && !e->binding.global_qualified) {
+                if (auto it = capture_slots_->find(sym); it != capture_slots_->end()) { e->binding.slot_index = it->second; e->binding.enclosing = false; }
             }
-            track_slot(e->slot_index, sym, true);
+            track_slot(e->binding.slot_index, sym);
             return e;
         }
 
         JAI_NOINLINE ast_node_ptr read_binary_expr(const source_location& loc) {
             ast_node_ptr result = binary_head(loc, expr_req());
             static_cast<binary_expr*>(result.get())->right = expr_req();
+            result->noted = u8();
             return result;
         }
 
@@ -1570,6 +1606,11 @@ namespace jai::detail {
             auto callee = expr_req();
             auto e = std::make_shared<call_expr>(loc, callee, expr_list());
             e->type_argument_count = u8();
+            const uint8_t call_flags = flags(3);
+            e->stores_argument = (call_flags & 1) != 0;
+            e->first_string_literal = (call_flags & 2) != 0;
+            if (e->stores_argument && (e->arguments.size() != 1 || callee->get_type() != node_type::identifier_expr)) jaibite_fail("invalid program: a store's construction");
+            e->noted = u8();
             if (e->type_argument_count > e->arguments.size()) jaibite_fail("invalid program: a call's type arguments");
             for (size_t i = 0; untrusted_ && i < e->type_argument_count; ++i) {
                 const expression* argument = e->arguments[i].get();
@@ -1600,6 +1641,7 @@ namespace jai::detail {
             e->getter_id = getter_id;
             e->null_safe = flag();
             e->on_caught = flag();
+            e->noted = u8();
             return e;
         }
 
@@ -1631,20 +1673,7 @@ namespace jai::detail {
             }
             e->local_count = size_t(varint());
             leave_frame(e->local_count);
-            bool built = false;
-            outer_slot_plan(e->outer_slot_plan, built);
-            e->outer_slot_plan_built = built;
-            uint64_t nchain = varint();
-            check_count(nchain);
-            for (uint64_t i = 0; i < nchain; ++i) {
-                uint64_t sym = symbol_req(symbol(UINT64_MAX));
-                size_t s = slot_val();
-                e->chained_outer_slots.emplace_back(sym, s);
-                track_slot(s, sym);
-            }
-            uint64_t nnames = varint();
-            check_count(nnames);
-            for (uint64_t i = 0; i < nnames; ++i) e->chained_outer_names.push_back(symbol_req(symbol(UINT64_MAX)));
+            e->outer_slots = taken();
             e->saved_source = view();
             e->null_chain = flag();
             return e;
@@ -1708,13 +1737,14 @@ namespace jai::detail {
 
         JAI_NOINLINE ast_node_ptr read_cast_expr(const source_location& loc) {
             auto target = type();
-            const uint8_t cast_flags = flags(63);
+            const uint8_t cast_flags = flags(127);
             auto e = std::make_shared<cast_expr>(loc, target, (cast_flags & 1) != 0, expr_req());
             e->implicit_ref = (cast_flags & 2) != 0;
             e->binding_ref = (cast_flags & 4) != 0;
             e->dynamic = (cast_flags & 8) != 0;
             e->type_value = (cast_flags & 16) != 0;
             e->truth_read = (cast_flags & 32) != 0;
+            e->arm_conversion = (cast_flags & 64) != 0;
             return e;
         }
 
@@ -1765,7 +1795,8 @@ namespace jai::detail {
             auto body = [&] { auto scope = loop_body(); return stmt_req(); }();
             auto s = std::make_shared<range_for_stmt>(loc, et, vname, vid, is_ref, is_const, cont, body);
             s->variable_slot_index = vslot;
-            track_slot(vslot, vid, false, true);
+            s->noted = u8();
+            track_slot(vslot, vid, true);
             stamp_map_entry_bindings(*s, symbols_);
             return s;
         }
@@ -1774,15 +1805,7 @@ namespace jai::detail {
             auto params = parameters();
             if (params.empty()) jaibite_fail("invalid program: parallel_for has no loop variable");
             size_t locals = size_t(varint());
-            const uint64_t frame_capture_count = varint();
-            check_count(frame_capture_count);
-            std::vector<std::pair<uint64_t, size_t>> frame_captures;
-            for (uint64_t i = 0; i < frame_capture_count; ++i) {
-                const uint64_t sym = symbol_req(symbol(UINT64_MAX));
-                const size_t slot = size_t(varint());
-                track_slot(slot, sym);
-                frame_captures.emplace_back(sym, slot);
-            }
+            auto frame_captures = taken();
             auto cont = expr_req();
             auto extras = expr_list();
             if (extras.size() + 1 != params.size()) jaibite_fail("invalid program: parallel_for zips one array per loop variable");
@@ -1812,7 +1835,7 @@ namespace jai::detail {
             auto s = std::make_shared<try_stmt>(loc, try_blk, catch_blk, catch_var);
             s->catch_var_id = catch_id;
             s->catch_slot_index = catch_slot;
-            track_slot(catch_slot, catch_id, false, true);
+            track_slot(catch_slot, catch_id, true);
             const uint64_t clause_count = varint();
             if (clause_count > remaining()) { jaibite_fail("corrupt catch clause count"); }
             for (uint64_t i = 0; i < clause_count; ++i) { s->clause_types.push_back(str()); }
@@ -1821,6 +1844,8 @@ namespace jai::detail {
 
         JAI_NOINLINE ast_node_ptr read_switch_stmt(const source_location& loc) {
             auto s = std::make_shared<switch_stmt>(loc, expr_req());
+            s->subject_slot = slot_val();
+            track_slot(s->subject_slot, UINT64_MAX);
             auto cases = switch_body();
             uint64_t n = varint();
             check_count(n);
@@ -1834,6 +1859,8 @@ namespace jai::detail {
                 if (def->get_type() != node_type::default_stmt) jaibite_fail("expected default statement node");
                 s->default_case = std::static_pointer_cast<default_stmt>(def);
             }
+            s->default_at = static_cast<size_t>(varint());
+            if (s->default_at > s->cases.size()) jaibite_fail("invalid program: default label out of range");
             return s;
         }
 
@@ -1880,7 +1907,7 @@ namespace jai::detail {
             d->is_inline = flag();
             d->is_const = flag();
             d->slot_index = slot_val();
-            track_slot(d->slot_index, nid, false, true);
+            track_slot(d->slot_index, nid, true);
             return d;
         }
 
@@ -1918,11 +1945,14 @@ namespace jai::detail {
             d->is_coroutine = flag();
             if (frames_[body_frame].yields && !d->is_coroutine) jaibite_fail("invalid program: 'yield' outside a coroutine function");
             d->is_nodiscard = flag();
+            d->is_pure = flag();
+            d->pure_default = expr_opt();
+            const uint64_t conversion = varint();
+            if (conversion > detail::conversion_string) { jaibite_fail("corrupt conversion spelling"); }
+            d->conversion_spelling = static_cast<uint8_t>(conversion);
+            d->is_explicit = flag();
             d->local_count = size_t(varint());
             frames_[body_frame].local_count = d->local_count;
-            bool built = false;
-            outer_slot_plan(d->outer_slot_plan, built);
-            d->outer_slot_plan_built = built;
             if (flag()) {
                 d->instance_stamp = fixed_u64();
                 d->instance_name = view();
@@ -1937,20 +1967,32 @@ namespace jai::detail {
             uint64_t nid = symbol_req(symbol_beside(name_at, UINT64_MAX));
             auto d = std::make_shared<class_decl>(loc, name, nid);
             d->nocopy = flag();
+            const auto visibility = [&] {
+                const uint8_t vis = u8();
+                if (vis > uint8_t(class_decl::Protected)) jaibite_fail("corrupt member visibility");
+                return static_cast<class_decl::member_visibility>(vis);
+            };
+            d->nested = flag();
+            uint64_t types = varint();
+            check_count(types);
+            for (; types > 0; --types) {
+                const std::string_view type_name = view();
+                const source_location at = location();
+                d->nested_types.push_back({type_name, at, visibility()});
+            }
             uint64_t nb = varint();
             check_count(nb);
             for (uint64_t i = 0; i < nb; ++i) d->base_classes.push_back(view());
             uint64_t nm = varint();
             check_count(nm);
             for (uint64_t i = 0; i < nm; ++i) {
-                uint8_t vis = u8();
-                if (vis > uint8_t(class_decl::Protected)) jaibite_fail("corrupt member visibility");
+                const auto vis = visibility();
                 auto member_decl = decl_req();
                 if (member_decl->get_type() != node_type::variable_decl &&
                     member_decl->get_type() != node_type::function_decl && member_decl->get_type() != node_type::generic_decl) {
                     jaibite_fail("invalid program: class member must be a variable or function declaration");
                 }
-                d->members.push_back({ static_cast<class_decl::member_visibility>(vis), member_decl });
+                d->members.push_back({ vis, member_decl });
             }
             if (flag()) { d->instance_stamp = fixed_u64(); }
             d->method_instances = flag();
@@ -2072,6 +2114,13 @@ namespace jai::detail {
             member_names(g->member_variables);
             member_names(g->member_functions);
             member_names(g->bases);
+            member_names(g->imports);
+            uint64_t answers = varint();
+            check_count(answers);
+            for (; answers > 0; --answers) {
+                std::string asked(view());
+                g->class_answers.emplace(std::move(asked), view());
+            }
             g->location = location();
             g->check_mode = u8();
             if (g->check_mode > check_mode_attr_strict) jaibite_fail("corrupt check mode attribute");
@@ -2117,6 +2166,7 @@ namespace jai::detail {
             std::string_view name = interned(name_at).second;
             uint64_t nid = symbol_req(symbol_beside(name_at, UINT64_MAX));
             auto d = std::make_shared<enum_decl>(loc, name, nid);
+            d->is_flags = u8() != 0;
             uint64_t n = varint();
             check_count(n);
             for (uint64_t i = 0; i < n; ++i) {
@@ -2147,12 +2197,14 @@ namespace jai::detail {
             std::vector<size_t> slots;
             for (uint64_t i = 0; i < ns; ++i) slots.push_back(slot_val());
             const bool is_const = flag();
+            const bool is_var = flag();
             auto d = std::make_shared<destructuring_decl>(loc, expr_req());
             d->is_const = is_const;
+            d->is_var = is_var;
             d->names = std::move(names);
             d->slot_indices = std::move(slots);
             for (size_t i = 0; i < d->slot_indices.size(); ++i) {
-                track_slot(d->slot_indices[i], d->names[i].second, false, true);
+                track_slot(d->slot_indices[i], d->names[i].second, true);
             }
             return d;
         }
@@ -2185,7 +2237,29 @@ namespace jai::detail {
         size_t remap_from_ = SIZE_MAX;
         size_t remap_shift_ = 0;
         const std::unordered_map<uint64_t, size_t>* capture_slots_ = nullptr;
+        std::vector<ast_node*>* recorded_ = nullptr;
     };
+
+    // Each copy takes what the parser's passes and the checker stamped on its original and the serializer leaves out (proofs, const
+    // verdicts, resolutions, an auto declaration's checked type), node by node in the one order both walks take; trees of other shapes
+    // take nothing (type_checker.cpp)
+    void copy_checker_stamps(const std::vector<const ast_node*>& originals, const std::vector<ast_node*>& copies);
+
+    // A trusted in-memory copy of a body (a converted closure's, the parallel copier's): the serializer's copy under the frame context,
+    // carrying its original's stamps; frames: the function frames the read entered
+    inline std::vector<declaration_ptr> copy_body(const std::vector<declaration_ptr>& decls, engine* eng, const string_symbolizer& symbols,
+                                                  const ast_frame_context& context, size_t* frames = nullptr) {
+        std::vector<const ast_node*> originals;
+        const std::vector<uint8_t> bytes = ast_writer(symbols).in_body().recording(originals).serialize(decls, 0);
+        std::vector<ast_node*> copies;
+        ast_reader reader(bytes.data(), bytes.size(), eng, &context);
+        reader.recording(copies);
+        uint64_t fingerprint = 0;
+        std::vector<declaration_ptr> result = reader.deserialize(fingerprint);
+        if (frames) { *frames = reader.frame_count(); }
+        copy_checker_stamps(originals, copies);
+        return result;
+    }
 
     // own_path: the unit's source path as its nodes are stamped; pass the same spelling to
     // deserialize_jaibite (the path the bite is loaded under) and the file may move.

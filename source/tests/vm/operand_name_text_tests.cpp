@@ -129,6 +129,21 @@ public:
 			});
 		});
 
+		// A null function keeps its declared type; the text says null, as for a var's and a field's
+		test("a_null_function_is_called_null", [this]() {
+			check_cases(prelude() + "function gf = null;\nint kept(int x) { return x; }\nclass Held { function f = null; static function s = null; }\nnamespace fns { function nf = null; }\n", {
+				{"return gf(1);", "Cannot call 'gf': it is null, not a function"},
+				{"return gf(add(add(1, 2), 3));", "Cannot call 'gf': it is null, not a function"},
+				{"function l = null; return l(1);", "Cannot call 'l': it is null, not a function"},
+				{"function<int(int)> l = null; return l(add(1, 2));", "Cannot call 'l': it is null, not a function"},
+				{"function l = kept; int n = l(1); l = null; return n + l(1);", "Cannot call 'l': it is null, not a function"},
+				{"Held h; return h.f(1);", "Cannot call 'f': it is null, not a function"},
+				{"return Held::s(add(1, 2));", "Cannot call 's': it is null, not a function"},
+				{"return fns::nf(1);", "Cannot call 'nf': it is null, not a function"},
+				{"array<function> fs; fs.resize(1); return fs[0](1);", "Cannot call null: it is not a function"},
+			});
+		});
+
 		// A value no call takes is named by its type, whichever it is: the texts read "invalid" for a utf8_string and every math
 		// kind, and the VM, which keeps a typed math local as its components, named no callee at all there
 		test("a_called_value_is_named_by_its_type_whatever_holds_it", [this]() {

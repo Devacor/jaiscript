@@ -151,6 +151,21 @@ routes.post("/items/nested", (spider::request req) => {
 	return spider::json({"thrown": thrown, "outer": db.value("SELECT COUNT(*) FROM items WHERE name = 'outer'"),
 		"inner": db.value("SELECT COUNT(*) FROM items WHERE name = 'inner'"), "open": db.in_transaction()});
 });
+namespace Stock { class Short { string item = ""; Short(string s) { item = s; } } }
+routes.post("/items/typed-throw", (spider::request req) => {
+	string caught = "none";
+	try {
+		db.transaction(() => {
+			db.execute("INSERT INTO items (name, qty) VALUES (?, ?)", "typed", 1);
+			throw Stock::Short("y");
+		});
+	} catch (Stock::Short s) {
+		caught = "typed " + s.item;
+	} catch (e) {
+		caught = "untyped " + to_string(e);
+	}
+	return spider::json({"caught": caught, "count": db.value("SELECT COUNT(*) FROM items WHERE name = 'typed'")});
+});
 routes.get("/sql-error", (spider::request req) => db.query("SELECT * FROM missing_table"));
 db.execute("CREATE TABLE IF NOT EXISTS kinds (v)");
 routes.get("/sql/in", (spider::request req) => db.query("SELECT name FROM items WHERE qty IN (?) ORDER BY name", [101, 102]));

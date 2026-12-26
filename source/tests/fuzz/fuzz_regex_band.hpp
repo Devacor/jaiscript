@@ -71,8 +71,9 @@ namespace jai::fuzz {
 				case 8: { ++groups_; return "(" + alternation(depth - 1) + ")"; }
 				case 9: {
 					++groups_;
-					group_names_.push_back("g" + std::to_string(groups_));
-					return "(?<" + group_names_.back() + ">" + alternation(depth - 1) + ")";
+					const std::string name = "g" + std::to_string(groups_);
+					group_names_.push_back(name);
+					return "(?<" + name + ">" + alternation(depth - 1) + ")";
 				}
 				case 10: return "(?:" + alternation(depth - 1) + ")";
 				default: return std::string("(?") + (rng_.chance(50) ? "i" : "s") + ":" + alternation(depth - 1) + ")";

@@ -265,7 +265,7 @@ public:
                 e->set_backend(use_vm ? jai::backend_type::vm : jai::backend_type::interpreter);
                 e->execution_budget(0);
                 jai::stdlib::register_all(e);
-                try { out[idx] = e->execute(src).to_string(); }
+                try { out[idx] = execute_units(*e, src).to_string(); }
                 catch (const std::exception& ex) { out[idx] = std::string("ERROR: ") + ex.what(); }
                 ++idx;
             }
@@ -591,7 +591,7 @@ public:
                 w.v = 40;
                 var h = w.gen();
                 var a = h.next();
-                class W { int v = 1; string extra = "e"; coroutine int gen() { yield 8; return 0; } }
+                @@ class W { int v = 1; string extra = "e"; coroutine int gen() { yield 8; return 0; } }
                 var b = h.next();
                 `${to_string(a)}|${to_string(b)}|${w.extra}`
             )", "40|41|e", "field added mid-suspension: old body continues on stable storage");
@@ -601,7 +601,7 @@ public:
                 w.v = 40;
                 var h = w.gen();
                 var a = h.next();
-                class W { string v = ""; coroutine var gen() { yield 8; return 0; } }
+                @@ class W { string v = ""; coroutine var gen() { yield 8; return 0; } }
                 var b = to_string(h.next());
                 `${to_string(a)}|${b}|${w.v}`
             )", "40|string|40", "retype mid-suspension: old body sees the converted value");
@@ -686,7 +686,7 @@ public:
                 w.v = 40;
                 w.co = w.gen();
                 var a = w.co.next();
-                class W { var co = null; int v = 1; string extra = "e"; coroutine int gen() { yield 8; return 0; } }
+                @@ class W { var co = null; int v = 1; string extra = "e"; coroutine int gen() { yield 8; return 0; } }
                 var b = w.co.next();
                 var h2 = w.gen();
                 to_string(a) + "|" + to_string(b) + "|" + w.extra + "|" + to_string(h2.next())
@@ -1084,6 +1084,7 @@ public:
                 } catch (const std::exception& ex) { out[idx] = ex.what(); }
                 check_true(out[idx].find("Script execution budget exceeded") != std::string::npos,
                            std::string(use_vm ? "vm" : "interp") + ": the budget error is terminal inside a resumed coroutine (got: " + out[idx] + ")");
+                e->execution_budget(jai::foundry::k_test_budget_seconds);
                 check_eq(static_cast<script_int>(4), e->execute("2 + 2").as<script_int>());
                 ++idx;
             }
@@ -1243,6 +1244,18 @@ public:
                 "1|null|7", "a yield nested inside another yield operand");
         });
 
+        test("yield_in_a_lambdas_capture_initializer", [this, both_drained]() {
+            both_drained("coroutine int gen() { auto f = [m = yield 1]() { return m == null ? 4 : 0; }; return f(); }\nauto h = gen(); drain(h)",
+                "1|4", "the statement goes on with the lambda it makes");
+            both_drained("coroutine int gen() { int a = 2; auto f = [a, m = yield 1, n = a + 1, k = yield 3]() { return a * 10 + n; }; a = 9; return f(); }\nauto h = gen(); drain(h)",
+                "1|3|23", "initializers on both sides of a yield");
+            both_drained("int nz(var v) { return v == null ? 5 : 0; }\ncoroutine int gen() { return [m = nz(yield 1)]() { return m * 2; }(); }\nauto h = gen(); drain(h)",
+                "1|10", "a lambda called where it is made");
+            both_drained("string log = \"\";\nint one() { log += \"1\"; return 1; }\ncoroutine int gen() { var a = [one(), [n = one(), m = yield 2]() { return n; }]; return a[0] + a[1](); }\n"
+                         "auto h = gen(); drain(h) + \"#\" + log",
+                "2|2#11", "in an array literal, each initializer once");
+        });
+
         test("yield_in_literals_and_stores", [this, both_drained]() {
             both_drained("string log = \"\";\nint one() { log += \"1\"; return 1; }\nint nz(var v) { return v == null ? 5 : 0; }\n"
                          "coroutine int gen() { var a = [one(), nz(yield 1)]; return a[0] * 10 + a[1]; }\n"
@@ -1308,6 +1321,14 @@ public:
             std::string r2 = check_parity("coroutine int gen() { int nested() { yield 1; return 2; } return nested(); }\n1", "yield inside a nested function in a coroutine");
             check_true(r2.find("yield can only be used inside a coroutine function") != std::string::npos,
                        "yield in a nested function body is a parse error on both backends: " + r2);
+            for (const char* src : {"coroutine int gen(int a = yield 5) { yield a; return 1; }\n1",
+                                    "class A { coroutine int gen(int a = yield 5) { yield a; return 1; } }\n1",
+                                    "coroutine int gen() { auto f = [](int a = yield 5) { return a; }; yield f(); return 1; }\n1",
+                                    "coroutine int gen() { int f(int a = yield 5) { return a; } yield f(); return 1; }\n1"}) {
+                const std::string got = check_parity(src, src);
+                check_true(got.find("yield can only be used inside a coroutine function") != std::string::npos, std::string("a default argument is no part of the body: ") + src + ": " + got);
+            }
+            both_drained("coroutine int gen() { auto f = [](int a = 5) { return a; }; yield f(); return 1; }\nauto h = gen(); drain(h)", "5|1", "a yield behind a default");
         });
 
         test("static_member_store_rhs_runs_once", [this, both_drained]() {
@@ -1598,6 +1619,103 @@ public:
             )", "1/2/1/9/2", "completion values copy globals and move the body's own locals");
         });
 
+        test("a_coroutine_handle_in_a_var_is_of_no_class", [this]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"try { Q q = v; print(q); } catch (e) { print(e); }", "Cannot initialize 'q' (declared Q) with coroutine<int>"},
+                {"try { qs.push(v); } catch (e) { print(qs.size()); }", "0"},
+                {"try { shared_ptr<Q> h = v; print(h == null); } catch (e) { print(\"refused\"); }", "refused"},
+                {"try { throw v; } catch (Q q) { print(\"Q\"); } catch (shared_ptr<Q> q) { print(\"handle\"); } catch (coroutine<string> c) { print(\"words\"); } catch (coroutine<int> c) { print(\"ints\"); }", "ints"},
+                {"coroutine<int> c = v; print(c.next());", "1"},
+            }, "class Q { int n = 1; }\narray<Q> qs;\ncoroutine int ints() { yield 1; }\nvar v = ints();\n");
+        });
+
+        const std::string copied_classes = "class K { array<int> ps; int id = 0; K() {} K(const K& o) { ps = o.ps; id = o.id + 1; print(\"copy\"); } ~K() { print(\"d\", id); } } class M { K k; } "
+                                           "class V { var v; array<int> ps; } class N { array<int> ps; int id = 0; ~N() { print(\"d\", id); } }\n";
+        test("a_by_value_argument_is_copied_at_the_call", [copied_classes]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"coroutine int co(K p) { yield p.ps.size(); yield p.id; } void go() { K a; auto h = co(a); print(\"called\"); a.ps.push(1); print(h.next(), h.next()); print(\"end\"); } go();", "copy\ncalled\n01\nend\nd1\nd0"},
+                {"coroutine int co(M p) { yield p.k.ps.size(); yield p.k.id; } void go() { M a; auto h = co(a); print(\"called\"); a.k.ps.push(1); print(h.next(), h.next()); print(\"end\"); } go();", "copy\ncalled\n01\nend\nd1\nd0"},
+                {"coroutine int co(array<K> p) { yield p.size(); yield p[0].id; } void go() { array<K> a; a.push(K()); print(\"made\"); auto h = co(a); print(\"called\"); a.push(K()); print(h.next(), h.next()); print(\"end\"); } go();", "copy\nd0\nmade\ncopy\ncalled\ncopy\nd0\n12\nend\nd2\nd1\nd1"},
+                {"coroutine int co(auto p) { yield p.ps.size(); yield p.id; } void go() { K a; auto h = co(a); print(\"called\"); a.ps.push(1); print(h.next(), h.next()); print(\"end\"); } go();", "copy\ncalled\n01\nend\nd1\nd0"},
+                {"coroutine int co(var p) { yield p.ps.size(); yield p.id; } void go() { K a; auto h = co(a); print(\"called\"); a.ps.push(1); print(h.next(), h.next()); print(\"end\"); } go();", "copy\ncalled\n01\nend\nd1\nd0"},
+                {"class C { coroutine int co(K p) { yield p.ps.size(); } static coroutine int st(K p) { yield p.ps.size(); } } void go() { C c; K a; auto h = c.co(a); auto g = C::st(a); print(\"called\"); a.ps.push(1); print(h.next(), g.next()); print(\"end\"); } go();", "copy\ncopy\ncalled\n00\nend\nd1\nd1\nd0"},
+                {"class C { K k; coroutine int co(K p) { yield p.ps.size(); } int go() { auto h = co(k); print(\"called\"); k.ps.push(1); return h.next(); } } void go() { C c; print(c.go()); } go();", "copy\ncalled\nd1\n0\nd0"},
+                {"coroutine int co(K p, int x) { yield p.ps.size(); } int ch(K& a) { a.ps.push(1); print(\"ch\"); return 0; } void go() { K a; auto h = co(a, ch(a)); print(\"called\"); print(h.next()); } go();", "ch\ncopy\ncalled\n1\nd1\nd0"},
+                // never resumed, it dies with its handle
+                {"coroutine int co(K p) { yield p.id; } void go() { K a; { auto h = co(a); print(\"called\"); } print(\"end\"); } go();", "copy\ncalled\nd1\nend\nd0"},
+                // a temporary is the parameter: no copy, of any class
+                {"coroutine int co(K p) { yield p.ps.size(); yield p.id; } void go() { auto h = co(K()); print(\"called\"); print(h.next(), h.next()); print(\"end\"); } go();", "called\n00\nend\nd0"},
+                {"class C { coroutine int co(K p) { yield p.id; } int go() { auto h = co(K()); print(\"called\"); return h.next(); } } void go() { C c; print(c.go()); } go();", "called\nd0\n0"},
+                {"coroutine int co(N p) { yield p.ps.size(); } void go() { auto h = co(N()); print(\"called\"); print(h.next()); print(\"end\"); } go();", "called\n0\nend\nd0"},
+                {"coroutine int co(N p) { yield p.ps.size(); } void go() { auto h = co(make_shared<N>()); print(\"called\"); print(h.next()); print(\"end\"); } go();", "called\n0\nend\nd0"},
+                // a handle's object is copied for a class parameter, shared with a handle parameter
+                {"coroutine int co(N p) { yield p.ps.size(); } void go() { auto s = make_shared<N>(); auto h = co(s); print(\"called\"); s.id = 5; s.ps.push(1); print(h.next()); print(\"end\"); } go();", "called\n0\nend\nd0\nd5"},
+                {"coroutine int co(K p) { yield p.ps.size(); yield p.id; } void go() { auto s = make_shared<K>(); auto h = co(s); print(\"called\"); s.ps.push(1); print(h.next(), h.next()); print(\"end\"); } go();", "copy\ncalled\n01\nend\nd1\nd0"},
+                {"coroutine int co(shared_ptr<K> p) { yield p.ps.size(); } void go() { auto a = make_shared<K>(); auto h = co(a); print(\"called\"); a.ps.push(1); print(h.next()); print(\"end\"); } go();", "called\n1\nend\nd0"},
+                // a class that holds no copy constructor now is copied at the call, whatever its var could hold
+                {"coroutine int co(V p) { yield p.ps.size(); } void go() { V a; auto h = co(a); a.ps.push(1); print(h.next()); } go();", "0"},
+                // a copy constructor that raises does so at the call
+                {"class T { int n = 0; T() {} T(const T& o) { throw \"no copy\"; } } coroutine int co(T p) { yield p.n; } void go() { T a; try { auto h = co(a); print(\"called\"); print(h.next()); } catch (e) { print(\"caught \", e); } } go();", "caught no copy"},
+                {"class T { int n = 0; T() {} T(const T& o) { array<int> z; n = z[4]; } } coroutine int co(T p) { yield p.n; } void go() { T a; try { auto h = co(a); print(\"called\"); print(h.next()); } catch (e) { print(\"caught \", e); } } go();", "caught Array index 4 out of bounds for array of size 0"},
+                {"class T { int n = 0; T() {} T(const T& o) { throw \"no copy\"; } } class C { coroutine int co(T p) { yield p.n; } } void go() { T a; C c; try { auto h = c.co(a); print(\"called\"); print(h.next()); } catch (e) { print(\"caught \", e); } } go();", "caught no copy"},
+                {"class T { int n = 0; T() {} T(const T& o) { array<int> z; n = z[4]; } } class C { coroutine int co(T p) { yield p.n; } } void go() { T a; C c; try { auto h = c.co(a); print(\"called\"); print(h.next()); } catch (e) { print(\"caught \", e); } } go();", "caught Array index 4 out of bounds for array of size 0"},
+            }, copied_classes);
+        });
+
+        test("a_nocopy_argument_is_refused_at_the_call_as_a_functions_is", [copied_classes]() {
+            const std::string refused = "Cannot copy an instance of nocopy class 'O': hold it by reference (auto&/var&) or share it (shared_ptr)";
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"void co(var x) { print(\"in\"); } void go() { O n; var& r = n; co(r); print(\"called\"); } try { go(); } catch (e) { print(e); }", refused},
+                {"coroutine int co(var x) { yield x.n; } void go() { O n; var& r = n; auto c = co(r); print(\"called\"); c.next(); } try { go(); } catch (e) { print(e); }", refused},
+                {"coroutine int co(x) { yield x.n; } void go() { O n; var& r = n; auto c = co(r); print(\"called\"); c.next(); } try { go(); } catch (e) { print(e); }", refused},
+                {"coroutine int co(O x) { yield x.n; } void go() { O n; var& r = n; auto c = co(r); print(\"called\"); c.next(); } try { go(); } catch (e) { print(e); }", refused},
+                {"coroutine int co(var x) { yield 1; } void go() { HO n; var& r = n; auto c = co(r); print(\"called\"); c.next(); } try { go(); } catch (e) { print(e); }", refused},
+                {"class C { coroutine int co(var x) { yield x.n; } } void go() { C c; O n; var& r = n; auto h = c.co(r); print(\"called\"); h.next(); } try { go(); } catch (e) { print(e); }", refused},
+                // a temporary is the parameter, and a handle and a coroutine are shared
+                {"coroutine int co(var x) { yield x.n; } void go() { auto c = co(O()); print(\"called\"); print(c.next()); } go();", "called\n1"},
+                {"coroutine int co(var x) { yield x.n; } void go() { auto h = make_shared<O>(); var& r = h; auto c = co(r); h.n = 4; print(c.next()); } go();", "4"},
+                {"coroutine int gen() { yield 1; yield 2; } coroutine int co(var c) { while (true) { yield c.next() * 10; } } auto g = gen(); var& r = g; auto o = co(r); print(o.next()); print(o.next(), g.done());", "10\n20false"},
+            }, copied_classes + "nocopy class O { int n = 1; } class HO { O o; }\n");
+        });
+
+        test("a_loaded_coroutines_argument_is_the_saved_value_with_no_copy_made", [copied_classes]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"coroutine int co(K x) { yield x.id; } void go() { auto c = co(K()); string s = to_json(c); print(\"saved\"); coroutine<int> d = from_json<coroutine<int>>(s); print(\"loaded\"); print(d.next()); } go();", "saved\nloaded\n0\nd0\nd0"},
+                {"coroutine int co(K x) { yield x.id; } void go() { auto c = co(K()); string s = to_json(c); print(\"saved\"); { coroutine<int> d = from_json<coroutine<int>>(s); print(\"loaded\"); } print(\"end\"); } go();", "saved\nloaded\nd0\nend\nd0"},
+                {"coroutine int co(O x) { yield x.n; } auto c = co(O()); string s = to_json(c); print(\"saved\"); coroutine<int> d = from_json<coroutine<int>>(s); print(\"loaded\"); print(d.next());", "saved\nloaded\n1"},
+            }, copied_classes + "nocopy class O { int n = 1; }\n", true);
+        });
+
+        // the copy waits for the later arguments and elements only where a copy constructor would run
+        test("the_value_alone_decides_whether_its_copy_waits", [copied_classes]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"void f(V p, int x) { print(p.ps.size()); } V a; int ch() { a.ps.push(1); return 0; } f(a, ch());", "0"},
+                {"void f(array<V> p, int x) { print(p.size()); } array<V> a; a.push(V()); int ch() { a.push(V()); return 0; } f(a, ch());", "1"},
+                {"class Q { V f; Q(V p, int x) { f = p; } } V a; int ch() { a.ps.push(1); return 0; } Q q(a, ch()); print(q.f.ps.size());", "0"},
+                {"V a; int ch() { a.ps.push(1); return 0; } array<var> z = [a, ch()]; print(z);", "[V{v: null, ps: []}, 0]"},
+                {"V a; int ch() { a.ps.push(1); return 0; } map<string, var> z = {\"a\": a, \"b\": ch()}; print(z);", "{\"a\": V{v: null, ps: []}, \"b\": 0}"},
+                // one that holds an object with a copy constructor now waits for the later arguments, as that object does
+                {"void f(V p, int x) { print(p.ps.size()); } V a; a.v = K(); int ch() { a.ps.push(1); print(\"ch\"); return 0; } void go() { f(a, ch()); } go();", "ch\ncopy\n1\nd1"},
+            }, copied_classes);
+        });
+
+        test("advance_binds_its_place_as_a_reference_parameter_does", [this]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"map<string, int> g = {\"k\": 1}; coroutine int co() { g = {\"k\": 2}; yield 9; } auto h = co(); try { h.advance(g[\"k\"]); } catch (e) { print(e); } print(g);", "Reference to a removed map entry\n{\"k\": 2}"},
+                {"map<string, int> g = {\"k\": 1}; coroutine int co() { g.erase(\"k\"); yield 9; } auto h = co(); try { h.advance(g[\"k\"]); } catch (e) { print(e); } print(g);", "Reference to a removed map entry\n{}"},
+                {"array<int> xs = [1, 2, 3]; coroutine int co() { xs.insert(0, 0); yield 7; } auto h = co(); print(h.advance(xs[1]), xs);", "true[0, 1, 7, 3]"},
+                {"array<int> xs = [1, 2, 3]; coroutine int co() { xs.slice(1); yield 7; } auto h = co(); print(h.advance(xs[2]), xs);", "true[2, 7]"},
+                {"array<int> xs = [1, 2, 3]; coroutine int co() { xs = [4, 5]; yield 7; } auto h = co(); try { h.advance(xs[1]); } catch (e) { print(e); } print(xs);", "Reference to a removed array element\n[4, 5]"},
+                {"shared_ptr<P> p = make_shared<P>(); coroutine int co() { p = make_shared<P>(); yield 9; } auto h = co(); try { h.advance(p.n); } catch (e) { print(e); } print(p.n);", "Reference to a destroyed object\n0"},
+                {"P p; coroutine int co() { P q; q.n = 5; p = q; yield 9; } auto h = co(); print(h.advance(p.n), p.n);", "true9"},
+                {"array<P> ps = [P(), P()]; coroutine int co() { ps.insert(0, P()); yield 7; } auto h = co(); print(h.advance(ps[1].n), ps);", "true[P{n: 0}, P{n: 0}, P{n: 7}]"},
+                {"map<string, P> ps = {\"a\": P()}; coroutine int co() { ps.erase(\"a\"); yield 7; } auto h = co(); try { h.advance(ps[\"a\"].n); } catch (e) { print(e); } print(ps);", "Reference to a destroyed object\n{}"},
+                {"array<int> xs = [1, 2]; coroutine int co() { xs.push(3); yield 5; xs.erase(0); yield 6; } void f() { auto h = co(); while (h.advance(xs[1])) { print(xs); } } f();", "[1, 5, 3]\n[6, 3]"},
+                {"shared_ptr<P> mk() { return make_shared<P>(); } coroutine int co() { yield 9; } auto h = co(); print(h.advance(mk().n));", "true"},
+                {"class S { int n = 0; coroutine int co() { yield 5; } void go() { auto h = co(); h.advance(n); } } S s; s.go(); print(s);", "S{n: 5}"},
+            }, "class P { int n = 0; }\n");
+        });
+
         test("advance_stores_each_yield_and_answers_false_at_the_end", [this, check_both, check_executes, both_backends]() {
             check_both("coroutine int g() { yield 1; yield 2; return 3; }\nauto h = g(); int v = 0; string s = \"\"; "
                        "while (h.advance(v)) { s += to_string(v) + \",\"; } s + to_string(v) + \"|\" + to_string(h.done())",
@@ -1649,8 +1767,8 @@ public:
                        "1|1|1|true", "after the next() that finished the body: the same converted value");
             check_both("coroutine int g() { yield 1; }\nauto h = g(); for (auto v : h) { } to_string(h.result())",
                        "null", "a body that returns nothing gives null, here after a range-for");
-            check_both("coroutine int g() { yield 1; return 5; }\nauto h = g(); string t = \"\"; try { h.result(); } catch (e) { t = to_string(e); } "
-                       "h.next(); try { h.result(); } catch (e) { t += \"|\" + to_string(e); } t + \"|\" + to_string(h.next()) + \"|\" + to_string(h.result())",
+            check_both("coroutine int g() { yield 1; return 5; }\nauto h = g(); string t = \"\"; try { auto _ = h.result(); } catch (e) { t = to_string(e); } "
+                       "h.next(); try { auto _ = h.result(); } catch (e) { t += \"|\" + to_string(e); } t + \"|\" + to_string(h.next()) + \"|\" + to_string(h.result())",
                        "Coroutine has not finished: result() is available once done() is true|"
                        "Coroutine has not finished: result() is available once done() is true|5|5",
                        "before completion, created or suspended, it raises");
@@ -1768,6 +1886,43 @@ public:
                            "1|m|mT|99", "hot reload between resumes keeps the suspended catch variable");
         });
 
+
+        // guide/08-coroutines.html "Parameters": a coroutine's argument converts into its parameter as a call's does (fuzz seed 2002440: a
+        // scalar's conversion was made and dropped, so a float parameter held the int it was given and a / 2 divided ints)
+        test("a_coroutines_argument_converts_as_a_functions_does", [this]() {
+            struct row { const char* type; const char* result; const char* argument; const char* body; const char* expected; };
+            const row rows[] = {
+                {"float", "float", "3", "a / 2", "1.5"},
+                {"float", "float", "ints[0]", "a / 2", "1.5"},
+                {"float", "float", "anything", "a / 2", "2.0"},
+                {"int", "int", "true", "a + 1", "2"},
+                {"int", "int", "flags[0]", "a + 1", "2"},
+                {"int", "int", "Color::Blue", "a + 1", "2"},
+                {"string", "string", "'x'", "a + a", "xx"},
+                {"string", "string", "text", "a + a", "tt"},
+                {"Wrap", "int", "7", "a.n * 2", "14"},
+                {"Wrap", "int", "wrapped", "a.n * 2", "10"},
+                {"array<float>", "float", "[1, 2]", "a[0] / 2", "0.5"},
+                {"array<int>", "int", "ints", "a[0] + a.size()", "4"},
+                {"var", "var", "3", "a / 2", "1"},
+                {"shared_ptr<Wrap>", "int", "held", "a.n + a.n", "12"},
+            };
+            const std::string setup = "enum Color { Red, Blue } class Wrap { int n = 0; Wrap(int a) { n = a; } }\n"
+                                      "array<int> ints = [3]; array<bool> flags = [true]; var anything = 4; string text = \"t\"; Wrap wrapped = Wrap(5); shared_ptr<Wrap> held = make_shared<Wrap>(6);\n";
+            for (const row& r : rows) {
+                const std::string type = r.type, result = r.result, argument = r.argument, body = r.body, name = type + " from " + argument;
+                auto eng = make_engine();
+                stdlib::register_all(eng);
+                eng->execute(setup + result + " f(" + type + " a) { return " + body + "; }\n"
+                             "coroutine " + result + " c(" + type + " a) { yield " + body + "; yield " + body + "; }\n"
+                             "class Maker { coroutine " + result + " c(int skipped, " + type + " a) { yield " + body + "; } }\nMaker maker = Maker();");
+                const auto show = [&](const std::string& a_expression) { return eng->execute("`${" + a_expression + "}`;").to_string(); };
+                check_eq(std::string(r.expected), show("f(" + argument + ")"), name + ", a function");
+                check_eq(std::string(r.expected), show("c(" + argument + ").next()"), name + ", a coroutine");
+                check_eq(std::string(r.expected), show("c(" + argument + ").next(2)"), name + ", after a yield");
+                check_eq(std::string(r.expected), show("maker.c(0, " + argument + ").next()"), name + ", a coroutine method");
+            }
+        });
     }
 };
 

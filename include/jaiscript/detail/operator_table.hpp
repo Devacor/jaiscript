@@ -65,6 +65,20 @@ namespace jai::detail {
 
     inline bool compound_is_bitwise(token_type op) noexcept { return bitwise_token(compound_base(op)); }
 
+    // null for any other operator
+    inline const char* comparison_name(token_type op) noexcept {
+        switch (op) {
+            case token_type::equal_equal: return "==";
+            case token_type::bang_equal: return "!=";
+            case token_type::less: return "<";
+            case token_type::less_equal: return "<=";
+            case token_type::greater: return ">";
+            case token_type::greater_equal: return ">=";
+            case token_type::spaceship: return "<=>";
+            default: return nullptr;
+        }
+    }
+
     inline const char* binary_op_name(token_type op) noexcept {
         switch (op) {
             case token_type::minus: return "-";

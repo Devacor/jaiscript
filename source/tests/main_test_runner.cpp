@@ -4,6 +4,7 @@
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/execution_backend.hpp>
+#include <jaiscript/detail/engine_access.hpp>
 #include <atomic>
 #include <csignal>
 #include <cstddef>
@@ -22,6 +23,7 @@
 #include <unistd.h>
 #endif
 #include <iostream>
+#include <optional>
 #include <string>
 #include <chrono>
 #include <sstream>
@@ -36,6 +38,11 @@ namespace {
     // a host linked without the interpreter (mv_tests) defaults to the vm
     jai::backend_type g_test_backend = jai::detail::interpreter_compiled() ? jai::backend_type::interpreter : jai::backend_type::vm;
     bool g_test_vm_reference = false;   // --backend=vm-reference: the vm in engine::vm_reference_mode
+    bool g_test_register_vm = false;    // --regvm: function bodies in register form, in the reference mode too
+    bool g_test_register_loops_stay = false;    // --regvm-loops=never: with every loop kept in registers
+    std::optional<uint32_t> g_test_inline_words;    // --inline-words=<n>: engine::inline_word_cutoff
+    uint32_t g_test_register_slots = 0;     // --regvm-slots=<n>: a body of more slots keeps the rest below its registers
+    uint32_t g_test_leaf_exit_every = 0;    // --regvm-exit-every=<n>: every nth word copied in place of a call is left to the function's own code
     std::atomic<const char*> g_running_suite{nullptr};
     std::atomic<const char*> g_running_test{nullptr};
     bool g_progress = false;   // --progress: a line per suite and a dot per test on stdout, so a watchdog sees a slow run move
@@ -72,6 +79,11 @@ void use_run_temp_directory() {
 std::shared_ptr<jai::engine> make_default_engine() {
     auto eng = jai::engine::make();
     eng->execution_budget(k_test_budget_seconds);
+    if (g_test_register_vm) { jai::detail::engine_access::register_vm(*eng, true); }
+    if (g_test_register_loops_stay) { jai::detail::engine_access::register_loops(*eng, jai::detail::engine_access::loops::never); }
+    if (g_test_inline_words) { eng->inline_word_cutoff(*g_test_inline_words); }
+    jai::detail::engine_access::leaf_exit_every(*eng, g_test_leaf_exit_every);
+    jai::detail::engine_access::register_slot_limit(*eng, g_test_register_slots);
     return eng;
 }
 
@@ -79,6 +91,7 @@ std::shared_ptr<jai::engine> make_engine() {
     auto eng = make_default_engine();
     eng->set_backend(g_test_backend);
     eng->vm_reference_mode(g_test_vm_reference);
+    if (g_test_register_vm) { jai::detail::engine_access::register_vm(*eng, true); }   // the reference mode set its own
     eng->import_recheck_interval(0);   // test engines touch a file and re-import at once: every reach checks (the throttle has its own tests)
     return eng;
 }
@@ -248,6 +261,7 @@ constexpr DWORD k_msvc_cxx_exception_code = 0xE06D7363;
 wchar_t g_dump_directory[MAX_PATH];
 wchar_t g_dump_stem[MAX_PATH];
 const char* g_dump_skipped_reason = nullptr;
+bool g_dump_full_memory = false;   // JAI_CRASH_DUMP_FULL: every page, for a fault whose cause is not on the faulting thread
 report_text g_crash_line;   // static storage: an overflowed stack has room for the write and little else
 std::atomic<bool> g_dump_thread_started{false};
 LPTOP_LEVEL_EXCEPTION_FILTER g_previous_unhandled_exception_filter = nullptr;
@@ -267,6 +281,67 @@ void write_to_stderr(const char* bytes, std::size_t length) {
 void write_to_stderr(const report_text& text) {
     write_to_stderr(text.bytes, text.length);
 }
+
+#if defined(_M_X64)
+report_text g_fault_lines;
+
+bool readable_address(DWORD64 address) {
+    MEMORY_BASIC_INFORMATION info;
+    return VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == sizeof(info) && info.State == MEM_COMMIT &&
+           !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+}
+
+void append_register(report_text& text, const char* name, DWORD64 value) {
+    text.append(name);
+    text.append_number(value, 16);
+}
+
+// A report with no dump still places the fault: the instruction as a link map lists it, the processor (one named again and again is
+// hardware) and the registers. Mappings do not sit one bit of 4 GB or more apart by chance: an address readable with such a bit flipped is a changed pointer
+void append_fault_lines(report_text& text, const EXCEPTION_POINTERS* exception) {
+    const EXCEPTION_RECORD& record = *exception->ExceptionRecord;
+    const CONTEXT& context = *exception->ContextRecord;
+    const auto image = reinterpret_cast<DWORD64>(GetModuleHandleW(nullptr));
+    const auto* dos_header = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+    const DWORD64 image_size = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + dos_header->e_lfanew)->OptionalHeader.SizeOfImage;
+    const bool in_image = context.Rip >= image && context.Rip - image < image_size;
+    text.append(in_image ? "*** at image+0x" : "*** at 0x");
+    text.append_number(in_image ? context.Rip - image : context.Rip, 16);
+    text.append(" on processor ");
+    text.append_number(GetCurrentProcessorNumber(), 10);
+    if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2) {
+        const DWORD64 address = record.ExceptionInformation[1];
+        text.append(record.ExceptionInformation[0] == 1 ? ": write of 0x" : record.ExceptionInformation[0] == 8 ? ": execution of 0x" : ": read of 0x");
+        text.append_number(address, 16);
+        for (unsigned bit = 46; bit >= 32 && address >= 0x10000 && address != ~0ull; --bit) {
+            if (readable_address(address ^ (1ull << bit))) {
+                text.append(", readable with bit ");
+                text.append_number(bit, 10);
+                text.append(" flipped");
+                break;
+            }
+        }
+    }
+    text.append("\n***");
+    append_register(text, " rax=", context.Rax);
+    append_register(text, " rbx=", context.Rbx);
+    append_register(text, " rcx=", context.Rcx);
+    append_register(text, " rdx=", context.Rdx);
+    append_register(text, " rsi=", context.Rsi);
+    append_register(text, " rdi=", context.Rdi);
+    append_register(text, " rbp=", context.Rbp);
+    append_register(text, " rsp=", context.Rsp);
+    append_register(text, " r8=", context.R8);
+    append_register(text, " r9=", context.R9);
+    append_register(text, " r10=", context.R10);
+    append_register(text, " r11=", context.R11);
+    append_register(text, " r12=", context.R12);
+    append_register(text, " r13=", context.R13);
+    append_register(text, " r14=", context.R14);
+    append_register(text, " r15=", context.R15);
+    text.append("\n");
+}
+#endif
 
 void create_directory_and_parents(const wchar_t* directory) {
     wchar_t prefix[MAX_PATH];
@@ -330,8 +405,9 @@ DWORD WINAPI write_minidump(void* context_pointer) {
         return 0;
     }
     MINIDUMP_EXCEPTION_INFORMATION exception_information{context.thread_id, context.exception, FALSE};
-    const bool dumped = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file,
-        static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory),
+    const auto dump_type = static_cast<MINIDUMP_TYPE>(
+        MiniDumpWithThreadInfo | (g_dump_full_memory ? MiniDumpWithFullMemory : MiniDumpWithIndirectlyReferencedMemory));
+    const bool dumped = MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, dump_type,
         context.exception ? &exception_information : nullptr, nullptr, nullptr);
     const DWORD dump_error = dumped ? 0 : GetLastError();
     CloseHandle(file);
@@ -372,6 +448,12 @@ void report_crash(DWORD code, EXCEPTION_POINTERS* exception) {
     g_crash_line.append_running_test();
     g_crash_line.append("\n");
     write_to_stderr(g_crash_line);
+#if defined(_M_X64)
+    if (exception) {
+        append_fault_lines(g_fault_lines, exception);
+        write_to_stderr(g_fault_lines);
+    }
+#endif
     if (g_dump_skipped_reason) {
         const char prefix[] = "*** minidump skipped: ";
         write_to_stderr(prefix, sizeof(prefix) - 1);
@@ -428,6 +510,8 @@ void install() {
             }
         }
         lstrcpynW(g_dump_stem, stem, MAX_PATH);
+        wchar_t full_memory[2];
+        g_dump_full_memory = GetEnvironmentVariableW(L"JAI_CRASH_DUMP_FULL", full_memory, 2) != 0;
     }
     g_previous_unhandled_exception_filter = SetUnhandledExceptionFilter(&report_unhandled_exception);
     g_previous_abort_handler = signal(SIGABRT, &report_abort);
@@ -533,6 +617,22 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (arg == "--regvm") {
+            g_test_register_vm = true;
+        }
+        else if (arg == "--regvm-loops=never" || arg == "--no-cells") {
+            g_test_register_vm = true;
+            g_test_register_loops_stay = true;
+        }
+        else if (arg.rfind("--inline-words=", 0) == 0) {
+            g_test_inline_words = static_cast<uint32_t>(std::stoul(arg.substr(15)));
+        }
+        else if (arg.rfind("--regvm-slots=", 0) == 0) {
+            g_test_register_slots = static_cast<uint32_t>(std::stoul(arg.substr(14)));
+        }
+        else if (arg.rfind("--regvm-exit-every=", 0) == 0) {
+            g_test_leaf_exit_every = static_cast<uint32_t>(std::stoul(arg.substr(19)));
+        }
         // --shard=i/n: runs every n-th suite starting at suite i (0-based), so n processes cover the suites once
         else if (arg.rfind("--shard=", 0) == 0) {
             auto slash = arg.find('/', 8);
@@ -571,7 +671,8 @@ int main(int argc, char** argv) {
     std::cout << "/*----------------------------*\\\n";
     std::cout << "| JaiScript Foundry Test Suite |\n";
     std::cout << "\\*----------------------------*/\n";
-    std::cout << "Backend: " << (g_test_vm_reference ? "vm-reference" : g_test_backend == jai::backend_type::vm ? "vm" : "interpreter") << "\n";
+    std::cout << "Backend: " << (g_test_vm_reference ? "vm-reference" : g_test_backend == jai::backend_type::vm ? "vm" : "interpreter")
+              << (g_test_register_vm ? " (register form)" : "") << "\n";
 
     if (!verbose) {
         std::cout << "Performing Tests, One Moment ..." << std::flush;

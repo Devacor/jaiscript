@@ -1,5 +1,6 @@
 #include <jaiscript/jaiscript.hpp>
 #include <jaiscript/detail/less_than.hpp>
+#include <jaiscript/detail/asan_recycling.hpp>
 #include <jaiscript/detail/method_value.hpp>
 #include <jaiscript/core/script_type.hpp>
 #include <jaiscript/core/engine_time.hpp>
@@ -7,6 +8,9 @@
 #include <jaiscript/core/execution_backend.hpp>
 #include <jaiscript/core/coroutine.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
+#include <jaiscript/detail/null_member_diagnostic.hpp>
+#include <jaiscript/detail/redeclaration.hpp>
+#include <jaiscript/detail/declared_names.hpp>
 #include <jaiscript/detail/ast.hpp>
 #include <jaiscript/detail/lexer.hpp>
 #include <jaiscript/detail/parser.hpp>
@@ -18,6 +22,8 @@
 #include <jaiscript/stdlib/json.hpp>   // reconstruct_archive_value (hybrid field hydration)
 #include <jaiscript/core/script_namespace.hpp>
 #include <jaiscript/detail/integer_ops.hpp>   // kCheckedOverflow (overflow policy)
+#include <jaiscript/detail/enum_value.hpp>
+#include <jaiscript/detail/container_enforce.hpp>
 #include <jaiscript/detail/math_intrinsics.hpp>
 #include <jaiscript/detail/math_namespace.hpp>
 #include <jaiscript/detail/array_namespace.hpp>
@@ -27,6 +33,7 @@
 #include <jaiscript/detail/work_budget.hpp>
 #include <jaiscript/detail/host_time.hpp>
 #include <jaiscript/detail/parallel_transform.hpp>
+#include <jaiscript/detail/thread_pool_access.hpp>
 #include <jaiscript/thread_pool.hpp>
 #include <jaiscript/detail/ast_serializer.hpp>   // jaibite save/load
 #include <jaiscript/core/load_report.hpp>
@@ -48,7 +55,10 @@
 #include <jaiscript/detail/generics.hpp>
 #include <jaiscript/detail/function_overloads.hpp>
 #include <jaiscript/detail/run_record.hpp>
+#include <jaiscript/detail/sandbox_state.hpp>
 #include <jaiscript/core/script_run.hpp>
+#include <jaiscript/detail/profiler.hpp>
+#include <jaiscript/detail/profile_markers.hpp>
 #ifdef JAISCRIPT_VM_COVERAGE
 #include <jaiscript/vm/coverage.hpp>
 #include <deque>
@@ -97,8 +107,10 @@ namespace jai {
 struct class_name_hash { using is_transparent = void; size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); } };
 using class_name_map = std::unordered_map<std::string, std::shared_ptr<class_definition>, class_name_hash, std::equal_to<>>;
 
-// Factory defined by the VM backend TU (source/implementation/vm/vm_backend.cpp)
+// Factory defined by the VM backend TU (source/implementation/vm/vm_backend.cpp), and the backend's layout line
 std::unique_ptr<execution_backend> create_vm_backend();
+std::string vm_layout_line(const execution_backend* backend);
+std::string vm_leaf_exit_line(const execution_backend* backend);
 
 namespace {
 
@@ -133,33 +145,8 @@ checked_result<script_value> detail::call_function_value(const script_function& 
 }
 
 checked_result<script_value> script_callable_thunk::call(const std::vector<script_value>& args, bool host_call) const {
-    // bound_method: make_bound_method's EXACT opaque behavior (prepend the receiver,
-    // call the dispatch value, anchor a non-owning result on the receiver) — no
-    // host-boundary wrapping, matching the anonymous-lambda mint this replaces. Hot
-    // vm call paths never get here (they recover the payload and enter in-loop).
-    if (payload.kind == script_callable::kind_type::bound_method) {
-        const script_value& this_obj = *payload.this_obj();
-        std::vector<script_value> method_args;
-        method_args.reserve(args.size() + 1);
-        method_args.push_back(this_obj);
-        method_args.insert(method_args.end(), args.begin(), args.end());
-
-        const auto& method_func = payload.bound_dispatch()->as_function();
-        auto result = host_call ? method_func(method_args) : detail::call_function_value(method_func, method_args);
-
-        if (result && this_obj.is_object()) {
-            script_value& rv = result.value();
-            if (rv.is_non_owning_object()) {
-                auto rv_holder = rv.get_object_holder();
-                auto recv_holder = this_obj.get_object_holder();
-                if (rv_holder && recv_holder) {
-                    rv_holder->set_keep_alive(recv_holder->holds_object() ? recv_holder->held()
-                                                              : recv_holder->keep_alive());
-                }
-            }
-        }
-        return result;
-    }
+    // a bound method value's call, no host-boundary wrapping: hot vm call paths never get here (they recover the payload and enter in-loop)
+    if (payload.kind == script_callable::kind_type::bound_method) { return bound_method_fn{*payload.this_obj(), *payload.bound_dispatch()}.call(args, host_call); }
     if (!eng) {
         return checked_result<script_value>(make_error_code(runtime_error_code::engine_destroyed), "Engine backend unavailable");
     }
@@ -200,27 +187,27 @@ const char* spec_value_type_name(const script_value& v) {
         case script_value_type::jai_color_type:
         case script_value_type::jai_ivec2_type:
         case script_value_type::jai_ivec3_type: return math_type_name(v.type());
+        case script_value_type::jai_profile_section_type: return "profile::section";
         default: return "unknown";
     }
 }
 
-std::string spec_format_int(script_int v, char type) {
+void spec_format_int(std::string& out, script_int v, char type) {
     char buf[72];   // 64 binary digits + sign fits easily
     int base = type == 'b' ? 2 : (type == 'x' || type == 'X') ? 16 : 10;
     auto res = std::to_chars(buf, buf + sizeof(buf), v, base);
-    std::string s(buf, res.ptr);
+    out.assign(buf, res.ptr);
     if (type == 'X') {
-        for (auto& c : s) { c = static_cast<char>(std::toupper(static_cast<unsigned char>(c))); }
+        for (auto& c : out) { c = static_cast<char>(std::toupper(static_cast<unsigned char>(c))); }
     }
-    return s;
 }
 
-std::string spec_format_fixed(script_float v, int precision) {
+void spec_format_fixed(std::string& out, script_float v, int precision) {
     // Worst case: sign + 309 integral digits + '.' + capped precision (1024)
-    if (std::isnan(v)) { return std::string(detail::k_nan_text); }
+    if (std::isnan(v)) { out.assign(detail::k_nan_text); return; }
     char buf[1500];
     auto res = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::fixed, precision);
-    return std::string(buf, res.ptr);
+    out.assign(buf, res.ptr);
 }
 
 // The spec's grouping over a formatted number: its integer digits (hex digits for x / X / b) in groups of `group` joined by `sep`;
@@ -244,11 +231,20 @@ void spec_group_digits(std::string& body, char sep, size_t group, int zero_width
     body = std::move(out);
 }
 
-std::string spec_format_float(script_float v, std::chars_format fmt, int precision) {
-    if (std::isnan(v)) { return std::string(detail::k_nan_text); }
+void spec_format_float(std::string& out, script_float v, std::chars_format fmt, int precision) {
+    if (std::isnan(v)) { out.assign(detail::k_nan_text); return; }
     char buf[1500];
     auto res = std::to_chars(buf, buf + sizeof(buf), v, fmt, precision);
-    return std::string(buf, res.ptr);
+    out.assign(buf, res.ptr);
+}
+
+// an enum's value under a spec that leaves it text: its name, or an enum_flags value's flags' names, into body; false for a value that
+// shows as its number (out of line: an int's common path never reaches it)
+JAI_NOINLINE bool enum_name_into(std::string& body, const type_info& shown, const script_value& v) {
+    if (shown.enum_flags ? !detail::enum_flags_named(shown, v) : !shown.enum_name_of(v.unchecked_as_int())) { return false; }
+    body.clear();
+    detail::append_enum_value_text(body, shown, v);
+    return true;
 }
 
 } // namespace
@@ -257,30 +253,35 @@ std::string spec_format_float(script_float v, std::chars_format fmt, int precisi
 // (declared in detail/format_spec.hpp). One definition = byte-identical output and error
 // text on both backends.
 std::string detail::format_value_with_spec(const script_value& value, const format_spec& spec, std::string_view raw_spec) {
+    std::string result;
+    format_value_into(result, value, spec, raw_spec);
+    return result;
+}
+
+void detail::format_value_into(std::string& body, const script_value& value, const format_spec& spec, std::string_view raw_spec) {
     const script_value& v = value.is_reference() ? value.deref() : value;
-    const bool numeric = v.is_int() || v.is_float();
-    std::string body;
-    if ((spec.sign || spec.zero || spec.group) && !numeric) {
+    // an enum's value is its name (an enum_flags value its flags' names), which fill, align and width pad as text; any numeric part of a
+    // spec formats its number
+    const type_info* const shown = format_spec_needs_number(spec) || spec.group ? nullptr : shown_enum(v);
+    bool numeric = v.is_int() || v.is_float();
+    if (!format_spec_fits(spec, v.is_int(), v.is_float())) {
         throw runtime_error("format spec ':" + std::string(raw_spec) + "' does not apply to " + spec_value_type_name(v) + " value");
     }
     if (spec.type == 'x' || spec.type == 'X' || spec.type == 'b' || spec.type == 'd') {
-        if (!v.is_int()) {
-            throw runtime_error("format spec ':" + std::string(raw_spec) + "' does not apply to " + spec_value_type_name(v) + " value");
-        }
-        body = spec_format_int(v.as_int(), spec.type);
+        spec_format_int(body, v.as_int(), spec.type);
     } else if (spec.type == 'e' || spec.type == 'g') {
-        if (!numeric) {
-            throw runtime_error("format spec ':" + std::string(raw_spec) + "' does not apply to " + spec_value_type_name(v) + " value");
-        }
         const int precision = spec.precision >= 0 ? spec.precision : 6;   // std::format's {:e} / {:g} default
         const script_float f = v.is_int() ? static_cast<script_float>(v.as_int()) : v.as_float();
-        body = spec_format_float(f, spec.type == 'e' ? std::chars_format::scientific : std::chars_format::general, spec.type == 'g' && precision == 0 ? 1 : precision);
+        spec_format_float(body, f, spec.type == 'e' ? std::chars_format::scientific : std::chars_format::general, spec.type == 'g' && precision == 0 ? 1 : precision);
     } else if (spec.type == 'f' || spec.precision >= 0) {
-        if (!numeric) {
-            throw runtime_error("format spec ':" + std::string(raw_spec) + "' does not apply to " + spec_value_type_name(v) + " value");
-        }
         const int precision = spec.precision >= 0 ? spec.precision : 6;   // std::format's {:f} default
-        body = spec_format_fixed(v.is_int() ? static_cast<script_float>(v.as_int()) : v.as_float(), precision);
+        spec_format_fixed(body, v.is_int() ? static_cast<script_float>(v.as_int()) : v.as_float(), precision);
+    } else if (v.raw_storage_index() == script_value::TYPEID_STRING) {
+        body.assign(v.unchecked_as_string());
+    } else if (shown && enum_name_into(body, *shown, v)) {
+        numeric = false;
+    } else if (v.raw_storage_index() == script_value::TYPEID_INT) {
+        spec_format_int(body, v.unchecked_as_int(), 'd');
     } else {
         body = v.to_string();
     }
@@ -308,7 +309,6 @@ std::string detail::format_value_with_spec(const script_value& value, const form
             body.append(pad - left, spec.fill);
         }
     }
-    return body;
 }
 
 // Cost of matching args[0 .. paramTypes.size()) against paramTypes, using the same ranking as
@@ -376,6 +376,18 @@ static int object_param_cost(
     return -1;                                   // no class identity - not a valid object
 }
 
+// What a host parameter costs an argument of a kind no class decides; -1: it takes none
+static int kind_match_cost(script_value_type kind, const param_type_info& param, const conversions::conversion_registry* convReg) {
+    // A wildcard (script_value) parameter accepts any argument at a small fixed cost: low enough to stay viable, high enough that a
+    // concrete-typed overload still wins.
+    if (param.base_type == script_value_type::jai_null_type) { return 5; }
+    if (is_math_type(param.base_type)) {   // an adapted host parameter takes its kind exactly and the other precision by the typed-slot table
+        return kind == param.base_type ? 0 : detail::math::converts(kind, param.base_type) ? 1 : -1;
+    }
+    const int cost = convReg ? convReg->get_builtin_conversion_cost(kind, param.base_type) : (kind == param.base_type ? 0 : 1000);
+    return cost >= 1000 ? -1 : cost;
+}
+
 static int compute_param_match_cost(
         const script_value* args,
         const std::vector<param_type_info>& paramTypes,
@@ -388,13 +400,6 @@ static int compute_param_match_cost(
         // Lvalue call args (arr[i], obj.field) arrive as references: match their targets
         const script_value& arg = args[i].deref();
         script_value_type argType = arg.type();
-
-        // A wildcard (script_value) parameter accepts any argument at a small fixed cost — low
-        // enough to stay viable, high enough that a concrete-typed overload still wins.
-        if (paramInfo.base_type == script_value_type::jai_null_type) {
-            totalCost += 5;
-            continue;
-        }
 
         const bool handleParam = paramInfo.base_type == script_value_type::jai_shared_ptr_type ||
                                  paramInfo.base_type == script_value_type::jai_weak_ptr_type;
@@ -426,21 +431,29 @@ static int compute_param_match_cost(
                 return -1;
             }
             totalCost += cost;
-        } else if (is_math_type(paramInfo.base_type)) {
-            // an adapted host parameter takes its kind exactly and the other precision by the typed-slot table
-            if (argType == paramInfo.base_type) { continue; }
-            if (!detail::math::converts(argType, paramInfo.base_type)) { return -1; }
-            totalCost += 1;
         } else {
-            int cost = convReg ? convReg->get_builtin_conversion_cost(argType, paramInfo.base_type)
-                               : (argType == paramInfo.base_type ? 0 : 1000);
-            if (cost >= 1000) {
-                return -1;
-            }
+            const int cost = kind_match_cost(argType, paramInfo, convReg);
+            if (cost < 0) { return -1; }
             totalCost += cost;
         }
     }
     return totalCost;
+}
+
+namespace detail {
+    // One static local's storage: every declaration a unit's run placed there shares it. A declaration placed after the one
+    // that last set the value is a redefinition (its unit ran again, changed or not), and its first reach applies it as a re-run
+    // program-scope declaration does (redeclaration_keeps_value): an initializer runs again, a declaration without one keeps
+    // the value
+    struct static_local_storage {
+        script_value cell{std::monostate{}, nullptr};   // the cell every binding of the static shares: null until its first initialization
+        uint64_t generation = 0;   // how many times a run placed a declaration here
+        uint64_t applied = 0;      // the generation of the declaration that last set the value
+    };
+    struct static_local_site {
+        std::shared_ptr<static_local_storage> storage;
+        uint64_t generation = 0;
+    };
 }
 
 struct engine::implementation {
@@ -448,21 +461,9 @@ struct engine::implementation {
     // script; parallel regions keep them immutable until their workers join.
     permission_set permissions_ = detail::permission_set_of(permissions::filesystem, permissions::untrusted_template, permissions::source_receivers);
     std::vector<std::string> untrusted_template_dirs_{"template"};   // engine::untrusted_template_dirs, relative ones from the calling script's directory
-    // Per-engine reference_holder block pool, type-erased (value.cpp owns the type).
-    // Before other owning members so it is destroyed LAST - members releasing reference
-    // values on teardown returns its blocks to a live pool. The teardown orphans the
-    // pool if user-held references still exist; the last release then frees it.
-    struct ref_holder_pool_slot_holder {
-        void* pool = nullptr;
-        void (*teardown)(void*) = nullptr;
-        ~ref_holder_pool_slot_holder() {
-            if (pool && teardown) {
-                teardown(pool);
-            }
-        }
-    } ref_holder_pool_;
-    ref_holder_pool_slot_holder object_holder_pool_;
-    ref_holder_pool_slot_holder array_node_pool_;
+    // Before every member that owns values, so destroyed after them: what they release at teardown comes back to live pools
+    detail::block_pool_set block_pools_;
+    std::thread::id pool_home_thread_ = std::this_thread::get_id();   // engine::enter_on_this_thread
     // Outlives every value-owning member below: their releases at teardown can still run on it
     detail::release_machine release_;
 
@@ -470,8 +471,6 @@ struct engine::implementation {
     std::shared_ptr<conversions::conversion_registry> conversions;
 
 
-    std::array<engine::math_alias_row, engine::k_math_alias_rows> math_alias_rows_{};
-    std::unordered_map<uint64_t, uint8_t> math_alias_symbols_;
     std::vector<engine::host_direct_row> host_direct_rows_;
     std::vector<engine::format_literal_row> format_literal_rows_;
     const uint64_t host_direct_generation_ = 0;
@@ -506,9 +505,9 @@ struct engine::implementation {
     // Script layers of objects whose type carries no script_extensible slot, keyed by the
     // pointer stored in _cpp_object.
     std::unordered_map<const void*, weaker_ptr<class_instance>> script_layers_;
-    std::unordered_set<std::string> serial_functions_;
+    std::unordered_map<std::string, parallel_mark> refused_functions_;   // the names a parallel body may not call, and why (settle_function_mark)
     std::unordered_set<std::string> serial_namespaces_;
-    std::unordered_set<std::string> parallel_namespace_entries_;   // the members of a serial namespace that read only their argument
+    std::unordered_set<std::string> library_classes_;
     std::unordered_set<std::string> nodiscard_callables_;
     std::unordered_map<std::string, uint8_t> type_result_callables_;
     std::unordered_set<std::string> host_function_names_;
@@ -540,6 +539,7 @@ struct engine::implementation {
             std::function<bool(const std::vector<script_value>&)> typeMatcher; // Custom type matcher
             engine::host_direct_entry direct;
             const void* direct_target = nullptr;   // the binding inside function that direct.invoke runs
+            parallel_mark mark = parallel_mark::parallel;
 
             Overload(size_t count, const script_value& func, const std::vector<param_type_info>& types = {})
                 : argCount(count), function(func), paramTypes(types) {}
@@ -578,10 +578,11 @@ struct engine::implementation {
         }
 
         void add_overload_with_types(size_t argCount, const script_value& func, const std::vector<param_type_info>& paramTypes,
-                                     engine::host_direct_entry direct = {}) {
+                                     engine::host_direct_entry direct = {}, parallel_mark mark = parallel_mark::parallel) {
             ++generation;
             resolved_[0] = resolved_[1] = resolved_shape{};
             auto set_direct = [&](Overload& o) {
+                o.mark = mark;
                 o.direct = direct;
                 o.direct_target = direct.locate ? direct.locate(o.function.as_function()) : nullptr;
                 if (!o.direct_target) { o.direct = {}; }
@@ -612,6 +613,16 @@ struct engine::implementation {
             
             overloads.emplace_back(argCount, func, paramTypes);
             set_direct(overloads.back());
+        }
+
+        // A call may reach any overload: one a parallel body may not call refuses the name
+        parallel_mark mark() const {
+            parallel_mark result = parallel_mark::parallel;
+            for (const Overload& o : overloads) {
+                if (o.mark == parallel_mark::serial || result == parallel_mark::parallel) { result = o.mark; }
+                if (result == parallel_mark::serial) { break; }
+            }
+            return result;
         }
         
         // The overload an argument shape (the count and each argument's type, no object among them: an object's cost
@@ -785,6 +796,16 @@ struct engine::implementation {
 
     // Secondary index for O(1) lookup by type ID (stores pointers into type_infos_)
     std::unordered_map<uint64_t, type_info*> type_id_index_;
+    // The types a parallel region's workers intern that its barrier did not warm, each with whether it is a twin spelling: the shared tables
+    // stay frozen for the lanes' lock-free reads, and these join them when the region closes (close_region_types). A row is written under
+    // the lock before the count that publishes it, so a lane finds a published type without the lock; past the rows' capacity (reserved
+    // once, so a published row never moves) the rest wait in region_overflow_
+    struct region_type_row { type_key key; type_info* type; bool twin; };
+    static constexpr size_t k_region_type_rows = 64;
+    mutable std::mutex region_types_lock_;
+    std::vector<region_type_row> region_rows_;
+    std::atomic<size_t> region_row_count_{0};
+    std::vector<region_type_row> region_overflow_;
 
     // Commonly used type_info pointers for fast access
     type_info* type_info_int_ = nullptr;
@@ -828,7 +849,8 @@ struct engine::implementation {
         if (bindings_unsettled_) [[unlikely]] { self.settle_bindings(); }
     }
     bool tearing_down = false;  // engine dtor: backend() must not reconstruct for late thunks
-    bool custom_numeric_ops_flag_ = false; // sticky signal from add_function; applied at wiring
+    bool process_ends_ = false;   // engine_access::process_ends
+    std::unique_ptr<script_array> spare_elements_;   // engine_access::spare_elements
     // Sticky: ANY binary-operator / "[]" symbol registered as a global function. While set,
     // transient subscript reads keep minting references (detail/transient_read.hpp gate).
     bool custom_binary_ops_flag_ = false;
@@ -882,6 +904,8 @@ struct engine::implementation {
     // Script namespace registry (engine-owned so namespaces survive across backends)
     std::unordered_map<uint64_t, std::shared_ptr<script_namespace_data>> script_namespaces_;
     std::unordered_set<uint64_t> enum_names_;
+    std::vector<std::pair<std::type_index, type_info*>> host_enum_types_;   // the C++ enums bind_registrar declared, few: a scan finds one
+    std::unordered_set<uint64_t> host_enum_names_;
 
     // Include/Import support
     std::vector<std::string> include_paths;
@@ -926,6 +950,7 @@ struct engine::implementation {
         std::vector<std::string> children;
     };
     std::unordered_map<std::string, import_record> import_cache;
+    uint64_t import_runs_ = 0;   // module runs started, a reload's included: a snapshot's baseline takes the records it saw back
     // the engine-wide import check pass (engine::import_recheck_interval): the window in steady ticks, the generation every
     // setting that changes what an import would do moves (a site that loaded under another generation resolves again), the
     // pass counter, the reach counter that decides when the coarse clock is refreshed, the filesystem query counter
@@ -958,8 +983,17 @@ struct engine::implementation {
         size_t slot = 0;
         class_definition* cls = nullptr;
         uint64_t static_id = 0;
+        // a static local's storage (static_locals_ holds it until teardown) rides in slot, with no scope and no class
+        static program_scope_birth of_local(detail::static_local_storage& storage) { return {nullptr, reinterpret_cast<size_t>(&storage), nullptr, 0}; }
+        detail::static_local_storage* local() const { return !scope && !cls ? reinterpret_cast<detail::static_local_storage*>(slot) : nullptr; }
     };
     std::vector<program_scope_birth> program_scope_births_;
+    std::unordered_map<std::string, std::shared_ptr<detail::static_local_storage>> static_locals_;   // by place in the program
+    std::vector<detail::static_local_site> static_local_sites_;   // by variable_decl::static_site: one per declaration a run placed, [0] unused
+    uint64_t unplaced_static_locals_ = 0;
+    uint64_t static_local_epoch_ = 0;
+    bool static_locals_used_ = false;   // a parse saw a static local: a unit's run places its own
+    std::vector<std::pair<const variable_decl*, script_value>> loaded_static_locals_;   // the cells a load in progress made for statics
     size_t caught_errors_sweep_at_ = 32;   // twice the live count after a sweep: a catch per level of a deep recursion sweeps O(1) amortized
     struct resolution_entry {
         std::vector<std::string> misses;   // the earlier rungs' candidates, which held no file
@@ -1029,6 +1063,37 @@ struct engine::implementation {
         }
     }
     bool closure_moved(const import_record& record) { return stamps_moved(record.closure); }
+    // The host running a file an import loaded runs that module's unit (docs/site/embedding/07-hot-reload.html): a run that succeeds is
+    // the module's as an import's re-run would be (the record takes its stamp, closure and children), so the next import finds it
+    // current; a rejected or failed run leaves the record, and the import meets that text on its own route. Text the host supplied
+    // (execute_file_source) leaves the file's stamp
+    template <class Run>
+    script_value run_as_module(const std::string& path, const detail::text_stamp* stamp, Run&& run) {
+        if (!import_cache.count(path) || importing_.count(path)) { return run(); }
+        import_frames_.emplace_back();
+        std::optional<script_value> result;
+        try {
+            result.emplace(run());
+        } catch (...) {
+            end_import_frame();
+            throw;
+        }
+        import_frame frame = end_import_frame();
+        if (auto rec = import_cache.find(path); rec != import_cache.end()) {
+            if (stamp && stamp->stamped) {
+                rec->second.mtime = stamp->mtime;
+                rec->second.size = stamp->size;
+            }
+            rec->second.checked_pass = import_pass_id_;
+            rec->second.missing = false;
+            rec->second.failed = false;
+            ++rec->second.runs;
+            ++import_runs_;
+            rec->second.closure = std::move(frame.files);
+            rec->second.children = std::move(frame.children);
+        }
+        return std::move(*result);
+    }
     bool held_failure(const import_record& record, uint64_t mtime, uint64_t size) {
         return record.failed && mtime == record.failed_mtime && size == record.failed_size && !stamps_moved(record.failed_closure) &&
                units_stand(record.failed_units);
@@ -1049,12 +1114,15 @@ struct engine::implementation {
     struct script_cache_entry {
         std::vector<declaration_ptr> declarations;
         std::string source_path;   // the spelling the unit was parsed under ("<script>" for raw content)
+        std::string included_as;   // the text of a file an include runs in a block: the path that include spells
         std::shared_ptr<void> compiled;
         std::unordered_map<uint32_t, std::shared_ptr<void>> textual_compiled;   // an include's program per including unit: a chunk belongs to one unit
         uint64_t epoch = 0;
         uint64_t last_used = 0;
         uint32_t unit = 0;   // shadowing unit (the path for a file, the content for a literal); 0 until first run
+        uint64_t names_text = 0;   // its number in declared_names_
         bool loaded_noted = false;   // run_unit looked at it for loaded_units_ (which holds the entry each unit last ran)
+        bool from_bite = false;   // the unit a jaibite's runs are: no text to key it by, so a callable it made keys as the host's do
         bool constants_gathered = false;   // its const texts and constant arguments are in the engine's tables (gather_constant_texts)
         // Static-check result, cached beside the parse (amortized once per unique
         // source); re-run when the registration surface epoch or the program's union moves.
@@ -1073,7 +1141,7 @@ struct engine::implementation {
         bool closure_root = false;   // has literal top-level import/include paths
         bool closure_filesystem = true;   // permission under which dependencies were gathered
         std::vector<closure_stamp> closure_stamps;
-        std::vector<closure_stamp> spliced_stamps;   // files spliced into function bodies at parse time: a change re-parses this entry; such a unit writes no jaibite cache
+        std::vector<closure_stamp> spliced_stamps;   // files spliced into blocks and function bodies at parse time: a change re-parses this entry, and its jaibite cache records each by identity
         std::vector<detail::generic_definition_ptr> generics;   // the generics its text declares (note_text_stamp)
         bool generics_gathered = false;
         detail::text_stamp loaded_under;   // the stamp its text was last loaded with (note_text_stamp): a parse of that text again keeps it
@@ -1081,6 +1149,7 @@ struct engine::implementation {
         // run after a re-run of the unit; check_declarations = the program and the hook, what the checker and the proof pass walk
         std::shared_ptr<function_decl> reload_hook;
         std::vector<declaration_ptr> check_declarations;
+        std::optional<std::vector<std::string>> nested_imports;   // the imports its text holds below the top level (literal_unit_paths)
         // the jaibite cache file this entry last wrote or loaded, by its path and (mtime, size) stamp: while it stays in place
         // it holds this source, so a hit queries one stat; the source's identity is computed once, when a cache first needs it
         std::filesystem::path cache_file;
@@ -1103,8 +1172,13 @@ struct engine::implementation {
         // it made instances from generics another unit declares, or made again instances the engine held: like a spliced
         // include, no cache holds them
         bool outside_generics = false;
+        // the names the check that gave check_result asked for outside the text, and where the include it was judged for stands: the
+        // entry serves every place that answers them alike
+        std::vector<std::string> asked;
+        detail::include_place place;
         std::string closure_listing;                   // erroring units' listings, each against its own source + path
-        std::vector<check_diagnostic> closure_diags;   // every unit diagnostic, path-qualified in the message
+        std::vector<check_diagnostic> closure_diags;   // every unit diagnostic, its file named
+        std::vector<check_diagnostic> old_shape_reads;   // check_options::old_shape_reads of the check that gave check_result
         std::string closure_parse_failures;            // units that failed to parse: the program stops there, before any check
         // The aggregate lowering's sites: the checker's diagnostics and the jaibite writer see the parsed bodies, the proof
         // pass and both backends the lowered ones (engine::aggregate_lowering)
@@ -1153,6 +1227,7 @@ struct engine::implementation {
         throw static_check_error("static check failed:\n" + report.format());
     }
     uint64_t layout_generation_ = 0;
+    uint64_t region_layout_generation_ = 0;   // the generation an outermost parallel region started at
     uint64_t script_cache_clock = 0;
     static constexpr size_t script_cache_max = 64;
 
@@ -1180,28 +1255,48 @@ struct engine::implementation {
     // without touching the parse cache.
     check_report last_check_;
     uint64_t check_surface_epoch_ = 0;
+    // engine::registration_fingerprint's last answer, kept while the surface it hashes has not moved
+    struct fingerprint_memo {
+        uint64_t epoch = UINT64_MAX;
+        size_t overloads = 0, plain = 0, classes = 0, templates = 0;
+        uint64_t value = 0;
+        bool same_surface(const fingerprint_memo& a_other) const {
+            return epoch == a_other.epoch && overloads == a_other.overloads && plain == a_other.plain && classes == a_other.classes && templates == a_other.templates;
+        }
+    };
+    mutable fingerprint_memo fingerprint_memo_;
+    uint64_t registration_fingerprint_now() const;
     // Parse-time type proofs (engine::type_proofs): the proof pass rides the same walk.
     bool type_proofs_ = true;
-    bool ir_passes_ = true;
-    // engine::vm_reference_mode: the switches it turns off hold their effective values (type_proofs_, ir_passes_,
+    bool normalize_ = true;
+    // engine::vm_reference_mode: the switches it turns off hold their effective values (type_proofs_,
     // parameter_alias_, local_alias_ are read where they decide), the *_set_ fields what the host asked for
     bool vm_reference_ = false;
     bool type_proofs_set_ = true;
-    bool ir_passes_set_ = true;
     bool parameter_alias_set_ = true;
     bool local_alias_set_ = true;
     void apply_vm_reference() {
         type_proofs_ = type_proofs_set_ && !vm_reference_;
-        ir_passes_ = ir_passes_set_ && !vm_reference_;
         parameter_alias_ = parameter_alias_set_ && !vm_reference_;
         local_alias_ = local_alias_set_ && !vm_reference_;
     }
-    uint32_t cells_miss_every_ = 0;   // the miss injection lever; the VM reads it at block entry under JAISCRIPT_MISS_INJECTION
+    uint32_t cells_miss_every_ = 0;   // the miss injection lever; the VM reads it as a run begins, under JAISCRIPT_MISS_INJECTION
 #ifdef JAISCRIPT_VM_COVERAGE
     std::mutex coverage_mutex_;
     std::vector<std::shared_ptr<vm::coverage_tables>> coverage_tables_;   // every vm backend's census tables (vm/coverage.hpp), the workers' included
 #endif
     engine::disassembly_sink_fn disassembly_sink_;   // the listing tool's sink; unset = no listing
+    // The profiler (detail/profiler.hpp): the session's states, the engine's backend's first, then its parallel workers'; the
+    // generation moves at every switch, so a worker's state from an earlier session is replaced at its next region
+    std::vector<std::shared_ptr<detail::profile_state>> profile_states_;
+    bool profiling_ = false;
+    bool profile_every_poll_ = false;
+    uint64_t profile_generation_ = 0;
+    int64_t profile_interval_ns_ = detail::k_profile_interval_ns;
+    int64_t profile_started_ = 0;
+    uint64_t profile_wall_ns_ = 0;
+    script_value profile_inert_section_{std::monostate{}, nullptr};
+    detail::profile_section_methods profile_section_methods_;
     proof_stats last_proof_stats_;
 
     // Program closure: a unit with literal top-level
@@ -1213,6 +1308,7 @@ struct engine::implementation {
     std::unordered_set<std::string> program_names_;
     detail::program_class_map program_classes_;
     detail::program_enum_map program_enums_;   // the closure units' enums, a namespace's under its qualified name (an enum value read is no user code: member_expr::enum_constant)
+    detail::program_enum_map block_enums_;   // the enums of the units' blocks, by type ({menu.jai}.Kind): each unit's that is pooled or passed its check
     detail::program_function_map program_functions_;   // the closure units' free functions, a namespace's qualified (the inliner's cross-unit leaves)
     detail::program_global_map program_globals_;   // the closure units' top-level and namespace variables: the proof pass types the top-level ones
     std::unordered_map<std::string, std::unordered_map<std::string, uint64_t>> program_name_units_;   // name -> unit path -> unit_key of the unit declaring it
@@ -1233,15 +1329,18 @@ struct engine::implementation {
     // bare name in a namespace's code as that namespace's class or enum (parser::qualify_namespace_classes), whichever unit
     // declares it
     std::unordered_set<std::string> pooled_namespace_classes_;
+    std::unordered_set<std::string> pooled_nested_classes_;   // the classes and enums declared in a class, by bare name
     size_t pooled_class_moves_ = 0;
     void index_pooled_namespace_classes() {
         ++pooled_class_moves_;
         pooled_namespace_classes_.clear();
+        pooled_nested_classes_.clear();
         for (const auto& [name, declaration] : program_classes_) {
-            if (const size_t cut = class_qualifier_cut(name); cut != std::string::npos) { pooled_namespace_classes_.insert(name.substr(cut + 2)); }
+            if (const size_t cut = class_qualifier_cut(name); cut != std::string::npos && !declaration->nested) { pooled_namespace_classes_.insert(name.substr(cut + 2)); }
+            for (const auto& type : declaration->nested_types) { pooled_nested_classes_.emplace(type.name); }
         }
         for (const auto& [name, units] : program_enums_) {
-            if (const size_t cut = name.rfind("::"); cut != std::string::npos) { pooled_namespace_classes_.insert(name.substr(cut + 2)); }
+            if (const size_t cut = name.rfind("::"); cut != std::string::npos && !program_classes_.count(name.substr(0, cut))) { pooled_namespace_classes_.insert(name.substr(cut + 2)); }
         }
     }
     // The namespaces the pooled units open inside another, by last segment: a parse reads inner::k in outer's code as
@@ -1258,6 +1357,10 @@ struct engine::implementation {
         pooled_nested_namespaces_.clear();
         for (const auto& name : program_names_) { note_pooled_namespace_path(name); }
     }
+    // Where a unit's own text starts: the instances it holds stand ahead of it (expand_generics)
+    static std::vector<declaration_ptr>::const_iterator text_start(const std::vector<declaration_ptr>& decls) {
+        return std::find_if(decls.begin(), decls.end(), [](const declaration_ptr& d) { return d && d->get_type() != node_type::generic_instance_decl && instance_of(*d).name.empty(); });
+    }
     // A unit's declarations into the program pools, each name under the unit that declares it; a unit pooled again under the
     // key it was pooled with brings the names it brought before, and again with the same declarations changes nothing but the
     // class models, where the unit pooled last wins
@@ -1265,8 +1368,11 @@ struct engine::implementation {
         bool moved = false;
         if (auto [pooled, fresh] = pooled_unit_keys_.try_emplace(path, key); fresh || pooled->second != key) {
             pooled->second = key;
+            // the names its text declares: an instance a loaded cache carries (they stand ahead) is no name of the program's until
+            // its unit runs, as where a check made it
             std::unordered_set<std::string> names;
-            detail::collect_unit_names(decls, names);
+            const auto text_starts = text_start(decls);
+            detail::collect_unit_names(text_starts == decls.begin() ? decls : std::vector<declaration_ptr>(text_starts, decls.end()), names);
             for (const auto& n : names) {
                 program_name_units_[n][path] = key;
                 if (program_names_.insert(n).second) {
@@ -1274,9 +1380,13 @@ struct engine::implementation {
                     note_pooled_namespace_path(n);
                 }
             }
+            moved = detail::collect_block_enums(decls, path, block_enums_) || moved;
         }
         const size_t classes_before = program_classes_.size();
-        moved = detail::collect_unit_classes(decls, program_classes_) || moved;
+        if (detail::collect_unit_classes(decls, program_classes_)) {
+            moved = true;
+            if (!pooled_nested_classes_.empty()) { ++pooled_class_moves_; }   // a class declared again may answer a nested class's code otherwise (class_member)
+        }
         if (program_classes_.size() != classes_before) { index_pooled_namespace_classes(); }
         register_generics(decls, path);
         std::vector<declaration_ptr> held;
@@ -1531,8 +1641,10 @@ struct engine::implementation {
         for (const auto& d : decls) { if (d && d->get_type() == node_type::generic_instance_decl) { return d->location.filename; } }
         return {};
     }
-    // the unit's declarations being run, innermost last: where a waiting instance's owner is found (engine::instance_owner)
-    std::vector<const std::vector<declaration_ptr>*> running_declarations_;
+    // the unit's declarations being run, innermost last, each with the unit it runs as: where a waiting instance's owner is found
+    // (engine::instance_owner) and the members a unit declares in a namespace (engine::running_declarations_of)
+    struct running_unit { const std::vector<declaration_ptr>* declarations; unit_stamp unit; };
+    std::vector<running_unit> running_declarations_;
 
     static const detail::generic_definition_ptr* unit_class_generic(const std::vector<declaration_ptr>& decls, std::string_view qualified) {
         for (const auto& d : decls) {
@@ -1613,23 +1725,24 @@ struct engine::implementation {
         }
     }
 
-    // What an instance is built on (class_decl::instance_needs): the classes its type arguments name, through containers
-    // and handles, an instance among them by its own name; its bases; for a method's instance, the class it joins. An enum
-    // or a builtin type needs no declaration, and a signature or a coroutine type only what it names. The request keeps the
-    // same names for the checker's order rule.
-    void argument_classes(engine& self, const std::vector<declaration_ptr>& decls, const type_info* type, std::vector<std::string_view>& out) {
+    // What an instance is built on (class_decl::instance_needs): the classes and enums its type arguments name, through containers
+    // and handles, an instance among them by its own name; its bases; for a method's instance, the class it joins. A builtin
+    // type needs no declaration, and a signature or a coroutine type only what it names. The request keeps the same names for
+    // the checker's order rule.
+    void argument_needs(engine& self, const std::vector<declaration_ptr>& decls, const type_info* type, std::vector<std::string_view>& out) {
         if (!type) { return; }
-        if (type->base_type == script_value_type::jai_object_type && !type->type_name.empty() && !type->is_coroutine) {
+        if ((type->base_type == script_value_type::jai_object_type || type->is_enum) && !type->type_name.empty() && !type->is_coroutine) {
             const std::string name(type->type_name);
-            const bool is_class = generic_instances_.count(name) != 0 || name.find('<') != std::string::npos || unit_declares_class(decls, name) ||
-                                  program_classes_.count(name) != 0 || self.get_class_registry().find_script_class(name) != nullptr || self.get_class_definition(name) != nullptr;
-            if (is_class) {
+            const bool declared = generic_instances_.count(name) != 0 || name.find_first_of("<.") != std::string::npos ||   // an instance, a body's enum
+                                  unit_declares_class(decls, name) || program_classes_.count(name) != 0 || self.get_class_registry().find_script_class(name) != nullptr ||
+                                  self.get_class_definition(name) != nullptr || plain_type_named(self, decls, name) == detail::plain_type_kind::enumeration;
+            if (declared) {
                 const std::string_view held = string_symbolizer_.intern_with_view(name).second;
                 if (std::find(out.begin(), out.end(), held) == out.end()) { out.push_back(held); }
             }
             return;   // an instance's own arguments are what that instance waits for
         }
-        for (const auto& parameter : type->type_params) { argument_classes(self, decls, parameter.get(), out); }
+        for (const auto& parameter : type->type_params) { argument_needs(self, decls, parameter.get(), out); }
     }
     // The sized numbers among an instance's arguments (detail::generic_spelling::sized): a host's spelling of one that no
     // class or enum of the program has taken for its own name
@@ -1657,7 +1770,7 @@ struct engine::implementation {
         } else {
             c.instance_generic = string_symbolizer_.intern_with_view(definition.qualified_name()).second;
         }
-        for (const auto& argument : request.arguments) { argument_classes(self, decls, argument.get(), needs); }
+        for (const auto& argument : request.arguments) { argument_needs(self, decls, argument.get(), needs); }
         for (const std::string_view base : c.base_classes) { if (std::find(needs.begin(), needs.end(), base) == needs.end()) { needs.push_back(base); } }
         c.instance_needs = needs;
         request.needs = std::move(needs);
@@ -1855,6 +1968,7 @@ struct engine::implementation {
             std::vector<token> bound = detail::generic_bound_tokens(*definition, p, bounded, string_symbolizer_, &host);
             bound.emplace_back(token_type::eof, "", definition->parameters[p].location);
             parser reader(bound, &string_symbolizer_, &self, registeredTemplateTypes, file);
+            reader.class_answers(definition->class_answers, decls, definition->owner);
             auto type = reader.parse_type_text(made);
             if (!type || !type.value() || reader.has_errors()) {
                 for (auto& issue : reader.issues()) { request.failures.push_back({std::move(issue.at), std::move(issue.message)}); }
@@ -1874,6 +1988,7 @@ struct engine::implementation {
         const std::vector<token> text = detail::generic_instance_tokens(*definition, request.arguments, simple, string_symbolizer_, &host);
         parser reader(text, &string_symbolizer_, &self, registeredTemplateTypes, file);
         reader.inherit_check_mode(definition->check_mode);
+        reader.class_answers(definition->class_answers, decls);
         auto parsed = reader.parse();
         refuse_unsettled(reader);
         for (const auto& spliced : reader.spliced_files()) { files.push_back(spliced); }
@@ -1903,7 +2018,7 @@ struct engine::implementation {
         request.file = file;
         // the generic's file under the stamp its text was loaded with; text the host supplied (execute_file_source) was never
         // loaded here, so its file is stamped as it stands now
-        closure_stamp origin{file, definition->file_mtime, definition->file_size};
+        closure_stamp origin{file, definition->file_mtime, definition->file_size, definition->file_identity, true};
         if (!definition->file_stamped && !file.empty() && file != "<script>") { (void)stat_mtime_size(file, origin.mtime, origin.size); }
         files.push_back(std::move(origin));
         note_instance(std::string(request.name), generic, request.arguments);
@@ -2064,17 +2179,6 @@ struct engine::implementation {
                 return 0;
         }
     }
-    // A unit held past a change of the program's generics (a bite: one loaded from a save, or one made before a generic it
-    // names was declared again) carries instances made from text the engine does not hold for the generic. Offered as the
-    // unit starts, one would replace the class or the function live code uses with the text the bite was saved from. Each
-    // is made again from the declaration the engine holds, as a unit parsed again makes its own: a class's request is asked
-    // again, and a function's or a method's is asked of the one declaration the engine holds that takes its type arguments
-    // (of several, the one that takes its value parameters too): the unit's calls name the instance already, so no check
-    // asks again, and a call the declaration does not take is the call's error. With no such declaration, or no single one,
-    // the instance leaves the unit and the calls that name it fail the unit's check. An instance of a generic the unit
-    // declares itself stays, so does one of a generic a file dropped (it stands for every unit), and so does one of a generic
-    // the engine has no declaration for (it waits for one, as it always did): but a method's instance has nothing to wait
-    // for where its class stands without the generic, and leaves. True when an instance left.
     static const class_decl* method_instances_of(const declaration& d) {
         if (d.get_type() == node_type::class_decl) { return static_cast<const class_decl&>(d).method_instances ? static_cast<const class_decl*>(&d) : nullptr; }
         if (d.get_type() != node_type::namespace_decl) { return nullptr; }
@@ -2084,49 +2188,68 @@ struct engine::implementation {
         }
         return nullptr;
     }
-    bool withdraw_stale_instances(engine& self, std::vector<declaration_ptr>& decls) {
+    // A unit held past a change of the program's generics (a bite: one loaded from a save, or one made before a generic it
+    // names was declared again) carries instances made from text the engine does not hold for the generic. Offered as the
+    // unit starts, one would replace the class or the function live code uses with the text the bite was saved from. So
+    // where one is not as the engine would make it, the unit's instances are made again from the declarations the unit and
+    // the engine hold, as a unit parsed again makes its own. Each instance the unit's own text asked for is asked for
+    // again: a class's of the declaration of its name, a function's or a method's of the definition it was made from, else
+    // of the one declaration the engine holds that takes its type arguments (of several, the one that takes its value
+    // parameters too). The unit's calls name the instance already, so no check asks again, and a call the declaration does
+    // not take is the call's error. An instance only another instance's text asked for leaves: that text asks again where
+    // it still names it. An instance no declaration makes fails the unit's check: a class's through its request asked
+    // again, a function's or a method's through its request, which stays and says so. An instance the unit only makes
+    // again (generic_instance_decl::remade) leaves with what its text asked for: the check that follows makes again what
+    // the engine holds of the generics the unit declares (note_remade_instances), as a parse of the unit's text does, so
+    // what such an instance is built on is asked for by its own text. True when the unit changed.
+    bool withdraw_stale_instances(std::vector<declaration_ptr>& decls) {
         const generic_request_index requests = index_requests(decls);
         if (requests.empty()) { return false; }
         std::vector<detail::generic_definition_ptr> own;
         collect_generics(decls, own);
         std::unordered_map<const generic_instance_decl*, uint64_t> made;   // each request's declarations, by the stamp they carry
         std::unordered_map<const generic_instance_decl*, size_t> taken;    // and, for a function's or a method's, its value parameters
-        std::unordered_map<const generic_instance_decl*, std::string> method_owner;   // a method's: the class it is a method of
+        std::unordered_set<const generic_instance_decl*> methods;          // the requests of a method's instance
         for (const auto& d : decls) {
             if (!d || d->get_type() == node_type::generic_instance_decl) { continue; }
             const auto asked = requests.find(instance_of(*d));
             if (asked == requests.end()) { continue; }
             made.emplace(asked->second, made_from_stamp(*d));
             if (const function_decl* fn = made_function(*d)) { taken.emplace(asked->second, fn->parameters.size()); }
-            if (const class_decl* methods = method_instances_of(*d)) { method_owner.emplace(asked->second, std::string(methods->name)); }
+            if (method_instances_of(*d)) { methods.insert(asked->second); }
         }
-        std::unordered_set<const generic_instance_decl*> stale;
-        std::unordered_set<const generic_instance_decl*> dropped;
-        std::unordered_map<const generic_instance_decl*, detail::generic_definition_ptr> again;   // a function's or a method's: what makes it now
+        struct standing_instance {
+            detail::generic_definition_ptr from;   // the definition that makes it here; none for a class's whose text is not held (its name finds one)
+            std::string unmade;                    // a function's or a method's no declaration here makes: what its request says
+            bool held = false;                     // the unit or the engine holds the text it was made from
+        };
+        std::unordered_map<const generic_instance_decl*, standing_instance> judged;
+        bool remake = false;   // an instance is not as the engine would make it
         for (const auto& [id, request] : requests) {
             if (!request->expanded || request->remade) { continue; }
             const auto from = made.find(request);
             if (from == made.end() || from->second == 0) { continue; }
             const uint64_t stamp = from->second;
-            if (std::any_of(own.begin(), own.end(), [&](const detail::generic_definition_ptr& g) { return g->stamp == stamp; })) { continue; }
-            const auto same_text = [&](const detail::generic_definition_ptr& g) { return g->stamp == stamp; };
-            if (const auto gone = dropped_generics_.find(std::string(request->generic)); gone != dropped_generics_.end() && std::any_of(gone->second.begin(), gone->second.end(), same_text)) { continue; }
-            const auto held = generics_.find(std::string(request->generic));
-            if (held == generics_.end() || held->second.empty()) {
-                const auto owner = method_owner.find(request);
-                if (owner != method_owner.end() && (self.get_class_definition(owner->second) || self.get_class_registry().find_script_class(owner->second))) {
-                    stale.insert(request);
-                    dropped.insert(request);
-                }
-                continue;
-            }
-            if (std::any_of(held->second.begin(), held->second.end(), same_text)) { continue; }
-            stale.insert(request);
-            if (request->stamp == 0) { continue; }   // a class's: its name finds the declaration
+            standing_instance& instance = judged[request];
+            const auto holds = [&](const std::vector<detail::generic_definition_ptr>& declared) {
+                const auto same_text = std::find_if(declared.begin(), declared.end(), [&](const detail::generic_definition_ptr& g) { return g->stamp == stamp; });
+                if (same_text == declared.end()) { return false; }
+                instance.from = *same_text;
+                instance.held = true;
+                return true;
+            };
+            const std::string generic(request->generic);
+            const auto gone = dropped_generics_.find(generic);   // a generic a file dropped stands for every unit
+            const auto held = generics_.find(generic);
+            if (holds(own) || (gone != dropped_generics_.end() && holds(gone->second)) || (held != generics_.end() && holds(held->second))) { continue; }
+            remake = true;
+            if (request->stamp == 0) { continue; }   // a class's: its name finds the declaration, or its request asked again says that none does
             detail::generic_definition_ptr sole, sole_fitting;
             size_t typed = 0, fitting = 0;
             const auto parameters = taken.find(request);
-            for (const auto& g : held->second) {
+            const bool declared = held != generics_.end() && !held->second.empty();
+            for (size_t i = 0; declared && i < held->second.size(); ++i) {
+                const auto& g = held->second[i];
                 if (g->kind == detail::generic_kind::class_type || g->parameters.size() != request->arguments.size()) { continue; }
                 sole = g;
                 ++typed;
@@ -2134,32 +2257,53 @@ struct engine::implementation {
                 sole_fitting = g;
                 ++fitting;
             }
-            if (typed == 1) { again.emplace(request, std::move(sole)); }
-            else if (fitting == 1) { again.emplace(request, std::move(sole_fitting)); }
-            else { dropped.insert(request); }
+            if (typed == 1) {
+                instance.from = std::move(sole);
+            } else if (fitting == 1) {
+                instance.from = std::move(sole_fitting);
+            } else {
+                const std::string kind = methods.count(request) != 0 ? "method" : "function";
+                instance.unmade = "unknown " + kind + " '" + std::string(request->name) + "': " +
+                                  (declared ? "no single generic " + kind + " '" + generic + "' takes its type arguments and parameters"
+                                            : "no generic " + kind + " '" + generic + "' is declared");
+            }
         }
-        if (stale.empty()) { return false; }
-        std::erase_if(decls, [&](const declaration_ptr& d) {
-            if (!d) { return false; }
-            if (d->get_type() == node_type::generic_instance_decl) { return dropped.count(static_cast<const generic_instance_decl*>(d.get())) != 0; }
+        if (!remake) { return false; }
+        std::unordered_set<const generic_instance_decl*> leaving, again;
+        for (const auto& [id, request] : requests) {
+            const auto instance = judged.find(request);
+            if (remade_root(requests, request)) {
+                leaving.insert(request);
+            } else if (request->within.empty()) {
+                if (instance != judged.end()) { again.insert(request); }
+            } else if (const generic_instance_decl& root = request_root(requests, *request); root.within.empty() && judged.count(&root) != 0) {
+                leaving.insert(request);
+            } else if (instance != judged.end() && !instance->second.held) {   // its asker is no instance the unit makes again here
+                again.insert(request);
+            }
+        }
+        std::erase_if(decls, [&](const declaration_ptr& d) {   // the declarations first: each is found by its request
+            if (!d || d->get_type() == node_type::generic_instance_decl) { return false; }
             const auto asked = requests.find(instance_of(*d));
-            return asked != requests.end() && stale.count(asked->second) != 0;
+            return asked != requests.end() && (leaving.count(asked->second) != 0 || again.count(asked->second) != 0);
+        });
+        std::erase_if(decls, [&](const declaration_ptr& d) {
+            return d && d->get_type() == node_type::generic_instance_decl && leaving.count(static_cast<const generic_instance_decl*>(d.get())) != 0;
         });
         for (const auto& d : decls) {
             if (!d || d->get_type() != node_type::generic_instance_decl) { continue; }
             auto& request = static_cast<generic_instance_decl&>(*d);
-            if (stale.count(&request) == 0) { continue; }
+            if (again.count(&request) == 0) { continue; }
+            standing_instance& instance = judged[&request];
             request.expanded = false;
             request.unresolved = false;
             request.failures.clear();
             request.bounds.clear();
             request.needs.clear();
             request.file.clear();
-            request.definition.reset();
-            if (const auto made_by = again.find(&request); made_by != again.end()) {
-                request.definition = made_by->second;
-                request.stamp = detail::generic_instance_stamp(*made_by->second);
-            }
+            request.definition = std::move(instance.from);
+            if (request.definition) { request.stamp = detail::generic_instance_stamp(*request.definition); }
+            if (!instance.unmade.empty()) { request.failures.push_back({request.location, std::move(instance.unmade)}); }
         }
         return true;
     }
@@ -2279,7 +2423,16 @@ struct engine::implementation {
         const detail::generic_instance_id within{asked.within.empty() ? std::string_view() : string_symbolizer_.intern_with_view(asked.within).second, asked.within_stamp};
         for (const auto& d : decls) {
             if (d && d->get_type() == node_type::generic_instance_decl && static_cast<const generic_instance_decl*>(d.get())->id() == detail::generic_instance_id{asked.name, stamp}) {
-                return claim_instance(index_requests(decls), static_cast<generic_instance_decl&>(*d), asked.at, within);
+                auto& standing = static_cast<generic_instance_decl&>(*d);
+                if (claim_instance(index_requests(decls), standing, asked.at, within)) { return true; }
+                // the unit's own text asks for an instance only an instance's text had asked for: it is the unit's own from
+                // here, and stays when that instance is made again (withdraw_stale_instances)
+                if (within.name.empty() && !standing.within.empty()) {
+                    standing.location = asked.at;
+                    standing.within = {};
+                    standing.within_stamp = 0;
+                }
+                return false;
             }
         }
         const auto [id, name] = string_symbolizer_.intern_with_view(asked.name);
@@ -2330,20 +2483,21 @@ struct engine::implementation {
             changed = true;
         }
     }
-    // the files an entry's instances were made from stand beside its spliced includes, each under the stamp the text it
-    // was made from was loaded with: a change re-parses the entry
+    // the files an entry's instances were made from stand beside its spliced includes, each under the stamp and the identity
+    // the text it was made from was loaded with: a change re-parses the entry. Text no file's identity stands for (the
+    // host's, a script's) is nothing the entry's cache file can record.
     void stamp_generic_files(script_cache_entry& entry, const std::vector<closure_stamp>& files) {
         for (const auto& made_from : files) {
             const std::string& f = made_from.path;
-            if (f != entry.source_path) { entry.outside_generics = true; }
+            if (f != entry.source_path && made_from.text && made_from.identity.size == 0) { entry.outside_generics = true; }
             if (f.empty() || f == "<script>") { continue; }
-            if (f == entry.source_path || std::any_of(entry.spliced_stamps.begin(), entry.spliced_stamps.end(), [&](const closure_stamp& s) { return s.path == f; })) { continue; }
+            if (f == entry.source_path || std::any_of(entry.spliced_stamps.begin(), entry.spliced_stamps.end(), [&](const closure_stamp& s) { return s.path == f && s.text == made_from.text; })) { continue; }
             entry.spliced_stamps.push_back(made_from);
         }
     }
-    // The stamp an entry's text was loaded with reaches the generics it declares: an instance made from one is stamped with
-    // it (null: the host supplied the text)
-    void note_text_stamp(script_cache_entry& entry, const detail::text_stamp* loaded_under) {
+    // The stamp an entry's text was loaded with, and that text's identity, reach the generics it declares: an instance made
+    // from one is stamped with them (null: the host supplied the text)
+    void note_text_stamp(script_cache_entry& entry, const detail::text_stamp* loaded_under, std::string_view source) {
         entry.loaded_under = loaded_under ? *loaded_under : detail::text_stamp{};
         if (!entry.source_path.empty() && entry.source_path != "<script>") { pooled_text_stamps_[entry.source_path] = entry.loaded_under; }
         if (!entry.generics_gathered) {
@@ -2354,6 +2508,7 @@ struct engine::implementation {
             g->file_stamped = loaded_under && loaded_under->stamped;
             g->file_mtime = g->file_stamped ? loaded_under->mtime : 0;
             g->file_size = g->file_stamped ? loaded_under->size : 0;
+            g->file_identity = g->file_stamped ? identity_of(entry, source) : detail::jaibite_source_identity{};
         }
     }
 
@@ -2369,9 +2524,45 @@ struct engine::implementation {
     // text and the diagnostics folded into the caller-visible report.
     std::string program_check_listing_;
     std::vector<check_diagnostic> program_check_diags_;
+    // The load a root's gather is checking (null outside one) and each unit's place in its run, worked out when a unit's check first
+    // asks (check_options::unit_run_chain): a load in which no two units define one function never orders its units
+    struct load_order {
+        engine& self;
+        implementation& impl;
+        const script_cache_entry& root;
+        const std::vector<closure_unit>& closure;
+        bool ordered = false;
+    };
+    load_order* load_order_ = nullptr;
+    std::unordered_map<std::string, std::vector<std::pair<size_t, size_t>>> load_run_chains_;
+    static const std::vector<std::pair<size_t, size_t>>* unit_run_chain(void* a_load, const std::string& a_unit) {
+        load_order& load = *static_cast<load_order*>(a_load);
+        if (!load.ordered) {
+            load.ordered = true;
+            load.impl.order_load_units(load.self, load.root.declarations, load.root.source_path, {}, load.closure);
+        }
+        const auto found = load.impl.load_run_chains_.find(a_unit);
+        return found == load.impl.load_run_chains_.end() ? nullptr : &found->second;
+    }
     std::string program_parse_failures_;
-    // Host functions' declared scalar results (engine::host_function_result): jai_invalid_type = void, jai_null_type = unknown or disagreeing
-    std::unordered_map<std::string, script_value_type> host_results_;
+    // Host functions' declared results (engine::host_function_result): jai_invalid_type = void, jai_null_type = unknown or disagreeing;
+    // an object result's class where the host names it (register_host_object_result), with the arity of its overload: the name's
+    // other overloads may return something else
+    struct host_result {
+        script_value_type kind = script_value_type::jai_null_type;
+        type_info_ptr object;
+        size_t object_arity = 0;
+    };
+    std::unordered_map<std::string, host_result> host_results_;
+    // Side table for custom cross-engine host cloners (empty unless registered, e.g. jai_spider::database; 0 bytes on class_definition)
+    std::unordered_map<const class_definition*, class_definition::engine_clone_function> class_clone_functions_;
+    // What each host-registered name's cell held after its last registration, with the name's result (engine::host_result_binding)
+    struct host_result_row {
+        script_value value{std::monostate{}, nullptr};   // pins the node: a freed function's address never matches later
+        const void* identity = nullptr;
+        script_value_type result = script_value_type::jai_null_type;
+    };
+    std::unordered_map<uint64_t, host_result_row> host_result_rows_;
     // Constant arguments (engine::constant_argument): the rules in registration order (stable addresses), indexed by the key
     // a call spells ("name", ".member"), and the program's const texts by name
     struct constant_argument_entry {
@@ -2391,10 +2582,8 @@ struct engine::implementation {
         entry.constants_gathered = true;
         gather_constant_texts(entry.declarations);
     }
-    script_value_type staged_host_result_ = script_value_type::jai_null_type;
-    engine::host_direct_entry staged_host_direct_;
 
-    static void literal_unit_paths(const std::vector<declaration_ptr>& decls, std::vector<std::string>& out) {
+    static void top_unit_paths(const std::vector<declaration_ptr>& decls, std::vector<std::string>& out) {
         for (const auto& d : decls) {
             if (!d) { continue; }
             if (d->get_type() == node_type::import_decl) {
@@ -2405,7 +2594,24 @@ struct engine::implementation {
                 if (!inc->path_expr) { out.push_back(inc->path); }
             }
         }
-        detail::collect_unit_imports(decls, out);
+    }
+    // What a unit's own text imports below its top level. An instance it holds adds nothing: its imports are its generic's,
+    // gathered with the file that declares it and looked up from that file's folder
+    static std::vector<std::string> nested_unit_paths(const std::vector<declaration_ptr>& decls) {
+        std::vector<std::string> result;
+        detail::collect_unit_imports(std::vector<declaration_ptr>(text_start(decls), decls.end()), result);
+        return result;
+    }
+    static void literal_unit_paths(const std::vector<declaration_ptr>& decls, std::vector<std::string>& out) {
+        top_unit_paths(decls, out);
+        const std::vector<std::string> nested = nested_unit_paths(decls);
+        out.insert(out.end(), nested.begin(), nested.end());
+    }
+    // An entry's, in the same order: its text never changes and is walked once
+    static void literal_unit_paths(script_cache_entry& entry, std::vector<std::string>& out) {
+        if (!entry.nested_imports) { entry.nested_imports = nested_unit_paths(entry.declarations); }
+        top_unit_paths(entry.declarations, out);
+        out.insert(out.end(), entry.nested_imports->begin(), entry.nested_imports->end());
     }
 
     // A unit's reload hook leaves its program: the parser checked its shape; it checks and runs under an unspellable name
@@ -2435,21 +2641,24 @@ struct engine::implementation {
 
     // The parse-cache entry for (sourcePath, content): a hit, a fresh jaibite cache file, or a
     // fresh parse stored under that key. Throws parse_error. cacheFile/cacheFresh tell the
-    // caller whether to rewrite the cache afterwards.
+    // caller whether to rewrite the cache afterwards. The text of a file an include runs in a block (`included_as`, the path
+    // written there) is another parse, whose enums are the block's: it has an entry of its own and no cache file.
     std::shared_ptr<script_cache_entry> acquire_entry(engine& self, const std::string& content, const std::string& sourcePath,
-                                                      std::filesystem::path& cacheFile, bool& cacheFresh) {
+                                                      std::filesystem::path& cacheFile, bool& cacheFresh, const std::string& included_as = {},
+                                                      detail::include_place place = {}) {
         detail::load_collector* report = collector();
         detail::load_phase_scope reporting(report, sourcePath, load_phase::other);
         if (report) { report->row(report->row_of(sourcePath)).source_bytes = content.size(); }
         cacheFile.clear();
         cacheFresh = false;
         std::filesystem::path shipped;   // with a cache directory set, the .cache beside the source is read, never written
-        if (jaibite_cache_enabled && sourcePath != "<script>" && self.is_enabled(permissions::filesystem)) {
+        if (jaibite_cache_enabled && included_as.empty() && sourcePath != "<script>" && self.is_enabled(permissions::filesystem)) {
             cacheFile = jaibite_cache_file(sourcePath);
             if (!cacheFile.empty() && !jaibite_cache_directory_.empty()) { shipped = jaibite_beside_file(sourcePath); }
         }
-        if (report && cacheFile.empty()) { report->note_cache(sourcePath, load_cache::not_cacheable, no_cache_reason(self, sourcePath)); }
-        auto cached = find_cached_script(sourcePath, content);
+        if (report && cacheFile.empty()) { report->note_cache(sourcePath, load_cache::not_cacheable, included_as.empty() ? no_cache_reason(self, sourcePath) : "included in a block"); }
+        const std::string key = included_as.empty() ? sourcePath : sourcePath + '\n';   // no path holds a line break
+        auto cached = find_cached_script(key, content, place);
         std::optional<detail::jaibite_source_identity> identity;
         if (cached) {
             if (report && !cacheFile.empty()) { report->note_cache(sourcePath, load_cache::memory, ""); }
@@ -2469,6 +2678,7 @@ struct engine::implementation {
             }();
             parser prs(tokens, &string_symbolizer_, &self, registeredTemplateTypes);
             prs.source_text(content);
+            prs.stands_in_block(included_as, place.around.get());
             prs.less_provisional(!settle_parses_);
             auto parse_result = [&] {
                 detail::load_phase_scope timed(report, load_phase::parse);
@@ -2482,16 +2692,27 @@ struct engine::implementation {
             }
             auto decls = std::move(parse_result.value());
             auto hook = take_reload_hook(decls);
-            cached = store_cached_script(sourcePath, content, std::move(decls));
+            cached = store_cached_script(key, content, std::move(decls));
+            cached->source_path = sourcePath;
+            cached->included_as = included_as;
             adopt_reload_hook(*cached, std::move(hook));
             stamp_spliced(*cached, prs.spliced_files());
             note_parse_context(*cached, prs);
             if (identity) { cached->identity = *identity; cached->identity_known = true; }
         }
+        if (cached->checked) { place.names = std::move(cached->place.names); }
+        cached->place = std::move(place);
         if (debugger_) { debugger_->note_source(sourcePath, &cached->declarations); }
         return cached;
     }
 
+    // Why a unit keeps no cache file whatever its text: an instance it only makes again or one made from a generic no file's
+    // identity stands for, or a literal untrusted template (judged against the engine's untrusted folders at every parse)
+    static const char* uncacheable(const script_cache_entry& entry) {
+        if (entry.outside_generics) { return "another file's generics"; }
+        for (const auto& file : entry.spliced_stamps) { if (file.identity.size == 0) { return "untrusted templates"; } }
+        return nullptr;
+    }
     // Why a source has no cache file to look at (the load report)
     const char* no_cache_reason(const engine& self, const std::string& sourcePath) const {
         if (sourcePath == "<script>") { return "source text"; }
@@ -2503,8 +2724,7 @@ struct engine::implementation {
     void note_cache_write(detail::load_collector& report, const script_cache_entry& entry, const std::string& sourcePath,
                           const std::filesystem::path& cacheFile, bool wanted) {
         load_report_row& row = report.row(report.row_of(sourcePath));
-        if (!entry.spliced_stamps.empty() || entry.outside_generics) {
-            const char* why = entry.outside_generics ? "another file's generics" : "spliced files";
+        if (const char* why = uncacheable(entry)) {
             report.note_cache(sourcePath, load_cache::not_cacheable, why);
             row.cache_write = why;
         } else if (!wanted) {
@@ -2539,8 +2759,8 @@ struct engine::implementation {
         const detail::text_stamp loaded_under = held->loaded_under;   // the same text, parsed again: no file is read for it
         std::filesystem::path cacheFile;
         bool cacheFresh = false;
-        held = acquire_entry(self, source, path, cacheFile, cacheFresh);
-        note_text_stamp(*held, loaded_under.stamped ? &loaded_under : nullptr);
+        held = acquire_entry(self, source, path, cacheFile, cacheFresh, std::string(held->included_as), {held->place.in, held->place.program, held->place.around, {}});
+        note_text_stamp(*held, loaded_under.stamped ? &loaded_under : nullptr, source);
         pool_unit(held->declarations, path, unit_key(*held, source));
         return true;
     }
@@ -2574,7 +2794,7 @@ struct engine::implementation {
                 std::filesystem::path cacheFile;
                 bool cacheFresh = false;
                 unit.entry = acquire_entry(self, unit.source, unit.path, cacheFile, cacheFresh);
-                note_text_stamp(*unit.entry, &loaded.stamp);
+                note_text_stamp(*unit.entry, &loaded.stamp, unit.source);
             } catch (const detail::source_unsettled&) {
                 throw;
             } catch (const parse_error& e) {
@@ -2584,7 +2804,7 @@ struct engine::implementation {
                 continue;
             }
             std::vector<std::string> nested;
-            literal_unit_paths(unit.entry->declarations, nested);
+            literal_unit_paths(*unit.entry, nested);
             unit.pending = pending_text(unit);
             if (unit.pending && !before_pending) { before_pending = saved_pools(); }
             pool_unit(unit.entry->declarations, unit.path, unit_key(*unit.entry, unit.source));
@@ -2614,25 +2834,68 @@ struct engine::implementation {
 
     // A proof-only walk over an entry (diagnostics off): the program's globals type here, and a class-typed one waits for its class
     // (entry.proofs_deferred; restamp_deferred after an import completes)
-    void stamp_proofs(engine& self, script_cache_entry& entry) {
+    void stamp_proofs(engine& self, script_cache_entry& entry, const_undo_log* const_undo = nullptr, bool a_ran = true) {
         detail::load_phase_scope reporting(collector(), entry.source_path, load_phase::proofs);
         detail::check_options o = program_check_options(type_proofs_ ? detail::check_options::proofs_t::stamp : detail::check_options::proofs_t::clear);
+        o.const_undo = const_undo;
+        o.unit_ran = a_ran;
         o.diagnostics = false;
         o.stats = &last_proof_stats_;
         entry.deferred_classes.clear();
         o.deferred_classes = &entry.deferred_classes;
+        o.place = entry.place.given() ? &entry.place : nullptr;
         detail::run_static_check(self, checked_declarations(entry), nullptr, o);
         entry.proofs_deferred = type_proofs_ && !entry.deferred_classes.empty();
     }
-    bool class_defined_now(engine& self, const std::vector<std::string>& names) {
-        for (const auto& n : names) { if (self.get_class_definition(n) || self.get_class_registry().find_script_class(n)) { return true; } }
-        return false;
-    }
+    bool class_defined_now(engine& self, const std::string& name) { return self.get_class_definition(name) || self.get_class_registry().find_script_class(name); }
     bool proofs_moved_ = false;   // some loaded unit's proofs wait for a reload's modules to run (script_cache_entry::proofs_moved)
-    void restamp_deferred(engine& self) {
+    // a reload moves declarations the other units' proofs were stamped by (a program function's result, the inliner's decl)
+    void move_proofs(const std::unordered_set<uint32_t>& rerunning) {
+        for (auto& [unit, loaded] : loaded_units_) { if (!rerunning.count(unit) && loaded.entry) { loaded.entry->proofs_moved = true; } }
+        proofs_moved_ = true;
+    }
+    // every unit that ran judged again under the marks and declarations as they stand, each name read as the unit's last run reads it
+    void restamp_loaded(engine& self, const_undo_log* const_undo) {
+        std::unordered_set<const script_cache_entry*> stamped;
+        struct unit_scope { string_symbolizer& s; unit_stamp prev; ~unit_scope() { s.set_current_unit(prev); } } back{ string_symbolizer_, string_symbolizer_.current_unit() };
+        auto restamp = [&](script_cache_entry& entry, unit_stamp unit) {
+            if (!stamped.insert(&entry).second) { return; }
+            string_symbolizer_.set_current_unit(unit);
+            lowering_view(self, checked_declarations(entry), entry.lowering);
+            stamp_proofs(self, entry, const_undo);
+        };
+        for (auto& [unit, loaded] : loaded_units_) { if (loaded.entry) { restamp(*loaded.entry, {unit, unit_runs_[unit].last}); } }
+        for (const running_unit& running : running_declarations_) {   // a running string that declares nothing lasting is no loaded unit
+            if (script_cache_entry* entry = entry_declaring(running.declarations)) { restamp(*entry, running.unit); }
+        }
+    }
+    script_cache_entry* entry_declaring(const std::vector<declaration_ptr>* declarations) {
+        for (auto& node : script_cache) { if (node.entry && &node.entry->declarations == declarations) { return node.entry.get(); } }
+        for (auto& [key, entry] : literal_script_cache) { if (entry && &entry->declarations == declarations) { return entry.get(); } }
+        return nullptr;
+    }
+    // the program chunks the units' runs compiled, dropped so a unit run again compiles from its stamps as they stand (a running one stays)
+    void drop_compiled_programs() {
+        auto running = [&](const script_cache_entry& e) { return std::any_of(running_declarations_.begin(), running_declarations_.end(), [&](const running_unit& r) { return r.declarations == &e.declarations; }); };
+        for (auto& node : script_cache) {
+            if (node.entry && !running(*node.entry)) { node.entry->compiled.reset(); node.entry->textual_compiled.clear(); }
+        }
+        for (auto& [key, entry] : literal_script_cache) {
+            if (entry && !running(*entry)) { entry->compiled.reset(); entry->textual_compiled.clear(); }
+        }
+    }
+    // A unit whose proofs wait for classes is walked again after a nested import once every class it waits for is defined, and
+    // after an outermost import once any is: each class an import chain defines would otherwise walk it again
+    void restamp_deferred(engine& self, bool outermost) {
         if (!type_proofs_) { return; }
-        for (auto& node : script_cache) { if (node.entry && node.entry->proofs_deferred && class_defined_now(self, node.entry->deferred_classes)) { stamp_proofs(self, *node.entry); } }
-        for (auto& [key, entry] : literal_script_cache) { if (entry && entry->proofs_deferred && class_defined_now(self, entry->deferred_classes)) { stamp_proofs(self, *entry); } }
+        const auto due = [&](const script_cache_entry& entry) {
+            if (!entry.proofs_deferred) { return false; }
+            const auto defined = [&](const std::string& name) { return class_defined_now(self, name); };
+            return outermost ? std::any_of(entry.deferred_classes.begin(), entry.deferred_classes.end(), defined)
+                             : std::all_of(entry.deferred_classes.begin(), entry.deferred_classes.end(), defined);
+        };
+        for (auto& node : script_cache) { if (node.entry && due(*node.entry)) { stamp_proofs(self, *node.entry); } }
+        for (auto& [key, entry] : literal_script_cache) { if (entry && due(*entry)) { stamp_proofs(self, *entry); } }
         if (!proofs_moved_) { return; }
         proofs_moved_ = false;
         for (auto& [unit, loaded] : loaded_units_) {
@@ -2657,7 +2920,7 @@ struct engine::implementation {
         if (lowering_on() && !state.built) {
             detail::build_aggregate_lowering(self, declarations, state);
             aggregate_lowered_locals_ += state.lowered_locals;
-            aggregate_lowered_sites_ += state.sites.size();
+            aggregate_lowered_sites_ += state.sites.size() + state.late_sites;
         }
         detail::set_aggregate_view(state, lowering_on());
     }
@@ -2674,6 +2937,34 @@ struct engine::implementation {
         if (pooled_unit_keys_.count(entry.source_path) && detail::collect_unit_classes(entry.declarations, program_classes_)) { ++program_union_epoch_; }
     }
 
+    // A block's enum is typed by its file's base name, so two files of one name in different folders would make one type of two
+    // enums: refused where their members differ
+    void refuse_shared_enums(script_cache_entry& entry) {
+        detail::program_enum_map own;
+        if (!detail::collect_block_enums(entry.declarations, entry.source_path, own) && block_enums_.empty()) { return; }
+        const auto members = [&](const enum_decl& e) { return detail::structural_node_key(&e, string_symbolizer_); };
+        for (const auto& [name, declared] : own) {
+            const enum_decl& mine = *declared.begin()->second;
+            const std::string& file = mine.location.filename;
+            const enum_decl* other = nullptr;
+            if (const auto held = block_enums_.find(name); held != block_enums_.end()) {
+                for (const auto& [unit, e] : held->second) {
+                    std::error_code none;
+                    if (e->location.filename == file || (other && other->location.filename <= e->location.filename) || members(*e) == members(mine) ||
+                        std::filesystem::equivalent(e->location.filename, file, none)) { continue; }
+                    other = e.get();
+                }
+            }
+            if (!other) { continue; }
+            check_diagnostic refused{check_diagnostic::level::error, mine.location.line, mine.location.column, "enum '" + std::string(mine.written()) + "' of a block has the type '" + name +
+                "', which a block of another file declares with other members: rename one of the two, or declare it in a namespace", other->location.line, other->location.column};
+            if (file != entry.source_path) { refused.file = file; }
+            refused.related_file = other->location.filename;
+            entry.check_result.diagnostics.push_back(std::move(refused));
+        }
+        if (!entry.check_result.has_errors() && detail::collect_block_enums(entry.declarations, entry.source_path, block_enums_)) { ++program_union_epoch_; }
+    }
+    static bool same_diagnostic(const check_diagnostic& a, const check_diagnostic& b) { return a.line == b.line && a.column == b.column && a.message == b.message; }
     void check_entry(engine& self, script_cache_entry& entry, bool want_diagnostics) {
         detail::load_collector* report = collector();
         detail::load_phase_scope reporting(report, entry.source_path, load_phase::other);
@@ -2688,8 +2979,11 @@ struct engine::implementation {
                                                      (entry.checked_union != program_union_epoch_ && entry.check_result.has_errors()));
         const bool need_proofs = entry.proof_epoch != want_proof_epoch || !entry.autos_typed ||
                                  (lowering_on() && !entry.lowering.built) || entry.lowering.lowered_view != lowering_on();
-        if (need_check && entry.stamp_loaded && !remakes && outside_key(self, entry.context.outside) == entry.context.outside_key) {
+        const detail::include_place& place = entry.place;
+        if (need_check && entry.stamp_loaded && !remakes && outside_key(self, entry.context.outside) == entry.context.outside_key &&
+            !(place.given() && std::any_of(entry.context.outside.begin(), entry.context.outside.end(), [&](const std::string& n) { return place.holds(self, n).held; }))) {
             entry.check_result = {};   // the loaded stamp's names resolve here as where it was checked
+            entry.asked = entry.context.outside;
             entry.outside_keyed = true;
             if (report) { ++report->row(report->current_row()).checks_trusted; }
             std::vector<closure_stamp> generic_files;
@@ -2700,10 +2994,20 @@ struct engine::implementation {
             detail::set_aggregate_view(entry.lowering, false);   // diagnostics read the parsed bodies
             detail::check_options o = program_check_options(detail::check_options::proofs_t::leave);
             o.diagnostics = true;
+            std::vector<check_diagnostic> allowed = std::exchange(entry.old_shape_reads, {});
+            o.old_shape_reads = &entry.old_shape_reads;
+            if (load_order_) {
+                o.unit_run_chain = &unit_run_chain;
+                o.load = load_order_;
+                o.unit_path = &entry.source_path;
+            }
+            if (!entry.included_as.empty()) { o.unit_file = &entry.source_path; }
             // the entry's first check keys its stamp: the next run's first check of the file meets that context again
-            const bool first = jaibite_cache_enabled && entry.source_path != "<script>" && !entry.context_recorded;
+            const bool named = entry.source_path != "<script>";
+            const bool first = jaibite_cache_enabled && named && !entry.context_recorded;
             std::vector<std::string> outside;
-            if (first) { o.outside = &outside; }
+            if (named) { o.outside = &outside; }
+            if (place.given()) { o.place = &entry.place; }
             std::vector<closure_stamp> generic_files;
             bool expanded = false;
             entry.check_result = check_expanding(self, entry.declarations, [&]() -> const std::vector<declaration_ptr>& {
@@ -2714,14 +3018,25 @@ struct engine::implementation {
                 return checked_declarations(entry);
             }, o, generic_files, expanded);
             if (expanded) { adopt_expanded_instances(entry, generic_files); }
+            // the same text checked again after its reload migrated the old shape away: a read it was allowed then stands
+            for (check_diagnostic& d : allowed) {
+                if (std::erase_if(entry.check_result.diagnostics, [&](const check_diagnostic& found) { return same_diagnostic(found, d); }) != 0) { entry.old_shape_reads.push_back(std::move(d)); }
+            }
+            entry.asked = outside;
             if (first) {
-                entry.restamp = entry.stamp_loaded || (entry.cache_unstamped && !entry.check_result.has_errors());
-                entry.outside_keyed = !entry.check_result.has_errors();
+                entry.outside_keyed = !entry.check_result.has_errors() && entry.old_shape_reads.empty() && place.names.empty();   // a stamp says nothing of the shape it read, nor of a place
+                entry.restamp = place.names.empty() && (entry.stamp_loaded || (entry.cache_unstamped && entry.outside_keyed));
+                if (rests_on_generics(entry.spliced_stamps)) {   // its stamp rests on the definitions its instances were made among
+                    for (const auto& d : entry.declarations) {
+                        if (d && d->get_type() == node_type::generic_instance_decl) { outside.push_back(k_generic_definitions + std::string(static_cast<const generic_instance_decl&>(*d).generic)); }
+                    }
+                }
                 entry.context.outside = entry.outside_keyed ? std::move(outside) : std::vector<std::string>{};
                 entry.context.outside_key = entry.outside_keyed ? outside_key(self, entry.context.outside) : 0;
             }
         }
         if (need_check) {
+            refuse_shared_enums(entry);
             entry.context_recorded = true;
             entry.stamp_loaded = false;
             entry.checked = true;
@@ -2731,7 +3046,7 @@ struct engine::implementation {
         if (need_check || need_proofs) {
             detail::load_phase_scope proving(report, load_phase::proofs);
             lowering_view(self, checked_declarations(entry), entry.lowering);
-            stamp_proofs(self, entry);
+            stamp_proofs(self, entry, nullptr, /*a_ran=*/false);
             entry.proof_epoch = want_proof_epoch;
             entry.autos_typed = true;
         }
@@ -2745,11 +3060,40 @@ struct engine::implementation {
     // parse error is the whole report (the names it would have declared are unknown, so
     // any check would only cascade). The findings live on the root entry and are
     // republished on every call, gathered or not.
+    // Each unit of a load at its place in the run: the (line, column) of every top-level literal import or include from the root down
+    // to it, as collect_closure_units reached it first
+    void order_load_units(engine& self, const std::vector<declaration_ptr>& decls, const std::string& path, std::vector<std::pair<size_t, size_t>> chain,
+                          const std::vector<closure_unit>& closure) {
+        if (!load_run_chains_.emplace(path, chain).second) { return; }
+        for (const auto& d : decls) {
+            const std::string* spelled = nullptr;
+            if (d && d->get_type() == node_type::import_decl && !static_cast<const import_decl*>(d.get())->path_expr) {
+                spelled = &static_cast<const import_decl*>(d.get())->path;
+            } else if (d && d->get_type() == node_type::include_decl && !static_cast<const include_decl*>(d.get())->path_expr) {
+                spelled = &static_cast<const include_decl*>(d.get())->path;
+            }
+            if (!spelled) { continue; }
+            std::string resolved;
+            try {
+                auto found = resolve_include_path(*spelled, &self, path);
+                if (!found) { continue; }
+                resolved = std::move(found.value());
+            } catch (...) {
+                continue;
+            }
+            const auto unit = std::find_if(closure.begin(), closure.end(), [&](const closure_unit& u) { return u.path == resolved; });
+            if (unit == closure.end() || !unit->entry) { continue; }
+            std::vector<std::pair<size_t, size_t>> next = chain;
+            next.emplace_back(d->location.line, d->location.column);
+            order_load_units(self, unit->entry->declarations, unit->path, std::move(next), closure);
+        }
+    }
+
     const check_report& checked_report(engine& self, std::shared_ptr<script_cache_entry>& held, std::string_view source) {
         if (closure_due(*held)) {
             held->closure_epoch = UINT64_MAX;   // a gather that does not end (a unit never read whole) is due again
             std::vector<std::string> roots;
-            literal_unit_paths(held->declarations, roots);
+            literal_unit_paths(*held, roots);
             std::vector<closure_unit> closure;
             std::vector<closure_stamp> stamps;
             std::string parse_failures;
@@ -2777,6 +3121,8 @@ struct engine::implementation {
                         if (expand_generics(self, unit.entry->declarations, generic_files)) { adopt_expanded_instances(*unit.entry, generic_files); }
                     }
                 }
+            } else if (rests_on_generics(held->spliced_stamps)) {
+                reparse_if_moved(self, held, std::string(source));   // a root that names no file is settled as the engine stands
             }
             script_cache_entry& entry = *held;
             entry.closure_root = !roots.empty();
@@ -2792,6 +3138,9 @@ struct engine::implementation {
             }
             entry.closure_epoch = check_surface_epoch_;
             entry.closure_filesystem = self.is_enabled(permissions::filesystem);
+            load_order order{self, *this, entry, closure};
+            struct load_order_scope { implementation& impl; ~load_order_scope() { impl.load_order_ = nullptr; impl.load_run_chains_.clear(); } } ordering{*this};
+            if (entry.closure_root && entry.closure_parse_failures.empty()) { load_order_ = &order; }
             if (!entry.closure_parse_failures.empty()) {
                 entry.check_result = {};
                 check_entry(self, entry, false);
@@ -2811,15 +3160,16 @@ struct engine::implementation {
             } else {
                 check_entry(self, entry, true);
             }
+            const auto beside = entry.place.in.lock();
             for (const auto& unit : closure) {
+                if (beside && beside->program_top()) { unit.entry->place = place_at(beside); }   // what it includes stands beside the same variables
                 check_entry(self, *unit.entry, true);
                 const check_report& r = unit.entry->check_result;
                 if (r.diagnostics.empty()) { continue; }
                 if (r.has_errors()) { entry.closure_listing += r.format(unit.source, unit.path); }
                 for (const auto& d : r.diagnostics) {
-                    entry.closure_diags.push_back({d.severity, 0, 0,
-                        (d.file.empty() ? unit.path : d.file) + ":" + std::to_string(d.line) + ":" + std::to_string(d.column) + ": " + d.message,
-                        d.related_line, d.related_column, {}, d.notes, d.related_file});
+                    entry.closure_diags.push_back({d.severity, d.line, d.column, d.message, d.related_line, d.related_column,
+                        d.file.empty() ? unit.path : d.file, d.notes, d.related_file});
                 }
             }
             if (before_pending) { withdraw_pending_text(*held, source, *before_pending, standing); }
@@ -2832,8 +3182,60 @@ struct engine::implementation {
         return held->check_result;
     }
 
-    // What a caller sees: the root's diagnostics followed by the closure's (line/column 0,
-    // the location travels in the message - the snippet belongs to another source).
+    // A bite loaded from its bytes holds no text: the files its import and include lines name are gathered, pooled and checked as a
+    // root's are (checked_report), so its own check knows what they declare and their errors list as a root's closure lists them.
+    // A gather that pooled a pending text leaves the pools as a root's does once the bite is judged (settle_bite_closure).
+    struct bite_closure {
+        std::string listing;
+        std::shared_ptr<program_pools> before_pending;
+        std::vector<closure_unit> standing;
+    };
+    bite_closure gather_bite_closure(engine& self, const std::vector<declaration_ptr>& declarations) {
+        bite_closure result;
+        std::vector<std::string> roots;
+        literal_unit_paths(declarations, roots);
+        if (roots.empty()) { return result; }
+        std::vector<closure_unit> closure;
+        std::vector<closure_stamp> stamps;
+        std::string parse_failures;
+        std::unordered_set<std::string> visited;
+        const std::string from = unit_file(declarations);
+        collect_closure_units(self, roots, visited, closure, stamps, from.empty() ? std::string("<script>") : from, parse_failures, result.before_pending);
+        for (auto& unit : closure) {
+            try {
+                reparse_if_moved(self, unit.entry, unit.source);
+            } catch (const parse_error& e) {
+                note_parse_failure(e, parse_failures);
+            }
+        }
+        if (result.before_pending) {
+            for (const auto& unit : closure) { if (!unit.pending) { result.standing.push_back(unit); } }
+        }
+        if (!parse_failures.empty()) {
+            settle_bite_closure(result);
+            throw parse_error("parse failed:\n" + parse_failures.substr(0, parse_failures.size() - 1));
+        }
+        for (auto& unit : closure) {
+            std::vector<closure_stamp> generic_files;
+            if (expand_generics(self, unit.entry->declarations, generic_files)) { adopt_expanded_instances(*unit.entry, generic_files); }
+        }
+        for (const auto& unit : closure) { detail::gather_constants(unit.entry->declarations, program_constants_, constant_rule_index_); }
+        for (const auto& unit : closure) {
+            check_entry(self, *unit.entry, true);
+            if (unit.entry->check_result.has_errors()) { result.listing += unit.entry->check_result.format(unit.source, unit.path); }
+        }
+        return result;
+    }
+    void settle_bite_closure(bite_closure& closure) {
+        if (!closure.before_pending) { return; }
+        restore_program_pools(std::move(*closure.before_pending));
+        closure.before_pending.reset();
+        for (const auto& unit : closure.standing) {
+            if (unit.entry) { pool_unit(unit.entry->declarations, unit.path, unit_key(*unit.entry, unit.source)); }
+        }
+    }
+
+    // What a caller sees: the root's diagnostics followed by the closure's, each naming its file (the snippet belongs to another source)
     check_report program_report(const check_report& root) const {
         check_report r = root;
         r.diagnostics.insert(r.diagnostics.end(), program_check_diags_.begin(), program_check_diags_.end());
@@ -2853,20 +3255,63 @@ struct engine::implementation {
         }
     }
 
-    // An include that runs inside a function or a block runs there: an enum the file declares is local to that scope
-    // at run time, so one that names a program-scope enum leaves it unchanged (the checker's rule for an enum written in
-    // a function body, applied at the include site: the file's own check cannot see where it runs)
+    // An include that runs inside a function or a block runs there: an enum the file declares is that scope's own, so one of a
+    // program-scope enum's name leaves that enum unchanged: said at the include site, as the checker says it of an enum written there
     void warn_scoped_enums(engine& self, const script_cache_entry& entry, const std::string& path, std::string_view scope) {
         for (const auto& d : entry.declarations) {
             if (!d || d->get_type() != node_type::enum_decl) { continue; }
             const auto* e = static_cast<const enum_decl*>(d.get());
-            const std::string name(e->name);
+            const std::string name(e->written());
             if (!self.has_variable(name) && !program_names_.count(name)) { continue; }
             std::string text = path + ":" + std::to_string(e->location.line) + ":" + std::to_string(e->location.column) + ": enum '" + name +
                 "' declared in " + std::string(scope) + " is local to it: the program-scope '" + name + "' keeps its values";
             self.report_script_warning(text);   // a run-time include has no load listing: the host's warning channel carries it
             last_check_.diagnostics.push_back({check_diagnostic::level::warning, 0, 0, std::move(text)});
         }
+    }
+
+    // The include that runs its file in a block or a function's body: its path as written, that scope and the variables its text declares
+    struct block_include {
+        std::string written;
+        environment* in;
+        std::vector<uint64_t> names;
+        const include_names& around;
+    };
+    block_include* block_include_ = nullptr;   // the innermost one running; null where the innermost include stands at program scope
+
+    // The text an include pastes into a block declares no variable and no enum the block declares itself. Refused as the checker refuses what is
+    // written there
+    void refuse_redeclared(const script_cache_entry& entry, std::string_view source, block_include& at_site) {
+        check_report refused;
+        std::vector<uint64_t> own;
+        const auto declared = [&](uint64_t id) {
+            const auto among = [id](const std::vector<uint64_t>& names) { return std::find(names.begin(), names.end(), id) != names.end(); };
+            return among(own) || among(at_site.names) || at_site.in->declares(id);
+        };
+        const auto declare = [&](std::string_view name, const source_location& at, const enum_decl* as_enum = nullptr) {
+            if (name == "_") { return; }
+            const uint64_t id = string_symbolizer_.intern(name);
+            const bool twice = declared(id);
+            const uint64_t place = as_enum ? string_symbolizer_.intern(as_enum->location.to_string()) : id;
+            const bool read_again = as_enum && (declared(place) || at_site.in->keeps_name(place));
+            own.insert(own.end(), {id, place});
+            if (!twice) { return; }
+            refused.diagnostics.push_back({check_diagnostic::level::error, at.line, at.column, detail::redeclaration_text(name, read_again ? std::string_view(at.filename) : std::string_view{})});
+            if (at.filename != entry.source_path) { refused.diagnostics.back().file = at.filename; }
+        };
+        for (const auto& d : entry.declarations) {
+            if (d && d->get_type() == node_type::variable_decl) {
+                declare(static_cast<const variable_decl&>(*d).name, d->location);
+            } else if (d && d->get_type() == node_type::enum_decl) {
+                const auto& e = static_cast<const enum_decl&>(*d);
+                declare(e.written(), e.location, &e);
+            } else if (d && d->get_type() == node_type::destructuring_decl) {
+                for (const auto& name : static_cast<const destructuring_decl&>(*d).names) { declare(name.first, d->location); }
+            }
+        }
+        if (!refused.diagnostics.empty()) { throw static_check_error("static check failed:\n" + refused.format(source, entry.source_path)); }
+        at_site.names.insert(at_site.names.end(), own.begin(), own.end());   // what the file includes stands in the same scope
+        for (const uint64_t id : own) { at_site.in->note_kept_name(id); }
     }
 
     // Check options over the program's names, classes, enums, functions and globals
@@ -2912,10 +3357,13 @@ struct engine::implementation {
     }
 
     // Every unit that ran, at the entry it last ran: a module's reload re-checks them against the declarations it brings before
-    // any of it runs (reload_dependents_listing). A string unit is kept only when it declares something that outlives its run.
+    // any of it runs (reload_dependents_listing). A string unit is kept only when it declares something that outlives its run,
+    // and only while something it declared is current (claim_unit_declarations).
     struct loaded_unit {
         std::shared_ptr<script_cache_entry> entry;
         std::string source;
+        size_t declarations_held = 0;   // the declaration keys this unit is the last to have run
+        bool holds_all = false;   // it holds every key of its entry: running it again changes no holder
     };
     std::unordered_map<uint32_t, loaded_unit> loaded_units_;
     static bool declares_lasting_code(const std::vector<declaration_ptr>& decls) {
@@ -2931,6 +3379,13 @@ struct engine::implementation {
         }
         return false;
     }
+    // A text of expressions and statements alone declares nothing: it does what a function's body may, and a call of one moves no epoch.
+    // An import or an include among them is a run of its own
+    static bool declares_names(const std::vector<declaration_ptr>& decls) {
+        return std::any_of(decls.begin(), decls.end(), [](const declaration_ptr& d) {
+            return d && d->get_type() != node_type::expression_decl && d->get_type() != node_type::statement_decl;
+        });
+    }
     void note_loaded_unit(const std::shared_ptr<script_cache_entry>& held, std::string_view source) {
         held->loaded_noted = true;
         if (held->source_path == "<script>" && !declares_lasting_code(held->declarations)) { return; }
@@ -2938,6 +3393,84 @@ struct engine::implementation {
         if (slot.entry) { slot.entry->loaded_noted = false; }
         slot.entry = held;
         slot.source.assign(source);
+        slot.holds_all = false;
+    }
+    // A declaration's key, what a later declaration of it replaces: a function by its qualified name, parameters and result (an
+    // overload of another signature stands beside it), a class, variable or enum by its qualified name. A generic's declaration
+    // or instance keys to its own unit, which no other unit takes.
+    std::unordered_map<std::string, uint32_t> declaration_holders_;   // key -> the loaded unit that ran it last
+    std::unordered_map<uint32_t, uint64_t> dropped_unit_keys_;   // a dropped string unit's unit_key: a callable it made still names it
+    static void declaration_keys(const std::vector<declaration_ptr>& decls, const std::string& space, uint32_t unit, std::vector<std::string>& out) {
+        const auto spelled = [](const type_info_ptr& type) { return type ? type->spelling() : std::string(); };
+        const std::string own = "unit " + std::to_string(unit) + " ";
+        for (const auto& d : decls) {
+            if (!d) { continue; }
+            switch (d->get_type()) {
+                case node_type::function_decl: {
+                    const auto* f = static_cast<const function_decl*>(d.get());
+                    if (f->instance_stamp != 0 || f->method_instance) { out.push_back(own); break; }
+                    std::string key = "function " + space + std::string(f->name) + "(";
+                    for (const auto& p : f->parameters) { key += spelled(p.type) + (p.is_const ? " const" : "") + (p.is_reference ? "&," : ","); }
+                    key += ")" + spelled(f->return_type) + (f->is_coroutine ? " coroutine" : "");
+                    out.push_back(std::move(key));
+                    break;
+                }
+                case node_type::class_decl: {
+                    const auto* c = static_cast<const class_decl*>(d.get());
+                    if (c->instance_stamp != 0 || c->method_instances || c->generic_marker) { out.push_back(own); break; }
+                    out.push_back("class " + std::string(c->name));   // a namespace's class carries its qualified name
+                    break;
+                }
+                case node_type::variable_decl:
+                    out.push_back("variable " + space + std::string(static_cast<const variable_decl*>(d.get())->name));
+                    break;
+                case node_type::destructuring_decl:
+                    for (const auto& [name, id] : static_cast<const destructuring_decl*>(d.get())->names) { out.push_back("variable " + space + std::string(name)); }
+                    break;
+                case node_type::enum_decl:
+                    out.push_back("enum " + std::string(static_cast<const enum_decl*>(d.get())->name));
+                    break;
+                case node_type::namespace_decl: {
+                    const auto* n = static_cast<const namespace_decl*>(d.get());
+                    declaration_keys(n->declarations, std::string(n->name) + "::", unit, out);
+                    break;
+                }
+                case node_type::generic_decl: case node_type::generic_instance_decl:
+                    out.push_back(own);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    // A unit that ran to its end takes the keys of its declarations; a string unit left holding none is dropped, since nothing it
+    // declared is current: no reload checks its text any more, as none checks a file's earlier text (docs/site/embedding/
+    // 07-hot-reload.html "Callers in other files"). A unit whose run failed takes none and keeps what it held.
+    void claim_unit_declarations(script_cache_entry& entry) {
+        const auto loaded = loaded_units_.find(entry.unit);
+        if (loaded == loaded_units_.end() || loaded->second.entry.get() != &entry || loaded->second.holds_all) { return; }
+        loaded->second.holds_all = true;
+        dropped_unit_keys_.erase(entry.unit);
+        std::vector<std::string> keys;
+        declaration_keys(entry.declarations, std::string(), entry.unit, keys);
+        for (auto& key : keys) {
+            const auto [holder, fresh] = declaration_holders_.try_emplace(std::move(key), entry.unit);
+            if (!fresh) {
+                if (holder->second == entry.unit) { continue; }
+                release_declaration(std::exchange(holder->second, entry.unit));
+            }
+            ++loaded->second.declarations_held;
+        }
+    }
+    void release_declaration(uint32_t unit) {
+        const auto loaded = loaded_units_.find(unit);
+        if (loaded == loaded_units_.end() || loaded->second.declarations_held == 0) { return; }
+        loaded->second.holds_all = false;
+        if (--loaded->second.declarations_held != 0) { return; }
+        if (loaded->second.entry->source_path != "<script>") { return; }
+        dropped_unit_keys_[unit] = loaded->second.entry->from_bite ? 0 : unit_key(*loaded->second.entry, loaded->second.source);
+        loaded->second.entry->loaded_noted = false;
+        loaded_units_.erase(loaded);
     }
 
     // ---- A reload and the instances the loaded units use (docs/site/embedding/07-hot-reload.html "Callers in other files")
@@ -3054,6 +3587,7 @@ struct engine::implementation {
             std::vector<declaration_ptr> hooked;
             detail::check_options o = program_check_options(detail::check_options::proofs_t::leave);
             o.reload_dependent = true;
+            o.place = loaded.entry->place.given() ? &loaded.entry->place : nullptr;
             std::vector<closure_stamp> files;
             bool changed = false;
             return check_expanding(self, declarations, [&]() -> const std::vector<declaration_ptr>& {
@@ -3089,14 +3623,15 @@ struct engine::implementation {
             detail::set_aggregate_view(entry.lowering, false);
             detail::check_options o = program_check_options(detail::check_options::proofs_t::leave);
             o.reload_dependent = true;
+            o.place = entry.place.given() ? &entry.place : nullptr;
             const check_report recheck = detail::run_static_check(self, checked_declarations(entry), nullptr, o);
             detail::set_aggregate_view(entry.lowering, lowered);
             check_report broken;
             const auto raise = [&](const check_diagnostic& d) {
                 if (d.severity != check_diagnostic::level::error) { return; }
-                const auto same = [&](const check_diagnostic& b) { return b.line == d.line && b.column == d.column && b.message == d.message; };
+                const auto same = [&](const check_diagnostic& b) { return same_diagnostic(b, d); };
                 const auto& known = entry.check_result.diagnostics;
-                if (std::any_of(known.begin(), known.end(), same)) { return; }
+                if (std::any_of(known.begin(), known.end(), same) || std::any_of(entry.old_shape_reads.begin(), entry.old_shape_reads.end(), same)) { return; }
                 if (std::any_of(broken.diagnostics.begin(), broken.diagnostics.end(), [&](const check_diagnostic& b) { return same(b) && b.file == d.file; })) { return; }
                 broken.diagnostics.push_back(d);
                 if (found) {   // each with the file it stands in
@@ -3135,6 +3670,7 @@ struct engine::implementation {
         std::unordered_set<std::string> names;
         detail::program_class_map classes;
         detail::program_enum_map enums;
+        detail::program_enum_map block_enums;
         detail::program_function_map functions;
         detail::program_global_map globals;
         std::unordered_map<std::string, std::unordered_map<std::string, uint64_t>> name_units;
@@ -3144,7 +3680,7 @@ struct engine::implementation {
         std::unordered_map<std::string, std::vector<detail::generic_definition_ptr>> dropped_generics;
     };
     program_pools save_program_pools() const {
-        return {program_names_, program_classes_, program_enums_, program_functions_, program_globals_, program_name_units_, pooled_unit_keys_,
+        return {program_names_, program_classes_, program_enums_, block_enums_, program_functions_, program_globals_, program_name_units_, pooled_unit_keys_,
                 pooled_unit_declarations_, generics_, dropped_generics_};
     }
     std::shared_ptr<program_pools> saved_pools() const { return std::make_shared<program_pools>(save_program_pools()); }
@@ -3175,6 +3711,7 @@ struct engine::implementation {
         pooled_unit_declarations_ = std::move(saved.unit_declarations);
         program_classes_ = std::move(saved.classes);
         program_enums_ = std::move(saved.enums);
+        block_enums_ = std::move(saved.block_enums);
         index_pooled_namespace_classes();
         program_functions_ = std::move(saved.functions);
         program_globals_ = std::move(saved.globals);
@@ -3274,6 +3811,7 @@ struct engine::implementation {
         const std::string listing = reload_dependents_listing(self, {unit}, reads, failing_files, failing_units);
         restore_program_pools(std::move(pools));
         if (!listing.empty()) { throw static_check_error("static check failed:\n" + listing); }
+        move_proofs({unit});
     }
 
     // The check tables as that reload finds them, taken before its check pools any of the new text: a reload rejected for its
@@ -3307,11 +3845,19 @@ struct engine::implementation {
                                                                 : std::filesystem::path(entry.source_path).lexically_normal().string();
         return unit_index_.count(key) != 0;
     }
-    script_value unit_snapshot(engine& self, uint32_t unit) {
+    script_value unit_snapshot(engine& self, uint32_t unit, const std::vector<declaration_ptr>& declarations) {
         auto previous = script_value::make_map(self.get_type_info_string(), nullptr, &self);
         auto& map = const_cast<script_map&>(previous.as_map());
         for (const auto& [id, cell] : global_environment_->unit_variables(unit)) {
             map[script_value(std::string(string_symbolizer_.get_string(id)), &self)] = cell->deref().clone_element();
+        }
+        // an enum the re-run declares again: its member table as the run before left it, which a hook remaps live values by
+        for (const auto& d : declarations) {
+            if (!d || d->get_type() != node_type::enum_decl) { continue; }
+            const auto* e = static_cast<const enum_decl*>(d.get());
+            const script_value* cell = global_environment_->get_own_value_ptr(e->name_id);
+            if (!cell || cell->deref().raw_storage_index() != script_value::TYPEID_MAP || !cell->deref().as_map().enum_values()) { continue; }
+            map[script_value(std::string(e->written()), &self)] = cell->deref().clone_element();
         }
         return previous;
     }
@@ -3330,6 +3876,27 @@ struct engine::implementation {
         }
         if (!result) { throw runtime_error(self.format_error(result)); }
     }
+    detail::declared_names declared_names_;
+    // Runs a unit's text with its names noted ahead, which drops the code that rests on one it declares again. A reload's names stand once
+    // it ran and the units it left alone are stamped by its declarations
+    template<class Run>
+    script_value run_declaring(engine& self, script_cache_entry& entry, uint32_t unit, bool textual, const Run& run) {
+        const uint64_t moves = declared_names_.moves();
+        const uint32_t declaring = textual && block_include_ ? unit | detail::declared_names::k_in_block : unit;
+        const bool reload = declared_names_.declare(declaring, entry.names_text, entry.declarations, string_symbolizer_);
+        if (backend && declared_names_.moves() != moves) { backend->drop_outdated_code(); }
+        script_value result = run();
+        if (reload) {
+            if (textual) { move_proofs({unit}); }   // no check judged the units it leaves alone
+            restamp_deferred(self, false);
+            declared_names_.settle(declaring);
+        }
+        return result;
+    }
+    void host_declares(uint64_t id) {
+        declared_names_.host_declares(id);
+        if (backend) { backend->drop_outdated_code(); }
+    }
     script_value run_unit(engine& self, const std::shared_ptr<script_cache_entry>& held, std::shared_ptr<void>& compiled_slot,
                           const instance_variables* instanceVars, std::string_view source, bool textual) {
         script_cache_entry& entry = *held;
@@ -3338,14 +3905,17 @@ struct engine::implementation {
         if (textual) {
             runner = self.backend()->current_unit().id;
             const bool rerun = !textual_runs_.insert((uint64_t(unit_of(entry, source)) << 32) | runner).second;
-            if (rerun && entry.reload_hook) { previous = unit_snapshot(self, runner); }
+            if (rerun && entry.reload_hook) { previous = unit_snapshot(self, runner, entry.declarations); }
         } else if (entry.reload_hook && unit_ran_before(entry, source)) {
             runner = unit_of(entry, source);
-            previous = unit_snapshot(self, runner);
+            previous = unit_snapshot(self, runner, entry.declarations);
         }
         if (!entry.loaded_noted) { note_loaded_unit(held, source); }   // after the re-run test: noting numbers the unit
         detail::load_phase_scope running(collector(), entry.source_path, load_phase::run);
-        script_value result = self.execute_parsed(entry.declarations, compiled_slot, instanceVars, unit_of(entry, source), textual);
+        if (static_locals_used_) { detail::place_static_locals(entry.declarations, self, unit_of(entry, source)); }
+        const uint32_t unit = unit_of(entry, source);
+        script_value result = run_declaring(self, entry, unit, textual, [&] { return self.execute_parsed(entry.declarations, compiled_slot, instanceVars, unit, textual); });
+        claim_unit_declarations(entry);
         if (previous) { run_reload_hook(self, *entry.reload_hook, runner, std::move(*previous)); }
         return result;
     }
@@ -3377,10 +3947,51 @@ struct engine::implementation {
         std::string path;
         std::string source;
         std::shared_ptr<script_cache_entry> entry;
+        bool replaced = false;   // another text of its path was stored after it
     };
     std::vector<script_cache_node> script_cache;
+    // Room for one more: script_cache_max bounds what no program holds. A file the pools hold stays at its last text, however many
+    // they are (a program is gathered whole before its first file runs, so one file evicted would have each parsed twice)
+    void make_cache_room(const std::string& path) {
+        for (auto& node : script_cache) { node.replaced = node.replaced || node.path == path; }
+        while (script_cache.size() >= script_cache_max) {
+            size_t counted = 0, victim = 0;
+            for (size_t i = 0; i < script_cache.size(); ++i) {
+                if (!script_cache[i].replaced && pooled_unit_keys_.count(script_cache[i].path)) { continue; }
+                if (counted++ == 0 || script_cache[i].entry->last_used < script_cache[victim].entry->last_used) { victim = i; }
+            }
+            if (counted < script_cache_max) { return; }
+            script_cache[victim] = std::move(script_cache.back());
+            script_cache.pop_back();
+        }
+    }
 
-    std::shared_ptr<script_cache_entry> find_cached_script(const std::string& sourcePath, const std::string& source) {
+    detail::include_place place_at(const std::shared_ptr<environment>& in) const { return {in, in && in->program_top() ? &program_names_ : nullptr, nullptr, {}}; }
+    // The names around an include as its file finds them: a lambda that captures by default holds, once it is made, what its code names
+    std::shared_ptr<const include_names> names_held(const block_include& at_site) const {
+        auto result = std::make_shared<include_names>(at_site.around);
+        const auto held = [&](const std::string& name) {
+            const auto id = string_symbolizer_.find(name);
+            for (environment* e = at_site.in; id && e && !e->is_program_scope(); e = e->parent_raw()) { if (e->declares(*id)) { return true; } }
+            return false;
+        };
+        for (auto& seen : result->seen) {
+            if (seen.held_out == include_names::barrier::default_capture && held(seen.spelled)) { seen.held_out = include_names::barrier::none; }
+        }
+        if (result->object == include_names::barrier::default_capture && at_site.in->get_value_ptr(string_symbolizer_.get_this_id())) { result->object = include_names::barrier::none; }
+        return result;
+    }
+    // An entry read and judged for one place stands at another that holds the same of the names it asked for
+    bool judged_alike(const script_cache_entry& entry, const detail::include_place& place) const {
+        if (entry.place.around != place.around && !(entry.place.around && place.around && *entry.place.around == *place.around)) { return false; }
+        if (!entry.checked) { return true; }
+        if (!place.given()) { return entry.place.names.empty(); }
+        return std::all_of(entry.asked.begin(), entry.asked.end(), [&](const std::string& n) {
+            const auto judged = entry.place.names.find(n);
+            return place.holds(*self_, n) == (judged != entry.place.names.end() ? judged->second : detail::include_place::found{});
+        });
+    }
+    std::shared_ptr<script_cache_entry> find_cached_script(const std::string& sourcePath, const std::string& source, const detail::include_place& place = {}) {
         uint64_t head, mid, tail;
         content_samples(source, head, mid, tail);
         for (size_t i = 0; i < script_cache.size(); ++i) {
@@ -3393,6 +4004,7 @@ struct engine::implementation {
                 std::memcmp(node.source.data(), source.data(), source.size()) != 0) {
                 continue;   // discriminator collision: memcmp is the arbiter, keep scanning
             }
+            if (!judged_alike(*node.entry, place)) { continue; }
             if (node.entry->epoch != script_cache_epoch || parse_moved(*node.entry)) {
                 script_cache[i] = std::move(script_cache.back());
                 script_cache.pop_back();
@@ -3409,10 +4021,21 @@ struct engine::implementation {
     void stamp_spliced(script_cache_entry& entry, const std::vector<closure_stamp>& files) {
         entry.spliced_stamps = files;
     }
+    static constexpr char k_generic_definitions = '<';   // leads an outside name that stands for a generic's definitions: no name is spelled so
+    static bool rests_on_generics(const std::vector<closure_stamp>& files) {
+        return std::any_of(files.begin(), files.end(), [](const closure_stamp& s) { return s.text; });
+    }
+    // A loaded cache's instances of other units' generics stand under its stamp alone. Once its program is pooled, a name its
+    // check resolved outside the unit that resolves otherwise (a generic declared otherwise among them), or an instance the
+    // unit makes again here, has the unit parsed again: a parse makes the instances this program's declarations make.
+    bool outside_instances_moved(script_cache_entry& entry) {
+        if (!settle_parses_ || entry.checked || !(entry.stamp_loaded || entry.cache_unstamped) || !rests_on_generics(entry.spliced_stamps)) { return false; }
+        return !entry.stamp_loaded || outside_key(*self_, entry.context.outside) != entry.context.outside_key || remakes_instances(*self_, entry.declarations);
+    }
     // A cached parse no longer stands for its text: an include it spliced changed, or a namespace class or enum it asked about is answered otherwise
     bool parse_moved(script_cache_entry& entry) {
         for (const auto& s : entry.spliced_stamps) { uint64_t mtime = 0, size = 0; if (!stat_mtime_size(s.path, mtime, size) || mtime != s.mtime || size != s.size) return true; }
-        if (less_moved(entry.declarations, entry.context)) { return true; }
+        if (less_moved(entry.declarations, entry.context) || outside_instances_moved(entry)) { return true; }
         if (entry.context.namespace_queries.empty()) { return false; }
         const size_t classes = namespace_class_count();
         if (classes == entry.namespace_classes) { return false; }
@@ -3443,7 +4066,37 @@ struct engine::implementation {
             return held.size() > ending.size() && held.compare(held.size() - ending.size(), ending.size(), ending) == 0;
         });
     }
+    // Some class or enum of the program is declared in a class: under that name, or, for an empty one, at all
+    bool nested_class_known(std::string_view name) const {
+        if (name.empty() ? !pooled_nested_classes_.empty() : pooled_nested_classes_.count(std::string(name)) != 0) { return true; }
+        return std::any_of(class_registry_.script_classes_.begin(), class_registry_.script_classes_.end(), [&](const auto& held) {
+            return held.second && (name.empty() ? !held.second->nested_types().empty() : held.second->nested_types().count(name) != 0);
+        });
+    }
+    std::string class_member(std::string_view cls, std::string_view name) const {
+        return detail::class_member(program_classes_, cls, name, [&](const std::string& held) { return defined_class_member(held, name); });
+    }
+    std::string defined_class_member(const std::string& cls, std::string_view name) const {
+        if (name.substr(0, 1) == ":" && name.substr(1) == cls) { return std::string(name); }
+        const auto def = self_->get_class_definition(cls);
+        if (!def) { return {}; }
+        if (const auto nested = def->nested_types().find(name); nested != def->nested_types().end()) { return (nested->second ? "C" : "c") + cls; }
+        if (const auto id = string_symbolizer_.find(name)) {
+            if (def->is_static_field(*id) || def->has_static_method(*id)) { return "s" + cls; }
+            if (def->chain_declares_field(*id)) { return "f" + cls; }
+            if (def->method_ptr(*id)) { return "m" + cls; }
+        }
+        for (const auto& parent : def->get_parent_classes()) {
+            if (std::string found = defined_class_member(parent->get_name(), name); !found.empty()) { return found; }
+        }
+        return {};
+    }
     bool namespace_class_known(std::string_view query) const {
+        if (query.substr(0, 2) == "::") { return nested_class_known(query.substr(2)); }
+        if (const size_t asked = query.find('='); asked != std::string_view::npos) {
+            const size_t cut = query.find('|');
+            return class_member(query.substr(0, cut), query.substr(cut + 1, asked - cut - 1)) == query.substr(asked + 1);
+        }
         if (query.size() > 2 && query.compare(query.size() - 2, 2, "::") == 0) { return nested_namespace_known(query.substr(0, query.size() - 2)); }
         const size_t cut = query.rfind("::");
         const std::string spelled(query);
@@ -3462,7 +4115,7 @@ struct engine::implementation {
     }
     // namespaces, and the classes and enums in them, are only ever added and the pools count their own moves, so an unchanged count answers every question as before
     size_t namespace_class_count() const {
-        size_t result = pooled_class_moves_ + script_namespaces_.size();
+        size_t result = pooled_class_moves_ + script_namespaces_.size() + class_registry_.script_classes_.size();
         for (const auto& [id, space] : script_namespaces_) { if (space) { result += space->classes.size() + space->enums.size(); } }
         return result;
     }
@@ -3474,6 +4127,12 @@ struct engine::implementation {
             if (i < context.namespace_answers.size() && context.namespace_answers[i] == answers[i]) { continue; }
             const std::string& query = context.namespace_queries[i];
             const bool saved = i < context.namespace_answers.size() && context.namespace_answers[i] == '1';
+            if (const size_t cut = query.find('|'); cut != std::string::npos) {
+                const std::string name = query.substr(cut + 1, query.find('=') - cut - 1);
+                report.diagnostics.push_back({check_diagnostic::level::error, 0, 0, "the bite was parsed where class '" + query.substr(0, cut) + "' had " +
+                                              (name[0] == ':' ? "other bases" : "another '" + name + "' or none") + ": save it again from source"});
+                continue;
+            }
             if (query.size() > 2 && query.compare(query.size() - 2, 2, "::") == 0) {
                 const std::string path = query.substr(0, query.size() - 2);
                 const std::string nested = path.find("::") == std::string::npos ? "a namespace nested in another ending in '" + path + "'" : "'" + path + "' a namespace";
@@ -3507,13 +4166,18 @@ struct engine::implementation {
     // A unit as the program pools hold it: its text and the namespace answers its parse rests on
     uint64_t unit_key(script_cache_entry& entry, std::string_view source) {
         const auto& id = identity_of(entry, source);
-        const uint64_t key = mix_key(mix_key(id.size, id.hash), detail::jaibite_identity_of(entry.context.namespace_answers).hash);
+        uint64_t key = mix_key(mix_key(id.size, id.hash), detail::jaibite_identity_of(entry.context.namespace_answers).hash);
+        for (const auto& q : entry.context.namespace_queries) { if (q.find('=') != std::string::npos) { key = mix_key(key, detail::jaibite_identity_of(q).hash); } }
         return entry.context.less_queries.empty() ? key : mix_key(key, detail::jaibite_identity_of(entry.context.less_answers).hash + entry.context.less_settled);
     }
     // The unit that ran a declaration the engine holds, by its key; 0 when no unit that ran is it (the host's)
     uint64_t ran_unit_key(uint32_t unit) {
         auto it = loaded_units_.find(unit);
-        return it == loaded_units_.end() || !it->second.entry ? 0 : unit_key(*it->second.entry, it->second.source);
+        if (it == loaded_units_.end() || !it->second.entry) {
+            const auto dropped = dropped_unit_keys_.find(unit);
+            return dropped == dropped_unit_keys_.end() ? 0 : dropped->second;
+        }
+        return it->second.entry->from_bite ? 0 : unit_key(*it->second.entry, it->second.source);
     }
     // A value the engine holds under a name as the checker reads it: its slot's kind and type, a script callable by the unit
     // that declared it
@@ -3541,8 +4205,12 @@ struct engine::implementation {
         }
     }
     uint64_t param_signature(engine& self, const param_type_info& param) {
-        uint64_t result = uint64_t(param.base_type) + 1;
-        if (param.cpp_type != std::type_index(typeid(void))) {
+        uint64_t result = (uint64_t(param.base_type) + 1) | uint64_t(param.written) << 32;
+        if (param.base_type == script_value_type::jai_int_type) {   // a C++ enum's: its script name when a registrar declared it
+            if (const type_info* host_enum = param.cpp_type != std::type_index(typeid(void)) ? detail::engine_access::host_enum_type(self, param.cpp_type) : nullptr) {
+                result = mix_key(result, detail::jaibite_identity_of(host_enum->type_name).hash);
+            }
+        } else if (param.cpp_type != std::type_index(typeid(void))) {
             const auto def = self.get_class_definition_by_type(param.cpp_type);
             result = mix_key(result, detail::jaibite_identity_of(def ? std::string_view(def->get_name()) : std::string_view(param.cpp_type.name())).hash);
         }
@@ -3553,7 +4221,7 @@ struct engine::implementation {
         for (const auto& p : params) { result = mix_key(result, param_signature(self, p)); }
         return result;
     }
-    // A host class's bound tables as the checker reads them: methods by overload, static methods by arity, fields and
+    // A host class's bound tables as the checker reads them: methods by overload, static methods by parameters, fields and
     // properties, its bases'; sums keep it independent of table order
     uint64_t host_class_signature(engine& self, const class_definition& cls, int depth) {
         const auto name_hash = [this](uint64_t id) { return detail::jaibite_identity_of(string_symbolizer_.get_string(id)).hash; };
@@ -3564,7 +4232,10 @@ struct engine::implementation {
             }
         }
         for (const auto& [id, value] : cls.method_values()) { methods += mix_key(name_hash(id), 3); }
-        for (const auto& [id, value] : cls.static_method_values()) { methods += mix_key(name_hash(id), mix_key(5, cls.static_method_arity(id))); }
+        for (const auto& [id, value] : cls.static_method_values()) {
+            const auto* const params = cls.static_method_params(id);
+            methods += mix_key(name_hash(id), mix_key(5, params ? overload_signature(self, params->size(), *params, {}) : SIZE_MAX));
+        }
         uint64_t fields = 0;
         for (const auto& [id, value] : cls.get_all_field_defaults()) { fields += mix_key(name_hash(id), cls.is_read_only_property(id) ? 7 : 9); }
         for (const auto& name : cls.get_property_names(false)) { fields += mix_key(detail::jaibite_identity_of(name).hash, 11); }
@@ -3591,7 +4262,12 @@ struct engine::implementation {
         } else if (auto arity = functionArities.find(name); arity != functionArities.end()) {
             result = mix_key(arity->second, 0);
         }
-        if (auto kind = host_results_.find(name); kind != host_results_.end()) { result = mix_key(result, uint64_t(kind->second) + 1); }
+        if (auto found = host_results_.find(name); found != host_results_.end()) {
+            result = mix_key(result, uint64_t(found->second.kind) + 1);
+            if (found->second.object) [[unlikely]] {
+                result = mix_key(result, mix_key(detail::jaibite_identity_of(found->second.object->type_name).hash, found->second.object_arity));
+            }
+        }
         if (auto found = classes.find(name); found != classes.end() && found->second && found->second->is_cpp_class()) {
             const class_definition& cls = *found->second;
             host_class_entry& entry = host_classes_[&cls];
@@ -3608,6 +4284,10 @@ struct engine::implementation {
     uint64_t outside_signature(engine& self, const std::string& name) {
         uint64_t result = detail::jaibite_identity_of(name).hash;
         const auto fold = [&result](uint64_t x) { result = mix_key(result, x); };
+        if (!name.empty() && name.front() == k_generic_definitions) {   // the definitions the engine holds of a generic (check_entry adds the name)
+            if (auto held = generics_.find(name.substr(1)); held != generics_.end()) { for (const auto& g : held->second) { fold(g->stamp); } }
+            return result;
+        }
         fold(program_names_.count(name));
         if (auto it = program_name_units_.find(name); it != program_name_units_.end()) {
             uint64_t units = 0;
@@ -3647,6 +4327,7 @@ struct engine::implementation {
         }
         for (const auto& [index, refusal] : self.constant_argument_indexes(name)) { fold(mix_key(0xA1, index)); }
         if (nodiscard_callables_.count(name)) { fold(0xD1); }
+        if (library_classes_.count(name)) { fold(0xD3); }
         if (auto typed = type_result_callables_.find(name); typed != type_result_callables_.end()) { fold(mix_key(0xD2, typed->second)); }
         if (name == detail::k_outside_constants) {
             std::vector<const std::pair<const std::string, std::vector<std::string>>*> texts;
@@ -3666,16 +4347,7 @@ struct engine::implementation {
         return result;
     }
     std::shared_ptr<script_cache_entry> store_cached_script(const std::string& sourcePath, const std::string& source, std::vector<declaration_ptr> decls) {
-        if (script_cache.size() >= script_cache_max) {
-            size_t victim = 0;
-            for (size_t i = 1; i < script_cache.size(); ++i) {
-                if (script_cache[i].entry->last_used < script_cache[victim].entry->last_used) {
-                    victim = i;
-                }
-            }
-            script_cache[victim] = std::move(script_cache.back());
-            script_cache.pop_back();
-        }
+        make_cache_room(sourcePath);
         auto entry = std::make_shared<script_cache_entry>();
         entry->declarations = std::move(decls);
         entry->source_path = sourcePath;
@@ -3777,17 +4449,90 @@ struct engine::implementation {
     // A file's stamp through the host's engine::file_stamp_source, else the file system's
     engine::file_stamp_reading file_stamp_source;
     bool stat_mtime_size(const std::string& path, uint64_t& mtime, uint64_t& size) const {
+        if (stamp_window_) {
+            if (const auto it = window_stamps_.find(path); it != window_stamps_.end()) {
+                if (it->second.stamped) { mtime = it->second.mtime; size = it->second.size; }
+                return it->second.stamped;
+            }
+        }
+        return stat_now(path, mtime, size);
+    }
+    bool stat_now(const std::string& path, uint64_t& mtime, uint64_t& size) const {
         detail::load_collector* report = collector();
+        bool stamped = false;
         if (report) [[unlikely]] {
             detail::load_phase_scope querying(report, load_phase::stamp_query);
-            const bool stamped = query_stamp(path, mtime, size);
+            stamped = query_stamp(path, mtime, size);
             if (stamped) { report->retarget(report->row_of(path)); }   // a file that is not there has no row
-            return stamped;
+        } else {
+            stamped = query_stamp(path, mtime, size);
         }
-        return query_stamp(path, mtime, size);
+        if (stamp_window_) { window_stamps_[path] = stamped ? detail::text_stamp{mtime, size, true} : detail::text_stamp{}; }
+        return stamped;
+    }
+    // While no script code has run since a load began (its gather, its imports' freshness checks, its reads), each file's stamp
+    // is asked once: a run closes the window, since its code may save a file the load reads again, and so does the end of the
+    // load that opened it
+    mutable std::unordered_map<std::string, detail::text_stamp> window_stamps_;
+    bool stamp_window_ = false;
+    bool open_stamp_window() {
+        if (stamp_window_ || region_active()) { return false; }
+        stamp_window_ = true;
+        return true;
+    }
+    void close_stamp_window() {
+        stamp_window_ = false;
+        window_stamps_.clear();
+    }
+    // A file the loader read within racy_window of its last write (git's racy index): a write of the same length in that tick keeps
+    // the file system's stamp, so the engine's stamp of it takes the bytes' hash in while that stamp stands. The bytes it was read
+    // with keep the plain stamp; others are told apart by their hash. Once the window has passed with those bytes, the entry goes.
+    struct racy_file {
+        uint64_t mtime = 0, size = 0;
+        uint64_t read_hash = 0;
+    };
+    mutable std::unordered_map<std::string, racy_file> racy_files_;
+    static uint64_t file_bytes_hash(const std::string& bytes) { return uint64_t(std::hash<std::string_view>{}(bytes)); }
+    // the file system's clock, in its stamps' units, and how close to it a stamp is racy (2 s covers the coarsest file systems)
+    static bool stamp_is_racy(uint64_t mtime) {
+#ifdef _WIN32
+        FILETIME now_time{};
+        GetSystemTimePreciseAsFileTime(&now_time);
+        const uint64_t now = (uint64_t(now_time.dwHighDateTime) << 32) | now_time.dwLowDateTime;
+        const uint64_t window = 20000000;   // 2 s of 100 ns ticks
+#else
+        const uint64_t now = uint64_t(std::filesystem::file_time_type::clock::now().time_since_epoch().count());
+        const uint64_t window = uint64_t(std::chrono::duration_cast<std::filesystem::file_time_type::duration>(std::chrono::seconds(2)).count());
+#endif
+        return mtime + window > now;
+    }
+    JAI_NOINLINE void racy_stamp(const std::string& path, uint64_t& mtime, uint64_t size) const {
+        const auto it = racy_files_.find(path);
+        if (it == racy_files_.end()) { return; }
+        if (it->second.mtime != mtime || it->second.size != size) {   // a later write moved the stamp
+            racy_files_.erase(it);
+            return;
+        }
+        std::ifstream file(path, std::ios::binary);
+        std::stringstream bytes;
+        bytes << file.rdbuf();
+        const uint64_t hash = file_bytes_hash(std::move(bytes).str());
+        if (hash != it->second.read_hash) {
+            mtime ^= hash | 1;
+        } else if (!stamp_is_racy(mtime)) {
+            racy_files_.erase(it);   // past the window with the bytes it was read with: a later write moves the stamp
+        }
+    }
+    void note_racy_read(const std::string& path, const detail::text_stamp& stamp, const std::string& bytes) {
+        if (file_stamp_source || !stamp.stamped || racy_files_.count(path) || !stamp_is_racy(stamp.mtime)) { return; }
+        racy_files_[path] = racy_file{stamp.mtime, stamp.size, file_bytes_hash(bytes)};
     }
     bool query_stamp(const std::string& path, uint64_t& mtime, uint64_t& size) const {
-        if (!file_stamp_source) { return stat_file(path, mtime, size); }
+        if (!file_stamp_source) {
+            if (!stat_file(path, mtime, size)) { return false; }
+            if (!racy_files_.empty()) [[unlikely]] { racy_stamp(path, mtime, size); }
+            return true;
+        }
         const std::optional<engine::file_stamp> stamp = file_stamp_source(path);
         if (!stamp) { return false; }
         mtime = stamp->mtime;
@@ -3871,11 +4616,12 @@ struct engine::implementation {
                 if (report) { report_row().source_bytes = bytes.size(); }
             }
             detail::text_stamp after;
-            after.stamped = stat_mtime_size(path, after.mtime, after.size);
+            after.stamped = stat_now(path, after.mtime, after.size);
             if (after.stamped != before.stamped || after.mtime != before.mtime || after.size != before.size) { continue; }
             if (source_file_observer) {
                 source_file_observer(path, before.stamped ? std::optional<engine::file_stamp>(engine::file_stamp{before.mtime, before.size}) : std::nullopt, bytes);
             }
+            note_racy_read(path, before, bytes);
             result.status = detail::loaded_source::state::loaded;
             result.stamp = before;
             result.text = mode == detail::source_mode::text ? text_mode_reading(std::move(bytes)) : std::move(bytes);
@@ -3899,16 +4645,19 @@ struct engine::implementation {
     }
     struct load_scope {
         implementation& impl;
-        explicit load_scope(implementation& a_impl) : impl(a_impl) { ++impl.load_depth_; }
+        const bool opened_window;
+        explicit load_scope(implementation& a_impl) : impl(a_impl), opened_window(a_impl.open_stamp_window()) { ++impl.load_depth_; }
         load_scope(const load_scope&) = delete;
         load_scope& operator=(const load_scope&) = delete;
         ~load_scope() {
+            if (opened_window) { impl.close_stamp_window(); }
             if (--impl.load_depth_ == 0) { impl.load_texts_.clear(); }
         }
     };
     // Jaibite disk cache (engine.hpp doc): <folder>/.cache/<file>.jaibite, or below the host's cache directory, maintained
     // for every file-based load. std::filesystem only; every touch is best-effort via error_code.
     bool jaibite_cache_enabled = true;
+    bool library_names_open_ = false;   // engine::library_names_open: closed in a clone, whose host's initializer runs next
     size_t jaibite_cache_write_failures_ = 0;
     uint64_t jaibite_temporary_serial_ = 0;
     std::filesystem::path jaibite_cache_directory_;
@@ -3917,6 +4666,7 @@ struct engine::implementation {
     std::string root_source_file_;   // engine::root_source_file
     std::function<std::string(const std::string&)> app_data_resolver;    // engine::app_directory_resolvers
     std::function<std::string(const std::string&)> app_cache_resolver;
+    std::mutex app_resolver_lock;   // a parallel region's threads call a host resolver one at a time
     engine_time::clock_reading monotonic_clock, wall_clock;   // engine_time::source (empty = system)
     engine_time::clock_sleep sleep_clock;
     std::chrono::nanoseconds system_origin = std::chrono::steady_clock::now().time_since_epoch();
@@ -3938,11 +4688,13 @@ struct engine::implementation {
     uint64_t fold_epoch_ = 1;
     uint64_t const_epoch_ = 1;
     std::unordered_set<const script_value*> const_cells_;
+    std::unordered_set<const script_value*> function_cells_;
     // Shadowing units (environment::define_variable): a file by its lexically normal path, a
     // literal by its content, numbered at first execution; 0 is the host
     std::unordered_map<std::string, uint32_t> unit_index_;
     uint32_t unit_count_ = 0;
-    std::unordered_map<uint32_t, unsigned> unit_first_run_;   // each unit's first execution (engine::unit_rerun)
+    struct unit_runs { uint64_t first = 0, last = 0; };
+    std::unordered_map<uint32_t, unit_runs> unit_runs_;   // each unit's first execution (engine::unit_rerun) and its last (restamp_loaded)
     uint32_t unit_for(const std::string& key) {
         auto it = unit_index_.find(key);
         if (it != unit_index_.end()) { return it->second; }
@@ -4012,6 +4764,7 @@ struct engine::implementation {
         uint64_t mtime = 0, size = 0;
         if (!stat_cache_file(cacheFile, mtime, size)) { return false; }
         if (entry.cache_stamped && mtime == entry.cache_mtime && size == entry.cache_size && entry.cache_file == cacheFile) { return true; }
+        if (!entry.spliced_stamps.empty()) { return false; }   // its header records the unit's text alone
         uint8_t header[detail::k_jaibite_header_size];
         std::ifstream file(cacheFile, std::ios::binary);
         if (!file.read(reinterpret_cast<char*>(header), sizeof(header))) { return false; }
@@ -4083,11 +4836,15 @@ struct engine::implementation {
                 // jaibite carries structure, not the parser-pass flags (ref-escape,
                 // value-decl naming, transient reads) — re-derive
                 // them exactly like the parse tail does
-                if (detail::run_ast_marking_passes(declarations, &string_symbolizer_)) { entry_stamps = true; }
+                if (detail::run_ast_marking_passes(declarations, &string_symbolizer_, &self)) { entry_stamps = true; }
             }
+            std::vector<closure_stamp> spliced;
+            if (settle_parses_ && rests_on_generics(context.spliced)) { return missed("another file's generics"); }   // parsed again (parse_moved): this file is what moved
+            if (const char* moved = spliced_files_moved(context, sourcePath, spliced)) { return missed(moved); }
             if (report) { report->note_cache(sourcePath, load_cache::hit, ""); }
             auto hook = take_reload_hook(declarations);
             auto entry = store_cached_script(sourcePath, source, std::move(declarations));
+            entry->spliced_stamps = std::move(spliced);
             adopt_reload_hook(*entry, std::move(hook));
             entry->identity = *identity;
             entry->identity_known = true;
@@ -4103,6 +4860,30 @@ struct engine::implementation {
         } catch (...) {
             return missed("corrupt");
         }
+    }
+
+    // A cache file of a unit that spliced files or made instances of other units' generics stands for it at the path it was
+    // written for, while each of those files loads with the identity it records (a spliced file's bytes, a unit's text); the
+    // files' stamps become the entry's as a parse's and a check's would. Null, or the reason of the miss.
+    const char* spliced_files_moved(const detail::jaibite_context& context, const std::string& sourcePath, std::vector<closure_stamp>& stamps) {
+        if (context.spliced.empty()) { return nullptr; }
+        const auto why = [](const closure_stamp& file) { return file.text ? "another file's generics" : "spliced files"; };
+        if (context.spliced_into != sourcePath || context.spliced_ladder != splice_ladder_key()) { return why(context.spliced.front()); }
+        for (const auto& file : context.spliced) {
+            if (outside_confined_roots(file.path)) { return why(file); }
+            const detail::loaded_source loaded = load_source(file.path, file.text ? detail::source_mode::text : detail::source_mode::binary);
+            if (loaded.status != detail::loaded_source::state::loaded || detail::jaibite_identity_of(loaded.text) != file.identity) { return why(file); }
+            stamps.push_back({file.path, loaded.stamp.mtime, loaded.stamp.size, file.identity, file.text});
+        }
+        return nullptr;
+    }
+    // what a spliced path resolves against besides the folder of the file naming it: the include paths in order, then the working directory
+    uint64_t splice_ladder_key() const {
+        std::string ladder;
+        for (const auto& path : include_paths) { ladder.append(path).push_back('\n'); }
+        std::error_code ec;
+        ladder += std::filesystem::current_path(ec).string();
+        return detail::jaibite_identity_of(ladder).hash;
     }
 
     // What only the program's trees can tell the load report: each file's functions, which were compiled, their encoded size
@@ -4161,6 +4942,12 @@ struct engine::implementation {
         try {
             uint32_t flags = 0;
             detail::jaibite_context context = entry.context;
+            context.spliced.clear();   // a loaded cache's list: the entry's stamps are the files this write records
+            for (const auto& file : entry.spliced_stamps) { context.spliced.push_back({file.path, 0, 0, file.identity, file.text}); }
+            if (!context.spliced.empty()) {
+                context.spliced_into = sourcePath;
+                context.spliced_ladder = splice_ladder_key();
+            }
             if (entry.checked && entry.checked_epoch == check_surface_epoch_ && !entry.check_result.has_errors() && entry.outside_keyed) {
                 flags |= detail::jaibite_checked_clean_flags();
             } else {
@@ -4216,18 +5003,66 @@ struct engine::implementation {
     // Update interpreter when an overloaded function changes
     void updateOverloadedFunction(const std::string& name, engine* engine_ptr);
     
-    // Parallel-region backstop: the engine's type_info intern tables are frozen while a
-    // region's workers run (pre-warmed at the barrier). A miss here means the warm pass
-    // missed a shape - fail the worker cleanly instead of racing the shared tables.
-    void deny_type_intern_in_region() const {
-        if (parallel_ && parallel_->active_region) [[unlikely]] {
-            throw jai::runtime_error("parallel_transform: type shape was not pre-warmed at the region barrier (internal) - please report this body shape");
-        }
-    }
-
-    type_info* find_type(const type_key& a_key) const {
+    // forced: the hit stays inline in every get_type_info_*; a miss during a region is region_find_type's, out of line
+    JAI_FORCEINLINE type_info* find_type(const type_key& a_key) const {
         auto found = type_infos_.find(a_key);
-        return found == type_infos_.end() ? nullptr : found->second;
+        if (found != type_infos_.end()) [[likely]] { return found->second; }
+        return region_find_type(a_key);
+    }
+    bool region_active() const noexcept { return parallel_ && parallel_->active_region; }
+    JAI_NOINLINE type_info* region_find_type(const type_key& a_key) const {
+        if (!region_active()) { return nullptr; }
+        const size_t published = region_row_count_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < published; ++i) {
+            if (region_rows_[i].key == a_key) { return region_rows_[i].type; }
+        }
+        std::lock_guard<std::mutex> held(region_types_lock_);
+        return region_type_locked(a_key);
+    }
+    type_info* region_type_locked(const type_key& a_key) const {
+        const size_t published = region_row_count_.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < published; ++i) {
+            if (region_rows_[i].key == a_key) { return region_rows_[i].type; }
+        }
+        for (const region_type_row& row : region_overflow_) {
+            if (row.key == a_key) { return row.type; }
+        }
+        return nullptr;
+    }
+    JAI_NOINLINE type_info* region_intern_type(const type_key& a_key, const type_info& a_prototype, bool a_twin) {
+        std::lock_guard<std::mutex> held(region_types_lock_);
+        if (type_info* found = region_type_locked(a_key)) { return found; }
+        type_info* result = type_arena_.make(a_prototype);
+        const size_t published = region_row_count_.load(std::memory_order_relaxed);
+        if (published == 0 && region_rows_.capacity() < k_region_type_rows) { region_rows_.reserve(k_region_type_rows); }
+        if (published < k_region_type_rows) {
+            region_rows_.push_back({a_key, result, a_twin});
+            region_row_count_.store(published + 1, std::memory_order_release);
+        } else {
+            region_overflow_.push_back({a_key, result, a_twin});
+        }
+        return result;
+    }
+    JAI_NOINLINE type_info* region_type_by_id(uint64_t a_id) const {
+        if (!region_active()) { return nullptr; }
+        std::lock_guard<std::mutex> held(region_types_lock_);
+        type_info* result = nullptr;
+        auto take = [&](const region_type_row& row) { if (row.type->id == a_id && (!result || !row.twin)) { result = row.type; } };
+        for (size_t i = 0; i < region_row_count_.load(std::memory_order_relaxed); ++i) { take(region_rows_[i]); }
+        for (const region_type_row& row : region_overflow_) { take(row); }
+        return result;
+    }
+    void close_region_types() {
+        std::lock_guard<std::mutex> held(region_types_lock_);
+        auto join = [&](const region_type_row& row) {
+            type_infos_.emplace(row.key, row.type);
+            if (row.twin) { type_id_index_.try_emplace(row.type->id, row.type); } else { type_id_index_[row.type->id] = row.type; }
+        };
+        for (size_t i = 0; i < region_row_count_.load(std::memory_order_relaxed); ++i) { join(region_rows_[i]); }
+        for (const region_type_row& row : region_overflow_) { join(row); }
+        region_rows_.clear();
+        region_overflow_.clear();
+        region_row_count_.store(0, std::memory_order_relaxed);
     }
     bool interned_here(const type_info* a_type) const {
         auto found = type_id_index_.find(a_type->id);
@@ -4235,8 +5070,9 @@ struct engine::implementation {
     }
     // a twin spelling (var-held, declared reference) never displaces the plain spelling in the id index
     type_info* intern_type(const type_key& a_key, const type_info& a_prototype, bool a_twin = false) {
-        deny_type_intern_in_region();
+        if (region_active()) [[unlikely]] { return region_intern_type(a_key, a_prototype, a_twin); }
         type_info* result = type_infos_.emplace(a_key, type_arena_.make(a_prototype)).first->second;
+        if (result->base_type == script_value_type::jai_map_type) { result->derive_map_key_facts(); }   // a prototype no make_map built (a bite's)
         if (a_twin) { type_id_index_.try_emplace(result->id, result); } else { type_id_index_[result->id] = result; }
         return result;
     }
@@ -4255,14 +5091,26 @@ struct engine::implementation {
     // has none; empty until a host permission is named or guarded
     std::unordered_map<std::int32_t, uint64_t> permission_names_;
 
-    // The math vectors' canonical stamps and node pool, last for the same reason (the pool's teardown orphans it while
-    // any vector is still out, so its place in the destruction order does not matter)
+    // The math vectors' canonical stamps
     type_info* type_info_math_[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};   // vec2, vec3, ivec2, ivec3, vec4, color
-    ref_holder_pool_slot_holder vec_node_pool_;
-    ref_holder_pool_slot_holder cell_cycle_registry_;
+    type_info* type_info_profile_section_ = nullptr;
+    struct cell_cycle_registry_holder {
+        void* registry = nullptr;
+        void (*teardown)(void*) = nullptr;
+        ~cell_cycle_registry_holder() { if (registry && teardown) { teardown(registry); } }
+    } cell_cycle_registry_;
     int8_t aggregate_lowering_ = -1;   // engine::aggregate_lowering: 1 on, 0 off, -1 the backend's default (on for the vm)
     uint64_t aggregate_lowered_locals_ = 0;
     uint64_t aggregate_lowered_sites_ = 0;
+
+    // Sandbox state (implemented in engine_sandbox.cpp)
+    std::shared_ptr<void> sandbox_state_;
+    mutable uint64_t sandbox_scope_type_id_ = UINT64_MAX;
+    uint64_t rb_destroy_id_ = UINT64_MAX;
+    uint64_t rb_create_id_ = UINT64_MAX;
+    uint64_t rb_update_id_ = UINT64_MAX;
+    std::shared_ptr<const void> cached_sandbox_baseline_;
+    std::function<void(engine&)> on_clone_hook_;
 };
 
 engine::implementation::implementation()
@@ -4318,6 +5166,8 @@ engine::implementation::implementation()
     for (unsigned k = 0; k < k_error_kind_count; ++k) {
         type_info_error_[k] = intern_type(type_key{script_value_type::jai_any_type, k + 1, 0}, any_info);
     }
+    type_info section_info = type_info::make_profile_section(string_symbolizer_);
+    type_info_profile_section_ = intern_type(type_key{script_value_type::jai_profile_section_type, 0, 0}, section_info);
 
     // Register standard C++ implicit conversions
     // NOTE: These conversions can't use engine reference yet because the engine isn't fully constructed
@@ -4327,60 +5177,62 @@ engine::implementation::implementation()
 
 engine::implementation::~implementation() = default;
 
-void*& engine::reference_holder_pool_slot() {
-    return impl->ref_holder_pool_.pool;
-}
+detail::block_pool_set& engine::block_pools() noexcept { return impl->block_pools_; }
 
-void engine::set_reference_holder_pool_teardown(void (*teardown)(void*)) {
-    impl->ref_holder_pool_.teardown = teardown;
+detail::block_pool_set* engine::block_pools_here() noexcept {
+    if (!parallel_region_active()) [[likely]] { return &impl->block_pools_; }
+    const auto* region = impl->parallel_ ? impl->parallel_->active_region : nullptr;
+    const auto* chunk = region ? region->find_entry(std::this_thread::get_id()) : nullptr;
+    return chunk ? chunk->block_pools : nullptr;
 }
 
 void*& engine::cell_cycle_registry_slot() {
-    return impl->cell_cycle_registry_.pool;
+    return impl->cell_cycle_registry_.registry;
 }
 
 void engine::set_cell_cycle_registry_teardown(void (*teardown)(void*)) {
     impl->cell_cycle_registry_.teardown = teardown;
 }
 
-void*& engine::object_holder_pool_slot() {
-    return impl->object_holder_pool_.pool;
+bool engine::pools_home_here() const noexcept { return std::this_thread::get_id() == impl->pool_home_thread_; }
+
+void engine::enter_on_this_thread() {
+    if (std::this_thread::get_id() != impl->pool_home_thread_) [[unlikely]] { home_pools_here(); }
 }
 
-void engine::set_object_holder_pool_teardown(void (*teardown)(void*)) {
-    impl->object_holder_pool_.teardown = teardown;
-}
-
-void*& engine::array_node_pool_slot() {
-    return impl->array_node_pool_.pool;
-}
-
-void engine::set_array_node_pool_teardown(void (*teardown)(void*)) {
-    impl->array_node_pool_.teardown = teardown;
-}
-
-void*& engine::vec_node_pool_slot() {
-    return impl->vec_node_pool_.pool;
-}
-
-void engine::set_vec_node_pool_teardown(void (*teardown)(void*)) {
-    impl->vec_node_pool_.teardown = teardown;
+// A region's workers mint from their own pools and never take the engine's
+JAI_NOINLINE void engine::home_pools_here() {
+    if (parallel_region_active()) { return; }
+    impl->pool_home_thread_ = std::this_thread::get_id();
+    script_value::own_block_pools(impl->block_pools_);
+    detail::memory_account_rehome(impl->limits_.account);
 }
 
 std::unique_lock<std::mutex> engine::parallel_instance_registry_lock() {
     return std::unique_lock<std::mutex>(parallel_state().instance_registry_mutex);
 }
 
-bool engine::park_parallel_registration(weaker_ptr<class_instance>& instance) {
+bool engine::park_parallel_registration(class_instance& instance) {
     if (!impl->parallel_ || !impl->parallel_->active_region) { return false; }
     const auto* chunk = impl->parallel_->active_region->find_entry(std::this_thread::get_id());
-    if (!chunk || !chunk->pending_registrations) { return false; }
-    chunk->pending_registrations->push_back(detail::pending_registration{ chunk->element(), std::move(instance) });
+    if (!chunk || !chunk->births) { return false; }
+    if (!instance.registered_.load(std::memory_order_relaxed) && !instance.registry_prev_) { chunk->births->instances.park(chunk->element(), instance); }
     return true;
 }
 
 uint32_t engine::parallel_region_serial() const {
     return impl->parallel_ && impl->parallel_->active_region ? impl->parallel_->region_serial : 0;
+}
+
+bool engine::region_defers_output() const {
+    if (!parallel_region_active_ || !impl->parallel_ || !impl->parallel_->active_region) { return false; }
+    const auto* chunk = impl->parallel_->active_region->find_entry(std::this_thread::get_id());
+    return chunk && chunk->deferred_outputs;
+}
+
+void engine::defer_region_output(std::string text) const {
+    const auto* chunk = impl->parallel_ && impl->parallel_->active_region ? impl->parallel_->active_region->find_entry(std::this_thread::get_id()) : nullptr;
+    if (chunk && chunk->deferred_outputs) { chunk->deferred_outputs->push_back(detail::deferred_output{ chunk->element(), std::move(text) }); }
 }
 
 execution_backend* engine::region_chunk_backend() const {
@@ -4415,6 +5267,10 @@ bool engine::overload_dispatch::try_direct(const script_value* args, size_t argc
     if (!only.direct_target || only.argCount != argc || only.paramTypes.size() != argc) { return false; }
     for (size_t i = 0; i < argc; ++i) {
         const script_value_type want = only.paramTypes[i].base_type;
+        if (want == script_value_type::jai_null_type) {   // a script_value parameter
+            if (args[i].is_reference()) { return false; }
+            continue;
+        }
         if (!(want == script_value_type::jai_int_type || want == script_value_type::jai_float_type || want == script_value_type::jai_bool_type ||
               want == script_value_type::jai_char_type || want == script_value_type::jai_string_type) || args[i].deref().type() != want) { return false; }
     }
@@ -4430,9 +5286,10 @@ bool engine::overload_dispatch::direct_entry(direct_snapshot& out) const {
     if (!only.direct_target || only.argCount != only.paramTypes.size() || only.argCount > std::size(out.kinds)) { return false; }
     for (size_t i = 0; i < only.argCount; ++i) {
         const script_value_type want = only.paramTypes[i].base_type;
-        if (!(want == script_value_type::jai_int_type || want == script_value_type::jai_float_type || want == script_value_type::jai_bool_type ||
+        const bool any = want == script_value_type::jai_null_type;   // a script_value parameter: every kind but a reference
+        if (!(any || want == script_value_type::jai_int_type || want == script_value_type::jai_float_type || want == script_value_type::jai_bool_type ||
               want == script_value_type::jai_char_type || want == script_value_type::jai_string_type)) { return false; }
-        out.kinds[i] = want;
+        out.kinds[i] = any ? script_value_type::jai_any_type : want;
     }
     out.target = only.direct_target;
     out.invoke = only.direct.invoke;
@@ -4440,6 +5297,14 @@ bool engine::overload_dispatch::direct_entry(direct_snapshot& out) const {
     out.owner = only.function;
     out.generation = &overloads->generation;
     out.at = overloads->generation;
+    out.scalar = only.direct.scalar;
+    for (size_t i = 0; out.scalar.invoke && i < only.argCount; ++i) {   // the scalar entry reads each word as the kind the direct lane admits there
+        const uint32_t word = (out.scalar.kinds >> (4 * i)) & 7u;
+        const script_value_type want = out.kinds[i];
+        const bool agrees = want == script_value_type::jai_int_type ? word == script_value::TYPEID_INT : want == script_value_type::jai_float_type ? word == script_value::TYPEID_FLOAT :
+                            want == script_value_type::jai_bool_type ? word == script_value::TYPEID_BOOL : want == script_value_type::jai_string_type && word == script_value::TYPEID_STRING;
+        if (!agrees) { out.scalar = {}; }
+    }
     return true;
 }
 
@@ -4478,16 +5343,21 @@ uint8_t engine::overload_dispatch::argument_binding(size_t i, size_t argc) const
 
 namespace detail {
 
+checked_result<script_value> host_call_exception(engine* eng, const std::exception& e) {
+    if (execution_backend* backend = eng ? engine_access::calling_backend(*eng) : nullptr; backend && backend->resume_throw_from_host(e)) {
+        return script_value(std::monostate{}, eng);
+    }
+    return host_exception_error(eng, native_exception_text(e));
+}
+
 host_reference host_reference_argument(engine* eng, const std::vector<script_value>& args, size_t index, size_t offset) {
     host_reference ref{ script_value(std::monostate{}, eng), script_value(std::monostate{}, eng) };
-    execution_backend* backend = eng ? engine_access::get_execution_backend(*eng) : nullptr;
-    if (!backend || engine_access::get_symbolizer(*eng)->frozen()) {
-        return ref;   // parallel workers never write through a host reference
-    }
+    execution_backend* backend = eng ? engine_access::calling_backend(*eng) : nullptr;   // a worker's own: its admission let no enclosing state through
+    if (!backend) { return ref; }
     host_slot slot;
-    auto resolved = backend->host_reference_argument(args, index, offset, slot);
+    auto resolved = backend->host_reference_argument(args, index, offset, slot, /*written=*/true);
     if (!resolved) {
-        throw runtime_error(format_error_message_numeric(resolved.message(), resolved.symbol_id(), resolved.symbol_id2()));
+        throw_checked_error(eng, resolved.message(), resolved.symbol_id(), resolved.symbol_id2());
     }
     if (slot.frame) {
         ref.value = std::move(resolved.value());
@@ -4505,7 +5375,7 @@ host_reference host_reference_argument(engine* eng, const std::vector<script_val
     }
     auto current = ref_checked_deref(target);
     if (!current) {
-        throw runtime_error(format_error_message_numeric(current.message(), current.symbol_id(), current.symbol_id2()));
+        throw_checked_error(eng, current.message(), current.symbol_id(), current.symbol_id2());
     }
     ref.value = std::move(current.value());
     ref.target = std::move(target);
@@ -4514,13 +5384,15 @@ host_reference host_reference_argument(engine* eng, const std::vector<script_val
 
 checked_result<void> host_reference_store(engine* eng, const host_slot& slot, script_value& target, script_value&& value) {
     if (slot.frame) {
-        execution_backend* backend = engine_access::get_execution_backend(*eng);
+        execution_backend* backend = engine_access::calling_backend(*eng);
         return backend ? backend->host_slot_store(slot, value) : checked_result<void>{};
     }
     try {
         return ref_store_through(target, value, eng, engine_access::get_symbolizer(*eng));
     } catch (const std::exception& e) {
-        return host_exception_error(eng, detail::native_exception_text(e));
+        auto outcome = host_call_exception(eng, e);
+        if (!outcome) { return outcome.error_value(); }
+        return {};
     }
 }
 
@@ -4528,6 +5400,7 @@ checked_result<void> host_reference_store(engine* eng, const host_slot& slot, sc
 
 engine::engine() : impl(std::make_unique<implementation>()) {
     impl->self_ = this;
+    impl->limits_.account = detail::memory_account_open(*this, impl->limits_);
     assert(detail::object_ref::layout_holds() && "object_ref reads a shared_ptr as (stored pointer, control block)");
     impl->global_environment_->bind_engine(this);
     impl->global_environment_->explain_undefined([this](uint64_t id) { return detail::undeclared_instance_text(*this, id); });
@@ -4537,16 +5410,35 @@ bool engine_quiet(const engine* a_engine) {
     return a_engine && (a_engine->loading() || detail::engine_access::callbacks_released(*a_engine));
 }
 
+// Only a load started by user code needs a separate queue. The outer walk still points into its field orders.
+struct engine::load_session::suspended_load {
+    decltype(engine::deferred_post_loads_) hooks;
+    decltype(engine::load_field_orders_) orders;
+    decltype(engine::implementation::loaded_static_locals_) locals;
+
+    void exchange(engine& e) noexcept {
+        hooks.swap(e.deferred_post_loads_);
+        orders.swap(e.load_field_orders_);
+        locals.swap(e.impl->loaded_static_locals_);
+    }
+};
+
 engine::load_session::load_session(engine* a_engine) : eng(a_engine) {
-    if (eng) { ++eng->load_depth_; }
+    if (!eng) { return; }
+    if (eng->loading() && !eng->restoring_data()) {
+        suspended = std::make_unique<suspended_load>();
+        suspended->exchange(*eng);
+    }
+    ++eng->load_depth_;
 }
 
 engine::load_session::~load_session() {
-    if (!eng || completed) { return; }
-    if (--eng->load_depth_ == 0) {
+    if (eng && !completed && --eng->load_depth_ == eng->load_boundary_) {
         eng->deferred_post_loads_.clear();
         eng->load_field_orders_.clear();
+        eng->impl->loaded_static_locals_.clear();
     }
+    if (suspended) { suspended->exchange(*eng); }
 }
 
 const std::vector<engine::load_field>& engine::load_field_order(const class_definition& cls) {
@@ -4563,35 +5455,85 @@ const std::vector<engine::load_field>& engine::load_field_order(const class_defi
 void engine::load_session::complete() {
     if (!eng || completed) { return; }
     completed = true;
-    if (--eng->load_depth_ > 0) { return; }
+    if (--eng->load_depth_ > eng->load_boundary_) { return; }
     eng->load_field_orders_.clear();
+    if (!eng->impl->loaded_static_locals_.empty()) {
+        for (auto& [decl, cell] : std::exchange(eng->impl->loaded_static_locals_, {})) {
+            if (!eng->static_local_cell(*decl)) { eng->static_local_initialized(*decl, cell); }
+        }
+    }
     // the outermost load is done and its objects are whole: their post_load hooks run once each in completion order,
     // outside the load (a hook's writes notify as usual, and a hook that loads again gets a load of its own)
-    std::vector<std::pair<script_value, script_int>> hooks = std::move(eng->deferred_post_loads_);
+    auto hooks = std::move(eng->deferred_post_loads_);
     eng->deferred_post_loads_.clear();
     const uint64_t post_load_id = eng->symbolize("post_load");
-    for (auto& [self, version] : hooks) {
+    bool ran_hook = false;
+    for (auto& [self, version, copied_field, shown] : hooks) {
+        if (self.raw_storage_index() == script_value::TYPEID_MAP) {
+            if (ran_hook) {
+                load_callout callout(eng);
+                self.unchecked_get_map_storage()->finish_loaded_keys();
+                if (eng->backend_unwinding()) { eng->throw_backend_unwind(); }
+            }
+            continue;
+        }
         auto instance = self.is_object() ? self.get_class_instance() : nullptr;
         auto* def = instance ? instance->get_class_definition() : nullptr;
+        if (copied_field) {
+            // the shown objects' hooks have run, the hook of the object that holds the field has not. A field that no longer shows what the
+            // load put there (a hook or a copy constructor stored to it, or reloaded its class) keeps what it holds
+            const auto declared_while_shown = [&]() -> type_info_ptr {
+                const script_value* field = instance->find_script_field_value(copied_field);
+                return field && detail::same_argument(shown, field->deref()) ? instance->get_class_definition()->get_field_declared_type(copied_field) : nullptr;
+            };
+            {
+                load_callout callout(eng);
+                if (const type_info_ptr declared = declared_while_shown()) {
+                    auto own = [&]() -> std::optional<script_value> {
+                        if (shown.is_object()) { return detail::value_slot_object(shown, nullptr); }
+                        load_session restoring(eng);   // the archive's rules for a map's keys, as when the field was read
+                        return detail::saved_value_in_shape(shown, declared, eng, true);
+                    }();
+                    if (eng->backend_unwinding()) { eng->throw_backend_unwind(); }
+                    const type_info_ptr still_declared = own ? declared_while_shown() : nullptr;
+                    if (still_declared && still_declared->canonical_name() == declared->canonical_name()) {
+                        detail::declared_stamp(*own, still_declared);
+                        instance->set_field_unchecked(copied_field, *own);
+                    }
+                }
+                shown = script_value();
+            }
+            if (eng->backend_unwinding()) { eng->throw_backend_unwind(); }   // a shown object's destructor may have run
+            continue;
+        }
         script_value post_load = def ? def->get_method(post_load_id, false) : script_value(std::monostate{}, eng);
         if (post_load.type() != script_value_type::jai_function_type) { continue; }
+        ran_hook = true;
         auto ran = [&]() {
             load_callout callout(eng);
             return post_load.as_function()({ self, script_value(version, eng) });
         }();
         if (!ran) { throw runtime_error(eng->format_error(ran)); }
-        if (eng->backend_unwinding()) { throw runtime_error(eng->backend_exception_text()); }
+        if (eng->backend_unwinding()) { eng->throw_backend_unwind(); }
     }
 }
 
+void engine::defer_field_copy(const script_value& self, uint64_t field_id, const script_value& shown) {
+    deferred_post_loads_.push_back({self, 0, field_id, shown});
+}
+
 void engine::defer_post_load(const script_value& self, script_int version) {
-    if (load_depth_ > 0) {
-        deferred_post_loads_.emplace_back(self, version);
+    if (restoring_data()) {
+        deferred_post_loads_.push_back({self, version});
         return;
     }
     load_session session(this);
-    deferred_post_loads_.emplace_back(self, version);
+    deferred_post_loads_.push_back({self, version});
     session.complete();
+}
+
+std::weak_ptr<const void> engine::lifetime_token() const noexcept {
+    return lifetime_;
 }
 
 std::weak_ptr<const void> engine_lifetime_token(engine* a_engine) {
@@ -4607,6 +5549,78 @@ void engine::note_program_scope_cell(environment* scope, size_t slot) {
 void engine::note_static_field(class_definition* cls, uint64_t id) {
     if (!impl || impl->tearing_down || parallel_region_active_) { return; }
     impl->program_scope_births_.push_back({nullptr, 0, cls, id});
+}
+
+void engine::note_static_local_use() noexcept { impl->static_locals_used_ = true; }
+
+void engine::note_static_local_site(variable_decl& decl, const std::string& place) {
+    auto& storage = impl->static_locals_[place];
+    if (!storage) { storage = std::make_shared<detail::static_local_storage>(); }
+    auto& sites = impl->static_local_sites_;
+    if (decl.static_site == 0) {
+        if (sites.empty()) { sites.emplace_back(); }
+        decl.static_site = static_cast<uint32_t>(sites.size());
+        sites.emplace_back();
+    }
+    sites[decl.static_site].storage = storage;
+    sites[decl.static_site].generation = ++storage->generation;
+    ++impl->static_local_epoch_;
+}
+
+const script_value* engine::static_local_cell(const variable_decl& decl) {
+    if (decl.static_site == 0) { note_static_local_site(const_cast<variable_decl&>(decl), "<unplaced>#" + std::to_string(++impl->unplaced_static_locals_)); }
+    const detail::static_local_storage& storage = *impl->static_local_sites_[decl.static_site].storage;
+    return storage.cell.is_null() ? nullptr : &storage.cell;
+}
+
+const script_value* engine::static_local_bound(const variable_decl& decl) {
+    const script_value* cell = static_local_cell(decl);
+    if (!cell) { return nullptr; }
+    detail::static_local_site& site = impl->static_local_sites_[decl.static_site];
+    detail::static_local_storage& storage = *site.storage;
+    if (site.generation > storage.applied) {   // a redefinition's first reach (one parsed since that never ran applies nothing)
+        if (!detail::redeclaration_keeps_value(decl, storage.cell)) { return nullptr; }
+        storage.applied = site.generation;
+    }
+    return cell;
+}
+
+void engine::static_local_initialized(const variable_decl& decl, script_value& slot) {
+    const detail::static_local_site& site = impl->static_local_sites_[decl.static_site];
+    detail::static_local_storage& storage = *site.storage;   // the storage outlives a conversion below that places other statics
+    storage.applied = std::max(storage.applied, site.generation);
+    auto* held = storage.cell.is_null() ? nullptr : storage.cell.get_reference_holder();
+    auto* made = slot.is_reference() ? slot.get_reference_holder() : nullptr;
+    if (held && held->plain_cell() && made && made->plain_cell() && !(decl.type && decl.type->is_reference())) {
+        // a redefinition's declaration ran over the value the static holds: the value goes into the storage, as a re-run
+        // program-scope declaration writes its variable in place
+        const script_value ran = std::exchange(slot, storage.cell);   // ahead of what may run script: the slot may stand in the vm's value stack
+        script_value value = std::move(*made->cell());
+        if (decl.default_initialized) {
+            if (auto kept = detail::redeclared_value_kept(decl, held->cell(), this)) { value = std::move(*kept); }
+        }
+        *held->cell() = std::move(value);
+        return;
+    }
+    const bool born = storage.cell.is_null();
+    storage.cell = slot;   // a static reference binds again: a reference names no storage of its own to write in place
+    if (born && !impl->tearing_down && !parallel_region_active_) { impl->program_scope_births_.push_back(implementation::program_scope_birth::of_local(storage)); }
+}
+
+script_value engine::static_local_loading(const variable_decl& decl, script_value* a_value) {
+    if (const script_value* cell = static_local_cell(decl)) { return *cell; }
+    const detail::static_local_storage* storage = impl->static_local_sites_[decl.static_site].storage.get();
+    for (const auto& [loaded, cell] : impl->loaded_static_locals_) {
+        if (impl->static_local_sites_[loaded->static_site].storage.get() == storage) { return cell; }
+    }
+    if (!a_value) { return script_value(std::monostate{}, this); }
+    script_value cell = script_value::make_cell_reference(std::move(*a_value), this);
+    if (load_depth_ == 0) {
+        static_local_initialized(decl, cell);
+    } else {
+        impl->loaded_static_locals_.emplace_back(&decl, cell);
+    }
+    return cell;
 }
 
 // Program-scope variables, namespace variables and class statics die in reverse construction order (C++ statics at exit); a
@@ -4630,6 +5644,8 @@ void engine::release_program_scope_in_reverse() noexcept {
             script_value* cell = nullptr;
             if (birth.scope) {
                 if (scopes.count(birth.scope)) { cell = birth.scope->own_cell(birth.slot); }
+            } else if (detail::static_local_storage* local = birth.local()) {
+                cell = &local->cell;
             } else if (classes.count(birth.cls)) {
                 cell = birth.cls->get_static_field_ptr(birth.static_id);
             }
@@ -4638,6 +5654,9 @@ void engine::release_program_scope_in_reverse() noexcept {
     }
     for (const environment* scope : scopes) {
         try { const_cast<environment*>(scope)->release_values_in_reverse(); } catch (...) {}
+    }
+    for (auto& [place, storage] : impl->static_locals_) {
+        try { script_value dying = std::move(storage->cell); } catch (...) {}
     }
 }
 
@@ -4681,6 +5700,10 @@ void engine::release_surviving_instances() noexcept {
 // and fail soft instead of re-entering a half-destroyed backend.
 engine::~engine() {
     if (impl) {
+        // Drop live sandbox state before teardown so engine destruction rewinds nothing
+        sandbox_depth_ = 0;
+        impl->sandbox_state_.reset();
+        impl->cached_sandbox_baseline_.reset();
         // A binder that outlives the engine commits nothing and never reaches it
         for (detail::pending_binder* binder = impl->first_pending_binder_; binder;) {
             detail::pending_binder* next = binder->next_;
@@ -4717,6 +5740,9 @@ engine::~engine() {
         impl->format_literal_rows_.clear();
         impl->tearing_down = true;
         impl->backend.reset();
+        // no script runs from here: the markers' inert section goes, and a section a host value still holds is inert past the engine
+        impl->profile_inert_section_ = script_value(std::monostate{}, nullptr);
+        for (const auto& state : impl->profile_states_) { state->end_sections(); }
         try {
             for (const auto& def : definitions_for_teardown()) {
                 for (auto& live : def->live_instances()) { impl->teardown_survivors_.push_back(std::move(live)); }
@@ -4728,9 +5754,13 @@ engine::~engine() {
         for (auto& [id, def] : impl->classesByTypeId) { if (def) { def->detach_for_teardown(); } }
         for (auto& [type, def] : impl->classesByType) { if (def) { def->detach_for_teardown(); } }
         for (auto& [name, def] : impl->class_registry_.script_classes_) { if (def) { def->detach_for_teardown(); } }
+        // a definition no map holds (a binder that outlives the engine) would erase its clone function through a dead engine
+        for (auto& [def, clone] : std::exchange(impl->class_clone_functions_, {})) { const_cast<class_definition*>(def)->detach_for_teardown(); }
         // Program-scope values close cycles through the environment (a class's methods and a closure reach it as their
         // definition scope while it holds them): emptying it lets every one of them die with the engine
+        if (impl->backend) { impl->backend->note_layout_move(); }   // no folded program-scope read outlives the scope's values
         if (impl->global_environment_) { impl->global_environment_->clear_values(); }
+        for (auto& [place, storage] : impl->static_locals_) { script_value dying = std::move(storage->cell); }   // one a teardown destructor set
         for (auto& [name, def] : impl->class_registry_.script_classes_) { if (def) { def->release_values_for_teardown(); } }
         for (auto& [name, def] : impl->classes) { if (def && def->is_script_class()) { def->release_values_for_teardown(); } }
         script_value::release_deferred_cell_cycles(this);
@@ -4739,7 +5769,21 @@ engine::~engine() {
         release_held_values();
         release_held_values(true);
         retire_coroutines();
+#ifdef JAISCRIPT_VM_COVERAGE
+        census::clear_position();   // no script runs past here, and the coverage rows the position names die with the engine
+#endif
+        // what a host still holds counts on past the engine, and gives its charges back to the account alone
+        detail::memory_account_close(impl->limits_.account, impl->limits_);
+        impl->limits_.account = nullptr;
+        if (impl->process_ends_) { (void)impl.release(); }
     }
+}
+
+std::unique_ptr<script_array>& detail::engine_access::spare_elements(engine& a_engine) noexcept { return a_engine.impl->spare_elements_; }
+void detail::engine_access::process_ends(engine& a_engine) noexcept {
+#ifndef JAISCRIPT_ASAN   // a leak check wants every block back
+    a_engine.impl->process_ends_ = true;
+#endif
 }
 
 execution_backend* engine::backend() const {
@@ -4774,6 +5818,10 @@ uint64_t engine::reflected_operator_id(uint64_t op_id) const noexcept {
         if (op == op_id) { return reflected; }
     }
     return 0;
+}
+
+bool engine::global_plus_takes(const script_value& left, const script_value& right) const {
+    return impl->operator_table_.overload(detail::op_slot::plus, left, right).is_function();
 }
 
 const engine::map_key_ids& engine::map_key_operator_ids() const noexcept { return impl->map_key_ids_; }
@@ -5002,16 +6050,20 @@ void engine::initialize_engine_reference() {
             if (engine_weak->backend_unwinding()) { return script_value(std::monostate{}, engine_weak); }
             line += text.value();
         }
+        if (engine_weak->region_defers_output()) {
+            engine_weak->defer_region_output(line + "\n");
+            return script_value(std::monostate{}, engine_weak);
+        }
         auto& out = engine_weak->get_output_stream();
         out << line;
         out << std::endl;
         return script_value(std::monostate{}, engine_weak);
     });
     
-    // Template-string format specs (`${hp:.1f}`) desugar to this call at lex time; it is
-    // engine-core (not stdlib) so the language feature works on every engine. Directly
-    // callable too: format_value(3.14159, ".2f") -> "3.14".
-    add_variadic_function("format_value", [engine_weak](const std::vector<script_value>& args) -> checked_result<script_value> {
+    // Template-string format specs (`${hp:.1f}`) desugar to a call of it at lex time, by the name no script reaches
+    // (detail::k_splice_formatter); it is engine-core (not stdlib) so the language feature works on every engine. Directly
+    // callable as format_value: format_value(3.14159, ".2f") -> "3.14".
+    auto format_value_builtin = [engine_weak](const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.size() != 2 || !args[1].is_string()) {
             throw runtime_error("format_value expects (value, spec_string)");
         }
@@ -5027,7 +6079,12 @@ void engine::initialize_engine_reference() {
             return script_value(detail::format_value_with_spec(script_value(std::move(text.value()), engine_weak), spec, raw), engine_weak);
         }
         return script_value(detail::format_value_with_spec(args[0], spec, raw), engine_weak);
-    });
+    };
+    add_variadic_function("format_value", format_value_builtin);
+    {
+        detail::engine_access::library_names own_names(*this);
+        add_variadic_function(std::string(detail::k_splice_formatter), format_value_builtin);
+    }
 
     // same_object(x, y): the identity question `==` no longer asks (== is memberwise on
     // arrays, maps and class instances). References resolve to their referents, shared_ptr
@@ -5042,26 +6099,34 @@ void engine::initialize_engine_reference() {
 
     // debug::stack() and debug::locals([frame]) (docs/site/guide/05-control-flow.html): the running code's call stack, innermost first,
     // each frame as a trace line names it, and a frame's locals (0, the default: the caller's) as name -> a copy of the value.
-    // Engine-core; they read the backend only when called.
-    add_function("debug::stack", [engine_weak]() -> std::vector<std::string> {
+    // Engine-core; they read the backend only when called. A parallel region's chunk answers from its own backend's frames, the body's
+    // and the calls under it: the loop the engine runs a body in is that body's frame when the body is grafted into it (it carries the
+    // body's name), and no frame of the script's when it calls the body
+    auto script_frames = [engine_weak](execution_backend& be) {
+        be.debug_settle_frames();
+        std::vector<stack_frame> frames = be.debug_frames();
+        if (&be != engine_weak->backend() && !frames.empty() && frames.back().function.starts_with("__jai_")) { frames.pop_back(); }
+        return frames;
+    };
+    add_function("debug::stack", [engine_weak, script_frames]() -> std::vector<std::string> {
         std::vector<std::string> out;
-        engine_weak->backend()->debug_settle_frames();
-        for (const auto& f : engine_weak->backend()->debug_frames()) { out.push_back(debug::controller::frame_text(f.function, f.file, f.line)); }
+        for (const auto& f : script_frames(*engine_weak->calling_backend())) { out.push_back(debug::controller::frame_text(f.function, f.file, f.line)); }
         return out;
     });
-    add_variadic_function("debug::locals", [engine_weak](const std::vector<script_value>& args) -> checked_result<script_value> {
+    add_variadic_function("debug::locals", [engine_weak, script_frames](const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.size() > 1 || (args.size() == 1 && !args[0].deref().is_int())) {
             throw runtime_error("'debug::locals' takes the frame to read as an int (0, the default: the caller's)");
         }
         const script_int frame = args.empty() ? 0 : args[0].deref().as_int();
-        execution_backend* be = engine_weak->backend();
-        be->debug_settle_frames();
-        if (frame < 0 || static_cast<size_t>(frame) >= be->debug_frames().size()) {
+        execution_backend* be = engine_weak->calling_backend();
+        if (frame < 0 || static_cast<size_t>(frame) >= script_frames(*be).size()) {
             throw runtime_error("'debug::locals' has no frame " + std::to_string(frame) + ": debug::stack() lists the frames");
         }
         script_value out = script_value::make_map(engine_weak->get_type_info_string(), nullptr, engine_weak);
         auto& entries = const_cast<script_map&>(out.as_map());
+        const bool chunk = be != engine_weak->backend();
         for (const auto& [name, value] : be->get_frame_locals(static_cast<size_t>(frame))) {
+            if (chunk && name.starts_with("__")) { continue; }   // the chunk loop's own counters, in the frame a grafted body shares with it
             entries[script_value(name, engine_weak)] = clone_for_assignment(value);
         }
         return out;
@@ -5097,17 +6162,20 @@ void engine::initialize_engine_reference() {
         }
         if (auto* backend = engine_weak->get_execution_backend()) {
             host_slot slot;
-            auto named = backend->host_reference_argument(args, 0, 0, slot);
+            auto named = backend->host_reference_argument(args, 0, 0, slot, /*written=*/false);
             if (named && named.value().is_reference() && detail::same_object(named.value(), extended.value())) { return std::move(named.value()); }
         }
         return script_value::make_cell_reference(std::move(extended.value()), engine_weak);
     });
 
     // a typed catch clause's test and its variable's value (the parser's lowering, parser::try_statement)
-    add_function("catch_takes#", [this](const script_value& caught, const std::string& type_name) -> bool {
-        return catch_clause_takes(caught, type_name);
-    });
-    add_function("catch_value#", [](const script_value& caught) -> script_value { return script_value(caught.deref()); });
+    {
+        detail::engine_access::library_names own_names(*this);
+        add_function("catch_takes#", [this](const script_value& caught, const std::string& type_name) -> bool {
+            return catch_clause_takes(caught, type_name);
+        });
+        add_function("catch_value#", [](const script_value& caught) -> script_value { return script_value(caught.deref()); });
+    }
     for (unsigned kind = 0; kind < k_error_kind_count; ++kind) {
         const char* name = error_kind_name(static_cast<error_kind>(kind));
         add_global(std::string("error_kind::") + name, std::string(name), false);
@@ -5118,10 +6186,11 @@ void engine::initialize_engine_reference() {
     add_function("thread_count", [this]() -> script_int {
         return static_cast<script_int>(parallel_thread_count());
     });
+    add_function("parallel_spinup", [this]() { parallel_spinup(); });
     // sleep(seconds): a call the backends see binding this function runs engine::sleep_builtin in place (VM op_sleep)
-    add_function_with_arity_and_full_types("sleep", [this](const std::vector<script_value>& args) -> checked_result<script_value> {
+    register_overload_impl("sleep", 1, [this](const std::vector<script_value>& args) -> checked_result<script_value> {
         return sleep_builtin(args.size() == 1 ? args[0] : script_value(std::monostate{}, this));   // the overload set admits one argument
-    }, 1, {param_type_info(script_value_type::jai_float_type)});
+    }, {param_type_info(script_value_type::jai_float_type)}, false, {});
     if (auto bound = impl->global_environment_->get(impl->string_symbolizer_.intern("sleep")); bound && bound.value().is_function()) {
         impl->runs.sleep_function = bound.value();
         impl->runs.sleep_identity = &impl->runs.sleep_function.unchecked_as_function();
@@ -5144,40 +6213,56 @@ void engine::initialize_engine_reference() {
     detail::template_library::register_library(*this);
     // reflect::type, the value a type argument passes (detail/type_value.hpp)
     detail::register_type_library(*this);
-    // the library's builtins that touch what other threads share: output, scheduling, a nested region, an object's class, a
-    // callback into script; every other one is parallel
-    for (const char* name : {"print", "sleep", "extend", "parallel_transform", "parallel_reduce", "array::map", "array::filter", "array::sort", "map::filter"}) {
+    // profile::scoped, profile::count and profile::section (detail/profile_markers.hpp): on every engine, so a script that places
+    // markers loads whether or not its host profiles
+    detail::register_profile_markers(*this);
+    // the library's builtins that touch what other threads share: scheduling, a nested region, an object's class; every other one is
+    // parallel (a namespace form's callback runs on the calling chunk's backend, as its method form's does; print on a region's chunk
+    // writes into the chunk, deferred_output)
+    for (const char* name : {"sleep", "extend", "parallel_transform", "parallel_reduce"}) {
         serial_function(name);
     }
     serial_function(std::string(parallel_for_stmt::k_counted_range));
-    serial_namespace("reflect");
-    serial_namespace("debug");   // the calling run's frames
-    impl->parallel_namespace_entries_ = {"reflect::type_of", "reflect::is_registered_type"};
 }
 
 
 held_value::held_value(script_value value, engine* holder) : script_value(std::move(value)), engine_(holder) {
-    if (engine_) { engine_->register_held(this); }
+    if (engine_) {
+        engine_->register_held(this);
+        if (engine_->in_sandbox()) [[unlikely]] { engine_->sandbox_note_held_created(this); }
+    }
 }
 
 held_value::held_value(script_value value, engine* holder, bool callback) : script_value(std::move(value)), engine_(holder), callback_(callback) {
-    if (engine_) { engine_->register_held(this); }
+    if (engine_) {
+        engine_->register_held(this);
+        if (engine_->in_sandbox()) [[unlikely]] { engine_->sandbox_note_held_created(this); }
+    }
 }
 
 held_value::held_value(const held_value& other) : script_value(static_cast<const script_value&>(other)), engine_(other.engine_), outlived_(other.outlived_), callback_(other.callback_) {
-    if (engine_) { engine_->register_held(this); }
+    if (engine_) {
+        engine_->register_held(this);
+        if (engine_->in_sandbox()) [[unlikely]] { engine_->sandbox_note_held_copied(&other, this); }
+    }
 }
 
 // A moved hold keeps its place among the engine's: the holds are released in the order they were made, wherever they moved since
 held_value::held_value(held_value&& other) noexcept : script_value(static_cast<script_value&&>(other)), engine_(other.engine_), outlived_(other.outlived_), callback_(other.callback_) {
-    if (engine_) { engine_->move_held(&other, this); }
+    if (engine_) {
+        engine_->move_held(&other, this);
+        if (engine_->in_sandbox()) [[unlikely]] { engine_->sandbox_note_held_moved(&other, this); }
+    }
     other.engine_ = nullptr;   // the moved-from value is a plain null: it names no engine
-    other.outlived_ = false;
+    other.outlived_ = 0;
 }
 
-void held_value::rebind(engine* holder, bool outlived) {
+void held_value::rebind(engine* holder, uint8_t outlived) {
     if (engine_ != holder) {
-        if (engine_) { engine_->unregister_held(this); }
+        if (engine_) {
+            if (engine_->in_sandbox()) [[unlikely]] { engine_->sandbox_note_held_destroyed(this); }
+            engine_->unregister_held(this);
+        }
         engine_ = holder;
         if (engine_) { engine_->register_held(this); }
     }
@@ -5188,6 +6273,7 @@ held_value& held_value::operator=(const held_value& other) {
     if (this != &other) {
         static_cast<script_value&>(*this) = static_cast<const script_value&>(other);
         rebind(other.engine_, other.outlived_);
+        if (engine_ && engine_->in_sandbox()) [[unlikely]] { engine_->sandbox_note_held_copied(&other, this); }
     }
     return *this;
 }
@@ -5195,27 +6281,33 @@ held_value& held_value::operator=(const held_value& other) {
 held_value& held_value::operator=(held_value&& other) noexcept {
     if (this != &other) {
         engine* holder = other.engine_;
-        const bool outlived = other.outlived_;
+        const uint8_t outlived = other.outlived_;
         static_cast<script_value&>(*this) = static_cast<script_value&&>(other);
         rebind(holder, outlived);
-        other.rebind(nullptr, false);
+        if (holder && holder->in_sandbox()) [[unlikely]] { holder->sandbox_note_held_moved(&other, this); }
+        other.rebind(nullptr, 0);
     }
     return *this;
 }
 
 held_value& held_value::operator=(script_value value) {
-    const bool outlived = value.is_outlived();
+    const uint8_t outlived = value.is_outlived() ? 1 : 0;
     engine* holder = outlived ? nullptr : value.payload_engine() ? value.payload_engine() : engine_;
     static_cast<script_value&>(*this) = std::move(value);
     rebind(holder, outlived);
+    if (holder && holder->in_sandbox()) [[unlikely]] { holder->sandbox_note_held_created(this); }
     return *this;
 }
 
 held_value::~held_value() {
-    if (engine_) { engine_->unregister_held(this); }
+    if (engine_) {
+        if (engine_->in_sandbox()) [[unlikely]] { engine_->sandbox_note_held_destroyed(this); }
+        engine_->unregister_held(this);
+    }
 }
 
-void held_value::throw_outlived() {
+void held_value::throw_outlived(uint8_t reason) {
+    if (reason == 2) { throw runtime_error("Value outlived its snapshot."); }
     throw runtime_error("Value outlived its engine.");
 }
 
@@ -5256,6 +6348,7 @@ void engine::release_held_values(bool callbacks) noexcept {
     if (callbacks) { callbacks_released_ = true; }
     for (;;) {
         script_value doomed(std::monostate{}, nullptr);
+        held_value* released = nullptr;
         {
             std::scoped_lock lock(impl->held_lock);
             held_value*& head = impl->held_head[callbacks];
@@ -5265,10 +6358,12 @@ void engine::release_held_values(bool callbacks) noexcept {
             if (held->next_) { held->next_->previous_ = nullptr; }
             held->previous_ = held->next_ = nullptr;
             held->engine_ = nullptr;
-            held->outlived_ = true;
+            held->outlived_ = 1;
+            released = held;
             doomed = std::move(static_cast<script_value&>(*held));
             static_cast<script_value&>(*held) = script_value::outlived();
         }
+        if (sandbox_depth_ != 0) [[unlikely]] { sandbox_note_held_destroyed(released); }
         // released outside the lock: a destructor it runs may hold or drop values of its own
     }
 }
@@ -5278,9 +6373,96 @@ void engine::register_coroutine(coroutine_handle* a_coroutine) noexcept {
     a_coroutine->next_ = impl->coroutine_head;
     if (impl->coroutine_head) { impl->coroutine_head->previous_ = a_coroutine; }
     impl->coroutine_head = a_coroutine;
+    if (sandbox_depth_ != 0) [[unlikely]] { sandbox_note_coroutine_created(a_coroutine); }
+}
+
+checked_result<void> engine::refuse_retype(uint64_t id, uint8_t origin, std::string_view shown, const type_info* before, const type_info* after, std::string_view after_shown,
+                                           std::string_view before_shown) {
+    std::string running;
+    const auto& programs = impl->running_declarations_;   // the innermost is the program declaring it, checked against its new type
+    for (size_t i = 0; running.empty() && i + 1 < programs.size(); ++i) {
+        if (detail::program_relies(*programs[i].declarations, id, origin, before, after)) { running = "<script>"; }
+    }
+    for (coroutine_handle* c = impl->coroutine_head; running.empty() && c; c = c->next_) {
+        const auto& fn = c->function_;
+        if (c->status_ != coroutine_handle::status::suspended || !fn) { continue; }
+        const detail::declared_parameters parameters = detail::object_parameters(fn->parameters);
+        if (detail::body_relies(fn->body.get(), id, origin, before, after, &parameters)) { running = fn->shown_name(); }
+    }
+    if (running.empty()) {
+        if (execution_backend* be = backend()) { running = be->frame_where([&](const block_stmt* b, const frame_parameters* p) { return detail::body_relies(b, id, origin, before, after, p); }); }
+    }
+    if (running.empty()) { return {}; }
+    return detail::retype_refusal(impl->string_symbolizer_, shown, before_shown.empty() ? before->canonical_name() : std::string(before_shown),
+                                  !after_shown.empty() ? std::string(after_shown) : after && after->base_type != script_value_type::jai_any_type ? after->canonical_name() : "var", running);
+}
+
+void engine::note_retyped(uint64_t id, uint8_t origin, const type_info* before, const type_info* after) {
+    ++impl->class_definition_epoch_;   // a constructor's chunk compiles again at its next construction
+    if (execution_backend* be = backend()) { be->retyped(id, origin, before, after); }
+}
+
+checked_result<void> engine::change_const(uint64_t id, std::string_view shown, const script_value* cell, bool is_const) {
+    struct held_root { std::string name; const block_stmt* body = nullptr; detail::const_verdicts verdicts; };
+    std::vector<held_root> held;
+    const auto& programs = impl->running_declarations_;   // the innermost is the program declaring it, checked against its new declarations
+    for (size_t i = 0; i + 1 < programs.size(); ++i) {
+        held.push_back({"<script>", nullptr, {}});
+        detail::collect_const_verdicts(*programs[i].declarations, held.back().verdicts);
+    }
+    for (coroutine_handle* c = impl->coroutine_head; c; c = c->next_) {
+        const auto& fn = c->function_;
+        if (c->status_ == coroutine_handle::status::suspended && fn && fn->body) {
+            held.push_back({std::string(fn->shown_name()), nullptr, {}});
+            detail::collect_const_verdicts(fn->body->declarations, held.back().verdicts);
+        }
+    }
+    execution_backend* be = backend();
+    if (be) {
+        be->frame_where([&](const block_stmt* b, const frame_parameters*) {
+            if (b && std::none_of(held.begin(), held.end(), [&](const held_root& h) { return h.body == b; })) {
+                held.push_back({std::string(), b, {}});
+                detail::collect_const_verdicts(b->declarations, held.back().verdicts);
+            }
+            return false;
+        });
+    }
+    mark_const_cell(cell, is_const);
+    const_undo_log undo;
+    impl->restamp_loaded(*this, &undo);
+    std::string running;
+    for (const held_root& h : held) {
+        if (!h.body && detail::const_verdicts_moved(h.verdicts, const_writers_possible_)) { running = h.name; break; }
+    }
+    if (running.empty() && be) {
+        running = be->frame_where([&](const block_stmt* b, const frame_parameters*) {
+            for (const held_root& h : held) { if (h.body && h.body == b) { return detail::const_verdicts_moved(h.verdicts, const_writers_possible_); } }
+            return false;
+        });
+    }
+    if (!running.empty()) {   // every stamp the judgment moved goes back, whatever the pools now read
+        mark_const_cell(cell, !is_const);
+        for (auto it = undo.sites.rbegin(); it != undo.sites.rend(); ++it) { *it->first = it->second; }
+        for (auto it = undo.uses.rbegin(); it != undo.uses.rend(); ++it) {
+            const auto& [node, use, arg, argument] = *it;
+            node->const_use = use; node->const_use_arg = arg; node->const_argument = argument;
+        }
+        return detail::const_change_refusal(impl->string_symbolizer_, shown, running);
+    }
+    impl->drop_compiled_programs();
+    if (be) { be->const_changed(id); }
+    return {};
+}
+
+bool engine::suspended_coroutine_where(const std::function<bool(const coroutine_handle&)>& a_picks) const {
+    for (const coroutine_handle* c = impl->coroutine_head; c; c = c->next_) {
+        if (c->status_ == coroutine_handle::status::suspended && a_picks(*c)) { return true; }
+    }
+    return false;
 }
 
 void engine::unregister_coroutine(coroutine_handle* a_coroutine) noexcept {
+    if (sandbox_depth_ != 0) [[unlikely]] { sandbox_note_coroutine_destroyed(a_coroutine); }
     if (a_coroutine->previous_) { a_coroutine->previous_->next_ = a_coroutine->next_; } else if (impl->coroutine_head == a_coroutine) { impl->coroutine_head = a_coroutine->next_; }
     if (a_coroutine->next_) { a_coroutine->next_->previous_ = a_coroutine->previous_; }
     a_coroutine->previous_ = a_coroutine->next_ = nullptr;
@@ -5370,7 +6552,7 @@ script_value engine::import_value(const script_value& value) {
                 if (typed_copy) {
                     copy.assign_buffer(items);
                     if (copy.kind() == script_array::kind_t::str) {
-                        for (auto& text : copy.strs()) { text = make_strong<script_string>(*text); }
+                        for (auto& text : copy.strs()) { text = script_value::acquire_string_box(this, script_string(*text)); }
                     }
                 } else if (items.is_typed()) {
                     for (size_t i = 0; i < items.size(); ++i) { copy.push(import_value(items.get(i, this))); }
@@ -5401,6 +6583,8 @@ script_value engine::import_value(const script_value& value) {
                 throw_foreign_value("an object");
             case script_value::TYPEID_FUNCTION:
                 throw_foreign_value("a function");
+            case script_value::TYPEID_PROFILE_SECTION:
+                throw_foreign_value("a profile::section");
             case script_value::TYPEID_REFERENCE:
             case script_value::TYPEID_CPP_BOUND:
             case script_value::TYPEID_PARALLEL_BORROW:
@@ -5450,8 +6634,10 @@ script_value engine::execute_file_source(const std::string& resolvedPath, const 
     detail::load_phase_scope reporting(impl->collector(), detail::load_collector::k_no_file, load_phase::other);
     std::error_code ec;
     const std::filesystem::path canonical = is_enabled(permissions::filesystem) ? std::filesystem::weakly_canonical(resolvedPath, ec) : std::filesystem::path();
-    implementation::running_root_scope running_root(impl->running_roots_, canonical.empty() || ec ? resolvedPath : canonical.string());
-    return execute_source(content, instance_variables{}, resolvedPath);
+    const std::string running = canonical.empty() || ec ? resolvedPath : canonical.string();
+    implementation::running_root_scope running_root(impl->running_roots_, running);
+    const std::string& attributed = impl->import_cache.count(running) ? running : resolvedPath;   // a module's path: that module's unit
+    return impl->run_as_module(attributed, nullptr, [&] { return execute_source(content, instance_variables{}, attributed); });
 }
 
 detail::loaded_source engine::read_include_file(const std::string& resolvedPath) {
@@ -5474,7 +6660,16 @@ bool engine::stamps_stand(const std::vector<detail::source_stamp>& stamps) const
     return impl->stamps_stand(stamps);
 }
 
-script_value engine::execute_include_source(const std::string& resolvedPath, const detail::loaded_source& content, std::string_view scope) {
+script_value engine::execute_include_source(const std::string& resolvedPath, const detail::loaded_source& content, std::string_view scope,
+                                            environment& in, std::string_view written, const include_names& around) {
+    struct open_include {
+        implementation::block_include*& innermost;
+        implementation::block_include* outer;
+        ~open_include() { innermost = outer; }
+    } open{ impl->block_include_, impl->block_include_ };
+    implementation::block_include here{ std::string(written), &in, around.declared, around };
+    if (open.outer && open.outer->in == &in) { here.names.insert(here.names.end(), open.outer->names.begin(), open.outer->names.end()); }
+    impl->block_include_ = in.program_top() ? nullptr : &here;
     return execute_source(content.text, instance_variables{}, resolvedPath, true, scope, &content.stamp);
 }
 
@@ -5527,9 +6722,14 @@ script_value engine::execute_source(const std::string& scriptContent, const inst
         // parse_error carrying the interned detail (file:line:col + message per error).
         std::filesystem::path cacheFile;
         bool cacheFresh = false;
-        auto cached = impl->acquire_entry(*this, scriptContent, sourcePath, cacheFile, cacheFresh);
-        impl->note_text_stamp(*cached, loaded_under);
+        implementation::block_include* const block = textual ? impl->block_include_ : nullptr;
+        detail::include_place place;
+        if (const auto here = textual ? backend()->get_current_environment() : nullptr; here && here != impl->global_environment_) { place = impl->place_at(here); }
+        if (block) { place.around = impl->names_held(*block); }
+        auto cached = impl->acquire_entry(*this, scriptContent, sourcePath, cacheFile, cacheFresh, block ? block->written : std::string(), place);
+        impl->note_text_stamp(*cached, loaded_under, scriptContent);
         for (const auto& s : cached->spliced_stamps) { impl->note_closure_file(s.path, true, s.mtime, s.size); }
+        if (block) { impl->refuse_redeclared(*cached, scriptContent, *block); }
         implementation::rerun_pools rerun{*impl, impl->pools_before_rerun(*cached, scriptContent, textual)};
 
         // Static-check hook: one place, at the parse-cache entry — covers execute(),
@@ -5551,7 +6751,11 @@ script_value engine::execute_source(const std::string& scriptContent, const inst
             impl->gate_checked(impl->check_with_instance_vars(*this, *cached, instanceVars), scriptContent, listing_name);
         }
         if (!include_scope.empty()) { impl->warn_scoped_enums(*this, *cached, sourcePath, include_scope); }
-        if (!textual) { impl->check_rerun_dependents(*this, cached, scriptContent); }
+        if (!textual) {
+            impl->check_rerun_dependents(*this, cached, scriptContent);
+            // a unit the program's pools hold (a module, a closure's unit) is checked against from here on as this run declares it
+            if (impl->pooled_unit_keys_.count(sourcePath)) { impl->pool_unit(cached->declarations, sourcePath, impl->unit_key(*cached, scriptContent)); }
+        }
         rerun.accept();   // checked: what runs from here is no rejected reload
 
         // Rewrite a missing/stale/rejected cache AFTER the check hook so a clean check
@@ -5559,7 +6763,7 @@ script_value engine::execute_source(const std::string& scriptContent, const inst
         // invalidate a good parse.
         const bool cacheWanted = !cacheFile.empty() && (!cacheFresh || cached->restamp);
         if (cacheWanted) { cached->foreign_cache_replaced = true; }
-        if (cacheWanted && cached->spliced_stamps.empty() && !cached->outside_generics) {   // a unit with spliced includes keeps no cache: its freshness knows only its own file
+        if (cacheWanted && !impl->uncacheable(*cached)) {
             detail::load_phase_scope writing(report, load_phase::cache_write);
             impl->write_jaibite_cache(*this, cacheFile, *cached, sourcePath, scriptContent);
         }
@@ -5567,7 +6771,13 @@ script_value engine::execute_source(const std::string& scriptContent, const inst
 
         // a textual include runs under the including unit and compiles once per such unit: the VM's chunk caches belong to one unit
         std::shared_ptr<void>& compiled_slot = textual ? cached->textual_compiled[backend()->current_unit().id] : cached->compiled;
-        return impl->run_unit(*this, cached, compiled_slot, instanceVars.empty() ? nullptr : &instanceVars, scriptContent, textual);
+        script_value result = impl->run_unit(*this, cached, compiled_slot, instanceVars.empty() ? nullptr : &instanceVars, scriptContent, textual);
+        for (size_t i = 0; block && i < cached->declarations.size(); ++i) {   // the block's code spells the file's enum as the file does
+            if (!cached->declarations[i] || cached->declarations[i]->get_type() != node_type::enum_decl) { continue; }
+            const auto& declared = static_cast<const enum_decl&>(*cached->declarations[i]);
+            if (const script_value* table = block->in->get_own_value_ptr(declared.name_id)) { block->in->define(impl->string_symbolizer_.intern(declared.written()), script_value(*table)); }
+        }
+        return result;
 
     } catch (const parse_error&) {
         // Parse errors should propagate as-is (don't wrap compilation errors)
@@ -5579,20 +6789,21 @@ script_value engine::execute_source(const std::string& scriptContent, const inst
 script_value engine::execute_parsed(const std::vector<declaration_ptr>& declarations,
                                     std::shared_ptr<void>& compiled_slot,
                                     const instance_variables* instanceVars, uint32_t unit, bool textual) {
-    ++impl->definition_epoch_;   // a run may (re)define anything a cached cross-function proof relied on
+    if (instanceVars || implementation::declares_names(declarations)) { ++impl->definition_epoch_; }   // such a run may (re)define anything a cached cross-function proof relied on
+    impl->close_stamp_window();
     impl->register_generics(declarations, impl->unit_file(declarations));   // a later unit instantiates what this one declares
     // after a nested run the ambient re-aligns with the frame that resumes (the run may have made the first shadow under it)
     struct unit_scope { string_symbolizer& s; unit_stamp prev; execution_backend* be; ~unit_scope() { s.set_current_unit(prev); if (be) { be->sync_unit(); } } } unitScope{ impl->string_symbolizer_, impl->string_symbolizer_.current_unit(), backend() };
     if (!textual) {   // an include runs under the including unit
         const unit_stamp stamp{ unit, impl->string_symbolizer_.next_execution() };
-        impl->unit_first_run_.emplace(stamp.id, stamp.seq);
+        impl->unit_runs_.try_emplace(stamp.id, implementation::unit_runs{stamp.seq}).first->second.last = stamp.seq;
         impl->string_symbolizer_.set_current_unit(stamp);
     }
     struct running_scope {
-        std::vector<const std::vector<declaration_ptr>*>& running;
+        std::vector<implementation::running_unit>& running;
         ~running_scope() { running.pop_back(); }
     } running{impl->running_declarations_};
-    impl->running_declarations_.push_back(&declarations);
+    impl->running_declarations_.push_back({&declarations, impl->string_symbolizer_.current_unit()});
     try {
         execution_backend* be = backend();
         const bool nested = be->is_executing();
@@ -5603,17 +6814,19 @@ script_value engine::execute_parsed(const std::vector<declaration_ptr>& declarat
         // Push scope for instance variables if any
         bool hasInstanceVars = instanceVars && !instanceVars->empty();
         struct instance_scope_guard { execution_backend* be; ~instance_scope_guard() { if (be) { be->pop_instance_scope(); } } } instanceScope{ hasInstanceVars ? be : nullptr };
+        instance_variables* const evaluated = hasInstanceVars ? std::exchange(impl->evaluation_scope_, nullptr) : nullptr;   // not a host's run inside the evaluation
         if (hasInstanceVars) {
             be->push_instance_scope();
+            be->get_current_environment()->set_program_top(true);
             for (const auto& [name, value] : *instanceVars) {
-                be->define_variable(name, make_value(value));
+                be->define_variable(name, evaluated ? value : make_value(value));   // a stopped frame's value stands as in its slot: a var takes any kind
             }
         }
 
         script_value result = textual ? be->execute_textual(declarations, compiled_slot) : be->execute(declarations, compiled_slot);
-        if (impl->evaluation_scope_ && hasInstanceVars && !be->is_unwinding()) {
+        if (evaluated && !be->is_unwinding()) {
             if (const auto scope = be->get_current_environment()) {
-                for (auto& [name, value] : *impl->evaluation_scope_) {
+                for (auto& [name, value] : *evaluated) {
                     if (const script_value* now = scope->get_own_value_ptr(impl->string_symbolizer_.intern(name))) { value = *now; }
                 }
             }
@@ -5621,6 +6834,7 @@ script_value engine::execute_parsed(const std::vector<declaration_ptr>& declarat
 
         if (be->is_unwinding()) {
             if (be->is_executing()) { be->park_nested_failure(); }
+            if (nested && be->get_current_exception().thrown) { be->throw_unwind_to_host(); }   // the host code that ran it may hand it back to script
             throw without_category_suffix(be->get_current_exception());
         }
         if (!nested && be->budget_overrun_at_return()) [[unlikely]] { throw script_exception(std::string(detail::raise_execution_budget(impl->limits_).static_msg)); }
@@ -5656,10 +6870,22 @@ jai::jaibite engine::jaibite(const std::string& scriptContent) {
         throw parse_error(format_error(parse_result));
     }
     auto declarations = std::move(parse_result.value());
+    // a text whose import or include lines name files is checked as execute(text) checks it, over the program those files make with
+    // it: one text has one verdict on both entry points, and the bite's own check then sees what the files declare
+    std::vector<std::string> roots;
+    implementation::literal_unit_paths(declarations, roots);
+    if (!roots.empty()) {
+        implementation::load_scope loading(*impl);
+        std::filesystem::path cache_file;
+        bool cache_fresh = false;
+        auto entry = impl->acquire_entry(*this, scriptContent, "<script>", cache_file, cache_fresh);
+        impl->gate_checked(impl->checked_report(*this, entry, scriptContent), scriptContent);
+    }
     auto hook = impl->take_reload_hook(declarations);
     jai::jaibite bite(weak_from_this(), std::move(declarations));
     bite.reload_hook_ = std::move(hook);
     bite.context_.namespace_queries = parser.namespace_queries();
+    std::erase_if(bite.context_.namespace_queries, [](const std::string& q) { return q.starts_with("::"); });   // which names some class nests elsewhere is no part of what it was read by
     bite.context_.namespace_answers = impl->namespace_answers(bite.context_.namespace_queries);
     bite.context_.less_queries = parser.less_queries();
     bite.context_.less_answers = parser.less_answers();
@@ -5673,7 +6899,7 @@ jai::jaibite engine::jaibite(const std::string& scriptContent) {
 // bites format their listing without snippets).
 void engine::check_bite(jai::jaibite& bite, const std::string* source) {
     // a bite outlives the parses a change of the program's generics makes again: the instances it carries follow that change here
-    const bool stale = impl->withdraw_stale_instances(*this, bite.declarations_);
+    const bool stale = impl->withdraw_stale_instances(bite.declarations_);
     if (stale) { bite.compiled_.reset(); }
     const bool remakes = impl->remakes_instances(*this, bite.declarations_) || stale;   // as for a unit's entry (check_entry)
     if (bite.stamp_loaded_ && !remakes && impl->outside_key(*this, bite.context_.outside) == bite.context_.outside_key) {
@@ -5741,13 +6967,52 @@ void engine::check_bite(jai::jaibite& bite, const std::string* source) {
 
 held_value engine::execute(jai::jaibite& bite) { return hold(execute_unheld(bite)); }
 
+void engine::refuse_foreign_bite(const jai::jaibite& bite) const {
+    const std::weak_ptr<engine> none;
+    const bool bound = bite.engine_.owner_before(none) || none.owner_before(bite.engine_);   // an engine no shared_ptr holds binds none
+    if (bound && bite.engine_.lock().get() != this) {
+        throw script_exception("jaibite: a bite runs in the engine that made it; carry it to another engine with save_bytes() and jaibite_load_bytes()");
+    }
+}
+
 script_value engine::execute_unheld(jai::jaibite& bite) {
+    refuse_foreign_bite(bite);
     impl->binding_gate(*this);
     impl->has_executed_ = true;
     check_bite(bite, nullptr);   // diagnostics once; proofs re-stamp on surface moves
     backend()->prepare_for_execution();
-    if (bite.unit_ == 0) { bite.unit_ = ++impl->unit_count_; }
-    return execute_parsed(bite.declarations_, bite.compiled_, nullptr, bite.unit_);
+    if (bite.unit_ == 0) {
+        bite.unit_ = ++impl->unit_count_;
+        std::vector<std::string> roots;
+        implementation::literal_unit_paths(bite.declarations_, roots);
+        bite.names_files_ = !roots.empty();
+    }
+    // the program's pools take the bite's declarations where a run of its text puts them: a text that names files is a gather's
+    // root, and a unit the pools hold is checked against from here on as this run declares it
+    const std::string path = implementation::unit_file(bite.declarations_);
+    const uint64_t key = implementation::mix_key(0xB17Eu, bite.unit_);
+    const auto pooled = impl->pooled_unit_keys_.find(path);
+    if ((bite.names_files_ || pooled != impl->pooled_unit_keys_.end()) && (pooled == impl->pooled_unit_keys_.end() || pooled->second != key)) {
+        impl->pool_unit(bite.declarations_, path, key);
+    }
+    // the run is a loaded unit as a text's run is (run_unit): a later reload judges its code and stamps its proofs again
+    if (!bite.loaded_unit_) {
+        auto unit = std::make_shared<implementation::script_cache_entry>();
+        unit->from_bite = true;
+        unit->checked = true;   // a bite that runs checked clean: its own check raised no error a reload's could repeat
+        unit->unit = bite.unit_;
+        unit->source_path = path.empty() ? std::string("<script>") : path;
+        if (bite.lowering_) { unit->lowering = std::move(*std::static_pointer_cast<detail::aggregate_lowering_state>(bite.lowering_)); }
+        bite.lowering_ = std::shared_ptr<void>(unit, &unit->lowering);
+        bite.loaded_unit_ = std::move(unit);
+    }
+    const auto unit = std::static_pointer_cast<implementation::script_cache_entry>(bite.loaded_unit_);
+    if (unit->declarations != bite.declarations_) { unit->declarations = bite.declarations_; }
+    if (!unit->loaded_noted) { impl->note_loaded_unit(unit, {}); }
+    if (impl->static_locals_used_) { detail::place_static_locals(unit->declarations, *this, bite.unit_); }
+    script_value result = impl->run_declaring(*this, *unit, bite.unit_, false, [&] { return execute_parsed(unit->declarations, bite.compiled_, nullptr, bite.unit_); });   // the unit's own: its run is the declaring one
+    impl->claim_unit_declarations(*unit);
+    return result;
 }
 
 script_value jaibite::execute() {
@@ -5805,7 +7070,7 @@ jai::jaibite engine::jaibite_load_bytes(const uint8_t* data, size_t size, const 
     auto declarations = detail::deserialize_jaibite(data, size, this, saved_fingerprint, &flags, nullptr, own_path, &context);
     // jaibite carries structure, not the parser-pass flags — re-derive them (see
     // try_load_jaibite_entry's twin)
-    if (detail::run_ast_marking_passes(declarations, get_symbolizer())) { note_execute_elapsed_use(); }
+    if (detail::run_ast_marking_passes(declarations, get_symbolizer(), this)) { note_execute_elapsed_use(); }
     if (const std::string answers = impl->namespace_answers(context.namespace_queries); answers != context.namespace_answers) {
         impl->refuse_namespace_answers(context, answers);
     }
@@ -5819,7 +7084,21 @@ jai::jaibite engine::jaibite_load_bytes(const uint8_t* data, size_t size, const 
     bite.stamp_loaded_ = detail::jaibite_stamped_clean(flags) && !bite.registration_mismatch_;
     bite.context_recorded_ = detail::jaibite_stamped_clean(flags);
     bite.context_ = std::move(context);
-    check_bite(bite, nullptr);
+    // a bite whose import or include lines name files is judged over the program those files make, as execute(text) judges its text
+    implementation::load_scope loading(*impl);
+    implementation::bite_closure closure = impl->gather_bite_closure(*this, bite.declarations_);
+    try {
+        check_bite(bite, nullptr);
+    } catch (const static_check_error& e) {
+        impl->settle_bite_closure(closure);
+        if (closure.listing.empty()) { throw; }
+        throw static_check_error(std::string(e.what()) + closure.listing);
+    } catch (...) {
+        impl->settle_bite_closure(closure);
+        throw;
+    }
+    impl->settle_bite_closure(closure);
+    if (!closure.listing.empty()) { throw static_check_error("static check failed:\n" + closure.listing); }
     return bite;
 }
 
@@ -5878,13 +7157,20 @@ uint64_t engine::aggregate_lowered_sites() const {
     return impl->aggregate_lowered_sites_;
 }
 
-void engine::ir_passes(bool on) {
-    impl->ir_passes_set_ = on;
-    impl->apply_vm_reference();   // the next compile follows it
+void engine::normalize(bool on) {
+    impl->normalize_ = on;
 }
 
-bool engine::ir_passes() const {
-    return impl->ir_passes_;
+bool engine::normalize() const {
+    return impl->normalize_;
+}
+
+std::string engine::vm_layout() const {
+    return vm_layout_line(get_execution_backend());
+}
+
+std::string engine::leaf_exits() const {
+    return vm_leaf_exit_line(get_execution_backend());
 }
 
 void engine::vm_reference_mode(bool on) {
@@ -5894,7 +7180,26 @@ void engine::vm_reference_mode(bool on) {
     }
     impl->vm_reference_ = on;
     impl->apply_vm_reference();
+    register_vm_ = !on;   // the reference mode is the general form; a test may still ask for its registers after this
     impl->backend.reset();   // built lazily by engine::backend() in the mode
+}
+
+void engine::register_vm(bool on) {
+    if (register_vm_ == on) { return; }
+    if (impl->has_executed_) {
+        throw runtime_error("register_vm after execute() is unsupported: defined functions and classes capture the executing backend");
+    }
+    register_vm_ = on;
+    impl->backend.reset();   // built lazily by engine::backend(), and by a library registered before this
+}
+
+void engine::register_loops(uint8_t tier) {
+    if (loop_tier_ == tier) { return; }
+    if (impl->has_executed_) {
+        throw runtime_error("register_loops after execute() is unsupported: the executing backend keeps the setting it was built with");
+    }
+    loop_tier_ = tier;
+    impl->backend.reset();
 }
 
 bool engine::vm_reference_mode() const {
@@ -5903,7 +7208,7 @@ bool engine::vm_reference_mode() const {
 
 void engine::cells_miss_every(uint32_t n) {
 #ifdef JAISCRIPT_MISS_INJECTION
-    impl->cells_miss_every_ = n;   // the next block entry follows it
+    impl->cells_miss_every_ = n;   // the next run follows it
 #else
     if (n != 0) { throw std::logic_error("engine::cells_miss_every: this build carries no miss injection (define JAISCRIPT_MISS_INJECTION)"); }
     impl->cells_miss_every_ = 0;
@@ -5926,8 +7231,14 @@ cell_counters engine::cells_counters() const {
     cell_counters result = impl && impl->backend ? impl->backend->cells_counters() : cell_counters{};
     if (impl && impl->parallel_) {
         const cell_counters& w = impl->parallel_->worker_cells;
-        result.entries += w.entries; result.boundaries += w.boundaries; result.resumes += w.resumes;
-        result.misses += w.misses; result.row_entries += w.row_entries;
+        result.function_plans += w.function_plans;
+        result.planned_entries += w.planned_entries;
+        result.plain_exits += w.plain_exits;
+        result.kind_exits += w.kind_exits;
+        result.general_named_calls += w.general_named_calls;
+        result.observed_leaves += w.observed_leaves;
+        result.leaf_exits += w.leaf_exits;
+        result.leaves_given_back += w.leaves_given_back;
     }
     return result;
 }
@@ -5984,6 +7295,11 @@ void engine::vm_coverage_adopt(std::shared_ptr<vm::coverage_tables> tables) {
     for (const auto& t : impl->coverage_tables_) { if (t == tables) return; }
     impl->coverage_tables_.push_back(std::move(tables));
 }
+
+std::string engine::vm_coverage_rows() const {
+    std::lock_guard<std::mutex> lock(impl->coverage_mutex_);
+    return vm::coverage_lines_text(impl->coverage_tables_);
+}
 #endif
 
 const proof_stats& engine::last_proof_stats() const {
@@ -6012,6 +7328,16 @@ check_report engine::check(const std::string& scriptContent) {
         impl->stamp_spliced(*cached, parser.spliced_files());
         impl->note_parse_context(*cached, parser);
     }
+    // a check runs nothing: what it pools to judge the source and its imports leaves with it, so no later run meets its definitions
+    struct pools_restored {
+        implementation& impl;
+        implementation::script_cache_entry& entry;
+        implementation::program_pools before;
+        ~pools_restored() {
+            impl.restore_program_pools(std::move(before));
+            entry.closure_epoch = UINT64_MAX;
+        }
+    } restored{*impl, *cached, impl->save_program_pools()};
     return impl->program_report(impl->checked_report(*this, cached, scriptContent));
 }
 
@@ -6033,12 +7359,28 @@ bool engine::host_function_signatures(const std::string& name, std::vector<host_
 }
 
 uint64_t engine::registration_fingerprint() const {
+    implementation::fingerprint_memo& memo = impl->fingerprint_memo_;
+    const implementation::fingerprint_memo key{impl->check_surface_epoch_, impl->overloadedFunctions.size(), impl->functionArities.size(),
+                                               impl->class_registry_.cpp_classes_.size(), impl->registeredTemplateTypes.size(), 0};
+    if (memo.same_surface(key)) {
+        assert(memo.value == impl->registration_fingerprint_now() && "a registration moved the fingerprint without moving the check surface epoch");
+        return memo.value;
+    }
+    const uint64_t result = impl->registration_fingerprint_now();
+    if (!parallel_region_active()) {
+        memo = key;
+        memo.value = result;
+    }
+    return result;
+}
+
+uint64_t engine::implementation::registration_fingerprint_now() const {
     std::vector<std::string_view> names;
-    names.reserve(impl->overloadedFunctions.size() + impl->class_registry_.cpp_classes_.size() +
-                  impl->registeredTemplateTypes.size());
-    for (const auto& [name, _] : impl->overloadedFunctions) names.push_back(name);
-    for (const auto& [name, _] : impl->class_registry_.cpp_classes_) names.push_back(name);
-    for (const auto& name : impl->registeredTemplateTypes) names.push_back(name);
+    names.reserve(overloadedFunctions.size() + class_registry_.cpp_classes_.size() +
+                  registeredTemplateTypes.size());
+    for (const auto& [name, _] : overloadedFunctions) names.push_back(name);
+    for (const auto& [name, _] : class_registry_.cpp_classes_) names.push_back(name);
+    for (const auto& name : registeredTemplateTypes) names.push_back(name);
     std::sort(names.begin(), names.end());
     uint64_t hash = 1469598103934665603ull;
     for (auto name : names) {
@@ -6053,8 +7395,8 @@ uint64_t engine::registration_fingerprint() const {
     // none of these hash exactly as before; engines that do get a CHANGED fingerprint
     // (old .jaibites then report the advisory mismatch — correct, loads never hard-fail).
     std::vector<std::pair<std::string_view, char>> plain;
-    plain.reserve(impl->functionArities.size());
-    for (const auto& [name, arity] : impl->functionArities) {
+    plain.reserve(functionArities.size());
+    for (const auto& [name, arity] : functionArities) {
         plain.emplace_back(name, arity == SIZE_MAX ? 'v' : (arity == 0 ? 'z' : 'n'));
     }
     std::sort(plain.begin(), plain.end());
@@ -6065,7 +7407,7 @@ uint64_t engine::registration_fingerprint() const {
     }
     // The classes bound final, whose derivations a bite checked clean before they were marked never met: folded in after the rest
     // under their own separator, so engines that mark none hash as before
-    for (const auto& [name, def] : impl->class_registry_.cpp_classes_) {
+    for (const auto& [name, def] : class_registry_.cpp_classes_) {
         if (!def || !def->is_final()) { continue; }
         for (unsigned char c : name) { hash ^= c; hash *= 1099511628211ull; }
         hash ^= 0xFDu; hash *= 1099511628211ull;   // final-class separator
@@ -6144,7 +7486,7 @@ script_value engine::execute_file_unheld(const std::string& scriptPath, const in
     std::string& content = loaded.text;
     mtime = loaded.stamp.mtime;
     size = loaded.stamp.size;
-    script_value result = execute_source(content, instanceVars, attributed, false, {}, &loaded.stamp);
+    script_value result = impl->run_as_module(attributed, &loaded.stamp, [&] { return execute_source(content, instanceVars, attributed, false, {}, &loaded.stamp); });
 
     // Stamp AFTER a successful execute, with the stamp the text was loaded with
     if (loaded.stamp.stamped && !canon.empty()) {
@@ -6230,29 +7572,76 @@ std::string engine::jaibite_cache_path(const std::string& sourcePath) const {
     return impl->jaibite_cache_file(sourcePath).string();
 }
 
-// A binary operator a host registers over numbers, or untyped (it may take numbers): the numeric fast lanes must consult it
-static bool numeric_operator_takes_numbers(std::string_view name, size_t arity, const std::vector<param_type_info>& params) {
-    static constexpr std::string_view k_numeric_operators[] = {"+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "<=>"};
-    if (arity != 2 || std::find(std::begin(k_numeric_operators), std::end(k_numeric_operators), name) == std::end(k_numeric_operators)) { return false; }
-    auto takes_number = [](const param_type_info& p) {
-        const script_value_type t = p.base_type;
-        return t == script_value_type::jai_int_type || t == script_value_type::jai_float_type || t == script_value_type::jai_char_type ||
-               t == script_value_type::jai_bool_type || t == script_value_type::jai_null_type || t == script_value_type::jai_any_type;
-    };
-    return params.empty() || (params.size() == 2 && takes_number(params[0]) && takes_number(params[1]));
+// C++'s rule: a global operator takes an operand of a class or bound type, so builtin operands keep their builtin operators
+static bool host_operator_operand_is_custom(const param_type_info& a_param) {
+    switch (a_param.base_type) {
+        case script_value_type::jai_object_type: case script_value_type::jai_cpp_bound_type:
+        case script_value_type::jai_shared_ptr_type: case script_value_type::jai_weak_ptr_type: return true;
+        default: return false;
+    }
+}
+
+// a '#' name is a desugaring's builtin, the engine's own (detail::k_splice_formatter, the template library's): no host binds one
+static void refuse_host_hash_name(std::string_view a_name, bool a_library) {
+    if (!a_library && a_name.find('#') != std::string_view::npos) [[unlikely]] {
+        throw runtime_error("cannot register '" + std::string(a_name) + "': a name containing '#' is the engine's own");
+    }
+}
+
+[[noreturn]] JAI_NOINLINE static void refuse_global_operator_over_builtin_operands(std::string_view a_name, const std::vector<param_type_info>& a_params) {
+    std::string operands = a_params.empty() ? "untyped operands" : "(";
+    for (size_t i = 0; i < a_params.size(); ++i) {
+        const script_value_type type = a_params[i].base_type;
+        operands += i ? ", " : "";
+        operands += type == script_value_type::jai_null_type || type == script_value_type::jai_any_type ? std::string_view("var") : base_type_spelling(type);
+    }
+    if (!a_params.empty()) { operands += ")"; }
+    throw runtime_error("cannot register operator '" + std::string(a_name) + "' over " + operands +
+                        ": a host operator takes an operand of a class or bound type; operators on builtin operands are never replaced");
+}
+
+// The binary operator a compound's name stands for ("+=": "+"), empty for any other name
+static std::string_view compound_base_name(std::string_view a_name) {
+    const std::string_view base = a_name.ends_with('=') && detail::op_slot_for_name(a_name) == detail::op_slot::none ? a_name.substr(0, a_name.size() - 1) : std::string_view{};
+    return detail::op_slot_for_name(base) == detail::op_slot::none ? std::string_view{} : base;
+}
+// A script asks only a class for these: a global function of the name would never run
+static bool class_only_operator(std::string_view a_name) {
+    return a_name == "++" || a_name == "--" || a_name == "~" || a_name == "=" || a_name == "()" || !compound_base_name(a_name).empty();
+}
+[[noreturn]] JAI_NOINLINE static void refuse_class_only_operator(const std::string& a_name) {
+    const std::string base(compound_base_name(a_name));
+    throw runtime_error("cannot register operator '" + a_name + "' as a global function: " +
+                        (base.empty() ? "bind it on the class" : "register '" + base + "', which answers 'a " + a_name + " b' too, or bind '" + a_name + "' on the class"));
 }
 
 void engine::add_global(const std::string& name, script_value value, bool is_serializable) {
+    refuse_host_hash_name(name, impl->library_names_open_);
+    if (class_only_operator(name)) [[unlikely]] { refuse_class_only_operator(name); }
     if (!owns_value(value)) { value = import_value(value); }
     if (is_const_global(name)) { throw runtime_error("Cannot assign to '" + name + "': it is read-only"); }
+    if (value.is_function() && detail::op_slot_for_name(name) != detail::op_slot::none) { refuse_global_operator_over_builtin_operands(name, {}); }
     ++impl->check_surface_epoch_;   // the static checker can see globals
     // Intern the name and get a stable string_view for tracking
     uint64_t id = impl->string_symbolizer_.intern(name);
-    if (value.is_function()) { impl->host_function_names_.insert(name); }
+    // a script's program variable the host defines anew with a value of another kind is a retype (detail/redeclaration.hpp)
+    const type_info* after = value.deref().type_info_raw();
+    const script_value* cell = impl->host_global_names_.count(name) ? nullptr : impl->global_environment_->get_own_value_ptr(id);
+    if (const script_value* held = impl->global_environment_->get_own_value_ptr(id); held && (held->is_function() || held->deref().type_info_raw() != after)) { impl->host_declares(id); }
+    const type_info* retyped = detail::retyped_from(cell, after);
+    if (retyped) {
+        if (auto refused = refuse_retype(id, name_binding::origin_program, name, retyped, after); !refused) { throw runtime_error(std::string(impl->string_symbolizer_.get_string(refused.symbol_id()))); }
+    }
+    if (value.is_function()) {
+        impl->host_function_names_.insert(name);
+        settle_function_mark(name, settled_mark(parallel_mark::unmarked));
+    }
     impl->host_global_names_.insert(name);
-    if (value.is_function() && numeric_operator_takes_numbers(name, 2, {})) { set_has_custom_numeric_operators(true); }
+    const bool is_function = value.is_function();
     impl->global_environment_->define(id, std::move(value));
+    mark_function_cell(impl->global_environment_->get_value_ptr(id), is_function);
     ++impl->definition_epoch_;
+    if (retyped) { note_retyped(id, name_binding::origin_program, retyped, after); }
     impl->refresh_operator_entry(name);
 
     // Track if this global should NOT be serialized (using string_view from symbolizer)
@@ -6273,12 +7662,16 @@ void engine::publish_namespace_entry(const std::string& name) {
     if (cut == std::string::npos || cut == 0 || cut + 2 >= name.size()) { return; }
     auto value = impl->global_environment_->get(name);
     if (!value) { return; }
-    auto& space = impl->script_namespaces_[symbolize(std::string_view(name).substr(0, cut))];
-    if (!space) { space = std::make_shared<script_namespace_data>(); }
-    const uint64_t member = symbolize(std::string_view(name).substr(cut + 2));
-    if (space->host_layer && !(space->scope && space->scope->get_own_value_ptr(member))) { space->host_layer->define(member, value.value()); }
-    space->variables[member] = std::move(value.value());
+    set_namespace_entry(symbolize(std::string_view(name).substr(0, cut)), symbolize(std::string_view(name).substr(cut + 2)), std::move(value.value()));
     ++impl->check_surface_epoch_;
+}
+
+// The namespace's entry takes the value in place, and the code of the namespace and of the ones it encloses reads it by bare name
+void engine::set_namespace_entry(uint64_t space_id, uint64_t member_id, script_value value) {
+    auto& space = impl->script_namespaces_[space_id];
+    if (!space) { space = std::make_shared<script_namespace_data>(); }
+    space->variables.map_[member_id] = std::move(value);
+    detail::refill_namespace_views(*this, space_id);
 }
 
 // A variadic callable takes its arguments by value: an element reference an argument site minted (`f(a[i])`) reaches it
@@ -6315,45 +7708,49 @@ static script_function variadic_by_value(script_function func) {
     };
 }
 
-// Registered with SIZE_MAX, the arity that accepts any count: an overload beside a function the name already binds
-static void register_variadic(engine& eng, const std::string& name, script_function func) {
-    if (eng.has_function(name)) {
-        eng.add_overloaded_function(name, SIZE_MAX, std::move(func));
-    } else {
-        eng.add_function_with_arity(name, std::move(func), SIZE_MAX);
-    }
+// Registered with SIZE_MAX, the arity that accepts any count
+void engine::register_variadic(const std::string& name, script_function func, const host_registration& says) {
+    register_overload_impl(name, SIZE_MAX, variadic_by_value(std::move(func)), {}, /*createSetOnFirst=*/false, says);
 }
 
 void engine::add_variadic_function(const std::string& name, script_function func) {
-    register_variadic(*this, name, variadic_by_value(std::move(func)));
+    register_variadic(name, std::move(func), {});
 }
 
 // The engine-first callable reads its arguments by value itself; a guard around it takes them by value first, as the vector
 // form's does, and leaves the name no direct entry
-void engine::add_engine_variadic_function(const std::string& name, script_function func, host_direct_entry direct, script_value_type result) {
+void engine::add_engine_variadic_function(const std::string& name, script_function func, const host_registration& says) {
+    const host_direct_entry& direct = says.direct;
     if (!direct.locate(func)) { func = variadic_by_value(std::move(func)); }
-    stage_host_result(result);
-    register_variadic(*this, name, std::move(func));
+    register_overload_impl(name, SIZE_MAX, std::move(func), {}, /*createSetOnFirst=*/false, {says.result, says.mark, {}});
     const script_value* bound = impl->global_environment_->get_value_ptr(impl->string_symbolizer_.intern(name));
     if (!bound || bound->raw_storage_index() != script_value::TYPEID_FUNCTION) { return; }
     if (const void* target = direct.locate(bound->unchecked_as_function())) { add_host_direct(*bound, host_direct_any_arity, direct.invoke, target); }
 }
 
-// One overloaded-function registration algorithm shared by every entry point. State:
-//   hasExisting = a function is already bound to `name` in the global env
-//   setExists   = an overload set already exists for `name` (so that global IS its dispatcher)
-// The invariant that prevents the dispatcher-self-recursion crash: migrate the existing global into
-// a fresh set ONLY when no set exists yet (!setExists) — never migrate a dispatcher into its own set
-// (the empty-signature dedup would overwrite the real overload, and a call would dispatch to itself).
-// createSetOnFirst is the only policy difference between entry points: the add_overloaded_* family
-// always builds a set (even for a lone untyped overload); the add_function* family defers (a single
-// untyped function stays a plain global until a second one of the same name arrives).
-void engine::stage_host_result(script_value_type kind) {
-    impl->staged_host_result_ = kind;
+parallel_mark engine::settled_mark(parallel_mark mark) const {
+    return mark != parallel_mark::unmarked || (strict_parallel_ && !impl->library_names_open_) ? mark : parallel_mark::parallel;
 }
 
-void engine::stage_host_direct(host_direct_entry entry) {
-    impl->staged_host_direct_ = entry;
+void engine::settle_function_mark(const std::string& name, parallel_mark mark) {
+    const auto cls = impl->classes.find(name);   // a host class's constructors register under its name
+    const bool constructs = cls != impl->classes.end() && cls->second && !cls->second->is_script_class();
+    if (mark == host_function_mark(name) && (!constructs || mark == cls->second->construction_mark())) { return; }
+    if (mark == parallel_mark::parallel) { impl->refused_functions_.erase(name); } else { impl->refused_functions_[name] = mark; }
+    if (constructs) { cls->second->construction_mark(mark); }
+    forget_parallel_admissions();
+}
+
+void engine::forget_parallel_admissions() {
+    if (!impl->parallel_) { return; }
+    impl->parallel_->statements.clear();
+    bump_class_definition_epoch();
+}
+
+void engine::refuse_in_strict_region(std::string_view callback) const {
+    if (strict_parallel_ && parallel_region_active_) [[unlikely]] {
+        throw runtime_error(std::string(callback) + " cannot run in a parallel body of a strict_parallel engine");
+    }
 }
 
 void engine::constant_argument(const std::string& callable, size_t index, std::string refusal) {
@@ -6390,14 +7787,82 @@ bool engine::has_constant_arguments() const { return !impl->constant_arguments_.
 
 const std::unordered_map<std::string, std::vector<std::string>>& engine::constant_texts_by_name() const { return impl->program_constants_; }
 
-bool engine::host_function_result(const std::string& name, script_value_type& out) const {
+bool engine::host_function_result(const std::string& name, script_value_type& out, const type_info** object, size_t arity) const {
     auto it = impl->host_results_.find(name);
-    if (it == impl->host_results_.end() || it->second == script_value_type::jai_null_type) { return false; }
-    out = it->second;
+    if (it == impl->host_results_.end()) { return false; }
+    const implementation::host_result& found = it->second;
+    if (object && found.object && (arity == SIZE_MAX ? found.kind == script_value_type::jai_object_type : arity == found.object_arity)) {
+        out = script_value_type::jai_object_type;
+        *object = found.object.get();
+        return true;
+    }
+    if (found.kind == script_value_type::jai_null_type) { return false; }
+    out = found.kind;
     return true;
 }
 
-void engine::serial_function(const std::string& name) { impl->serial_functions_.insert(name); }
+void engine::register_host_object_result(const std::string& name, size_t arity, type_info_ptr ti) {
+    if (ti) {
+        impl->host_results_[name] = {script_value_type::jai_object_type, ti, arity};
+        ++impl->check_surface_epoch_;
+    }
+}
+
+void engine::note_rollback_hook(std::string_view name, uint64_t name_id) noexcept {
+    if (name == "on_rollback_destroy") { impl->rb_destroy_id_ = name_id; has_rollback_hooks_ = true; }
+    else if (name == "on_rollback_create") { impl->rb_create_id_ = name_id; has_rollback_hooks_ = true; }
+    else if (name == "on_rollback_update") { impl->rb_update_id_ = name_id; has_rollback_hooks_ = true; }
+}
+
+void engine::rollback_hook_ids(uint64_t& destroy_id, uint64_t& create_id, uint64_t& update_id) const noexcept {
+    destroy_id = impl->rb_destroy_id_;
+    create_id = impl->rb_create_id_;
+    update_id = impl->rb_update_id_;
+}
+
+bool engine::is_rollback_hook_id(uint64_t id) const noexcept {
+    if (id == UINT64_MAX) { return false; }
+    if (has_rollback_hooks_) {
+        if (id == impl->rb_destroy_id_ || id == impl->rb_create_id_ || id == impl->rb_update_id_) { return true; }
+    }
+    if (auto found = impl->string_symbolizer_.find("on_rollback_destroy"); found && *found == id) { return true; }
+    if (auto found = impl->string_symbolizer_.find("on_rollback_create"); found && *found == id) { return true; }
+    if (auto found = impl->string_symbolizer_.find("on_rollback_update"); found && *found == id) { return true; }
+    return false;
+}
+
+void engine::set_class_clone_function(class_definition* cls, std::function<std::shared_ptr<void>(const void*, engine*)> fn) {
+    if (!cls) { return; }
+    cls->clone_function_registered_ = static_cast<bool>(fn);
+    if (fn) {
+        impl->class_clone_functions_[cls] = std::move(fn);
+    } else {
+        impl->class_clone_functions_.erase(cls);
+    }
+}
+
+bool engine::has_class_clone_function(const class_definition* cls) const noexcept {
+    if (!cls || impl->class_clone_functions_.empty()) [[likely]] { return false; }
+    return impl->class_clone_functions_.find(cls) != impl->class_clone_functions_.end();
+}
+
+std::shared_ptr<void> engine::invoke_class_clone_function(const class_definition* cls, const void* original, engine* target_eng) const {
+    if (!cls || impl->class_clone_functions_.empty()) { return nullptr; }
+    auto it = impl->class_clone_functions_.find(cls);
+    return it != impl->class_clone_functions_.end() && it->second ? it->second(original, target_eng) : nullptr;
+}
+
+void engine::erase_class_clone_function(const class_definition* cls) noexcept {
+    if (!cls || !impl || impl->class_clone_functions_.empty()) [[likely]] { return; }
+    impl->class_clone_functions_.erase(cls);
+}
+
+void engine::serial_function(const std::string& name) {
+    if (auto set = impl->overloadedFunctions.find(name); set != impl->overloadedFunctions.end()) {
+        for (auto& overload : set->second.overloads) { overload.mark = parallel_mark::serial; }
+    }
+    settle_function_mark(name, parallel_mark::serial);
+}
 
 void engine::nodiscard_function(const std::string& callable) { impl->nodiscard_callables_.insert(callable); }
 
@@ -6418,9 +7883,17 @@ std::shared_ptr<void> engine::instance_owner(const class_decl* a_declaration) co
         return false;
     };
     for (size_t i = impl->running_declarations_.size(); i-- > 0;) {
-        for (const auto& d : *impl->running_declarations_[i]) { if (d && holds(*d)) { return d; } }
+        for (const auto& d : *impl->running_declarations_[i].declarations) { if (d && holds(*d)) { return d; } }
     }
     return nullptr;
+}
+
+std::vector<const std::vector<declaration_ptr>*> engine::running_declarations_of(unit_stamp unit) const {
+    std::vector<const std::vector<declaration_ptr>*> result;
+    for (const auto& running : impl->running_declarations_) {
+        if (running.unit.id == unit.id && running.unit.seq == unit.seq) { result.push_back(running.declarations); }
+    }
+    return result;
 }
 
 const std::vector<detail::generic_definition_ptr>* engine::find_generics(const std::string& qualified) const {
@@ -6482,12 +7955,13 @@ bool engine::type_argument_method(const std::string& name) const {
 }
 
 void engine::serial_namespace(const std::string& space) { impl->serial_namespaces_.insert(space); }
+void engine::library_class(const std::string& name) { impl->library_classes_.insert(name); }
+bool engine::is_library_class(const std::string& name) const { return impl->library_classes_.count(name) != 0; }
 
-bool engine::host_function_serial(const std::string& name) const {
-    if (impl->serial_functions_.count(name)) { return true; }
-    if (impl->parallel_namespace_entries_.count(name)) { return false; }
+parallel_mark engine::host_function_mark(const std::string& name) const {
+    if (const auto refused = impl->refused_functions_.find(name); refused != impl->refused_functions_.end()) { return refused->second; }
     const size_t cut = name.rfind("::");
-    return cut != std::string::npos && impl->serial_namespaces_.count(name.substr(0, cut)) != 0;
+    return cut != std::string::npos && impl->serial_namespaces_.count(name.substr(0, cut)) != 0 ? parallel_mark::serial : parallel_mark::parallel;
 }
 
 bool engine::host_function_registered(const std::string& name) const { return impl->host_function_names_.count(name) != 0; }
@@ -6496,12 +7970,12 @@ std::vector<std::string> engine::host_function_names() const { return {impl->hos
 bool engine::host_global_registered(const std::string& name) const { return impl->host_global_names_.count(name) != 0; }
 
 uint64_t engine::host_function_writeback(const std::string& name) const {
-    uint64_t result = 0;
     auto mask_of = [](const script_value& fn) -> uint64_t {
         if (!fn.is_function()) { return 0; }
         const auto* w = fn.as_function().target<host_writeback_function>();
         return w ? w->mask : 0;
     };
+    uint64_t result = 0;
     if (auto it = impl->overloadedFunctions.find(name); it != impl->overloadedFunctions.end()) {
         for (const auto& o : it->second.overloads) { result |= mask_of(o.function); }
         return result;
@@ -6510,17 +7984,61 @@ uint64_t engine::host_function_writeback(const std::string& name) const {
     return result;
 }
 
+uint64_t engine::host_written_arguments(const std::vector<host_written_overload>& overloads, const std::vector<script_value_type>& kinds) const {
+    const auto by_class = [](script_value_type kind) {
+        return kind == script_value_type::jai_object_type || kind == script_value_type::jai_shared_ptr_type || kind == script_value_type::jai_weak_ptr_type;
+    };
+    const bool settled = std::none_of(kinds.begin(), kinds.end(), [&](script_value_type kind) { return kind == script_value_type::jai_null_type || by_class(kind); });
+    uint64_t result = 0;
+    int least = std::numeric_limits<int>::max();
+    for (const host_written_overload& o : overloads) {
+        uint64_t writes = o.params->empty() ? o.mask : 0;
+        int cost = o.params->empty() ? 1000 : 0;
+        for (size_t i = 0; cost >= 0 && i < o.params->size() && i < 64; ++i) {
+            const param_type_info& param = (*o.params)[i];
+            if (param.written && param.base_type != script_value_type::jai_object_type) { writes |= uint64_t(1) << i; }
+            if (i >= kinds.size() || kinds[i] == script_value_type::jai_null_type || (by_class(kinds[i]) && by_class(param.base_type))) { continue; }
+            const int step = kind_match_cost(kinds[i], param, impl->conversions.get());
+            cost = step < 0 ? step : cost + step;
+        }
+        if (overloads.size() > 1 && (cost < 0 || (settled && cost > least))) { continue; }   // a lone one is called whatever it is given
+        if (settled && cost < least) {
+            least = cost;
+            result = 0;
+        }
+        result |= writes;
+    }
+    return result;
+}
+
+// One overloaded-function registration algorithm shared by every entry point. State:
+//   hasExisting = a function is already bound to `name` in the global env
+//   setExists   = an overload set already exists for `name` (so that global IS its dispatcher)
+// The invariant that prevents the dispatcher-self-recursion crash: migrate the existing global into
+// a fresh set ONLY when no set exists yet (!setExists) — never migrate a dispatcher into its own set
+// (the empty-signature dedup would overwrite the real overload, and a call would dispatch to itself).
+// createSetOnFirst is the only policy difference between entry points: add_overloaded_function and a
+// class's constructors always build a set (even for a lone untyped overload); the others defer (a single
+// untyped function stays a plain global until a second one of the same name arrives).
 void engine::register_overload_impl(const std::string& name, size_t arity, script_function func,
-                                    const std::vector<param_type_info>& paramTypes, bool createSetOnFirst) {
-    if (numeric_operator_takes_numbers(name, arity, paramTypes)) { set_has_custom_numeric_operators(true); }
+                                    const std::vector<param_type_info>& paramTypes, bool createSetOnFirst, const host_registration& says) {
+    const parallel_mark mark = settled_mark(says.mark);
+    refuse_host_hash_name(name, impl->library_names_open_);
+    if (class_only_operator(name)) [[unlikely]] { refuse_class_only_operator(name); }
+    if (detail::op_slot_for_name(name) != detail::op_slot::none && std::none_of(paramTypes.begin(), paramTypes.end(), host_operator_operand_is_custom)) [[unlikely]] {
+        refuse_global_operator_over_builtin_operands(name, paramTypes);
+    }
     impl->host_function_names_.insert(name);
     ++impl->check_surface_epoch_;   // the static checker can see registered functions
-    const script_value_type result = impl->staged_host_result_;
-    impl->staged_host_result_ = script_value_type::jai_null_type;
-    const host_direct_entry direct = std::exchange(impl->staged_host_direct_, host_direct_entry{});
-    if (auto [it, fresh] = impl->host_results_.try_emplace(name, result); !fresh && it->second != result) { it->second = script_value_type::jai_null_type; }
+    if (auto [it, fresh] = impl->host_results_.try_emplace(name, implementation::host_result{says.result}); !fresh && it->second.kind != says.result) {
+        it->second.kind = script_value_type::jai_null_type;   // the overloads disagree; an object result keeps its own overload's arity
+        if (it->second.object_arity == arity) { it->second.object = nullptr; }
+    }
     auto existing_result = impl->global_environment_->get(name);
     bool hasExisting = existing_result && existing_result.value().is_function();
+    const auto* writeback = func.target<host_writeback_function>();
+    if (hasExisting && (detail::script_callable_of(existing_result.value(), this) || (impl->has_executed_ && writeback && (writeback->mask & ~host_function_writeback(name)) != 0))) { impl->host_declares(impl->string_symbolizer_.intern(name)); }
+    if (writeback && (writeback->mask & 2) && detail::op_slot_for_name(name) != detail::op_slot::none) { detail::note_host_operand_writer(*this, name); }
     bool setExists = impl->overloadedFunctions.find(name) != impl->overloadedFunctions.end();
 
     if (hasExisting && !setExists) {
@@ -6528,7 +8046,9 @@ void engine::register_overload_impl(const std::string& name, size_t arity, scrip
         // conversion registry + class lookup on creation, so no explicit set_conversion_registry.
         auto arityIt = impl->functionArities.find(name);
         size_t existingArity = (arityIt != impl->functionArities.end()) ? arityIt->second : 0;
-        impl->getOrCreateOverloadSet(name).add_overload_with_types(existingArity, std::move(existing_result.value()), {});
+        const auto refused = impl->refused_functions_.find(name);
+        impl->getOrCreateOverloadSet(name).add_overload_with_types(existingArity, std::move(existing_result.value()), {}, {},
+                                                                   refused != impl->refused_functions_.end() ? refused->second : parallel_mark::parallel);
         if (arityIt != impl->functionArities.end()) {
             impl->functionArities.erase(arityIt);
         }
@@ -6537,38 +8057,37 @@ void engine::register_overload_impl(const std::string& name, size_t arity, scrip
 
     if (setExists || createSetOnFirst || !paramTypes.empty()) {
         // A set exists (or we want one now): add this overload and (re)install the dispatcher.
-        impl->getOrCreateOverloadSet(name).add_overload_with_types(arity, script_value::make_function(std::move(func), this), paramTypes, direct);
+        auto& set = impl->getOrCreateOverloadSet(name);
+        set.add_overload_with_types(arity, script_value::make_function(std::move(func), this), paramTypes, says.direct, mark);
         impl->updateOverloadedFunction(name, this);
+        settle_function_mark(name, set.mark());
     } else {
         // First registration of a single untyped function: keep it a plain global. A set is built
         // only if/when a second function of this name is registered.
         impl->global_environment_->define(name, script_value::make_function(std::move(func), this));
         ++impl->definition_epoch_;
         impl->functionArities[name] = arity;
+        settle_function_mark(name, mark);
     }
     impl->refresh_operator_entry(name);
+    const uint64_t symbol = impl->string_symbolizer_.intern(name);
+    script_value* cell = impl->global_environment_->get_value_ptr(symbol);
+    mark_function_cell(cell, true);
+    if (cell && cell->raw_storage_index() == script_value::TYPEID_FUNCTION) {
+        implementation::host_result_row& row = impl->host_result_rows_[symbol];
+        row.value = *cell;
+        row.identity = &row.value.unchecked_as_function();
+        row.result = impl->host_results_[name].kind;
+    }
     publish_namespace_entry(name);
 }
 
 void engine::add_function_with_arity(const std::string& name, script_function func, size_t arity) {
-    register_overload_impl(name, arity, std::move(func), {}, /*createSetOnFirst=*/false);
+    register_overload_impl(name, arity, std::move(func), {}, /*createSetOnFirst=*/false, {});
 }
 
 void engine::add_overloaded_function(const std::string& name, size_t argCount, script_function func) {
-    register_overload_impl(name, argCount, std::move(func), {}, /*createSetOnFirst=*/true);
-}
-
-void engine::add_overloaded_function_with_full_types(const std::string& name, size_t argCount, script_function func, const std::vector<param_type_info>& paramTypes) {
-    register_overload_impl(name, argCount, std::move(func), paramTypes, /*createSetOnFirst=*/true);
-}
-
-void engine::add_function_with_arity_and_full_types(const std::string& name, script_function func, size_t arity, const std::vector<param_type_info>& paramTypes) {
-    register_overload_impl(name, arity, std::move(func), paramTypes, /*createSetOnFirst=*/false);
-}
-
-void engine::add_function_with_arity_and_full_types(const std::string& name, script_function func, size_t arity, const std::vector<param_type_info>& paramTypes, script_value_type result) {
-    stage_host_result(result);
-    register_overload_impl(name, arity, std::move(func), paramTypes, /*createSetOnFirst=*/false);
+    register_overload_impl(name, argCount, std::move(func), {}, /*createSetOnFirst=*/true, {});
 }
 
 string_symbolizer* engine::get_symbolizer() {
@@ -6580,12 +8099,90 @@ uint64_t engine::symbolize(std::string_view str) const {
 }
 
 uint64_t engine::park_error_text(std::string_view text) const {
-    const string_symbolizer& symbols = impl->string_symbolizer_;
-    if (symbols.frozen()) {
-        const auto known = symbols.find(text);
-        return known ? *known : 0;
+    return impl->string_symbolizer_.park(text);   // a parallel region's worker parks in the region's store
+}
+
+// A parallel region's parked texts: every thread of the region parks and reads them under the lock; a text's id names the region
+// (its generation) and its place, so it reads its text for the whole region and k_parked_expired once a later region began
+struct string_symbolizer::region_parking {
+    std::mutex lock;
+    std::deque<std::string> texts;
+    uint64_t generation = 0;
+    std::deque<std::string> names;   // every region's type names, where the table's views of them point
+    std::vector<std::string_view> region_names;   // this region's, in id order from name_base
+    std::unordered_map<std::string_view, string_symbolizer::id_type> region_ids;
+    string_symbolizer::id_type name_base = 0;
+};
+
+string_symbolizer::~string_symbolizer() { delete region_parking_; }
+
+void string_symbolizer::open_region_parking() noexcept {
+    try {
+        if (!region_parking_) { region_parking_ = new region_parking(); }
+        std::lock_guard<std::mutex> held(region_parking_->lock);
+        region_parking_->texts.clear();
+        region_parking_->generation = (region_parking_->generation + 1) & 0x3FFFFFFFu;
+        region_parking_->name_base = ids_.size();
+    } catch (...) {
     }
-    return symbols.park(text);
+}
+
+void string_symbolizer::close_region_parking() noexcept {
+    if (!region_parking_) { return; }
+    std::lock_guard<std::mutex> held(region_parking_->lock);
+    for (const std::string_view name : region_parking_->region_names) {
+        index_.emplace(name, static_cast<id_type>(ids_.size()));
+        ids_.push_back(name);
+    }
+    region_parking_->region_names.clear();
+    region_parking_->region_ids.clear();
+}
+
+string_symbolizer::id_type string_symbolizer::intern_type_name_in_region(std::string_view name) const {
+    if (auto it = index_.find(name); it != index_.end()) { return it->second; }
+    if (!frozen_ || !region_parking_) { return intern(name); }
+    std::lock_guard<std::mutex> held(region_parking_->lock);
+    if (auto found = region_parking_->region_ids.find(name); found != region_parking_->region_ids.end()) { return found->second; }
+    const std::string_view kept = region_parking_->names.emplace_back(name);
+    const id_type id = region_parking_->name_base + region_parking_->region_names.size();
+    region_parking_->region_names.push_back(kept);
+    region_parking_->region_ids.emplace(kept, id);
+    return id;
+}
+
+std::optional<string_symbolizer::id_type> string_symbolizer::region_name(std::string_view name) const noexcept {
+    if (!region_parking_) { return std::nullopt; }
+    std::lock_guard<std::mutex> held(region_parking_->lock);
+    if (auto found = region_parking_->region_ids.find(name); found != region_parking_->region_ids.end()) { return found->second; }
+    return std::nullopt;
+}
+
+std::pair<string_symbolizer::id_type, std::string_view> string_symbolizer::region_name_or_throw(std::string_view name) const {
+    if (const auto id = region_name(name)) { return { *id, region_name_text(*id) }; }
+    throw_frozen_miss(name);
+}
+
+std::string_view string_symbolizer::region_name_text(id_type id) const noexcept {
+    if (!region_parking_ || !frozen_) { return {}; }
+    std::lock_guard<std::mutex> held(region_parking_->lock);
+    const id_type place = id - region_parking_->name_base;
+    return id >= region_parking_->name_base && place < region_parking_->region_names.size() ? region_parking_->region_names[place] : std::string_view{};
+}
+
+string_symbolizer::id_type string_symbolizer::park_in_region(std::string_view text) const {
+    if (!region_parking_) { return 0; }
+    std::lock_guard<std::mutex> held(region_parking_->lock);
+    if (region_parking_->texts.size() >= 0xFFFFFFFFu) { return 0; }
+    region_parking_->texts.emplace_back(text);
+    return k_parked_bit | k_region_parked_bit | (region_parking_->generation << 32) | static_cast<id_type>(region_parking_->texts.size() - 1);
+}
+
+std::string_view string_symbolizer::region_parked_text(id_type id) const noexcept {
+    if (!region_parking_) { return k_parked_expired; }
+    std::lock_guard<std::mutex> held(region_parking_->lock);
+    const uint64_t place = id & 0xFFFFFFFFu;
+    if (((id >> 32) & 0x3FFFFFFFu) != region_parking_->generation || place >= region_parking_->texts.size()) { return k_parked_expired; }
+    return region_parking_->texts[place];   // a deque's element stays where it is while the region appends
 }
 
 // A script class keeps its name: its objects and the units that declared it hold that class
@@ -6601,12 +8198,13 @@ void engine::add_class_impl(const std::string& name, std::shared_ptr<class_defin
     ++impl->check_surface_epoch_;
     impl->classes[name] = classDef;
     impl->classesByTypeId[classDef->get_type_id()] = classDef;  // Fast lookup by interned type_id
+    if (!classDef->is_script_class()) { classDef->construction_mark(impl->host_function_names_.count(name) ? host_function_mark(name) : settled_mark(parallel_mark::unmarked)); }
     if (!classDef->handle_type()) {
         // a host shared_ptr of the class arrives as this handle, and a var holding it takes the rebindable twin: both exist
         // before any parallel region can meet one
         type_info* object_type = get_type_info_object(name);
         type_info* handle_type = get_type_info_shared_ptr(object_type);
-        type_info* var_handle_type = get_type_info_shared_ptr_dynamic(object_type);
+        type_info* var_handle_type = get_type_info_var(handle_type);
         get_type_info_reference(handle_type);
         get_type_info_reference(var_handle_type);
         classDef->set_handle_type(handle_type);
@@ -6663,6 +8261,14 @@ std::shared_ptr<class_definition> engine::get_class_definition(uint64_t type_id)
     return impl->class_registry_.find_script_class(type_id);
 }
 
+class_definition* engine::registered_class(uint64_t type_id) const {
+    JAI_CENSUS(class_by_id);
+    if (const auto it = impl->classesByTypeId.find(type_id); it != impl->classesByTypeId.end()) { return it->second.get(); }
+    const auto& scripts = impl->class_registry_.script_classes_by_type_id_;
+    const auto it = scripts.find(type_id);
+    return it != scripts.end() ? it->second.get() : nullptr;
+}
+
 held_value engine::get_variable(const std::string& name) const { return hold(get_variable_unheld(name)); }
 
 script_value engine::get_variable_unheld(const std::string& name) const {
@@ -6713,6 +8319,16 @@ void engine::mark_const_cell(const script_value* cell, bool is_const) {
     if (!cell) { return; }
     ++impl->const_epoch_;
     if (is_const) { impl->const_cells_.insert(cell); } else { impl->const_cells_.erase(cell); }
+    impl->function_cells_.erase(cell);   // a variable's declaration: the cell is a variable's now
+}
+
+void engine::mark_function_cell(const script_value* cell, bool is_function) {
+    if (!cell) { return; }
+    if (is_function) { impl->function_cells_.insert(cell); } else { impl->function_cells_.erase(cell); }
+}
+
+bool engine::function_cell(const script_value* cell) const {
+    return cell && !impl->function_cells_.empty() && impl->function_cells_.count(cell) != 0;
 }
 
 bool engine::const_cell(const script_value* cell) const {
@@ -6721,6 +8337,10 @@ bool engine::const_cell(const script_value* cell) const {
 
 bool engine::is_const_global(const std::string& name) const {
     if (impl->const_cells_.empty()) { return false; }
+    if (const size_t cut = name.rfind("::"); cut != std::string::npos) {
+        const auto ns = impl->script_namespaces_.find(symbolize(std::string_view(name).substr(0, cut)));
+        return ns != impl->script_namespaces_.end() && ns->second && ns->second->scope && const_cell(ns->second->scope->get_own_value_ptr(symbolize(std::string_view(name).substr(cut + 2))));
+    }
     auto env = get_global_environment();
     return env && const_cell(env->get_value_ptr(symbolize(name)));
 }
@@ -6751,19 +8371,6 @@ std::shared_ptr<environment> engine::get_global_environment() const {
     return impl->global_environment_;
 }
 
-void engine::set_has_custom_numeric_operators(bool value) {
-    // Explicitly set whether custom numeric operators are in use
-    // This allows users to opt-in to custom operator support when needed
-    // By default, the fast path is enabled (no custom operators)
-    impl->custom_numeric_ops_flag_ = value;
-    if (value) {
-        impl->latch_custom_binary_ops();   // numeric overrides imply the mint gate
-    }
-    if (impl->backend) {
-        impl->backend->set_has_custom_numeric_ops(value);
-    }
-}
-
 void engine::register_template_type(const std::string& baseTemplateName) {
     if (impl->registeredTemplateTypes.insert(baseTemplateName).second) {
         ++impl->script_cache_epoch;   // parses depend on the template-name set
@@ -6787,23 +8394,116 @@ void engine::wire_backend() {
         return it != impl->classes.end() ? it->second : nullptr;
     });
 
-    impl->backend->set_has_custom_numeric_ops(impl->custom_numeric_ops_flag_ ||
-                                              impl->overloadedFunctions.count("+") > 0 ||
-                                              impl->overloadedFunctions.count("-") > 0 ||
-                                              impl->overloadedFunctions.count("*") > 0 ||
-                                              impl->overloadedFunctions.count("/") > 0);
-    impl->backend->set_has_custom_binary_ops(impl->custom_binary_ops_flag_ || impl->custom_numeric_ops_flag_);
+    impl->backend->set_has_custom_binary_ops(impl->custom_binary_ops_flag_);
     impl->backend->set_operator_table(&impl->operator_table_);
 
     auto budget = impl->execution_budget_seconds_ > 0
         ? std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(impl->execution_budget_seconds_))
         : std::chrono::nanoseconds(0);
     impl->backend->set_execution_budget(budget);
+    impl->limits_.budget_ticks = std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget).count();
 
     // Re-wire the step-debugger across backend swaps/reconstruction: engine::debugger()
     // may have been called before set_backend picked the final backend.
     if (impl->debugger_) {
         impl->backend->set_debug_controller(impl->debugger_.get());
+    }
+    if (impl->profiling_ && !impl->profile_states_.empty()) { impl->backend->profile_attach(impl->profile_states_.front()); }
+}
+
+namespace {
+    std::shared_ptr<detail::profile_state> fresh_profile_state(int64_t a_interval_ns, bool a_every_poll) {
+        auto result = std::make_shared<detail::profile_state>();
+        result->interval_ns = a_interval_ns > 0 ? a_interval_ns : detail::k_profile_interval_ns;
+        result->every_poll = a_every_poll;
+        result->last_tick = detail::profile_clock_now();
+        return result;
+    }
+}
+
+void engine::profile(bool on) {
+    for (const auto& state : impl->profile_states_) { state->end_sections(); }   // a section open across the switch is inert from here
+    if (on) {
+        auto state = fresh_profile_state(impl->profile_interval_ns_, impl->profile_every_poll_);
+        impl->profile_states_.clear();
+        impl->profile_states_.push_back(state);
+        impl->profiling_ = true;
+        ++impl->profile_generation_;
+        impl->profile_started_ = state->last_tick;
+        impl->profile_wall_ns_ = 0;
+        if (impl->backend) { impl->backend->profile_attach(std::move(state)); }
+        return;
+    }
+    if (!impl->profiling_) { return; }
+    impl->profiling_ = false;
+    ++impl->profile_generation_;
+    impl->profile_wall_ns_ = static_cast<uint64_t>(detail::profile_ticks_to_ns(detail::profile_clock_now() - impl->profile_started_));
+    if (impl->backend) { impl->backend->profile_attach(nullptr); }
+}
+
+bool engine::profile() const {
+    return impl->profiling_;
+}
+
+jai::profile_report engine::profile_report() const {
+    const int64_t now = impl->profiling_ ? detail::profile_clock_now() : 0;
+    const uint64_t wall = impl->profiling_ ? static_cast<uint64_t>(detail::profile_ticks_to_ns(now - impl->profile_started_)) : impl->profile_wall_ns_;
+    return detail::build_profile_report(impl->profile_states_, wall, impl->current_backend_type == backend_type::interpreter ? "interpreter" : "vm", now);
+}
+
+const script_value& engine::profile_inert_section() const {
+    return impl->profile_inert_section_;
+}
+
+void engine::profile_inert_section(script_value section) {
+    impl->profile_inert_section_ = std::move(section);
+}
+
+detail::profile_section_methods& engine::profile_section_methods() const {
+    return impl->profile_section_methods_;
+}
+
+void engine::profile_every_poll(bool on) {
+    impl->profile_every_poll_ = on;
+}
+
+void engine::profile_interval_ns(int64_t nanoseconds) {
+    impl->profile_interval_ns_ = nanoseconds;
+}
+
+uint64_t engine::profile_generation() const {
+    return impl->profile_generation_;
+}
+
+void engine::profile_worker(execution_backend& worker, std::shared_ptr<detail::profile_state>& state, uint64_t& generation,
+                            const std::vector<detail::profile_frame_key>& path) {
+    if (!impl->profiling_ || impl->profile_states_.empty()) {
+        if (state) {
+            worker.profile_attach(nullptr);
+            state.reset();
+        }
+        generation = impl->profile_generation_;
+        return;
+    }
+    if (!state || generation != impl->profile_generation_) {
+        const detail::profile_state& main = *impl->profile_states_.front();
+        state = fresh_profile_state(main.interval_ns, main.every_poll);
+        impl->profile_states_.push_back(state);
+        worker.profile_attach(state);
+        generation = impl->profile_generation_;
+    }
+    state->root = state->child(state->path(0, path), state->intern("[parallel worker]", {}, 0, profile_kind::marker));
+}
+
+void engine::profile_region_done(int64_t region_ns, int64_t join_ns, const std::vector<detail::profile_frame_key>& path) {
+    if (!impl->profiling_ || impl->profile_states_.empty()) { return; }
+    // a section a worker's body left open (a handle it returned) ends with the region: the worker's state is its thread's alone
+    for (size_t i = 1; i < impl->profile_states_.size(); ++i) { impl->profile_states_[i]->end_sections(); }
+    detail::profile_state& state = *impl->profile_states_.front();
+    state.debt_ns += region_ns;   // the workers sampled the region; the calling backend's next poll gap still holds it
+    if (join_ns > 0 && !state.every_poll) {
+        const uint32_t node = state.child(state.path(state.root, path), state.intern("[parallel join]", {}, 0, profile_kind::marker));
+        state.charge_host(node, UINT32_MAX, 0, static_cast<uint64_t>(join_ns));
     }
 }
 
@@ -6846,14 +8546,17 @@ execution_backend* engine::get_execution_backend() const {
 }
 
 // a host function a parallel worker calls speaks to the worker's backend
+bool& engine::library_names_open() {
+    return impl->library_names_open_;
+}
+
 bool engine::backend_unwinding() const {
     auto* be = region_chunk_backend();
     return be && be->is_unwinding();
 }
 
-std::string engine::backend_exception_text() const {
-    auto* be = region_chunk_backend();
-    return be ? std::string(be->get_current_exception().what()) : std::string();
+void engine::throw_backend_unwind() const {
+    region_chunk_backend()->throw_unwind_to_host();
 }
 
 checked_result<std::string> engine::text_of(const script_value& v) const {
@@ -6869,6 +8572,10 @@ bool engine::namespace_class_known(std::string_view query) const {
     return impl->namespace_class_known(query);
 }
 
+std::string engine::class_member(std::string_view cls, std::string_view name) const {
+    return impl->class_member(cls, name);
+}
+
 void engine::pool_program_classes(const detail::program_class_map& classes, const detail::program_enum_map& enums, const std::unordered_set<std::string>& names,
                                   const detail::program_function_map& functions, const detail::program_global_map& globals) {
     impl->program_functions_ = functions;
@@ -6881,7 +8588,7 @@ void engine::pool_program_classes(const detail::program_class_map& classes, cons
     ++impl->program_union_epoch_;
 }
 
-type_info* engine::note_enum(uint64_t name_id, std::string_view name, const std::vector<int64_t>& numbers) {
+type_info* engine::note_enum(uint64_t name_id, std::string_view name, const std::vector<int64_t>& numbers, const std::vector<std::string>& names, bool flags) {
     impl->enum_names_.insert(name_id);
     type_info* slot = get_type_info_object(std::string(name));
     const implementation::type_key key{script_value_type::jai_int_type, slot->id, 0};
@@ -6891,10 +8598,37 @@ type_info* engine::note_enum(uint64_t name_id, std::string_view name, const std:
         made.id = slot->id;
         value = impl->intern_type(key, made);
     }
-    for (type_info* type : {slot, value}) {
+    type_info* twin = value->var_type;   // a var's twin of an earlier run
+    int64_t mask = 0;
+    for (const int64_t number : numbers) { mask |= number; }
+    for (type_info* type : {slot, value, twin}) {
+        if (!type) { continue; }
         type->is_enum = true;
+        type->enum_flags = flags;
+        type->enum_mask = flags ? mask : 0;
         type->enum_value_type = value;
         type->enum_numbers = numbers;
+        type->enum_names = names;
+    }
+    if (!twin) { twin = get_type_info_var(value); }
+    for (type_info* type : {slot, value, twin}) { type->var_type = twin; }
+    get_type_info_array(slot);   // interned here: a walk of the enum inside a parallel body makes an array of it, and no worker interns a type
+    if (!impl->class_registry_.script_classes_.empty()) {
+        // An enum definition or hot-reload redefinition can change an enum field's default or constant value.
+        bool invalidated = false;
+        for (auto& [cls_name, sc] : impl->class_registry_.script_classes_) {
+            if (!sc) { continue; }
+            bool has_non_literal = false;
+            for (const auto& [fid, init_ast] : sc->get_field_initializer_asts()) {
+                if (init_ast && init_ast->get_type() != node_type::literal_expr) { has_non_literal = true; break; }
+            }
+            if (has_non_literal) {
+                sc->invalidate_instance_plan();
+                sc->bump_method_epoch();
+                invalidated = true;
+            }
+        }
+        if (invalidated) { ++impl->definition_epoch_; }
     }
     return value;
 }
@@ -6902,6 +8636,73 @@ type_info* engine::note_enum(uint64_t name_id, std::string_view name, const std:
 bool engine::is_enum_name(uint64_t name_id) const {
     return impl->enum_names_.count(name_id) != 0;
 }
+
+void engine::declare_host_enum(std::type_index type, const detail::host_enum& host) {
+    if (host_enum_type(type)) { return; }
+    const uint64_t id = impl->string_symbolizer_.intern(host.name);
+    if (impl->enum_names_.count(id) != 0) { throw std::runtime_error("enum_registrar '" + host.name + "': the program already declares an enum of that name"); }
+    type_info* value = note_enum(id, host.name, host.numbers, host.names, host.flags);
+    impl->host_enum_types_.emplace_back(type, value);
+    impl->host_enum_names_.insert(id);
+    impl->host_global_names_.insert(host.name);
+    ++impl->check_surface_epoch_;
+    impl->global_environment_->define(id, detail::enum_table(value, host.names, host.numbers, this));
+    mark_const_cell(impl->global_environment_->get_env_var_ptr(id), true);
+    ++impl->definition_epoch_;
+}
+
+type_info* engine::host_enum_type(std::type_index type) const noexcept {
+    for (const auto& [declared, value] : impl->host_enum_types_) {
+        if (declared == type) { return value; }
+    }
+    return nullptr;
+}
+
+bool engine::is_host_enum_name(uint64_t name_id) const {
+    return impl->host_enum_names_.count(name_id) != 0;
+}
+
+namespace detail {
+
+void declare_host_enum(engine& a_engine, std::type_index a_type) {
+    const host_enum& host = *find_host_enum(a_type);
+    const auto is_name = [](std::string_view text) {
+        const auto letter = [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; };
+        return !text.empty() && letter(text.front()) && std::all_of(text.begin(), text.end(), [&](char c) { return letter(c) || std::isdigit(static_cast<unsigned char>(c)); });
+    };
+    const auto refuse = [&](const std::string& why) { throw std::runtime_error("enum_registrar '" + host.name + "': " + why); };
+    if (!is_name(host.name)) { throw std::runtime_error("enum_registrar: '" + host.name + "' is not a name"); }
+    for (size_t i = 0; i < host.names.size(); ++i) {
+        const std::string& name = host.names[i];
+        if (!is_name(name)) { refuse("'" + name + "' is not a name"); }
+        if (std::find(host.names.begin(), host.names.begin() + static_cast<std::ptrdiff_t>(i), name) != host.names.begin() + static_cast<std::ptrdiff_t>(i)) {
+            refuse("'" + name + "' is listed twice");
+        }
+        if (!host.flags) { continue; }
+        const int64_t bit = host.numbers[i];
+        if (bit <= 0 || (bit & (bit - 1)) != 0) { refuse("'" + name + "' is " + std::to_string(bit) + ", not a single bit (bits 0 to 62)"); }
+        for (size_t earlier = 0; earlier < i; ++earlier) {
+            if (host.numbers[earlier] == bit) { refuse("'" + name + "' takes the bit of '" + host.names[earlier] + "'"); }
+        }
+    }
+    engine_access::declare_host_enum(a_engine, a_type, host);
+}
+
+script_value host_enum_value(int64_t a_number, engine* a_engine, std::type_index a_type) {
+    script_value result(static_cast<script_int>(a_number), a_engine);
+    if (type_info* type = engine_access::host_enum_type(*a_engine, a_type)) { result.set_type_info(type); }
+    return result;
+}
+
+int64_t host_enum_argument(const script_value& a_value, engine* a_engine, std::type_index a_type) {
+    const type_info* type = a_engine ? engine_access::host_enum_type(*a_engine, a_type) : nullptr;
+    if (!type) { return a_value.as<script_int>(); }
+    const script_value& v = a_value.deref();
+    if (v.raw_storage_index() == script_value::TYPEID_INT && type->enum_owns(v.type_info_raw())) { return v.unchecked_as_int(); }
+    throw runtime_error("Cannot convert " + container_value_type_name(v) + " to " + type->type_name);
+}
+
+} // namespace detail
 
 
 void engine::register_class_by_type(std::type_index type, std::shared_ptr<class_definition> classDef) {
@@ -6917,9 +8718,8 @@ void engine::register_class_by_type(std::type_index type, std::shared_ptr<class_
             // the link may complete a diamond below it, in a class already derived from the one it linked
             std::vector<std::shared_ptr<class_definition>> below{derived};
             for (size_t i = 0; i < below.size(); ++i) {
-                for (const auto& weak : below[i]->derived_classes()) {
-                    auto descendant = weak.lock();
-                    if (!descendant || std::find(below.begin(), below.end(), descendant) != below.end()) { continue; }
+                for (auto& descendant : below[i]->derived_classes()) {
+                    if (std::find(below.begin(), below.end(), descendant) != below.end()) { continue; }
                     if (descendant->has_diamond_inheritance()) {
                         throw std::runtime_error("Diamond inheritance detected while resolving a deferred base-class link: class '" + descendant->get_name() + "'");
                     }
@@ -6974,6 +8774,13 @@ std::string unbound_instantiation_text(const engine& eng, std::string_view type_
     }
     if (bound.size() > k_listed_instantiations) { result += " and " + std::to_string(bound.size() - k_listed_instantiations) + " more"; }
     return result;
+}
+
+const script_value* enum_initializer(const type_info& type, const std::vector<script_value>& args) noexcept {
+    if (!type.is_enum || args.size() != 1) { return nullptr; }
+    const script_value& given = args[0].deref();
+    const type_info* const stamp = given.type_info_raw();
+    return given.raw_storage_index() == script_value::TYPEID_INT && stamp && stamp->is_enum && stamp->id == type.id ? &given : nullptr;
 }
 
 error_text no_constructor_text(const engine* eng, const type_info& type) {
@@ -7158,6 +8965,10 @@ type_info* engine::get_type_info_math(script_value_type kind) {
     }
 }
 
+type_info* engine::get_type_info_profile_section() {
+    return impl->type_info_profile_section_;
+}
+
 type_info* engine::get_type_info_utf8_string() {
     return impl->type_info_utf8_string_;
 }
@@ -7215,8 +9026,7 @@ type_info* engine::get_type_info_map(type_info* key_type, type_info* value_type)
 type_info* engine::get_type_info_object(const std::string& class_name) {
     // Use composite key for fast lookup
     const auto known = impl->string_symbolizer_.find(class_name);
-    if (!known) { impl->deny_type_intern_in_region(); }
-    const uint64_t class_name_id = known ? *known : impl->string_symbolizer_.intern(class_name);
+    const uint64_t class_name_id = known ? *known : impl->string_symbolizer_.intern_type_name_in_region(class_name);
     implementation::type_key key{script_value_type::jai_object_type, class_name_id, 0};
 
     if (auto* found = impl->find_type(key)) { return found; }
@@ -7268,9 +9078,7 @@ script_value engine::marked_shared_handle(script_value object) {
 }
 
 void engine::prewarm_handle_type(const class_definition& def) {
-    type_info* object = get_type_info_object(def.get_type_id());
-    (void)get_type_info_shared_ptr(object);
-    (void)get_type_info_shared_ptr_dynamic(object);   // a var holding the handle
+    (void)get_type_info_var(get_type_info_shared_ptr(get_type_info_object(def.get_type_id())));   // the handle and what a var holds it as
 }
 
 type_info* engine::get_type_info_shared_ptr(type_info* pointee_type) {
@@ -7281,41 +9089,22 @@ type_info* engine::get_type_info_shared_ptr(type_info* pointee_type) {
     return impl->intern_type(key, type_info::make_shared_ptr(impl->string_symbolizer_, pointee_type));
 }
 
-type_info* engine::get_type_info_shared_ptr_dynamic(type_info* pointee_type) {
-    // var-held-handle twin (param2=1 keys it apart from the plain spelling): same
-    // name/id/element so every existing read behaves identically; dynamic_pointee
-    // lets the assignment route rebind unchecked
-    implementation::type_key key{script_value_type::jai_shared_ptr_type, pointee_type ? pointee_type->id : 0, 1};
-    if (auto* found = impl->find_type(key)) { return found; }
-    type_info temp = type_info::make_shared_ptr(impl->string_symbolizer_, pointee_type);
-    temp.dynamic_pointee = true;
-    return impl->intern_type(key, temp, true);
-}
-
-type_info* engine::get_type_info_array_dynamic(type_info* array_type) {
-    // var-held typed array twin (param2=1 keys it apart from the plain spelling): same name/id/element, so every element
-    // boundary reads the element type; dynamic_slot keeps the slot a var
-    if (!array_type || array_type->dynamic_slot) { return array_type; }
-    const type_info_ptr element = array_type->element_type();
-    implementation::type_key key{script_value_type::jai_array_type, element ? element->id : 0, 1};
-    if (auto* found = impl->find_type(key)) { return found; }
-    type_info temp = *array_type;
-    temp.dynamic_slot = true;
-    temp.cached_reference_type = nullptr;
-    temp.cached_declared_reference_type = nullptr;
-    return impl->intern_type(key, temp, true);
-}
-
-type_info* engine::get_type_info_map_dynamic(type_info* a_mapType) {
-	if (!a_mapType || a_mapType->dynamic_slot) { return a_mapType; }
-	const auto keyType = a_mapType->key_type(), valueType = a_mapType->value_type();
-	implementation::type_key key{script_value_type::jai_map_type, keyType ? keyType->id : 0, valueType ? valueType->id : 0, true};
-	if (auto* found = impl->find_type(key)) { return found; }
-	type_info temp = *a_mapType;
-	temp.dynamic_slot = true;
-	temp.cached_reference_type = nullptr;
-	temp.cached_declared_reference_type = nullptr;
-	return impl->intern_type(key, temp, true);
+type_info* engine::get_type_info_var(type_info* type) {
+    if (!type || type->dynamic_slot || type->dynamic_pointee) { return type; }
+    if (type->var_type) { return type->var_type; }
+    // keyed as the plain spelling is, an enum by its id and the others by their parts, with the mark that keeps the two apart
+    const type_info_ptr first = type->element_type(), second = type->value_type();
+    const implementation::type_key key{type->base_type, type->is_enum ? type->id : first ? first->id : 0, second ? second->id : 0, true};
+    type_info* twin = impl->find_type(key);
+    if (!twin) {
+        type_info temp = *type;
+        (type->base_type == script_value_type::jai_shared_ptr_type ? temp.dynamic_pointee : temp.dynamic_slot) = true;
+        temp.cached_reference_type = nullptr;
+        temp.cached_declared_reference_type = nullptr;
+        twin = impl->intern_type(key, temp, true);
+    }
+    if (!parallel_region_active() && impl->interned_here(type)) { type->var_type = twin; }
+    return twin;
 }
 
 type_info* engine::get_type_info_declared_reference(type_info* referenced_type) {
@@ -7324,7 +9113,6 @@ type_info* engine::get_type_info_declared_reference(type_info* referenced_type) 
     implementation::type_key key{script_value_type::jai_reference_type, referenced_type->id, 1};
     type_info* ptr = impl->find_type(key);
     if (!ptr) {
-        impl->deny_type_intern_in_region();
         type_info temp = *get_type_info_reference(referenced_type);
         temp.declared_reference = true;
         temp.declared_referent = referenced_type;
@@ -7440,7 +9228,7 @@ type_info* engine::get_type_info_by_id(uint64_t type_id) {
     if (it != impl->type_id_index_.end()) {
         return it->second;
     }
-    return nullptr;
+    return impl->region_type_by_id(type_id);
 }
 
 type_info* engine::get_type_info_by_name(const std::string& canonical_name) {
@@ -7491,15 +9279,53 @@ uint64_t engine::class_definition_epoch() const {
 }
 
 const uint64_t* engine::layout_generation() const noexcept { return &impl->layout_generation_; }
-void engine::bump_layout_generation() noexcept { ++impl->layout_generation_; }
+void engine::bump_layout_generation() noexcept {
+    assert(!parallel_region_active_ && "a class changed while a parallel region runs: its lanes read their receivers' fields by the layouts it started with");
+    ++impl->layout_generation_;
+    if (!impl->tearing_down && !parallel_region_active_ && impl->backend) { impl->backend->note_layout_move(); }   // a region's end compares the generation
+}
+
+void engine::note_parallel_region(bool active) noexcept {
+    if (active && !parallel_region_active_) {
+        impl->region_layout_generation_ = impl->layout_generation_;
+        if (impl->backend) { impl->backend->parallel_region_starts(); }
+    }
+    parallel_region_active_ = active;
+    detail::memory_fold(impl->limits_);   // a region starts from a folded count; what its bodies made and let go of joins the count at its end
+    detail::memory_account_region(impl->limits_.account, active);
+    if (!active && impl->layout_generation_ != impl->region_layout_generation_ && !impl->tearing_down && impl->backend) { impl->backend->note_layout_move(); }
+    if (!active) { impl->close_region_types(); }
+}
+
+void engine::note_program_binding(const environment* scope, uint64_t id) {
+    if (!impl->tearing_down && !parallel_region_active_ && impl->backend && scope == impl->global_environment_.get()) { impl->backend->note_program_binding(id); }
+}
 
 void detail::note_class_layout_change(engine* eng) noexcept {
     if (eng) { detail::engine_access::bump_layout_generation(*eng); }
 }
 
+void detail::throw_undeclared_field(engine* eng, uint64_t id, std::string_view class_name) {
+    const std::string member = eng ? std::string(detail::engine_access::get_symbolizer(*eng)->get_string(id)) : std::to_string(id);
+    throw runtime_error(no_such_member_store_text(member, class_name));
+}
+
 void engine::bump_class_definition_epoch() {
     ++impl->class_definition_epoch_;
     ++impl->definition_epoch_;
+}
+
+void engine::note_const_writer() {
+    if (const_writers_possible_) { return; }
+    const_writers_possible_ = true;
+    if (impl->backend) { impl->backend->drop_outdated_code(); }
+}
+
+const detail::declared_names& engine::declared_names() const noexcept { return impl->declared_names_; }
+
+void engine::note_names_moved(const std::vector<uint64_t>& ids) {
+    impl->declared_names_.move(ids);
+    if (impl->backend) { impl->backend->drop_outdated_code(); }
 }
 
 unit_stamp engine::current_unit() const {
@@ -7534,6 +9360,10 @@ const uint64_t* engine::definition_epoch_counter() const {
     return &impl->definition_epoch_;
 }
 
+const uint64_t* engine::class_definition_epoch_counter() const {
+    return &impl->class_definition_epoch_;
+}
+
 void engine::bump_definition_epoch() {
     ++impl->definition_epoch_;
 }
@@ -7549,6 +9379,7 @@ void engine::note_parameter_alias_bind() {
 void engine::parameter_alias(bool on) {
     impl->parameter_alias_set_ = on;
     impl->apply_vm_reference();
+    bump_definition_epoch();   // the verdicts the plans keep are an epoch's
 }
 
 bool engine::parameter_alias() const {
@@ -7558,7 +9389,11 @@ bool engine::parameter_alias() const {
 detail::release_machine& engine::release_machine() { return impl->release_; }
 
 detail::release_machine* engine::release_machine_here() {
-    return impl->parallel_ && impl->parallel_->active_region ? nullptr : &impl->release_;
+    const auto* region = impl->parallel_ ? impl->parallel_->active_region : nullptr;
+    if (!region) [[likely]] { return &impl->release_; }
+    if (!detail::native_stack_release_low()) [[likely]] { return nullptr; }
+    const auto* chunk = region->find_entry(std::this_thread::get_id());
+    return chunk ? chunk->release : nullptr;
 }
 
 void engine::release_recursion_limit(uint32_t levels) { impl->release_.depth_limit = levels; }
@@ -7604,6 +9439,7 @@ void engine::execution_budget(double seconds) {
             ? std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(seconds))
             : std::chrono::nanoseconds(0);
         impl->backend->set_execution_budget(budget);
+        impl->limits_.budget_ticks = std::chrono::duration_cast<std::chrono::steady_clock::duration>(budget).count();
     }
     // Not yet constructed: wire_backend applies the stored value at first use
 }
@@ -7618,6 +9454,15 @@ void engine::execution_step_budget(uint64_t checks) {
 
 uint64_t engine::execution_step_budget() const {
     return const_cast<engine*>(this)->execution_limits().step_budget;
+}
+
+void engine::cleanup_budget_fraction(double fraction) {
+    if (!(fraction >= 0.0 && fraction <= 1.0)) { throw runtime_error("cleanup_budget_fraction must be between 0 and 1"); }
+    execution_limits().cleanup_fraction = fraction;
+}
+
+double engine::cleanup_budget_fraction() const {
+    return const_cast<engine*>(this)->execution_limits().cleanup_fraction;
 }
 
 double engine::execution_budget() const {
@@ -7726,22 +9571,19 @@ script_function engine::guard_function(script_function function, const permissio
 }
 
 void engine::register_permission_builtins() {
-    auto& jai_namespace = script_namespaces()[symbolize("jai")];
-    if (!jai_namespace) { jai_namespace = std::make_shared<script_namespace_data>(); }
-    jai_namespace->variables[symbolize("force")] = script_value(std::string("jai::force"), this);   // the import directive (import("m.jai", jai::force)), visible as a value
+    set_namespace_entry(symbolize("jai"), symbolize("force"), script_value(std::string("jai::force"), this));   // the import directive (import("m.jai", jai::force)), visible as a value
     // jai::permissions mirrors the C++ namespace: the built-in ids, count, and is_enabled
-    auto& permissions_namespace = script_namespaces()[symbolize("jai::permissions")];
-    if (!permissions_namespace) { permissions_namespace = std::make_shared<script_namespace_data>(); }
+    const uint64_t permissions_id = symbolize("jai::permissions");
     const std::pair<const char*, permission> built_ins[] = {
         {"filesystem", permissions::filesystem}, {"untrusted_template", permissions::untrusted_template}, {"network", permissions::network},
         {"debug", permissions::debug}, {"trusted", permissions::trusted}, {"untrusted", permissions::untrusted},
         {"source_receivers", permissions::source_receivers},
     };
     for (const auto& [name, id] : built_ins) {
-        permissions_namespace->variables[symbolize(name)] = script_value(static_cast<script_int>(detail::permission_id(id)), this);
+        set_namespace_entry(permissions_id, symbolize(name), script_value(static_cast<script_int>(detail::permission_id(id)), this));
     }
-    permissions_namespace->variables[symbolize("count")] = script_value(static_cast<script_int>(permissions::count), this);
-    permissions_namespace->variables[symbolize("is_enabled")] = script_value::make_function(
+    set_namespace_entry(permissions_id, symbolize("count"), script_value(static_cast<script_int>(permissions::count), this));
+    set_namespace_entry(permissions_id, symbolize("is_enabled"), script_value::make_function(
         [this](const std::vector<script_value>& args) -> checked_result<script_value> {
             if (args.empty()) {
                 return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch),
@@ -7758,9 +9600,7 @@ void engine::register_permission_builtins() {
                 asked.add(static_cast<std::int32_t>(value.unchecked_as_int()));
             }
             return script_value(permissions_enabled(asked), this);
-        }, this);
-    auto& reflect_namespace = script_namespaces()[symbolize("reflect")];
-    if (!reflect_namespace) { reflect_namespace = std::make_shared<script_namespace_data>(); }
+        }, this));
     // the template output limits a host set (engine::template_output_limit): scripts read them, 0 = no limit
     auto limit_reader = [this](const char* a_name, size_t detail::execution_limits::* a_limit) {
         return script_value::make_function([this, a_name, a_limit](const std::vector<script_value>& args) -> checked_result<script_value> {
@@ -7771,8 +9611,10 @@ void engine::register_permission_builtins() {
             return script_value(static_cast<script_int>(std::min<size_t>(bytes, static_cast<size_t>(std::numeric_limits<script_int>::max()))), this);
         }, this);
     };
-    reflect_namespace->variables[symbolize("template_output_limit")] = limit_reader("template_output_limit", &detail::execution_limits::template_output_limit);
-    reflect_namespace->variables[symbolize("untrusted_template_output_limit")] = limit_reader("untrusted_template_output_limit", &detail::execution_limits::untrusted_template_output_limit);
+    const uint64_t reflect_id = symbolize("reflect");
+    set_namespace_entry(reflect_id, symbolize("template_output_limit"), limit_reader("template_output_limit", &detail::execution_limits::template_output_limit));
+    set_namespace_entry(reflect_id, symbolize("untrusted_template_output_limit"), limit_reader("untrusted_template_output_limit", &detail::execution_limits::untrusted_template_output_limit));
+    set_namespace_entry(reflect_id, symbolize("untrusted_template_step_limit"), limit_reader("untrusted_template_step_limit", &detail::execution_limits::untrusted_template_step_limit));
 }
 
 void engine::max_call_depth(backend_type type, size_t depth) {
@@ -7803,7 +9645,7 @@ size_t engine::max_call_depth(backend_type type) const {
 debug::controller& engine::debugger() {
     if (!impl->debugger_) {
         impl->debugger_ = std::make_unique<debug::controller>(this);
-        for (const auto& node : impl->script_cache) { impl->debugger_->note_source(node.path, node.entry ? &node.entry->declarations : nullptr); }
+        for (const auto& node : impl->script_cache) { impl->debugger_->note_source(node.entry ? node.entry->source_path : node.path, node.entry ? &node.entry->declarations : nullptr); }
         // Wire the active backend's statement hook (backend() constructs it lazily).
         backend()->set_debug_controller(impl->debugger_.get());
     }
@@ -7820,9 +9662,11 @@ void engine::set_debug_connector(std::shared_ptr<debug::transport> connector) {
 void engine::memory_cap(size_t bytes) {
     impl->limits_.memory_cap = bytes;
     impl->limits_.memory_limit = bytes ? bytes : SIZE_MAX;
+    memory_cap_armed_ = bytes != 0;
     // Interned once here so the raise path stays allocation-free ({0} in the static
     // error message resolves to this symbol)
     impl->limits_.memory_cap_symbol_id = bytes ? impl->string_symbolizer_.intern(std::to_string(bytes)) : 0;
+    if (impl->backend) { impl->backend->call_gates_changed(); }
 }
 
 size_t engine::memory_cap() const {
@@ -7876,6 +9720,15 @@ size_t engine::untrusted_template_output_limit() const {
     return impl->limits_.untrusted_template_output_limit;
 }
 
+void engine::untrusted_template_step_limit(size_t steps) {
+    check_permission_mutation();
+    impl->limits_.untrusted_template_step_limit = steps;
+}
+
+size_t engine::untrusted_template_step_limit() const {
+    return impl->limits_.untrusted_template_step_limit;
+}
+
 checked_result<script_value> engine::run_template_unit(const std::string& unit, const std::string& source, std::vector<detail::source_stamp>& read, bool& unsettled) {
     std::string failure;
     read.clear();
@@ -7927,15 +9780,23 @@ detail::execution_limits& engine::execution_limits() noexcept {
     return impl->limits_;
 }
 
+namespace {
+    // engine::memory_cap's look at each hand-over of a builtin's work: a builtin that builds past the cap stops within a grain of work
+    JAI_NOINLINE bool work_finds_memory_over(engine& a_engine, detail::execution_limits& a_limits) {
+        execution_backend* backend = detail::engine_access::calling_backend(a_engine);
+        return backend && backend->is_executing() && a_limits.memory_tripped();
+    }
+}
+
 bool detail::charge_work(engine& a_engine, size_t a_units) {
     detail::execution_limits& limits = engine_access::execution_limits(a_engine);
     if (a_units < k_work_chunk - limits.work_units) [[likely]] {
         limits.work_units += static_cast<uint32_t>(a_units);
-        return false;
+        return limits.memory_used > limits.memory_limit && work_finds_memory_over(a_engine, limits);
     }
     limits.work_units = 0;
     execution_backend* backend = engine_access::calling_backend(a_engine);
-    return backend && backend->is_executing() && backend->budget_spent_now();
+    return backend && backend->is_executing() && (limits.memory_tripped() || backend->budget_spent_now());
 }
 
 void detail::credit_host_ticks(execution_backend& a_backend, execution_limits& a_limits, uint64_t a_ticks) noexcept {
@@ -7966,11 +9827,15 @@ script_function engine::time_excluded_function(script_function function) {
 }
 
 error_propagator detail::work_budget_error(engine& a_engine) noexcept {
-    return raise_execution_budget(engine_access::execution_limits(a_engine));
+    detail::execution_limits& limits = engine_access::execution_limits(a_engine);
+    if (limits.memory_used > limits.memory_limit) { return raise_memory_cap(limits); }
+    return raise_execution_budget(limits);
 }
 
 void detail::throw_work_budget(engine& a_engine) {
-    throw script_exception(std::string(work_budget_error(a_engine).static_msg));
+    detail::execution_limits& limits = engine_access::execution_limits(a_engine);
+    if (limits.memory_used > limits.memory_limit) { throw_memory_cap(limits); }
+    throw script_exception(std::string(raise_execution_budget(limits).static_msg));
 }
 
 detail::parallel_engine_state& engine::parallel_state() {
@@ -7984,14 +9849,27 @@ void engine::parallel_thread_count(size_t workers) {
     impl->parallel_thread_count_ = workers ? workers : automatic_parallel_thread_count();
 }
 
-void engine::parallel_spin_wait_us(size_t microseconds) {
+void engine::parallel_spindown_us(size_t microseconds) {
     auto& state = parallel_state();
-    state.spin_wait_us = microseconds;
+    state.spindown_us = microseconds;
     if (state.pool) { state.pool->spin_budget_ns(static_cast<int64_t>(microseconds) * 1000); }
 }
 
-size_t engine::parallel_spin_wait_us() const {
-    return impl->parallel_ ? impl->parallel_->spin_wait_us : size_t(1000);
+size_t engine::parallel_spindown_us() const {
+    return impl->parallel_ ? impl->parallel_->spindown_us : size_t(1000);
+}
+
+void engine::parallel_spinup_us(size_t microseconds) {
+    parallel_state().spinup_us = microseconds;
+}
+
+size_t engine::parallel_spinup_us() const {
+    return impl->parallel_ ? impl->parallel_->spinup_us : size_t(17000);
+}
+
+void engine::parallel_spinup() {
+    if (parallel_region_active() || !impl->parallel_ || !impl->parallel_->pool || parallel_thread_count() < 2) { return; }
+    detail::thread_pool_access::spinup(*impl->parallel_->pool, static_cast<int64_t>(impl->parallel_->spinup_us) * 1000);
 }
 
 size_t engine::parallel_thread_count() const {
@@ -8012,28 +9890,11 @@ const std::vector<std::pair<uint64_t, detail::parallel_capture_kind>>& engine::l
 // engine's stored values share, so the inner std::function is copied into fresh function
 // values, and overload sets dispatch over a per-copy snapshot (findBestMatch returns a
 // copy of the stored overload value — the snapshot makes those copies worker-private).
-void engine::register_math_alias(std::string_view name, std::string_view intrinsic) {
-    static_assert(static_cast<size_t>(detail::math_fn::degrees_to_radians) < k_math_alias_rows);   // every alias kernel (math_alias_kernel) has a row
-    const detail::math_fn fn = detail::math_intrinsic_from_name(intrinsic);
-    if (fn == detail::math_fn::none || !detail::math_alias_kernel(fn)) { return; }
-    const std::string key(name);
-    auto set = impl->overloadedFunctions.find(key);
-    if (set != impl->overloadedFunctions.end() && set->second.overloads.size() != 1) { return; }
-    script_value* global = impl->global_environment_->get_value_ptr(impl->string_symbolizer_.intern(name));
-    if (!global || global->raw_storage_index() != script_value::TYPEID_FUNCTION) { return; }
-    math_alias_row& row = impl->math_alias_rows_[static_cast<size_t>(fn)];
-    row.value = *global;
-    row.identity = &row.value.unchecked_as_function();
-    impl->math_alias_symbols_[impl->string_symbolizer_.intern(name)] = static_cast<uint8_t>(fn);
-}
-
-uint8_t engine::math_alias_fn(uint64_t symbol) const {
-    auto it = impl->math_alias_symbols_.find(symbol);
-    return it == impl->math_alias_symbols_.end() ? 0xFF : it->second;
-}
-
-const engine::math_alias_row* engine::math_alias_rows() const {
-    return impl->math_alias_rows_.data();
+bool engine::host_result_binding(uint64_t symbol, const void* function, script_value_type& out) const {
+    const auto it = impl->host_result_rows_.find(symbol);
+    if (it == impl->host_result_rows_.end() || it->second.identity != function || it->second.result == script_value_type::jai_null_type) { return false; }
+    out = it->second.result;
+    return true;
 }
 
 void engine::add_host_direct(std::string_view name, size_t arity, host_direct_invoke invoke, const void* target) {
@@ -8113,7 +9974,8 @@ std::vector<engine::stack_frame> engine::last_stack_trace() const {
 }
 
 std::string engine::current_source_file() const {
-    return impl->backend ? impl->backend->current_source_file() : std::string();
+    execution_backend* backend = calling_backend();   // a parallel region's chunk answers from its own frames
+    return backend ? backend->current_source_file() : std::string();
 }
 
 std::string engine::root_source_file() const { return impl->root_source_file_; }
@@ -8214,13 +10076,21 @@ void engine::app_directory_resolvers(std::function<std::string(const std::string
 std::string engine::app_data_dir(const std::string& app) const {
     auto allowed = require_permission(permissions::filesystem);
     if (!allowed) { throw runtime_error(std::string(allowed.message())); }
-    return impl->app_data_resolver ? impl->app_data_resolver(app) : default_app_data_dir(app);
+    if (!impl->app_data_resolver) { return default_app_data_dir(app); }
+    if (!parallel_region_active()) { return impl->app_data_resolver(app); }
+    refuse_in_strict_region("the host's app directory resolver");
+    std::lock_guard<std::mutex> held(impl->app_resolver_lock);
+    return impl->app_data_resolver(app);
 }
 
 std::string engine::app_cache_dir(const std::string& app) const {
     auto allowed = require_permission(permissions::filesystem);
     if (!allowed) { throw runtime_error(std::string(allowed.message())); }
-    return impl->app_cache_resolver ? impl->app_cache_resolver(app) : default_app_cache_dir(app);
+    if (!impl->app_cache_resolver) { return default_app_cache_dir(app); }
+    if (!parallel_region_active()) { return impl->app_cache_resolver(app); }
+    refuse_in_strict_region("the host's app directory resolver");
+    std::lock_guard<std::mutex> held(impl->app_resolver_lock);
+    return impl->app_cache_resolver(app);
 }
 
 void engine::file_stamp_source(file_stamp_reading source) {
@@ -8292,8 +10162,8 @@ double engine::execute_elapsed() {
 uint64_t engine::host_entry_generation() const noexcept { return impl->entry_generation; }
 
 bool engine::unit_rerun(unit_stamp unit) const {
-    auto it = impl->unit_first_run_.find(unit.id);
-    return it != impl->unit_first_run_.end() && it->second != unit.seq;
+    auto it = impl->unit_runs_.find(unit.id);
+    return it != impl->unit_runs_.end() && it->second.first != unit.seq;
 }
 
 checked_result<script_value> engine::checked_host_entry(host_entry_body run, void* context, bool host_call) {
@@ -8301,6 +10171,9 @@ checked_result<script_value> engine::checked_host_entry(host_entry_body run, voi
     if (!backend) {
         return checked_result<script_value>(make_error_code(runtime_error_code::engine_destroyed), "Engine backend unavailable");
     }
+    // A conversion, copy or destructor can run script while an archive is restoring its fields.
+    std::optional<load_callout> callout;
+    if (restoring_data() && !parallel_region_active_) [[unlikely]] { callout.emplace(this); }
     // Mid-script host callbacks keep the latched unwinding flag: the calling script's catch must still see the thrown VALUE
     if (backend->is_executing() || backend->is_unwinding()) {
         run_pin pin(host_call ? this : nullptr);
@@ -8326,6 +10199,7 @@ checked_result<script_value> engine::checked_host_entry(host_entry_body run, voi
             return failure(without_category_suffix(backend->get_current_exception()).what());
         }
         if (result.has_value() && backend->budget_overrun_at_return()) [[unlikely]] { return detail::raise_execution_budget(impl->limits_); }
+        backend->end_host_entry();
         return result;
     } catch (const std::exception& e) {   // a nested run's failure (an import that is missing or fails its check) leaves as an exception
         return failure(e.what());
@@ -8333,6 +10207,7 @@ checked_result<script_value> engine::checked_host_entry(host_entry_body run, voi
 }
 
 void engine::note_host_entry() {
+    enter_on_this_thread();
     impl->entry_generation = ++impl->entry_generations_issued;
     if (impl->entry_stamps) {
         impl->entry_start = time().monotonic_now();
@@ -8375,6 +10250,10 @@ detail::run_registry& engine::run_registry() { return impl->runs; }
 
 void engine::debug_sync_point() {
     if (impl->debugger_ && !parallel_region_active()) [[unlikely]] { impl->debugger_->service(); }
+}
+
+const debug::controller* engine::constructed_debugger() const noexcept {
+    return impl->debugger_.get();
 }
 
 bool engine::sleep_callee(const void* function) const noexcept {
@@ -8423,14 +10302,17 @@ void engine::swap_run_entry_state(detail::run_entry_state& s) noexcept {
     m.string_symbolizer_.set_current_unit(s.unit);
     s.unit = unit;
     swap(load_depth_, s.load_depth);
+    swap(load_boundary_, s.load_boundary);
     swap(typed_load_who_, s.typed_load_who);
     swap(deferred_post_loads_, s.deferred_post_loads);
     detail::execution_limits& l = m.limits_;
     swap(l.terminal_error, s.terminal_error);
+    swap(l.cleanup_armed, s.cleanup_armed);
+    swap(l.cleanup_spent, s.cleanup_spent);
     swap(l.steps_taken, s.steps_taken);
     swap(l.vm_depth_gate, s.vm_depth_gate);
+    l.memory_used = l.memory_used - std::min(l.memory_used, l.vm_frame_bytes) + s.vm_frame_bytes;   // the count is the engine's: only the frames are the run's
     swap(l.vm_frame_bytes, s.vm_frame_bytes);
-    swap(l.memory_used, s.memory_used);
     swap(l.memory_raises, s.memory_raises);
     swap(l.import_pass_open, s.import_pass_open);
     if (m.debugger_) { m.debugger_->swap_step_state(s.step_mode, s.step_base_depth, s.stop_depth); }
@@ -8466,11 +10348,10 @@ void engine::register_location_builtins() {
     // resolve_path(name): the file import would load for `name` asked from the calling file,
     // "" when no rung of the ladder has it (the calling file's folder, the include paths in
     // order, the working directory; an absolute name stands or falls as given)
-    add_function_with_arity_and_full_types("resolve_path", guard_function(
+    register_overload_impl("resolve_path", 1, guard_function(
         [this](const std::vector<script_value>& args) -> checked_result<script_value> {
             if (args.size() != 1) {
-                return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch),
-                    "Function expects {0} argument, got {1}", 1, args.size());
+                return detail::bound_arity_error(this, 1, args.size());
             }
             auto name = args[0].checked_as<std::string>();
             if (!name) { return name.error_value(); }
@@ -8482,7 +10363,7 @@ void engine::register_location_builtins() {
                 return result.error_value();
             }
             return script_value(location_spelling(result.value()), this);
-        }, permissions::filesystem), 1, {param_type_info(script_value_type::jai_string_type)});
+        }, permissions::filesystem), {param_type_info(script_value_type::jai_string_type)}, false, {});
     add_function("executable_path", []() -> std::string { return location_spelling(executable_path()); }, permissions::filesystem);
     auto executable_dir = []() -> std::string {
         std::string exe = executable_path();
@@ -8500,11 +10381,10 @@ void engine::register_location_builtins() {
         return std::filesystem::path(path).filename().generic_string();
     }, permissions::filesystem);
     // file::data(path): a file's or folder's metadata, found by the resolve_path ladder; null when nothing is there
-    add_function_with_arity_and_full_types("file::data", guard_function(
+    register_overload_impl("file::data", 1, guard_function(
         [this](const std::vector<script_value>& args) -> checked_result<script_value> {
             if (args.size() != 1) {
-                return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch),
-                    "Function expects {0} argument, got {1}", 1, args.size());
+                return detail::bound_arity_error(this, 1, args.size());
             }
             auto name = args[0].checked_as<std::string>();
             if (!name) { return name.error_value(); }
@@ -8526,7 +10406,7 @@ void engine::register_location_builtins() {
             m[script_value(std::string("size"), this)] = script_value(static_cast<script_int>(st.size), this);
             m[script_value(std::string("is_directory"), this)] = script_value(st.is_directory, this);
             return data;
-        }, permissions::filesystem), 1, {param_type_info(script_value_type::jai_string_type)});
+        }, permissions::filesystem), {param_type_info(script_value_type::jai_string_type)}, false, {});
     // import_recheck_interval(seconds) sets the import re-check window, import_recheck_interval() reads it (not a file operation)
     add_variadic_function("import_recheck_interval", [this](const std::vector<script_value>& args) -> checked_result<script_value> {
         if (args.empty()) { return script_value(import_recheck_interval(), this); }
@@ -8543,8 +10423,8 @@ void engine::register_location_builtins() {
     });
     add_function("app_data_dir", [this](const std::string& app) -> std::string { return app_data_dir(app); }, permissions::filesystem);
     add_function("app_cache_dir", [this](const std::string& app) -> std::string { return app_cache_dir(app); }, permissions::filesystem);
-    // the file system, the import settings and the host's directory resolvers are shared
-    for (const char* name : {"resolve_path", "file::data", "import_recheck_interval", "app_data_dir", "app_cache_dir"}) { serial_function(name); }
+    // the import settings are the engine's; resolve_path, file::data and the app folders read (a region's threads call a host resolver one at a time)
+    serial_function("import_recheck_interval");
 }
 
 std::string engine::format_stack_trace() const {
@@ -8561,6 +10441,15 @@ void engine::report_script_error(const std::string& a_message, std::error_code a
         message = a_code
             ? std::string("script error (") + a_code.category().name() + ": " + a_code.message() + ", no message)"
             : std::string("script error (no message)");
+    }
+    if (detail::engine_access::parallel_region_active(*this)) [[unlikely]] {
+        // a parallel chunk's report waits for the join, which gives the host every chunk's in element order on its own thread
+        const detail::parallel_region_table* region = detail::engine_access::parallel_state(*this).active_region;
+        const detail::parallel_region_table::entry* chunk = region ? region->find_entry(std::this_thread::get_id()) : nullptr;
+        if (chunk && chunk->deferred_reports) {
+            chunk->deferred_reports->push_back(detail::deferred_report{ chunk->element(), a_code, std::move(message) });
+            return;
+        }
     }
     std::string trace = format_stack_trace();
     if (!trace.empty()) {
@@ -8616,11 +10505,11 @@ void engine::report_script_warning(const std::string& a_message) {
 
 void engine::push_external_call_scope() {
     pin_run();
-    backend()->push_external_call_scope();
+    calling_backend()->push_external_call_scope();   // a callback a parallel chunk's host call runs shelves on the chunk's backend
 }
 
 void engine::pop_external_call_scope() {
-    backend()->pop_external_call_scope();
+    calling_backend()->pop_external_call_scope();
     unpin_run();
 }
 
@@ -8752,8 +10641,9 @@ script_value engine::make_caught_error(const script_value& thrown_in, bool by_th
         caught.set_type_info(type_info_ptr{impl->type_info_error_[static_cast<unsigned>(kind)]});   // dynamic, and an error of its kind
     } else if (text || held == script_value::TYPEID_NULL || held == script_value::TYPEID_INT || held == script_value::TYPEID_FLOAT ||
                held == script_value::TYPEID_BOOL || held == script_value::TYPEID_CHAR) {
-        // the catch variable is a dynamic local; an enum's value stays its enum's, which a typed clause tests
-        if (const type_info* tag = caught.type_info_raw(); !(held == script_value::TYPEID_INT && tag && tag->is_enum)) { caught.set_type_info(type_info_ptr{get_type_info_any()}); }
+        // the catch variable is a dynamic local: its value takes the stamp a var declaration gives it (an enum's value stays its enum's,
+        // which a typed clause tests)
+        detail::var_stamp(caught, type_info_ptr{get_type_info_any()}, this);
     }
     if (parallel_region_active()) { return caught; }
     const void* node = caught_node(caught);
@@ -8846,11 +10736,47 @@ bool engine::catch_clause_takes(const script_value& value, const std::string& ty
     return type_name == "error" ? runtime : !runtime && clause_takes_thrown(v, type_name);
 }
 
+// Whether a slot of this type takes the value and all it holds, as deep as the type goes, asked with nothing converted: a catch clause
+// passes over what its variable would refuse
+static bool slot_takes_contents(const script_value& held, const type_info_ptr& declared, engine* eng) {
+    const script_value& value = held.deref();
+    if (!declared || declared->base_type == script_value_type::jai_any_type || value.type_info_raw() == declared.get()) { return true; }
+    if (declared->base_type == script_value_type::jai_array_type && value.raw_storage_index() == script_value::TYPEID_ARRAY) {
+        const script_array& elements = *value.unchecked_get_array_storage();
+        for (size_t i = 0; i < elements.size(); ++i) {
+            if (!slot_takes_contents(elements.get(i, eng), declared->element_type(), eng)) { return false; }
+        }
+        return true;
+    }
+    if (declared->base_type == script_value_type::jai_map_type && value.raw_storage_index() == script_value::TYPEID_MAP) {
+        const type_info_ptr key_type = declared->key_type();
+        const bool key_open = !key_type || key_type->base_type == script_value_type::jai_any_type;
+        for (const auto& entry : value.unchecked_as_map()) {
+            if ((!key_open && !detail::map_key_admits(entry.first.deref(), *key_type, eng)) || !slot_takes_contents(entry.second, declared->value_type(), eng)) { return false; }
+        }
+        return true;
+    }
+    return detail::container_element_compatible(value, declared, eng) &&
+           (declared->base_type != script_value_type::jai_shared_ptr_type || detail::value_for_handle_slot(value).empty());
+}
+
 // a clause's type against a value a script threw
 bool engine::clause_takes_thrown(const script_value& v, const std::string& type_name) const {
     const auto container = [&](std::string_view kind) {
         return type_name.size() >= kind.size() && type_name.compare(0, kind.size(), kind) == 0 &&
                (type_name.size() == kind.size() || type_name[kind.size()] == '<');
+    };
+    auto* self = const_cast<engine*>(this);
+    const auto clause_type = [&]() {
+        const auto id = impl->string_symbolizer_.find(type_name);
+        return id ? self->get_type_info_by_id(*id) : nullptr;
+    };
+    const auto held_as_declared = [&]() {   // a variable of the clause's type holds the value as it is
+        type_info* wanted = clause_type();
+        if (!wanted || wanted->base_type != v.type()) { return false; }
+        if (v.type_info_raw() == wanted) { return true; }
+        const auto taken = detail::convert_for_typed_slot_core(v, wanted, self);
+        return taken && (taken.value().v == detail::slot_conversion::identity || taken.value().v == detail::slot_conversion::identity_exact);
     };
     switch (v.type()) {
         case script_value_type::jai_null_type: return type_name == "null";
@@ -8863,18 +10789,29 @@ bool engine::clause_takes_thrown(const script_value& v, const std::string& type_
         case script_value_type::jai_char_type: return type_name == "char";
         case script_value_type::jai_string_type: return type_name == "string";
         case script_value_type::jai_utf8_string_type: return type_name == "utf8_string";
-        case script_value_type::jai_array_type: return container("array");
-        case script_value_type::jai_map_type: return container("map");
-        case script_value_type::jai_function_type: return type_name == "function";
+        case script_value_type::jai_array_type: return container("array") && slot_takes_contents(v, type_info_ptr{clause_type()}, self);
+        case script_value_type::jai_map_type: return container("map") && slot_takes_contents(v, type_info_ptr{clause_type()}, self);
         case script_value_type::jai_object_type:
-        case script_value_type::jai_shared_ptr_type: {
-            const auto* holder = v.raw_storage_index() == script_value::TYPEID_OBJECT ? v.peek_object_holder() : nullptr;
-            if (!holder || !holder->is_instance()) { return false; }
-            const auto held = holder->unchecked_instance()->get_class_definition();
-            const auto wanted = get_class_definition(type_name);
-            return held && wanted && held->derives_from(wanted.get());
+        case script_value_type::jai_shared_ptr_type:
+        case script_value_type::jai_weak_ptr_type: {
+            // a handle is caught by its object's class, and one that names no object by the class it was declared to
+            const bool shared = container("shared_ptr"), weak = container("weak_ptr");
+            if ((shared && !v.is_shared_ptr_type()) || weak != (v.type() == script_value_type::jai_weak_ptr_type)) { return false; }
+            const script_value object = weak ? detail::weak_handle_target(v, self) : v;
+            const auto* holder = object.raw_storage_index() == script_value::TYPEID_OBJECT ? object.peek_object_holder() : nullptr;
+            if (holder && !holder->is_instance()) { return held_as_declared(); }
+            const size_t opens = shared || weak ? type_name.find('<') + 1 : 0;
+            const auto wanted = get_class_definition(type_name.substr(opens, type_name.size() - opens - (opens ? 1 : 0)));
+            if (holder) {
+                const auto held = holder->unchecked_instance()->get_class_definition();
+                return held && wanted && held->derives_from(wanted.get());
+            }
+            const type_info* pointee = opens && v.type_info_raw() ? v.type_info_raw()->element_type().get() : nullptr;
+            const auto declared = pointee ? get_class_definition(pointee->type_name) : nullptr;
+            return declared && wanted && declared->derives_from(wanted.get());
         }
-        default: return false;
+        case script_value_type::jai_function_type: return type_name == "function" || held_as_declared();
+        default: return held_as_declared();
     }
 }
 
@@ -9174,6 +11111,7 @@ checked_result<bool> engine::import_modules(import_site& site, const std::vector
         std::string failures;
         std::vector<implementation::closure_stamp> involved;
         std::vector<implementation::judged_unit> units;   // the loaded units the reload would break
+        std::shared_ptr<implementation::program_pools> before;   // a re-run's pools as its check found them: a run that fails puts them back
     };
     const auto check_group = [&](std::vector<import_unit>& group, const std::vector<std::string>& contents, size_t originals, bool rerun) {
         group_verdict v;
@@ -9184,6 +11122,7 @@ checked_result<bool> engine::import_modules(import_site& site, const std::vector
             if (!v.failed++) { v.first = std::current_exception(); }
         };
         auto pools = I.save_program_pools();
+        if (rerun) { v.before = std::make_shared<implementation::program_pools>(pools); }
         struct deciding_scope {
             implementation& impl;
             std::unordered_set<std::string> outer;
@@ -9206,7 +11145,7 @@ checked_result<bool> engine::import_modules(import_site& site, const std::vector
             try {
                 entries[k] = I.acquire_entry(*this, contents[k], group[k].resolved, cacheFile, fresh);
                 const detail::text_stamp loaded_under{group[k].mtime, group[k].size, group[k].stamped};
-                I.note_text_stamp(*entries[k], &loaded_under);
+                I.note_text_stamp(*entries[k], &loaded_under, contents[k]);
             } catch (const detail::source_unsettled&) {
                 unsettle();
             } catch (const std::exception& e) {
@@ -9255,9 +11194,7 @@ checked_result<bool> engine::import_modules(import_site& site, const std::vector
                 v.failures = "static check failed:\n" + listing;
                 v.failed = 2;
             } else {
-                // the reload moves declarations the other units' proofs were stamped by (a program function's result, the inliner's decl)
-                for (auto& [unit, loaded] : I.loaded_units_) { if (!rerunning.count(unit) && loaded.entry) { loaded.entry->proofs_moved = true; } }
-                I.proofs_moved_ = true;
+                I.move_proofs(rerunning);
             }
         }
         parse_frame.open = false;
@@ -9312,6 +11249,7 @@ checked_result<bool> engine::import_modules(import_site& site, const std::vector
 
         bool rerun = false;
         for (const auto& m : group) { rerun = rerun || I.import_cache.count(m.resolved) != 0; }
+        std::shared_ptr<implementation::program_pools> pools_before;
         if (group.size() > 1 || rerun) {
             const size_t originals = group.size();
             group_verdict verdict = check_group(group, contents, originals, rerun);
@@ -9347,7 +11285,21 @@ checked_result<bool> engine::import_modules(import_site& site, const std::vector
                 if (verdict.failed == 1) { std::rethrow_exception(verdict.first); }
                 throw static_check_error(verdict.failures);
             }
+            pools_before = std::move(verdict.before);
         }
+        // a re-run's module that fails as it runs leaves the pools as they were but for the group's modules that ran before it, so no check
+        // reads a declaration that never ran (execute_file's rerun_pools does the same for its file)
+        const auto pools_as_run = [&](size_t a_failed) {
+            if (!pools_before) { return; }
+            I.restore_program_pools(std::move(*pools_before));
+            pools_before.reset();
+            for (size_t j = 0; j < a_failed; ++j) {
+                const auto loaded = I.loaded_units_.find(I.loaded_unit_of(group[j].resolved));
+                if (loaded != I.loaded_units_.end() && loaded->second.entry) {
+                    I.pool_unit(loaded->second.entry->declarations, group[j].resolved, I.unit_key(*loaded->second.entry, loaded->second.source));
+                }
+            }
+        };
 
         for (size_t k = 0; k < group.size(); ++k) {
             const import_unit& m = group[k];
@@ -9358,6 +11310,7 @@ checked_result<bool> engine::import_modules(import_site& site, const std::vector
                 rec->second.checked_pass = I.import_pass_id_;
                 rec->second.missing = false;
                 ++rec->second.runs;
+                ++I.import_runs_;
             }
             if (!I.importing_.insert(m.resolved).second) { continue; }
             struct importing_scope {
@@ -9372,17 +11325,20 @@ checked_result<bool> engine::import_modules(import_site& site, const std::vector
             } catch (const static_check_error&) {
                 I.merge_import_frame(m.resolved, I.end_import_frame());
                 record_run_failure(m);
+                pools_as_run(k);
                 throw;
             } catch (const parse_error&) {
                 I.merge_import_frame(m.resolved, I.end_import_frame());
                 record_run_failure(m);
+                pools_as_run(k);
                 throw;
             } catch (...) {
                 I.merge_import_frame(m.resolved, I.end_import_frame());
+                pools_as_run(k);
                 throw;
             }
             auto frame = I.end_import_frame();
-            I.restamp_deferred(*this);
+            I.restamp_deferred(*this, I.importing_.size() == 1);
             if (rec == I.import_cache.end()) {
                 implementation::import_record record;
                 record.resolved_path = m.resolved;
@@ -9390,6 +11346,7 @@ checked_result<bool> engine::import_modules(import_site& site, const std::vector
                 record.size = m.size;
                 record.checked_pass = I.import_pass_id_;
                 record.runs = 1;
+                ++I.import_runs_;
                 record.closure = std::move(frame.files);
                 record.children = std::move(frame.children);
                 I.import_cache[m.resolved] = std::move(record);
@@ -9485,11 +11442,11 @@ checked_result<std::string> resolve_on_ladder(const std::string& path, engine* e
     }
     if (confined_out) {
         return checked_result<std::string>(make_error_code(runtime_error_code::insufficient_permission), "Path outside the confined roots: {0}",
-            detail::engine_access::symbolize(*engine_ptr, path));
+            detail::engine_access::park_error_text(*engine_ptr, path));
     }
     return checked_result<std::string>(make_error_code(runtime_error_code::file_not_found),
         for_import ? "Failed to open import file: {0}" : "Failed to open include file: {0}",
-        engine_ptr ? detail::engine_access::symbolize(*engine_ptr, path) : 0);
+        engine_ptr ? detail::engine_access::park_error_text(*engine_ptr, path) : 0);
 }
 }
 
@@ -9523,13 +11480,15 @@ const std::unordered_set<uint64_t>& engine::builtin_method_ids(int kind) {
 }
 
 std::string engine::resolution_key(const std::string& path, const std::string& from_file) {
-    if (impl->cwd_.empty()) {
+    std::string cwd = impl->cwd_;
+    if (cwd.empty()) {
         std::error_code ec;
-        impl->cwd_ = std::filesystem::current_path(ec).string();
+        cwd = std::filesystem::current_path(ec).string();
+        if (!parallel_region_active()) { impl->cwd_ = cwd; }   // a region's threads read the engine, never fill it
     }
     const std::filesystem::path p(path);
     return path + '\n' + (p.is_absolute() || from_file == "<script>" ? std::string() : std::filesystem::path(from_file).parent_path().string()) +
-           '\n' + impl->cwd_;
+           '\n' + cwd;
 }
 
 void engine::remember_resolution(const std::string& key, std::vector<std::string> misses, std::string candidate, std::string resolved) {
@@ -9721,7 +11680,7 @@ script_value engine::execute_import(const std::string& resolved_path) {
         auto frame = impl->end_import_frame();
         record.closure = std::move(frame.files);
         record.children = std::move(frame.children);
-        impl->restamp_deferred(*this);   // the unit's classes exist now: the proofs that waited for them
+        impl->restamp_deferred(*this, impl->importing_.size() == 1);   // the unit's classes exist now: the proofs that waited for them
         impl->import_cache[resolved_path] = std::move(record);
         
         return result;
@@ -9748,6 +11707,20 @@ void engine::note_script_layer(const void* cpp_object, const weaker_ptr<class_in
         impl->script_layer_sweep_watermark_ = std::max<size_t>(64, layers.size() * 2);
     }
     layers[cpp_object] = owner;
+}
+
+void engine::forget_script_layer(const void* cpp_object, const weaker_ptr<class_instance>& owner) {
+    if (parallel_region_active_) [[unlikely]] {   // the join finds the owner over another object
+        note_script_layer(cpp_object, owner);
+        return;
+    }
+    auto it = impl->script_layers_.find(cpp_object);
+    if (it != impl->script_layers_.end() && it->second.peek() == owner.peek()) { impl->script_layers_.erase(it); }
+}
+
+bool engine::host_owns_object_of(const class_instance& layer) const {
+    const auto* holder = layer.native() ? layer.native()->peek_object_holder() : nullptr;
+    return holder && (!holder->holds_object() || impl->owned_script_layers_.count(holder->object()) != 0);
 }
 
 strong_ptr<class_instance> engine::object_instance_of(const void* cpp_object) const {
@@ -9844,7 +11817,7 @@ strong_ptr<class_instance> engine::construct_script_layer_for_load(const std::st
         return ctor.as_function()({});
     }();
     if (!constructed) { throw runtime_error(format_error(constructed)); }
-    if (backend_unwinding()) { throw runtime_error(backend_exception_text()); }
+    if (backend_unwinding()) { throw_backend_unwind(); }
     auto instance = constructed.value().is_object() ? constructed.value().get_class_instance() : nullptr;
     cpp_object = instance ? instance->get_cpp_object() : nullptr;
     if (!cpp_object) {
@@ -9913,6 +11886,9 @@ checked_result<strong_ptr<class_instance>> engine::build_script_layer(const std:
         const std::shared_ptr<class_definition>& base_def, const std::shared_ptr<void>& object, bool engine_owned,
         const strong_ptr<class_instance>& carry_from, const std::string& fields_json) {
     using result = checked_result<strong_ptr<class_instance>>;
+    if (!script_def->abstract_text().empty()) {
+        return result(make_error_code(runtime_error_code::extend_rejected), "{0}", park_error_text(script_def->abstract_text()));
+    }
     auto instance = script_def->create_instance();
     if (!instance) {
         return result(make_error_code(runtime_error_code::extend_rejected),
@@ -9954,8 +11930,8 @@ script_value engine::extend(const script_value& object, const script_value& scri
 
 namespace {
 // extend's in-place re-class: remember the fields the instance already carries, adopt the
-// new class, seed and initialize every declared field, then put the carried values back
-// where the new class declares them (fields only the old class declared stay in overflow).
+// new class (a downcast or a host object's first class: it declares every one of them), seed
+// and initialize every declared field, then put the carried values back.
 void reclass_in_place(engine& eng, const strong_ptr<class_instance>& instance,
                       const std::shared_ptr<class_definition>& script_def) {
     std::vector<std::pair<uint64_t, script_value>> carried;
@@ -10024,11 +12000,6 @@ checked_result<script_value> engine::extend_checked(const script_value& object, 
         return result(make_error_code(runtime_error_code::extend_rejected),
             "extend: the object's class '{0}' has no bound C++ base", instance_def->get_type_id());
     }
-    auto script_base = script_def->find_cpp_base_class();
-    if (!script_base) {
-        return result(make_error_code(runtime_error_code::extend_rejected),
-            "extend: '{0}' does not derive '{1}' (the object's C++ class)", class_id, base->get_type_id());
-    }
     if (instance->script_layer_retired()) {
         return result(make_error_code(runtime_error_code::script_layer_retired),
             "Script layer '{0}' was detached (script_layer_detach, or a move to another engine): this handle no longer reaches its object",
@@ -10046,13 +12017,27 @@ checked_result<script_value> engine::extend_checked(const script_value& object, 
     if (cpp_holder->type_id() != UINT64_MAX && cpp_holder->type_id() != base->get_type_id()) {
         if (auto stored_def = get_class_definition(cpp_holder->type_id())) { base = std::move(stored_def); }
     }
-    if (!base->derives_from(script_base.get())) {
-        const std::string text = "extend: '" + script_def->get_name() + "' derives the C++ class '" + script_base->get_name() +
-            "', which is not the object's C++ class '" + base->get_name() + "' or one of its bases";
-        return result(make_error_code(runtime_error_code::extend_rejected), "{0}", park_error_text(text));
-    }
     void* key = cpp_object.get();
     auto existing = base->slot_hooks() ? base->slot_hooks()->read(key) : script_layer_of(key);
+    // an object that has a script class already (its layer here, or the class the script holds it as) only goes down: that class or
+    // one deriving it; a host object takes its first class by the C++ base
+    const class_definition* current = existing && existing->get_engine() == this ? existing->get_class_definition() : instance_def;
+    if (current->is_script_class()) {
+        if (!script_def->derives_from(current)) {
+            return result(make_error_code(runtime_error_code::extend_rejected), "extend: '{0}' does not derive '{1}'", class_id, current->get_type_id());
+        }
+    } else {
+        auto script_base = script_def->find_cpp_base_class();
+        if (!script_base) {
+            return result(make_error_code(runtime_error_code::extend_rejected),
+                "extend: '{0}' does not derive '{1}' (the object's C++ class)", class_id, base->get_type_id());
+        }
+        if (!base->derives_from(script_base.get())) {
+            const std::string text = "extend: '" + script_def->get_name() + "' derives the C++ class '" + script_base->get_name() +
+                "', which is not the object's C++ class '" + base->get_name() + "' or one of its bases";
+            return result(make_error_code(runtime_error_code::extend_rejected), "{0}", park_error_text(text));
+        }
+    }
 
     if (existing && existing->get_engine() != this) {
         // another engine's layer: move it here as a fresh instance (symbols are engine-local)
@@ -10244,7 +12229,7 @@ bool shared_element_admits(const script_value& v, const type_info_ptr& element_t
 }
 
 bool weak_element_takes_shared(const script_value& v, const type_info_ptr& element_type, engine* eng) {
-    return weak_slot_takes_shared(v, element_type, eng);
+    return weak_slot_takes_handle(v, element_type, eng);
 }
 
 bool weak_element_admits(const script_value& v, const type_info_ptr& element_type, engine* eng) {
@@ -10255,15 +12240,1017 @@ checked_result<script_value> weak_element_from_shared(const script_value& v, eng
     return script_value::make_weak_ptr(v, eng);
 }
 
-type_info_ptr object_element_own_tag(const script_value& v, engine* eng) {
-    auto view = resolve_slot_class(v, eng);
-    return view.def ? view.def->get_type_info() : nullptr;
-}
-
 checked_result<void> store_through_held_reference(script_value& held, const script_value& value, engine* eng) {
     script_value source = value;
     return ref_store_through_storage(held, source, eng, engine_access::get_symbolizer(*eng));
 }
 } // namespace detail
+
+// ============================================================================
+// Private structural bridge for source/implementation/engine_sandbox.cpp
+// ============================================================================
+namespace sandbox_bridge_detail {
+
+struct ns_watermark {
+    std::shared_ptr<script_namespace_data> ns;
+    environment::sandbox_structure scope_struct;
+    std::unordered_map<uint64_t, size_t> fn_counts;
+    std::unordered_set<uint64_t> class_keys;
+    std::unordered_set<uint64_t> enum_keys;
+    std::unordered_set<unsigned int> view_keys;
+};
+
+struct structural_baseline {
+    uint64_t class_definition_epoch = 0;
+    uint64_t const_epoch = 0;
+    uint64_t program_union_epoch = 0;
+    uint64_t script_cache_epoch = 0;
+    size_t global_storage_size = 0;
+    size_t ns_count = 0;
+    size_t ns_total_storage_size = 0;
+    size_t ns_total_fn_count = 0;
+    size_t class_count = 0;
+    size_t script_class_count = 0;
+    size_t enum_count = 0;
+    size_t import_count = 0;
+    uint64_t import_runs = 0;
+    size_t loaded_unit_count = 0;
+    size_t const_cells_count = 0;
+    size_t function_cells_count = 0;
+    size_t owned_layers_count = 0;
+    size_t script_layers_count = 0;
+    size_t static_locals_count = 0;
+    size_t static_local_sites_size = 0;
+    uint64_t static_local_epoch = 0;
+    uint64_t unplaced_static_locals = 0;
+    bool static_locals_used = false;
+    std::unordered_map<std::string, uint64_t> static_local_generations;
+    std::vector<uint64_t> static_local_site_generations;
+
+    environment::sandbox_structure global_env_struct;
+    std::unordered_map<uint64_t, ns_watermark> ns_watermarks;
+    std::unordered_set<std::string> script_class_names;
+    std::unordered_set<std::string> class_names;
+    std::unordered_set<uint64_t> enum_names;
+    std::unordered_set<const script_value*> const_cells;
+    std::unordered_set<const script_value*> function_cells;
+    std::shared_ptr<const void> import_records;   // engine::implementation::import_cache, whole: a reload's stamps go back with its code
+    std::unordered_set<uint32_t> loaded_unit_keys;
+    uint32_t unit_count = 0;
+    detail::declared_names declared_names;
+    std::unordered_set<std::string> program_names;
+    std::unordered_set<std::string> program_class_keys;
+    std::unordered_set<std::string> program_enum_keys;
+    std::unordered_set<std::string> program_function_keys;
+    std::unordered_set<std::string> program_global_keys;
+    std::unordered_set<std::string> pooled_unit_keys;
+    std::unordered_set<std::string> file_script_cache_keys;
+    std::unordered_set<const void*> owned_script_layer_keys;
+    std::unordered_set<const void*> script_layer_keys;
+};
+
+template<typename Map, typename Set>
+inline void capture_keys(const Map& m, Set& out) {
+    out.reserve(m.size());
+    for (const auto& [k, v] : m) { out.insert(k); }
+}
+
+template<typename Map, typename Set>
+inline void prune_to_keys(Map& m, const Set& keep) {
+    for (auto it = m.begin(); it != m.end();) {
+        if (!keep.count(it->first)) { it = m.erase(it); } else { ++it; }
+    }
+}
+
+inline size_t count_ns_storage(const std::unordered_map<uint64_t, std::shared_ptr<script_namespace_data>>& nss) noexcept {
+    size_t total = 0;
+    for (const auto& [id, ns] : nss) { if (ns && ns->scope) { total += ns->scope->storage_size(); } }
+    return total;
+}
+
+inline size_t count_ns_fns(const std::unordered_map<uint64_t, std::shared_ptr<script_namespace_data>>& nss) noexcept {
+    size_t total = 0;
+    for (const auto& [id, ns] : nss) {
+        if (!ns) { continue; }
+        for (const auto& [fid, vec] : ns->functions) { total += vec.size(); }
+    }
+    return total;
+}
+
+} // namespace sandbox_bridge_detail
+
+bool engine::is_script_executing() const noexcept {
+    return impl && impl->backend && impl->backend->is_executing();
+}
+
+std::shared_ptr<void>& engine::sandbox_state_slot() const noexcept {
+    return impl->sandbox_state_;
+}
+
+std::shared_ptr<const void> engine::sandbox_capture_baseline(bool& cache_hit) const {
+    using sb = sandbox_bridge_detail::structural_baseline;
+    const size_t global_sz = impl->global_environment_ ? impl->global_environment_->storage_size() : 0;
+    const size_t ns_total_sz = sandbox_bridge_detail::count_ns_storage(impl->script_namespaces_);
+    const size_t ns_fn_total = sandbox_bridge_detail::count_ns_fns(impl->script_namespaces_);
+
+    if (impl->cached_sandbox_baseline_) {
+        const auto cached = std::static_pointer_cast<const sb>(impl->cached_sandbox_baseline_);
+        if (cached->class_definition_epoch == impl->class_definition_epoch_ &&
+            cached->const_epoch == impl->const_epoch_ &&
+            cached->program_union_epoch == impl->program_union_epoch_ &&
+            cached->script_cache_epoch == impl->script_cache_epoch &&
+            cached->global_storage_size == global_sz &&
+            cached->ns_count == impl->script_namespaces_.size() &&
+            cached->ns_total_storage_size == ns_total_sz &&
+            cached->ns_total_fn_count == ns_fn_total &&
+            cached->class_count == impl->classes.size() &&
+            cached->script_class_count == impl->class_registry_.script_classes_.size() &&
+            cached->enum_count == impl->enum_names_.size() &&
+            cached->import_count == impl->import_cache.size() &&
+            cached->import_runs == impl->import_runs_ &&
+            cached->loaded_unit_count == impl->loaded_units_.size() &&
+            cached->declared_names.moves() == impl->declared_names_.moves() &&
+            cached->const_cells_count == impl->const_cells_.size() &&
+            cached->function_cells_count == impl->function_cells_.size() &&
+            cached->owned_layers_count == impl->owned_script_layers_.size() &&
+            cached->script_layers_count == impl->script_layers_.size() &&
+            cached->static_locals_count == impl->static_locals_.size() &&
+            cached->static_local_sites_size == impl->static_local_sites_.size() &&
+            cached->static_local_epoch == impl->static_local_epoch_ &&
+            cached->static_locals_used == impl->static_locals_used_) {
+            cache_hit = true;
+            return impl->cached_sandbox_baseline_;
+        }
+    }
+
+    cache_hit = false;
+    auto b = std::make_shared<sb>();
+    b->class_definition_epoch = impl->class_definition_epoch_;
+    b->const_epoch = impl->const_epoch_;
+    b->program_union_epoch = impl->program_union_epoch_;
+    b->script_cache_epoch = impl->script_cache_epoch;
+    b->global_storage_size = global_sz;
+    b->ns_count = impl->script_namespaces_.size();
+    b->ns_total_storage_size = ns_total_sz;
+    b->ns_total_fn_count = ns_fn_total;
+    b->class_count = impl->classes.size();
+    b->script_class_count = impl->class_registry_.script_classes_.size();
+    b->enum_count = impl->enum_names_.size();
+    b->import_count = impl->import_cache.size();
+    b->import_runs = impl->import_runs_;
+    b->loaded_unit_count = impl->loaded_units_.size();
+    b->const_cells_count = impl->const_cells_.size();
+    b->function_cells_count = impl->function_cells_.size();
+    b->owned_layers_count = impl->owned_script_layers_.size();
+    b->script_layers_count = impl->script_layers_.size();
+    b->static_locals_count = impl->static_locals_.size();
+    b->static_local_sites_size = impl->static_local_sites_.size();
+    b->static_local_epoch = impl->static_local_epoch_;
+    b->unplaced_static_locals = impl->unplaced_static_locals_;
+    b->static_locals_used = impl->static_locals_used_;
+    for (const auto& [place, storage] : impl->static_locals_) {
+        b->static_local_generations.emplace(place, storage ? storage->generation : 0);
+    }
+    b->static_local_site_generations.reserve(impl->static_local_sites_.size());
+    for (const auto& site : impl->static_local_sites_) {
+        b->static_local_site_generations.push_back(site.generation);
+    }
+
+    if (impl->global_environment_) { b->global_env_struct = impl->global_environment_->capture_sandbox_structure(); }
+    for (const auto& [ns_id, ns] : impl->script_namespaces_) {
+        if (!ns) { continue; }
+        sandbox_bridge_detail::ns_watermark wm;
+        wm.ns = ns;
+        if (ns->scope) { wm.scope_struct = ns->scope->capture_sandbox_structure(); }
+        for (const auto& [fid, vec] : ns->functions) { wm.fn_counts.emplace(fid, vec.size()); }
+        for (const auto& [cid, cdef] : ns->classes) { wm.class_keys.insert(cid); }
+        wm.enum_keys = ns->enums;
+        for (const auto& [vid, vscope] : ns->views) { wm.view_keys.insert(vid); }
+        b->ns_watermarks.emplace(ns_id, std::move(wm));
+    }
+    sandbox_bridge_detail::capture_keys(impl->class_registry_.script_classes_, b->script_class_names);
+    sandbox_bridge_detail::capture_keys(impl->classes, b->class_names);
+    b->enum_names = impl->enum_names_;
+    b->const_cells = impl->const_cells_;
+    b->function_cells = impl->function_cells_;
+    b->import_records = std::make_shared<const decltype(impl->import_cache)>(impl->import_cache);
+    sandbox_bridge_detail::capture_keys(impl->loaded_units_, b->loaded_unit_keys);
+    b->unit_count = impl->unit_count_;
+    b->declared_names = impl->declared_names_;
+    b->program_names = impl->program_names_;
+    sandbox_bridge_detail::capture_keys(impl->program_classes_, b->program_class_keys);
+    sandbox_bridge_detail::capture_keys(impl->program_enums_, b->program_enum_keys);
+    sandbox_bridge_detail::capture_keys(impl->program_functions_, b->program_function_keys);
+    sandbox_bridge_detail::capture_keys(impl->program_globals_, b->program_global_keys);
+    sandbox_bridge_detail::capture_keys(impl->pooled_unit_keys_, b->pooled_unit_keys);
+    sandbox_bridge_detail::capture_keys(impl->file_script_cache, b->file_script_cache_keys);
+    sandbox_bridge_detail::capture_keys(impl->owned_script_layers_, b->owned_script_layer_keys);
+    sandbox_bridge_detail::capture_keys(impl->script_layers_, b->script_layer_keys);
+
+    impl->cached_sandbox_baseline_ = b;
+    return b;
+}
+
+uint32_t engine::sandbox_structural_mask(const std::shared_ptr<const void>& baseline) const noexcept {
+    if (!impl || !baseline) { return 0; }
+    const auto& b = *static_cast<const sandbox_bridge_detail::structural_baseline*>(baseline.get());
+    const size_t global_sz = impl->global_environment_ ? impl->global_environment_->storage_size() : 0;
+    const size_t ns_total_sz = sandbox_bridge_detail::count_ns_storage(impl->script_namespaces_);
+    const size_t ns_fn_total = sandbox_bridge_detail::count_ns_fns(impl->script_namespaces_);
+    uint32_t mask = 0;
+    if (b.class_definition_epoch != impl->class_definition_epoch_) { mask |= (1u << 1); }
+    if (b.const_epoch != impl->const_epoch_) { mask |= (1u << 2); }
+    if (b.program_union_epoch != impl->program_union_epoch_) { mask |= (1u << 3); }
+    if (b.script_cache_epoch != impl->script_cache_epoch) { mask |= (1u << 4); }
+    if (b.global_storage_size != global_sz) { mask |= (1u << 5); }
+    if (b.ns_count != impl->script_namespaces_.size()) { mask |= (1u << 6); }
+    if (b.ns_total_storage_size != ns_total_sz) { mask |= (1u << 7); }
+    if (b.class_count != impl->classes.size()) { mask |= (1u << 8); }
+    if (b.script_class_count != impl->class_registry_.script_classes_.size()) { mask |= (1u << 9); }
+    if (b.enum_count != impl->enum_names_.size()) { mask |= (1u << 10); }
+    if (b.import_count != impl->import_cache.size() || b.import_runs != impl->import_runs_) { mask |= (1u << 11); }
+    if (b.loaded_unit_count != impl->loaded_units_.size()) { mask |= (1u << 12); }
+    if (b.const_cells_count != impl->const_cells_.size()) { mask |= (1u << 13); }
+    if (b.function_cells_count != impl->function_cells_.size()) { mask |= (1u << 14); }
+    if (b.static_locals_count != impl->static_locals_.size() ||
+        b.static_local_sites_size != impl->static_local_sites_.size() ||
+        b.static_local_epoch != impl->static_local_epoch_ ||
+        b.static_locals_used != impl->static_locals_used_) { mask |= (1u << 17); }
+    if (b.ns_total_fn_count != ns_fn_total) { mask |= (1u << 18); }
+    return mask;
+}
+
+void engine::sandbox_prune_layers(const std::shared_ptr<const void>& baseline) noexcept {
+    if (!impl || !baseline) { return; }
+    const auto& b = *static_cast<const sandbox_bridge_detail::structural_baseline*>(baseline.get());
+    if (impl->owned_script_layers_.size() > b.owned_layers_count) {
+        sandbox_bridge_detail::prune_to_keys(impl->owned_script_layers_, b.owned_script_layer_keys);
+    }
+    if (impl->script_layers_.size() > b.script_layers_count) {
+        sandbox_bridge_detail::prune_to_keys(impl->script_layers_, b.script_layer_keys);
+    }
+}
+
+void engine::sandbox_restore_structural(const std::shared_ptr<const void>& baseline, std::string* out_error) noexcept {
+    if (!impl || !baseline) { return; }
+    const auto& b = *static_cast<const sandbox_bridge_detail::structural_baseline*>(baseline.get());
+    try {
+        if (impl->global_environment_) { impl->global_environment_->restore_sandbox_structure(b.global_env_struct); }
+        for (auto it = impl->script_namespaces_.begin(); it != impl->script_namespaces_.end();) {
+            auto wm_it = b.ns_watermarks.find(it->first);
+            if (wm_it == b.ns_watermarks.end()) {
+                if (it->second && it->second->scope) { it->second->scope->clear_values(); }
+                it = impl->script_namespaces_.erase(it);
+            } else {
+                const auto& wm = wm_it->second;
+                auto& ns = *it->second;
+                if (ns.scope) { ns.scope->restore_sandbox_structure(wm.scope_struct); }
+                for (auto fit = ns.functions.begin(); fit != ns.functions.end();) {
+                    auto c_it = wm.fn_counts.find(fit->first);
+                    if (c_it == wm.fn_counts.end()) {
+                        fit = ns.functions.erase(fit);
+                    } else {
+                        if (fit->second.size() > c_it->second) { fit->second.resize(c_it->second); }
+                        ++fit;
+                    }
+                }
+                for (auto cit = ns.classes.begin(); cit != ns.classes.end();) {
+                    if (!wm.class_keys.count(cit->first)) { cit = ns.classes.erase(cit); } else { ++cit; }
+                }
+                ns.enums = wm.enum_keys;
+                for (auto vit = ns.views.begin(); vit != ns.views.end();) {
+                    if (!wm.view_keys.count(vit->first)) { vit = ns.views.erase(vit); } else { ++vit; }
+                }
+                ++it;
+            }
+        }
+        for (auto it = impl->class_registry_.script_classes_.begin(); it != impl->class_registry_.script_classes_.end();) {
+            if (!b.script_class_names.count(it->first)) {
+                if (it->second) {
+                    impl->class_registry_.script_classes_by_type_id_.erase(it->second->get_type_id());
+                    it->second->detach_for_teardown();
+                    it->second->release_values_for_teardown();
+                }
+                it = impl->class_registry_.script_classes_.erase(it);
+            } else { ++it; }
+        }
+        for (auto it = impl->classes.begin(); it != impl->classes.end();) {
+            if (!b.class_names.count(it->first)) {
+                if (it->second) {
+                    impl->classesByTypeId.erase(it->second->get_type_id());
+                    it->second->detach_for_teardown();
+                    it->second->release_values_for_teardown();
+                }
+                it = impl->classes.erase(it);
+            } else { ++it; }
+        }
+        impl->enum_names_ = b.enum_names;
+        impl->const_cells_ = b.const_cells;
+        impl->function_cells_ = b.function_cells;
+        impl->import_cache = *static_cast<const decltype(impl->import_cache)*>(b.import_records.get());
+        sandbox_bridge_detail::prune_to_keys(impl->loaded_units_, b.loaded_unit_keys);
+        for (auto it = impl->unit_index_.begin(); it != impl->unit_index_.end();) {
+            if (it->second > b.unit_count) { it = impl->unit_index_.erase(it); } else { ++it; }
+        }
+        impl->unit_count_ = b.unit_count;
+        for (auto it = impl->unit_runs_.begin(); it != impl->unit_runs_.end();) {
+            if (it->first > b.unit_count) { it = impl->unit_runs_.erase(it); } else { ++it; }
+        }
+        impl->program_names_ = b.program_names;
+        sandbox_bridge_detail::prune_to_keys(impl->program_classes_, b.program_class_keys);
+        sandbox_bridge_detail::prune_to_keys(impl->program_enums_, b.program_enum_keys);
+        sandbox_bridge_detail::prune_to_keys(impl->program_functions_, b.program_function_keys);
+        sandbox_bridge_detail::prune_to_keys(impl->program_globals_, b.program_global_keys);
+        for (auto it = impl->pooled_unit_keys_.begin(); it != impl->pooled_unit_keys_.end();) {
+            if (!b.pooled_unit_keys.count(it->first)) {
+                impl->pooled_unit_declarations_.erase(it->first);
+                it = impl->pooled_unit_keys_.erase(it);
+            } else { ++it; }
+        }
+        sandbox_bridge_detail::prune_to_keys(impl->file_script_cache, b.file_script_cache_keys);
+        for (auto it = impl->static_locals_.begin(); it != impl->static_locals_.end();) {
+            auto git = b.static_local_generations.find(it->first);
+            if (git == b.static_local_generations.end()) {
+                it = impl->static_locals_.erase(it);
+            } else {
+                if (it->second) { it->second->generation = git->second; }
+                ++it;
+            }
+        }
+        if (impl->static_local_sites_.size() > b.static_local_sites_size) {
+            impl->static_local_sites_.resize(b.static_local_sites_size);
+        }
+        const size_t restore_sites = (std::min)(impl->static_local_sites_.size(), b.static_local_site_generations.size());
+        for (size_t i = 0; i < restore_sites; ++i) {
+            impl->static_local_sites_[i].generation = b.static_local_site_generations[i];
+        }
+        impl->unplaced_static_locals_ = b.unplaced_static_locals;
+        impl->static_locals_used_ = b.static_locals_used;
+        impl->static_local_epoch_ = b.static_local_epoch;
+        impl->index_pooled_namespace_classes();
+        impl->index_pooled_namespace_paths();
+
+        ++impl->definition_epoch_;
+        ++impl->class_definition_epoch_;
+        ++impl->const_epoch_;
+        ++impl->program_union_epoch_;
+        ++impl->script_cache_epoch;
+        ++impl->layout_generation_;
+        impl->string_symbolizer_.bump_env_epoch();
+        impl->declared_names_.restore(b.declared_names);
+        if (impl->backend) {
+            impl->backend->invalidate_sandbox_caches();
+            impl->backend->drop_outdated_code();
+        }
+    } catch (const std::exception& e) {
+        if (out_error) { try { *out_error = std::string("restore structural: ") + e.what(); } catch (...) {} }
+    } catch (...) {
+        if (out_error) { try { *out_error = "restore structural: unknown exception"; } catch (...) {} }
+    }
+}
+
+detail::sandbox_root_lists engine::sandbox_collect_roots() const {
+    detail::sandbox_root_lists out;
+    auto collect_env = [&](environment* env) {
+        if (!env) { return; }
+        const size_t n = env->storage_size();
+        for (size_t i = 0; i < n; ++i) {
+            if (script_value* cell = env->mutable_cell(i)) { out.root_cells.push_back(cell); }
+        }
+    };
+    collect_env(impl->global_environment_.get());
+    for (const auto& [ns_id, ns] : impl->script_namespaces_) {
+        if (ns && ns->scope) { collect_env(ns->scope.get()); }
+    }
+    std::unordered_set<class_definition*> seen_cls;
+    auto collect_statics = [&](class_definition* def) {
+        if (!def || !seen_cls.insert(def).second) { return; }
+        for (auto& [fid, val] : def->static_field_values_) {
+            out.static_roots.push_back({def, fid, &val});
+        }
+    };
+    for (const auto& [name, def] : impl->classes) { collect_statics(def.get()); }
+    for (const auto& [name, def] : impl->class_registry_.script_classes_) {
+        collect_statics(def.get());
+    }
+    for (const auto& [place, storage] : impl->static_locals_) {
+        if (storage) {
+            out.root_cells.push_back(&storage->cell);
+            out.static_local_applied.emplace_back(&storage->applied, storage->applied);
+        }
+    }
+    // Host-held values (plain held_value and hold_callback) are graph-only roots:
+    // we snapshot the heap objects/containers reachable from them, without ever storing raw pointers
+    // back to the C++ held_value structs themselves (which the host may destroy or move at any time).
+    {
+        std::scoped_lock lock(impl->held_lock);
+        for (int kind = 0; kind < 2; ++kind) {
+            for (held_value* cur = impl->held_head[kind]; cur; cur = cur->next_) {
+                out.held_roots.push_back(&static_cast<script_value&>(*cur));
+            }
+        }
+    }
+    return out;
+}
+
+// The classes whose objects a rollback un-creates: a destroy hook, or a script destructor it disarms
+std::vector<class_definition*> engine::sandbox_uncreatable_classes() const {
+    std::vector<class_definition*> out;
+    engine& self = const_cast<engine&>(*this);
+    for (const auto& [name, def] : impl->class_registry_.script_classes_) {
+        if (def && ((def->rollback_hook_mask() & class_definition::k_rollback_destroy_hook) || def->chain_declares_destructor(self))) {
+            out.push_back(def.get());
+        }
+    }
+    for (const auto& [name, def] : impl->classes) {
+        if (def && !def->is_script_class() &&
+            (def->rollback_hook_mask() & class_definition::k_rollback_destroy_hook)) {
+            out.push_back(def.get());
+        }
+    }
+    return out;
+}
+
+void engine::sandbox_invalidate_held_list(const std::vector<held_value*>& targets) noexcept {
+    if (targets.empty()) { return; }
+    std::unordered_set<held_value*> doomed(targets.begin(), targets.end());
+    for (int kind = 0; kind < 2; ++kind) {
+        std::vector<script_value> dropped_payloads;
+        {
+            std::scoped_lock lock(impl->held_lock);
+            held_value*& head = impl->held_head[kind];
+            held_value* cur = head;
+            while (cur) {
+                held_value* next = cur->next_;
+                if (doomed.count(cur)) {
+                    if (cur->previous_) { cur->previous_->next_ = cur->next_; } else if (head == cur) { head = cur->next_; }
+                    if (cur->next_) { cur->next_->previous_ = cur->previous_; }
+                    cur->previous_ = cur->next_ = nullptr;
+                    cur->engine_ = nullptr;
+                    cur->outlived_ = 2;
+                    dropped_payloads.push_back(std::move(static_cast<script_value&>(*cur)));
+                    static_cast<script_value&>(*cur) = script_value::outlived();
+                }
+                cur = next;
+            }
+        }
+        dropped_payloads.clear();
+    }
+}
+
+const std::unordered_set<std::string>* engine::sandbox_script_class_names(const std::shared_ptr<const void>& baseline) const noexcept {
+    if (!baseline) { return nullptr; }
+    return &static_cast<const sandbox_bridge_detail::structural_baseline*>(baseline.get())->script_class_names;
+}
+
+bool engine::sandbox_is_scope_holder(const script_value::object_holder* holder) const noexcept {
+    if (!holder || !impl) { return false; }
+    if (impl->sandbox_scope_type_id_ == UINT64_MAX) {
+        if (auto id = impl->string_symbolizer_.find("snapshot_scope")) {
+            impl->sandbox_scope_type_id_ = *id;
+        } else {
+            return false;
+        }
+    }
+    return holder->type_id() == impl->sandbox_scope_type_id_;
+}
+
+std::pair<size_t, size_t> engine::sandbox_hot_reload_marks() const noexcept {
+    return {hot_reload_field_migrations_, hot_reload_reports_.size()};
+}
+
+void engine::sandbox_restore_hot_reload_marks(size_t migrations, size_t reports_size) noexcept {
+    hot_reload_field_migrations_ = migrations;
+    if (hot_reload_reports_.size() > reports_size) { hot_reload_reports_.resize(reports_size); }
+}
+
+size_t engine::sandbox_program_scope_births_size() const noexcept {
+    return impl ? impl->program_scope_births_.size() : 0;
+}
+
+void engine::sandbox_restore_program_scope_births(size_t births_size) noexcept {
+    if (impl && impl->program_scope_births_.size() > births_size) {
+        impl->program_scope_births_.resize(births_size);
+    }
+}
+
+// ============================================================================
+// Private clone bridge for engine_clone.cpp
+// ============================================================================
+
+void engine::on_clone(std::function<void(engine&)> initializer) {
+    impl->on_clone_hook_ = std::move(initializer);
+}
+
+void engine::set_clone_function(std::string_view class_name,
+                                std::function<std::shared_ptr<void>(const void*, engine*)> fn) {
+    auto cls = get_class_definition(std::string(class_name));
+    if (!cls) {
+        throw runtime_error("engine::set_clone_function(): class '" + std::string(class_name) + "' is not registered");
+    }
+    set_class_clone_function(cls.get(), std::move(fn));
+}
+
+std::shared_ptr<engine> engine::clone() const {
+    return clone(impl ? impl->on_clone_hook_ : std::function<void(engine&)>());
+}
+
+void engine::clone_setup_target(engine& target, const std::function<void(engine&)>& host_initializer) const {
+    target.set_backend(impl->current_backend_type);
+    target.impl->permissions_ = impl->permissions_;
+    target.impl->untrusted_template_dirs_ = impl->untrusted_template_dirs_;
+    target.impl->execution_budget_seconds_ = impl->execution_budget_seconds_;
+    target.impl->limits_.copy_config_from(impl->limits_);
+    target.memory_cap(memory_cap());
+    target.release_recursion_limit(release_recursion_limit());
+    target.impl->parallel_thread_count_ = impl->parallel_thread_count_;
+    target.impl->output_stream = impl->output_stream;
+    target.impl->script_error_handler = impl->script_error_handler;
+    target.impl->script_warning_handler = impl->script_warning_handler;
+    target.impl->include_paths = impl->include_paths;
+    target.impl->confined_roots_ = impl->confined_roots_;
+    target.impl->import_behavior = impl->import_behavior;
+    target.impl->import_recheck_ticks_ = impl->import_recheck_ticks_;
+    target.impl->import_recheck_seconds_ = impl->import_recheck_seconds_;
+    target.impl->jaibite_cache_enabled = impl->jaibite_cache_enabled;
+    target.impl->jaibite_cache_directory_ = impl->jaibite_cache_directory_;
+    target.impl->jaibite_cache_source_root_ = impl->jaibite_cache_source_root_;
+    target.strict_parallel_ = strict_parallel_;
+    target.impl->root_source_file_ = impl->root_source_file_;
+    target.impl->app_data_resolver = impl->app_data_resolver;
+    target.impl->app_cache_resolver = impl->app_cache_resolver;
+    target.impl->type_proofs_set_ = impl->type_proofs_set_;
+    target.impl->parameter_alias_set_ = impl->parameter_alias_set_;
+    target.impl->local_alias_set_ = impl->local_alias_set_;
+    target.impl->vm_reference_ = impl->vm_reference_;
+    target.impl->apply_vm_reference();
+    target.register_vm(register_vm_);
+    target.register_loops(loop_tier_);
+    target.const_writers_possible_ = const_writers_possible_;
+    target.inline_word_cutoff_ = inline_word_cutoff_;
+    target.leaf_exit_every_ = leaf_exit_every_;
+    target.register_slot_limit_ = register_slot_limit_;
+    target.inline_forms_ = inline_forms_;
+    target.impl->normalize_ = impl->normalize_;
+    target.impl->aggregate_lowering_ = impl->aggregate_lowering_;
+    target.inline_elements_ = inline_elements_;
+    target.impl->static_locals_used_ = impl->static_locals_used_;
+    target.impl->unplaced_static_locals_ = impl->unplaced_static_locals_;
+    target.impl->static_local_epoch_ = impl->static_local_epoch_;
+    target.impl->on_clone_hook_ = host_initializer ? host_initializer : impl->on_clone_hook_;
+
+    if (host_initializer) {
+        host_initializer(target);
+    } else if (impl->on_clone_hook_) {
+        impl->on_clone_hook_(target);
+    }
+    target.settle_bindings();
+}
+
+type_info* engine::clone_remap_type(engine& target, detail::clone_context& ctx, const type_info* src) const {
+    if (!src) { return nullptr; }
+    auto it = ctx.type_map.find(src);
+    if (it != ctx.type_map.end()) { return it->second; }
+
+    type_info* dst = nullptr;
+    switch (src->base_type) {
+        case script_value_type::jai_int_type:
+            if (src->is_enum && !src->type_name.empty()) {
+                const uint64_t ename_id = target.impl->string_symbolizer_.intern(src->type_name);
+                type_info* val_t = target.note_enum(ename_id, src->type_name, src->enum_numbers, src->enum_names, src->enum_flags);
+                dst = src->dynamic_slot ? target.get_type_info_var(val_t) : val_t;
+            } else if (src == impl->type_info_uint8_) {
+                dst = target.impl->type_info_uint8_;
+            } else if (src == impl->type_info_int8_) {
+                dst = target.impl->type_info_int8_;
+            } else {
+                dst = target.impl->type_info_int_;
+            }
+            break;
+        case script_value_type::jai_float_type: dst = target.impl->type_info_float_; break;
+        case script_value_type::jai_string_type: dst = target.impl->type_info_string_; break;
+        case script_value_type::jai_utf8_string_type: dst = target.impl->type_info_utf8_string_; break;
+        case script_value_type::jai_bool_type: dst = target.impl->type_info_bool_; break;
+        case script_value_type::jai_char_type: dst = target.impl->type_info_char_; break;
+        case script_value_type::jai_null_type: dst = target.impl->type_info_void_; break;
+        case script_value_type::jai_any_type: dst = target.impl->type_info_any_; break;
+        case script_value_type::jai_invalid_type: dst = target.impl->type_info_invalid_; break;
+        case script_value_type::jai_vec2_type: dst = target.impl->type_info_math_[0]; break;
+        case script_value_type::jai_vec3_type: dst = target.impl->type_info_math_[1]; break;
+        case script_value_type::jai_ivec2_type: dst = target.impl->type_info_math_[2]; break;
+        case script_value_type::jai_ivec3_type: dst = target.impl->type_info_math_[3]; break;
+        case script_value_type::jai_vec4_type: dst = target.impl->type_info_math_[4]; break;
+        case script_value_type::jai_color_type: dst = target.impl->type_info_math_[5]; break;
+        case script_value_type::jai_profile_section_type: dst = target.impl->type_info_profile_section_; break;
+        case script_value_type::jai_array_type: {
+            type_info* elem = src->type_params.empty() ? nullptr : clone_remap_type(target, ctx, src->type_params[0].get());
+            dst = target.get_type_info_array(elem);
+            if (src->dynamic_slot) { dst = target.get_type_info_var(dst); }
+            break;
+        }
+        case script_value_type::jai_map_type: {
+            type_info* kt = src->type_params.size() >= 1 ? clone_remap_type(target, ctx, src->type_params[0].get()) : nullptr;
+            type_info* vt = src->type_params.size() >= 2 ? clone_remap_type(target, ctx, src->type_params[1].get()) : nullptr;
+            dst = target.get_type_info_map(kt, vt);
+            if (src->dynamic_slot) { dst = target.get_type_info_var(dst); }
+            break;
+        }
+        case script_value_type::jai_object_type: {
+            if (src->is_coroutine) {
+                type_info* yt = src->type_params.empty() ? nullptr : clone_remap_type(target, ctx, src->type_params[0].get());
+                dst = target.get_type_info_coroutine(yt);
+            } else {
+                dst = target.get_type_info_object(src->type_name);
+                if (dst && src->local_only) { dst->local_only = true; }
+            }
+            break;
+        }
+        case script_value_type::jai_shared_ptr_type: {
+            type_info* inner = src->type_params.empty() ? nullptr : clone_remap_type(target, ctx, src->type_params[0].get());
+            dst = target.get_type_info_shared_ptr(inner);
+            if (src->dynamic_pointee) { dst = target.get_type_info_var(dst); }
+            break;
+        }
+        case script_value_type::jai_weak_ptr_type: {
+            type_info* inner = src->type_params.empty() ? nullptr : clone_remap_type(target, ctx, src->type_params[0].get());
+            dst = target.get_type_info_weak_ptr(inner);
+            break;
+        }
+        case script_value_type::jai_reference_type: {
+            type_info* inner = src->type_params.empty() ? nullptr : clone_remap_type(target, ctx, src->type_params[0].get());
+            dst = src->declared_reference ? target.get_type_info_declared_reference(inner)
+                                          : target.get_type_info_reference(inner);
+            break;
+        }
+        case script_value_type::jai_function_type: {
+            if (src->type_params.empty()) {
+                dst = target.impl->type_info_untyped_function_;
+            } else {
+                type_info* ret = clone_remap_type(target, ctx, src->type_params[0].get());
+                std::vector<type_info*> params;
+                for (size_t i = 1; i < src->type_params.size(); ++i) {
+                    params.push_back(clone_remap_type(target, ctx, src->type_params[i].get()));
+                }
+                dst = target.get_type_info_function(ret, params);
+            }
+            break;
+        }
+        default:
+            dst = target.impl->type_info_any_;
+            break;
+    }
+    ctx.type_map.emplace(src, dst);
+    return dst;
+}
+
+void engine::clone_remap_types_and_asts(engine& target, detail::clone_context& ctx) const {
+    const size_t sym_count = impl->string_symbolizer_.size();
+    ctx.sym_map.assign(sym_count, UINT64_MAX);
+    for (size_t i = 0; i < sym_count; ++i) {
+        ctx.sym_map[i] = target.impl->string_symbolizer_.intern(impl->string_symbolizer_.get_string(i));
+    }
+    auto remap_sym = [&](uint64_t sid) -> uint64_t {
+        if (sid == UINT64_MAX) { return UINT64_MAX; }
+        if (sid < ctx.sym_map.size()) { return ctx.sym_map[sid]; }
+        return target.impl->string_symbolizer_.intern(impl->string_symbolizer_.get_string(sid));
+    };
+
+    ctx.type_map.reserve(impl->type_infos_.size() * 2);
+    for (const auto& [k, ti] : impl->type_infos_) {
+        if (ti && ti->is_enum && ti->base_type == script_value_type::jai_int_type && !ti->dynamic_slot && !ti->type_name.empty()) {
+            const uint64_t ename_id = target.impl->string_symbolizer_.intern(ti->type_name);
+            target.note_enum(ename_id, ti->type_name, ti->enum_numbers, ti->enum_names, ti->enum_flags);
+        }
+    }
+    for (const auto& [k, ti] : impl->type_infos_) {
+        if (ti) { clone_remap_type(target, ctx, ti); }
+    }
+    for (uint64_t eid : impl->enum_names_) {
+        target.impl->enum_names_.insert(remap_sym(eid));
+    }
+
+    struct cloned_unit_pair {
+        const implementation::script_cache_entry* src = nullptr;
+        std::shared_ptr<implementation::script_cache_entry> dst;
+        std::vector<const ast_node*> originals;
+        std::vector<ast_node*> copies;
+    };
+    std::unordered_map<const implementation::script_cache_entry*, std::shared_ptr<implementation::script_cache_entry>> entry_map;
+    std::vector<cloned_unit_pair> unit_pairs;
+
+    auto index_decl_shared_ptrs = [&](const std::vector<declaration_ptr>& orig_decls,
+                                      const std::vector<declaration_ptr>& copy_decls) {
+        auto walk = [&](auto&& self, const std::vector<declaration_ptr>& a, const std::vector<declaration_ptr>& b) -> void {
+            const size_t n = (std::min)(a.size(), b.size());
+            for (size_t i = 0; i < n; ++i) {
+                if (!a[i] || !b[i]) { continue; }
+                ctx.ast_shared_map.emplace(a[i].get(), b[i]);
+                if (a[i]->get_type() == node_type::function_decl && b[i]->get_type() == node_type::function_decl) {
+                    const auto* fa = static_cast<const function_decl*>(a[i].get());
+                    const auto* fb = static_cast<const function_decl*>(b[i].get());
+                    if (fa->body && fb->body) {
+                        ctx.ast_shared_map.emplace(fa->body.get(), fb->body);
+                        self(self, fa->body->declarations, fb->body->declarations);
+                    }
+                } else if (a[i]->get_type() == node_type::namespace_decl && b[i]->get_type() == node_type::namespace_decl) {
+                    self(self, static_cast<const namespace_decl*>(a[i].get())->declarations,
+                         static_cast<const namespace_decl*>(b[i].get())->declarations);
+                } else if (a[i]->get_type() == node_type::class_decl && b[i]->get_type() == node_type::class_decl) {
+                    const auto* ca = static_cast<const class_decl*>(a[i].get());
+                    const auto* cb = static_cast<const class_decl*>(b[i].get());
+                    const size_t m = (std::min)(ca->members.size(), cb->members.size());
+                    for (size_t j = 0; j < m; ++j) {
+                        const auto& ma = ca->members[j].declaration;
+                        const auto& mb = cb->members[j].declaration;
+                        if (!ma || !mb) { continue; }
+                        ctx.ast_shared_map.emplace(ma.get(), mb);
+                        if (ma->get_type() == node_type::function_decl && mb->get_type() == node_type::function_decl) {
+                            const auto* fa = static_cast<const function_decl*>(ma.get());
+                            const auto* fb = static_cast<const function_decl*>(mb.get());
+                            if (fa->body && fb->body) {
+                                ctx.ast_shared_map.emplace(fa->body.get(), fb->body);
+                                self(self, fa->body->declarations, fb->body->declarations);
+                            }
+                        } else if (ma->get_type() == node_type::variable_decl && mb->get_type() == node_type::variable_decl) {
+                            const auto* va = static_cast<const variable_decl*>(ma.get());
+                            const auto* vb = static_cast<const variable_decl*>(mb.get());
+                            if (va->initializer && vb->initializer) {
+                                ctx.ast_shared_map.emplace(va->initializer.get(), vb->initializer);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        walk(walk, orig_decls, copy_decls);
+    };
+
+    auto clone_cache_entry = [&](const std::shared_ptr<implementation::script_cache_entry>& src_entry)
+        -> std::shared_ptr<implementation::script_cache_entry> {
+        if (!src_entry) { return nullptr; }
+        auto existing = entry_map.find(src_entry.get());
+        if (existing != entry_map.end()) { return existing->second; }
+
+        auto dst_entry = std::make_shared<implementation::script_cache_entry>();
+        entry_map.emplace(src_entry.get(), dst_entry);
+
+        detail::aggregate_source_view src_view(&src_entry->lowering);
+
+        cloned_unit_pair pair;
+        pair.src = src_entry.get();
+        pair.dst = dst_entry;
+
+        const std::vector<uint8_t> bytes =
+            detail::ast_writer(impl->string_symbolizer_, true, src_entry->source_path)
+                .recording(pair.originals)
+                .serialize(src_entry->declarations, 0);
+        detail::ast_reader reader(bytes.data(), bytes.size(), &target, nullptr, src_entry->source_path);
+        reader.trusted();
+        reader.recording(pair.copies);
+        uint64_t fp = 0;
+        dst_entry->declarations = reader.deserialize(fp);
+
+        const size_t n = (std::min)(pair.originals.size(), pair.copies.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (pair.originals[i] && pair.copies[i]) {
+                ctx.ast_raw_map.emplace(pair.originals[i], pair.copies[i]);
+                if (pair.originals[i]->get_type() == node_type::lambda_expr &&
+                    pair.copies[i]->get_type() == node_type::lambda_expr) {
+                    const auto* la = static_cast<const lambda_expr*>(pair.originals[i]);
+                    const auto* lb = static_cast<const lambda_expr*>(pair.copies[i]);
+                    if (la->body && lb->body) { ctx.ast_shared_map.emplace(la->body.get(), lb->body); }
+                }
+            }
+        }
+        index_decl_shared_ptrs(src_entry->declarations, dst_entry->declarations);
+
+        dst_entry->source_path = src_entry->source_path;
+        dst_entry->included_as = src_entry->included_as;
+        dst_entry->epoch = target.impl->script_cache_epoch;
+        dst_entry->last_used = src_entry->last_used;
+        dst_entry->unit = src_entry->unit;
+        dst_entry->names_text = src_entry->names_text;
+        dst_entry->loaded_noted = src_entry->loaded_noted;
+        dst_entry->from_bite = src_entry->from_bite;
+        dst_entry->constants_gathered = false;
+        dst_entry->checked = src_entry->checked;
+        dst_entry->checked_epoch = target.impl->check_surface_epoch_;
+        dst_entry->checked_union = target.impl->program_union_epoch_;
+        dst_entry->check_result = src_entry->check_result;
+        dst_entry->old_shape_reads = src_entry->old_shape_reads;
+        dst_entry->proof_epoch = src_entry->proof_epoch == UINT64_MAX ? UINT64_MAX : target.impl->check_surface_epoch_;
+        dst_entry->autos_typed = src_entry->autos_typed;
+        dst_entry->proofs_deferred = src_entry->proofs_deferred;
+        dst_entry->proofs_moved = src_entry->proofs_moved;
+        dst_entry->deferred_classes = src_entry->deferred_classes;
+        dst_entry->closure_epoch = src_entry->closure_epoch == UINT64_MAX ? UINT64_MAX : target.impl->check_surface_epoch_;
+        dst_entry->closure_root = src_entry->closure_root;
+        dst_entry->closure_filesystem = src_entry->closure_filesystem;
+        dst_entry->closure_stamps = src_entry->closure_stamps;
+        dst_entry->spliced_stamps = src_entry->spliced_stamps;
+        dst_entry->loaded_under = src_entry->loaded_under;
+        dst_entry->check_declarations = dst_entry->declarations;
+        dst_entry->cache_file = src_entry->cache_file;
+        dst_entry->cache_mtime = src_entry->cache_mtime;
+        dst_entry->cache_size = src_entry->cache_size;
+        dst_entry->cache_stamped = src_entry->cache_stamped;
+        dst_entry->identity_known = src_entry->identity_known;
+        dst_entry->identity = src_entry->identity;
+        dst_entry->context = src_entry->context;
+        dst_entry->outside_keyed = src_entry->outside_keyed;
+        dst_entry->context_recorded = src_entry->context_recorded;
+        dst_entry->stamp_loaded = src_entry->stamp_loaded;
+        dst_entry->outside_generics = src_entry->outside_generics;
+        dst_entry->asked = src_entry->asked;
+        dst_entry->place.names = src_entry->place.names;
+        dst_entry->place.around = src_entry->place.around;
+
+        unit_pairs.push_back(std::move(pair));
+        return dst_entry;
+    };
+
+    for (const auto& [u, lu] : impl->loaded_units_) {
+        auto dst_lu = lu;
+        dst_lu.entry = clone_cache_entry(lu.entry);
+        target.impl->loaded_units_.emplace(u, std::move(dst_lu));
+    }
+    for (const auto& node : impl->script_cache) {
+        auto dst_node = node;
+        dst_node.entry = clone_cache_entry(node.entry);
+        target.impl->script_cache.push_back(std::move(dst_node));
+    }
+    for (const auto& [path, node] : impl->file_script_cache) {
+        auto dst_node = node;
+        dst_node.entry = clone_cache_entry(node.entry);
+        target.impl->file_script_cache.emplace(path, std::move(dst_node));
+    }
+    for (const auto& [key, entry] : impl->literal_script_cache) {
+        target.impl->literal_script_cache.emplace(key, clone_cache_entry(entry));
+    }
+    target.impl->canonical_path_cache = impl->canonical_path_cache;
+
+    struct stamp_remap_ctx {
+        const engine* src;
+        engine* dst;
+        detail::clone_context* ctx;
+    };
+    stamp_remap_ctx sctx{this, &target, &ctx};
+    detail::checker_stamp_remap stamp_remap{
+        &sctx,
+        [](void* raw, const type_info* p) -> type_info* {
+            auto* c = static_cast<stamp_remap_ctx*>(raw);
+            return c->src->clone_remap_type(*c->dst, *c->ctx, p);
+        },
+        [](void* raw, const std::shared_ptr<const function_decl>& orig) -> std::shared_ptr<const function_decl> {
+            if (!orig) { return nullptr; }
+            auto* c = static_cast<stamp_remap_ctx*>(raw);
+            auto it = c->ctx->ast_shared_map.find(orig.get());
+            if (it != c->ctx->ast_shared_map.end()) {
+                return std::static_pointer_cast<const function_decl>(it->second);
+            }
+            return nullptr;
+        }
+    };
+    for (auto& pair : unit_pairs) {
+        detail::copy_checker_stamps_remapped(pair.originals, pair.copies, stamp_remap);
+        if (pair.src->lowering.built) {
+            detail::build_aggregate_lowering(target, pair.dst->declarations, pair.dst->lowering);
+            if (pair.src->lowering.lowered_view) {
+                detail::set_aggregate_view(pair.dst->lowering, true);
+            }
+            const size_t nsites = (std::min)(pair.src->lowering.sites.size(), pair.dst->lowering.sites.size());
+            for (size_t s = 0; s < nsites; ++s) {
+                const auto& sa = pair.src->lowering.sites[s];
+                const auto& sb = pair.dst->lowering.sites[s];
+                if (sa.lowered_body && sb.lowered_body) {
+                    ctx.ast_shared_map.emplace(sa.lowered_body.get(), sb.lowered_body);
+                }
+            }
+        }
+        target.impl->gather_entry_constants(*pair.dst);
+    }
+
+    target.impl->import_cache = impl->import_cache;
+    target.impl->declared_names_ = impl->declared_names_;
+    target.impl->declared_names_.remap_functions([&](const std::shared_ptr<const function_decl>& held) { return stamp_remap.remap_decl(&sctx, held); });
+    target.impl->unit_index_ = impl->unit_index_;
+    target.impl->unit_count_ = impl->unit_count_;
+    target.impl->unit_runs_ = impl->unit_runs_;
+    target.impl->registeredTemplateTypes = impl->registeredTemplateTypes;
+    if (!impl->static_locals_.empty() || !impl->static_local_sites_.empty()) {
+        std::unordered_map<const detail::static_local_storage*, std::shared_ptr<detail::static_local_storage>> storage_map;
+        storage_map.reserve(impl->static_locals_.size() * 2);
+        for (const auto& [place, src_storage] : impl->static_locals_) {
+            if (!src_storage) { continue; }
+            auto dst_storage = std::make_shared<detail::static_local_storage>();
+            dst_storage->generation = src_storage->generation;
+            dst_storage->applied = src_storage->applied;
+            storage_map.emplace(src_storage.get(), dst_storage);
+            ctx.static_local_cells.emplace_back(&src_storage->cell, &dst_storage->cell);
+            target.impl->static_locals_.emplace(place, std::move(dst_storage));
+        }
+        target.impl->static_local_sites_.resize(impl->static_local_sites_.size());
+        for (size_t i = 0; i < impl->static_local_sites_.size(); ++i) {
+            const auto& src_site = impl->static_local_sites_[i];
+            auto& dst_site = target.impl->static_local_sites_[i];
+            dst_site.generation = src_site.generation;
+            if (src_site.storage) {
+                auto sit = storage_map.find(src_site.storage.get());
+                if (sit != storage_map.end()) {
+                    dst_site.storage = sit->second;
+                } else {
+                    auto dst_storage = std::make_shared<detail::static_local_storage>();
+                    dst_storage->generation = src_site.storage->generation;
+                    dst_storage->applied = src_site.storage->applied;
+                    storage_map.emplace(src_site.storage.get(), dst_storage);
+                    ctx.static_local_cells.emplace_back(&src_site.storage->cell, &dst_storage->cell);
+                    dst_site.storage = std::move(dst_storage);
+                }
+            }
+        }
+        for (const auto& birth : impl->program_scope_births_) {
+            if (const auto* src_local = birth.local()) {
+                auto sit = storage_map.find(src_local);
+                if (sit != storage_map.end() && sit->second) {
+                    target.impl->program_scope_births_.push_back(
+                        implementation::program_scope_birth::of_local(*sit->second));
+                }
+            }
+        }
+    }
+    for (const auto& [path, key] : impl->pooled_unit_keys_) {
+        auto f_it = target.impl->file_script_cache.find(path);
+        if (f_it != target.impl->file_script_cache.end() && f_it->second.entry) {
+            target.impl->pool_unit(f_it->second.entry->declarations, path, key);
+        } else {
+            for (const auto& [u, lu] : target.impl->loaded_units_) {
+                if (lu.entry && lu.entry->source_path == path) {
+                    target.impl->pool_unit(lu.entry->declarations, path, key);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+uint64_t engine::clone_class_definition_type_id() const noexcept {
+    return impl->class_definition_type_id_;
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<class_definition>>> engine::clone_host_classes() const {
+    std::vector<std::pair<std::string, std::shared_ptr<class_definition>>> out;
+    for (const auto& [name, cls] : impl->classes) {
+        if (cls && !cls->is_script_class()) { out.emplace_back(name, cls); }
+    }
+    return out;
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<script_class_definition>>> engine::clone_script_classes() const {
+    std::vector<std::pair<std::string, std::shared_ptr<script_class_definition>>> out;
+    for (const auto& [name, sc] : impl->class_registry_.script_classes_) {
+        if (sc) { out.emplace_back(name, sc); }
+    }
+    return out;
+}
+
+void engine::clone_register_script_class(const std::string& name, uint64_t tid, std::shared_ptr<script_class_definition> cls) {
+    impl->class_registry_.script_classes_[name] = cls;
+    impl->class_registry_.script_classes_by_type_id_[tid] = cls;
+    impl->classes[name] = cls;
+    impl->classesByTypeId[tid] = cls;
+}
+
+bool engine::clone_is_host_function(std::string_view name) const {
+    return impl->host_function_names_.count(std::string(name)) != 0;
+}
+
+bool engine::clone_is_host_global(std::string_view name) const {
+    return impl->host_global_names_.count(std::string(name)) != 0;
+}
+
+bool engine::clone_is_const_cell(const script_value* cell) const noexcept {
+    return impl->const_cells_.count(cell) != 0;
+}
+
+bool engine::clone_is_function_cell(const script_value* cell) const noexcept {
+    return impl->function_cells_.count(cell) != 0;
+}
+
+void engine::clone_mark_const_cell(const script_value* cell) {
+    impl->const_cells_.insert(cell);
+}
+
+void engine::clone_mark_function_cell(const script_value* cell) {
+    impl->function_cells_.insert(cell);
+}
+
+void engine::clone_finish_target(engine& target) const {
+    for (const auto& [op_id, ref_id] : target.impl->reflected_operator_ids_) {
+        target.impl->refresh_operator_entry(target.impl->string_symbolizer_.get_string(op_id));
+    }
+    target.impl->string_symbolizer_.bump_env_epoch();
+    ++target.impl->definition_epoch_;
+    ++target.impl->class_definition_epoch_;
+}
 
 } // namespace jai

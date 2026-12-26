@@ -8,14 +8,16 @@ import "gq_data.jai";
 bool in_world(int w, int x, int y) { return x >= 0 && y >= 0 && x < W_W[w] && y < W_H[w]; }
 
 int tile_at(int w, int x, int y) {
-	if (x < 0 || y < 0 || x >= W_W[w] || y >= W_H[w]) { return w == 0 ? T_DEEP : (w == 6 ? T_SKY : T_CAVEWALL); }
-	return TILES[W_OFF[w] + y * W_W[w] + x];
+	int ww = W_W[w];
+	if (x < 0 || y < 0 || x >= ww || y >= W_H[w]) { return w == 0 ? T_DEEP : (w == 6 ? T_SKY : T_CAVEWALL); }
+	return TILES[W_OFF[w] + y * ww + x];
 }
 
 // terrain as it stands now: a felled tree shows its stump until it regrows
 int tile_now(int w, int x, int y) {
-	if (x < 0 || y < 0 || x >= W_W[w] || y >= W_H[w]) { return tile_at(w, x, y); }
-	int i = W_OFF[w] + y * W_W[w] + x;
+	int ww = W_W[w];
+	if (x < 0 || y < 0 || x >= ww || y >= W_H[w]) { return tile_at(w, x, y); }
+	int i = W_OFF[w] + y * ww + x;
 	int t = TILES[i];
 	if (REGROW[i] > TICK) {
 		int after = TILES_DEF[t].after;
@@ -41,7 +43,7 @@ void fill_rect(int w, int x0, int y0, int x1, int y1, int t) {
 void fill_disc(int w, int cx, int cy, int r, int t) {
 	for (int y = cy - r; y <= cy + r; ++y) {
 		for (int x = cx - r; x <= cx + r; ++x) {
-			if (dist2(x, y, cx, cy) <= r * r + r) { set_tile(w, x, y, t); }
+			if (math::distance_squared(x, y, cx, cy) <= r * r + r) { set_tile(w, x, y, t); }
 		}
 	}
 }
@@ -51,7 +53,7 @@ array<int> find_spot(int w, int x0, int y0, int maxr, int mask) {
 	for (int r = 0; r <= maxr; ++r) {
 		for (int dy = -r; dy <= r; ++dy) {
 			for (int dx = -r; dx <= r; ++dx) {
-				if (iabs(dx) != r && iabs(dy) != r) { continue; }
+				if (math::abs(dx) != r && math::abs(dy) != r) { continue; }
 				int x = x0 + dx;
 				int y = y0 + dy;
 				if (!in_world(w, x, y)) { continue; }
@@ -71,8 +73,8 @@ void carve_road(int w, int ax, int ay, int bx, int by, int road) {
 	int guard = 0;
 	while ((x != bx || y != by) && guard < 600) {
 		guard = guard + 1;
-		int dx = isign(bx - x);
-		int dy = isign(by - y);
+		int dx = math::sign(bx - x);
+		int dy = math::sign(by - y);
 		if (dx != 0 && dy != 0) {
 			if (rnd(2) == 0) { dx = 0; } else { dy = 0; }
 		}
@@ -254,8 +256,8 @@ void gen_overworld() {
 			if (t == T_DEEP) { break; }
 			set_tile(w, x, y, step % 7 == 0 ? T_DEEP : T_SHALLOW);
 			if (rnd(3) == 0) { dir = (dir + rnd(3) + 7) % 8; }
-			x = iclamp(x + DX[dir], 1, ww - 2);
-			y = iclamp(y + DY[dir], 1, hh - 2);
+			x = math::clamp(x + DX[dir], 1, ww - 2);
+			y = math::clamp(y + DY[dir], 1, hh - 2);
 		}
 	}
 	// Swampton, near the middle
@@ -325,8 +327,8 @@ void gen_overworld() {
 		int ang = (g - 1) * 60 + 30;
 		int gx = px + math::itrunc(math::cos(ang * 0.0174533) * 26.0);
 		int gy = py + math::itrunc(math::sin(ang * 0.0174533) * 19.0);
-		gx = iclamp(gx, 4, ww - 5);
-		gy = iclamp(gy, 4, hh - 5);
+		gx = math::clamp(gx, 4, ww - 5);
+		gy = math::clamp(gy, 4, hh - 5);
 		fill_disc(w, gx, gy, 2, T_STONEFLOOR);
 		add_gate(w, gx, gy, g);
 		carve_road(w, px, py + 2, gx, gy + 3, T_DIRT);
@@ -378,7 +380,7 @@ void boss_lair(int w, int x, int y) {
 	if (boss >= 0) { add_spawner(w, x, y, boss, 1, 3, 3000); }
 }
 
-void spawners_by_pool(int w, array<string> pool, int count, int mask, int maxn, int delay) {
+void spawners_by_pool(int w, const array<string>& pool, int count, int mask, int maxn, int delay) {
 	int ww = W_W[w];
 	int hh = W_H[w];
 	for (int s = 0; s < count; ++s) {
@@ -556,10 +558,10 @@ void cave_corridor(int w, int ax, int ay, int bx, int by, int floor) {
 	while ((x != bx || y != by) && guard < 800) {
 		guard = guard + 1;
 		if (rnd(3) == 0) { x = x + rnd_range(-1, 1); }
-		else if (rnd(2) == 0) { x = x + isign(bx - x); }
-		else { y = y + isign(by - y); }
-		x = iclamp(x, 1, W_W[w] - 2);
-		y = iclamp(y, 1, W_H[w] - 2);
+		else if (rnd(2) == 0) { x = x + math::sign(bx - x); }
+		else { y = y + math::sign(by - y); }
+		x = math::clamp(x, 1, W_W[w] - 2);
+		y = math::clamp(y, 1, W_H[w] - 2);
 		set_tile(w, x, y, floor);
 		set_tile(w, x + 1, y, floor);
 	}
@@ -664,8 +666,8 @@ void gen_cloudreach() {
 			int guard = 0;
 			while ((x != ix[k] || y != iy[k]) && guard < 300) {
 				guard = guard + 1;
-				if (x != ix[k] && (y == iy[k] || rnd(2) == 0)) { x = x + isign(ix[k] - x); }
-				else { y = y + isign(iy[k] - y); }
+				if (x != ix[k] && (y == iy[k] || rnd(2) == 0)) { x = x + math::sign(ix[k] - x); }
+				else { y = y + math::sign(iy[k] - y); }
 				if (tile_at(w, x, y) == T_SKY) { set_tile(w, x, y, T_RAINBOW); }
 			}
 		}

@@ -21,7 +21,7 @@ int relics_held(int slot) {
 
 // progress toward the goal (for the journal and turn-in)
 int quest_progress(int slot, int q) {
-	QuestDef d = QUESTS[q];
+	const QuestDef& d = QUESTS[q];
 	Character& c = CHARS[slot];
 	if (q == Q_SIX_SCALES) { return relics_held(slot); }
 	if (d.type == 1) { return pack_count(slot, d.target); }
@@ -54,7 +54,7 @@ void quest_bump(int slot, int q, int by) {
 void quest_on_kill(int slot, int kind) {
 	quest_ensure(slot);
 	for (int q = 0; q < QUESTS.size(); ++q) {
-		QuestDef d = QUESTS[q];
+		const QuestDef& d = QUESTS[q];
 		if ((d.type == 0 || d.type == 2) && d.target == kind) { quest_bump(slot, q, 1); }
 	}
 }
@@ -87,7 +87,7 @@ int quest_offer(int slot, int role) {
 	quest_ensure(slot);
 	Character& c = CHARS[slot];
 	for (int q = 0; q < QUESTS.size(); ++q) {
-		QuestDef d = QUESTS[q];
+		const QuestDef& d = QUESTS[q];
 		if (d.giver != role || c.quest_stage[q] != 0) { continue; }
 		if (d.needs >= 0 && c.quest_stage[d.needs] != 99) { continue; }
 		return q;
@@ -100,7 +100,7 @@ void quest_talk(int slot, int role) {
 	quest_ensure(slot);
 	Character& c = CHARS[slot];
 	for (int q = 0; q < QUESTS.size(); ++q) {
-		QuestDef d = QUESTS[q];
+		const QuestDef& d = QUESTS[q];
 		if (d.giver != role || !quest_ready(slot, q)) { continue; }
 		if (d.type == 1) {
 			int item = q == Q_SIX_SCALES ? -1 : d.target;

@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snapshots &amp; Engine Cloning — JaiScript docs</title>
+<meta name="description" content="engine::snapshot(), snapshot_execute(), opt-in script snapshot() scopes, rollback lifecycle hooks, measured 60-frame sliding rings, and engine::clone() for independent worker threads.">
+<meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="JaiScript docs">
+<meta property="og:title" content="Snapshots &amp; Engine Cloning — JaiScript docs">
+<meta property="og:description" content="engine::snapshot(), snapshot_execute(), opt-in script snapshot() scopes, rollback lifecycle hooks, measured 60-frame sliding rings, and engine::clone() for independent worker threads.">
+<meta property="og:image" content="https://jaiscript.com/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://jaiscript.com/assets/og-card.png">
+<link rel="canonical" href="https://jaiscript.com/embedding/23-snapshot-and-clone.html">
+<meta property="og:url" content="https://jaiscript.com/embedding/23-snapshot-and-clone.html">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&amp;family=Chakra+Petch:wght@500;600;700&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap">
+<link rel="stylesheet" href="../assets/style.css">
+<script>(function(){var t=null;try{t=localStorage.getItem("jai-theme")}catch(e){}
+if(!t)t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";
+document.documentElement.setAttribute("data-theme",t);}())</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html" class="active" aria-current="page">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
+<div class="header-tools">
+<div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
+<a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
+<button id="theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">&#9681;</button>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Embedding<span class="sidebar-current">Snapshots &amp; Engine Cloning</span></summary><ol class="chapter-list"><li><a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a></li><li><a href="../embedding/02-dynamic-binder.html">dynamic_binder: Binding C++ Classes</a></li><li><a href="../embedding/03-backends.html">Backends: Interpreter vs VM</a></li><li><a href="../embedding/04-jaibite.html">jaibite: Parse Once, Ship Precompiled</a></li><li><a href="../embedding/05-safety-rails.html">Safety Rails</a></li><li><a href="../embedding/06-static-checking.html">Static Checking</a></li><li><a href="../embedding/07-hot-reload.html">Hot Reload</a></li><li><a href="../embedding/08-serialization.html">Serialization</a></li><li><a href="../embedding/09-coroutine-hosting.html">Coroutine Hosting</a></li><li><a href="../embedding/10-signals-properties.html">Signals &amp; Observable Properties</a></li><li><a href="../embedding/11-performance.html">Performance for Hosts</a></li><li><a href="../embedding/12-debugging.html">Debugging</a></li><li><a href="../embedding/13-script-extensible.html">Script-Extensible Objects: extend</a></li><li><a href="../embedding/14-language-server.html">Editor Support: the Language Server</a></li><li><a href="../embedding/15-math-adapters.html">Math Adapters: Host Vector Types</a></li><li><a href="../embedding/16-thread-pool.html">Thread Pool for Host Work</a></li><li><a href="../embedding/17-host-api.html">Host API in Depth</a></li><li><a href="../embedding/18-build-integration.html">Building JaiScript into a Host</a></li><li><a href="../embedding/19-jai-spider.html">jai_spider: a Web Application Host</a></li><li><a href="../embedding/20-foundry.html">Foundry: Testing a Host</a></li><li><a href="../embedding/21-visual-studio.html">Visual Studio, Step by Step</a></li><li><a href="../embedding/22-profiler.html">The Script Profiler</a></li><li class="current"><a href="../embedding/23-snapshot-and-clone.html" aria-current="page">Snapshots &amp; Engine Cloning</a><ol class="page-toc" data-page-toc></ol></li></ol></details></aside>
+<script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
+var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
+<main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span><a href="index.html">Embedding</a><span class="sep" aria-hidden="true">/</span>23</nav><article class="chapter"><h1 id="snapshots-and-engine-cloning">Snapshots &amp; Engine Cloning<a class="hlink" href="#snapshots-and-engine-cloning" aria-label="link">&#8203;</a></h1>
+<p><code>engine::snapshot()</code> opens a checkpoint of everything the engine's scripts have made: rolling it back undoes what they did since. <code>engine::clone()</code> copies a loaded engine, one copy for each worker thread. Both behave the same on the VM and the interpreter, and an engine that uses neither pays nothing.</p>
+
+<h2 id="opening-a-snapshot">Opening a snapshot from C++<a class="hlink" href="#opening-a-snapshot" aria-label="link">&#8203;</a></h2>
+<div class="codeblock cb-cpp" data-sample="snapshot-basic"><span class="cb-label">C++</span><pre><code class="lang-cpp">auto eng = jai::engine::make();
+eng-&gt;execute("int counter = 0; array&lt;int&gt; items = [1, 2];");
+
+{
+    auto scope = eng-&gt;snapshot();              // [[nodiscard]] RAII checkpoint
+    eng-&gt;execute("counter = 99; items.push(3);");
+    // leaving scope (or scope.rollback()) restores mutable state
+}
+std::cout &lt;&lt; "after rollback: " &lt;&lt; eng-&gt;get_variable("counter").as_int()
+          &lt;&lt; " len=" &lt;&lt; eng-&gt;execute("items.size()").as_int() &lt;&lt; "\n";
+
+{
+    auto scope = eng-&gt;snapshot();
+    eng-&gt;execute("counter = 5;");
+    scope.discard();                           // keep mutations, drop checkpoint
+}
+std::cout &lt;&lt; "after discard: " &lt;&lt; eng-&gt;get_variable("counter").as_int() &lt;&lt; "\n";
+
+jai::held_value answer = eng-&gt;snapshot_execute("counter = 42; counter * 2;");
+std::cout &lt;&lt; "snapshot_execute: " &lt;&lt; answer.as_int()
+          &lt;&lt; " counter=" &lt;&lt; eng-&gt;get_variable("counter").as_int() &lt;&lt; "\n";</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">after rollback: 0 len=2
+after discard: 5
+snapshot_execute: 84 counter=5</code></pre></div>
+<ul>
+<li><strong>The scope</strong> is a move-only, <code>[[nodiscard]]</code> <code>jai::snapshot_scope</code>. Leaving it, by an exception too, rolls back, as <code>rollback()</code> does at once. <code>discard()</code> drops the checkpoint and keeps the changes. Neither throws in C++.</li>
+<li><strong>Scopes nest.</strong> An inner rollback leaves the outer scope's changes alone; an outer one rolls back the scopes inside it first. <code>discard()</code> works in any order: the newest first for nested transactions, the oldest first for a sliding ring of frames.</li>
+<li><strong>Asking never throws:</strong> <code>active()</code>, <code>expired()</code>, <code>status()</code> (<code>active</code>, <code>rolled_back</code>, <code>discarded</code>, <code>expired_program_changed</code>), <code>hook_error_count()</code> and <code>last_hook_error()</code>.</li>
+<li><strong>A scope may outlive its engine.</strong> It then reports <code>rolled_back</code>, and its calls do nothing.</li>
+<li><strong><code>snapshot_execute</code></strong> runs a text, copies its value out and rolls back. A reference gives a copy of what it names. A closure, a coroutine, a <code>weak_ptr</code>, a <code>snapshot_scope</code> or an instance of a class the text itself declared throws a <code>runtime_error</code>.</li>
+<li><strong>Parallel regions.</strong> A region may run inside an open scope. No scope is opened, discarded or rolled back while one runs.</li>
+</ul>
+
+<h2 id="script-rollback-scopes">Opt-in rollback scopes in script<a class="hlink" href="#script-rollback-scopes" aria-label="link">&#8203;</a></h2>
+<p>Scripts get <code>snapshot()</code> and the class <code>snapshot_scope</code> from <code>jai::stdlib::register_rollback(engine)</code> (<code>&lt;jaiscript/stdlib/rollback.hpp&gt;</code>); <code>register_all</code> leaves them out. The standalone runner and the browser's <a href="../play/index.html">Play page</a> register them.</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">int hp = 100;
+array&lt;int&gt; log = [1];
+
+void simulate_with_ring() {
+    array&lt;snapshot_scope&gt; ring = [];
+    for (int f = 0; f &lt; 4; ++f) {
+        if (ring.size() == 3) {
+            ring[0].discard();   // confirm oldest frame
+            ring.remove(0);
+        }
+        ring.push(snapshot());   // checkpoint program state into local ring
+        hp -= 10;
+        log.push(hp);
+    }
+    print("before rewind: hp=", hp, " log=", log);
+
+    ring[0].rollback();          // rewind 3 frames; local ring stays intact
+    ring.clear();
+    print("after rewind:  hp=", hp, " log=", log);
+}
+
+simulate_with_ring();</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">before rewind: hp=60 log=[1, 90, 80, 70, 60]
+after rewind:  hp=90 log=[1, 90]</code></pre></div>
+<ul>
+<li><strong>Program state rewinds, a function's locals do not.</strong> Program state is the globals, namespace variables, class statics and static locals, with everything reachable from them. The ring, a log of the inputs and the view of a replay belong in locals, as above.</li>
+<li><strong>A <code>snapshot_scope</code> lives in a function.</strong> As the type of a global, a namespace variable or a <code>static</code> field, alone or in a container or handle, it is a load error, under <code>[[warn_mode]]</code> too. Instance fields, captures and <code>var</code> containers may hold one.</li>
+<li><strong>No class changes under a snapshot.</strong> Declaring a class again raises <code>Cannot redefine class 'C' while a snapshot is open</code>. New classes, enums, functions, namespaces and imports may be declared. A rollback between the host's executes removes them. Declared while a script runs, they stay and expire the older snapshots: <code>s.expired()</code> is true and <code>s.rollback()</code> raises <code>Cannot rewind past a change to the program</code>.</li>
+<li><strong>A scope does not save</strong> (<code>Cannot serialize a snapshot_scope</code>), and <code>engine::clone()</code> refuses one, a spent one too.</li>
+</ul>
+
+<h2 id="what-is-isolated-and-boundaries">What a rollback restores<a class="hlink" href="#what-is-isolated-and-boundaries" aria-label="link">&#8203;</a></h2>
+<ul>
+<li><strong>Variables:</strong> every global, namespace variable, class static and static local, and whether a static local had been set.</li>
+<li><strong>What they reach,</strong> or a host's <code>jai::held_value</code> does: arrays, maps, objects, closures and their captures, each in place, so handles and shared captures stay shared and <code>reflect::instances()</code> keeps its order.</li>
+<li><strong>References.</strong> One to a surviving element reads the restored value. One to an element that is gone raises when it is used, and stays cut off when a rollback brings the element back: take it again.</li>
+<li><strong>Signals.</strong> A named script receiver connected, replaced or disconnected inside the scope is as it was.</li>
+<li><strong>Coroutines.</strong> One made inside the scope ends without running a destructor. One suspended before it stands at the same <code>yield</code> again, with the same locals. Where that cannot be rebuilt (paused inside an expression or a <code>catch</code> block, or after its body declared a function, class, enum or namespace) <code>snapshot()</code> refuses: <a href="../reference/errors.html#err-snapshot-coroutine-frame"><code>Cannot snapshot coroutine 'f': its paused frame cannot be snapshotted</code></a>.</li>
+<li><strong>Runs.</strong> A <code>script_run</code> started inside the scope is cancelled. One started before it keeps its place, as a function's locals do.</li>
+<li><strong>Held values.</strong> A <code>jai::held_value</code> made inside the scope throws <code>Value outlived its snapshot.</code> when it is read afterwards.</li>
+<li><strong>Not undone:</strong> files, databases, network calls, output, and the fields of C++ objects, whether a method, a property or a bound <code>=</code> wrote them. An <code>on_rollback_update()</code> on the bound class can bring those fields back into line.</li>
+</ul>
+<p>Destructors run when they would without a snapshot:</p>
+<ul>
+<li>An open snapshot delays no <code>~T()</code>, adds nothing to <code>use_count()</code> and keeps no <code>weak_ptr</code> alive. An object that died inside the scope and is brought back runs its <code>~T()</code> again when it dies again.</li>
+<li>An object made inside the scope and undone runs no <code>~T()</code>. A class that has to let go of something outside the engine declares <code>on_rollback_destroy()</code>.</li>
+<li>A C++ object held by a <code>std::shared_ptr</code> lives until the last snapshot that saw it ends, so its C++ destructor runs then.</li>
+</ul>
+
+<h2 id="rollback-lifecycle-hooks">Rollback lifecycle hooks<a class="hlink" href="#rollback-lifecycle-hooks" aria-label="link">&#8203;</a></h2>
+<p>An object that stands for something outside the engine by its id (a playing sound, a particle emitter, a row in a host table) follows a rollback with up to three hooks:</p>
+<div class="codeblock cb-cpp" data-sample="snapshot-hooks"><span class="cb-label">C++</span><pre><code class="lang-cpp">auto eng = jai::engine::make();
+jai::stdlib::register_all(eng);
+eng-&gt;add_function("log", [e = eng.get()](const std::string&amp; msg) {
+    std::cout &lt;&lt; msg &lt;&lt; " (rolling_back=" &lt;&lt; (e-&gt;rolling_back() ? "true" : "false") &lt;&lt; ")\n";
+});
+eng-&gt;execute(R"(
+    class Sound {
+        int id = 0;
+        int vol = 10;
+        Sound(int i, int v) { id = i; vol = v; }
+        void on_rollback_destroy() { log("stop:" + to_string(id)); }
+        void on_rollback_create()  { log("restart:" + to_string(id)); }
+        void on_rollback_update(const Sound&amp; prev) {
+            log("vol:" + to_string(id) + " " + to_string(prev.vol) + "-&gt;" + to_string(vol));
+        }
+    }
+    array&lt;Sound&gt; playing = [Sound(1, 10), Sound(2, 20)];
+)");
+{
+    auto scope = eng-&gt;snapshot();
+    eng-&gt;execute("playing[0].vol = 80; playing.remove(1); playing.push(Sound(3, 30));");
+    scope.rollback();
+}</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">stop:3 (rolling_back=true)
+restart:2 (rolling_back=true)
+vol:1 80-&gt;10 (rolling_back=true)</code></pre></div>
+<div class="tablewrap"><table><thead><tr><th>Hook</th><th>Runs</th><th>On</th></tr></thead><tbody>
+<tr><td><code>on_rollback_destroy()</code></td><td>before the state is restored; what it writes to program state is undone too</td><td>every instance made inside the scope, newest first, the derived class's before its base's</td></tr>
+<tr><td><code>on_rollback_create()</code></td><td>after; what it writes stays, such as the id of the sound it starts again</td><td>every instance that died inside the scope and is back, oldest first, the base's before the derived class's</td></tr>
+<tr><td><code>on_rollback_update()</code> or <code>on_rollback_update(const T&amp; prev)</code></td><td>after; what it writes stays</td><td>every other instance whose fields the rollback changed; <code>prev</code> is the object as it was before</td></tr>
+</tbody></table></div>
+<ul>
+<li><strong>A field changed</strong> when its value did: containers and class values compare by contents, handles by identity. An object behind a handle gets its own hook.</li>
+<li><strong>A local that still holds an undone object</strong> may use it. The object's <code>on_rollback_destroy()</code> has run, and its <code>~T()</code> does not.</li>
+<li><strong>An exception that leaves the scope survives the rollback</strong>, with its object and what only that object reaches: no <code>on_rollback_destroy()</code>, fields intact, <code>~T()</code> when the <code>catch</code> ends. So does one a host function catches inside the scope and keeps. What the exception's object reaches through restored objects is cut off, and a coroutine made inside the scope ends. An exception a script catches inside the scope is undone with the rest.</li>
+<li><strong>C++ classes</strong> take part as well: <code>dynamic_binder&lt;T&gt;</code> binds member functions of these names by itself, for a bound class and for the C++ base of a script class. <code>eng.rolling_back()</code> is true throughout. A C++ object made inside the scope runs its hook and then its destructor; one that was dropped and is back runs <code>on_rollback_create()</code> and no constructor.</li>
+<li><strong>Inside a hook</strong> no scope is opened, discarded or rolled back (<code>Cannot open, discard, or roll back a snapshot inside a rollback hook</code>). An error a hook raises is counted (<code>scope.hook_error_count()</code>, <code>scope.last_hook_error()</code>) and the rollback goes on.</li>
+<li><strong>Cost.</strong> A class that declares no hook pays nothing. One that does is stored in an array as separate objects, as a class with a <code>~T()</code> is.</li>
+</ul>
+
+<h2 id="budgets-and-memory-caps">Budgets and memory caps<a class="hlink" href="#budgets-and-memory-caps" aria-label="link">&#8203;</a></h2>
+<p>Snapshots, rollbacks and hooks spend from the running entry's execution and step budgets, and what a snapshot keeps counts toward <code>engine::memory_cap()</code> until it ends. When the unwind of a budget or memory-cap overrun rolls a scope back, no script hook runs; C++ destructors do.</p>
+
+<h2 id="measured-60-frame-rollback-rings">What a snapshot costs<a class="hlink" href="#measured-60-frame-rollback-rings" aria-label="link">&#8203;</a></h2>
+<p>Opening a snapshot copies the mutable program state, and each open snapshot keeps its copy. The script between two snapshots runs at its full speed. With 10,000 objects of four fields, an array of 100,000 ints and a map of 1,000 entries, a 60-frame ring takes about 0.6 ms a frame to open a snapshot and 0.2 ms to discard one, and winding back six frames takes about 3 ms (the runner, Windows x64). Keep what never changes <code>const</code> or on the host's side, so a frame copies only what the simulation writes.</p>
+<p><code>examples/rollback_duel/</code> is a fighting game that winds back frame by frame, also on the <a href="../play/index.html#rollback_duel">Play page</a>. With <code>--smoke</code> it plays a match in which four inputs arrive six frames late, rolls back for each and compares the final state with a match where they came in time:</p>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell">build/bin/jaiscript examples/rollback_duel/rollback_duel.jai
+build/bin/jaiscript examples/rollback_duel/rollback_duel.jai -- --smoke</code></pre></div>
+
+<h2 id="cloning-a-loaded-engine">Cloning a loaded engine<a class="hlink" href="#cloning-a-loaded-engine" aria-label="link">&#8203;</a></h2>
+<p>An engine runs on one thread at a time. To run the same program on several, load it once and clone the engine for each worker:</p>
+<div class="codeblock cb-cpp" data-sample="snapshot-clone"><span class="cb-label">C++</span><pre><code class="lang-cpp">auto register_host = [](jai::engine&amp; e) {
+    jai::stdlib::register_all(e);
+    e.add_function("host_double", [](jai::script_int x) { return x * 2; });
+};
+
+auto proto = jai::engine::make();
+proto-&gt;on_clone(register_host);
+register_host(*proto);
+proto-&gt;execute("int base = 10; int compute(int n) { return host_double(base + n); }");
+
+auto worker_a = proto-&gt;clone();
+auto worker_b = proto-&gt;clone();
+proto.reset();                                 // clones are independent of prototype
+
+worker_a-&gt;execute("base = 20;");
+std::cout &lt;&lt; "a=" &lt;&lt; worker_a-&gt;execute("compute(3)").as_int()
+          &lt;&lt; " b=" &lt;&lt; worker_b-&gt;execute("compute(3)").as_int() &lt;&lt; "\n";</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">a=46 b=26</code></pre></div>
+<ul>
+<li><strong>Host functions and classes</strong> often capture their <code>engine*</code>, so a clone registers them again: the function given to <code>on_clone(fn)</code>, or to <code>clone(fn)</code>, runs on the new engine before the script state is copied.</li>
+<li><strong>What is copied:</strong> the parsed and checked program, the limits, and all script state, with its sharing, its cycles, its <code>weak_ptr</code>s and the order of <code>reflect::instances()</code>. A <code>weak_ptr</code> to an object no script state holds is expired in the clone. The VM compiles each function again when the clone first uses it.</li>
+<li><strong>C++ objects in script state</strong> are copied only in a way their class was given, since one may hold a callback or a handle of the first engine. The library's own value classes (dates, <code>random</code>, <code>image</code>, <code>spider::response</code> and the like) have one.</li>
+</ul>
+<div class="tablewrap"><table><thead><tr><th>For a class of yours</th><th>How its objects are cloned</th></tr></thead><tbody>
+<tr><td><code>.clone_by_copy()</code> in the binder chain</td><td>with the C++ copy constructor</td></tr>
+<tr><td><code>.engine_clone_function(fn)</code> in the chain</td><td>by <code>fn(const T&amp; source, jai::engine&amp; target)</code>, which returns a <code>std::shared_ptr&lt;T&gt;</code></td></tr>
+<tr><td><code>eng-&gt;set_clone_function&lt;T&gt;("T", fn)</code></td><td>the same, for a class already bound</td></tr>
+</tbody></table></div>
+<p><code>clone()</code> throws a <code>runtime_error</code> inside a parallel region, when script state reaches a live coroutine handle or a <code>snapshot_scope</code>, and when a C++ object's class is not registered on the new engine, was given no way to clone, or has an <code>fn</code> that returned no object.</p>
+
+<nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../embedding/22-profiler.html"><span>&larr; previous</span>The Script Profiler</a><a class="next" rel="next" href="../play/index.html"><span>next &middot; demos &rarr;</span>Demos</a></nav></article>
+</main>
+</div>
+<footer class="site-footer">
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
+</footer>
+<script src="../assets/search-index.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

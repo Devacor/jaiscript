@@ -141,6 +141,67 @@ public:
             check_throws([&]() { eng->execute("e.f();"); });          // below the window
             check_throws([&]() { eng->execute("e.f(1, 2, 3);"); });   // above the window
         });
+
+        test("a_site_tells_an_object_from_a_handle_to_one", [&]() {
+            auto eng = make_engine();
+            eng->execute(R"(
+                class A { int v = 1; } class B : A {}
+                int f(A a) { return 1; } int f(shared_ptr<A> a) { return 2; }
+                int g(shared_ptr<A> a) { return 2; } int g(var a) { return 1; }
+                class P {
+                    int f(A a) { return 1; } int f(shared_ptr<A> a) { return 2; }
+                    string own(array<var>& vs) { string s = ""; for (int i = 0; i < vs.size(); ++i) { var v = vs[i]; s += `${f(v)}`; } return s; }
+                }
+                string calls() {
+                    array<var> vs = [A(), make_shared<A>(), B(), make_shared<B>(), A()];
+                    P p; string s = "";
+                    for (int i = 0; i < vs.size(); ++i) { var v = vs[i]; s += `${f(v)}${g(v)}${p.f(v)} `; }
+                    return s + p.own(vs);
+                }
+            )");
+            check_eq(std::string("111 222 111 222 111 12121"), eng->execute("calls()").as<std::string>());
+        });
+
+        // f(v), p.f(v) and h.f(v) over a var take the overload its value takes as the program stands at the call
+        test("a_site_asks_again_which_overload_a_var_takes_once_a_definition_moved", [&]() {
+            auto eng = make_engine();
+            eng->execute(R"(
+                class A { int v = 1; }
+                class P { int f(int x) { return 1; } int f(string x) { return 2; } int f(A x) { return 3; } string own(var v) { return `${f(v)}`; } }
+                int f(int x) { return 1; } int f(string x) { return 2; } int f(A x) { return 3; }
+                P p; shared_ptr<P> h = make_shared<P>();
+                string calls() {
+                    array<var> vs = [1, "s", A(), 2.5]; string s = "";
+                    for (int turn = 0; turn < 3; ++turn) {
+                        for (var& v : vs) {
+                            try { s += `${f(v)}`; } catch (e) { s += "x"; }
+                            try { s += `${p.f(v)}${h.f(v)}${p.own(v)} `; } catch (e) { s += "x "; }
+                        }
+                    }
+                    return s;
+                }
+            )");
+            const auto thrice = [](const std::string& turn) { return turn + turn + turn; };
+            const auto calls = [&](const std::string& declared) { return eng->execute(declared + " calls();").as<std::string>(); };
+            check_eq(thrice("1111 2222 3333 xx "), calls(""), "as declared");
+            check_eq(thrice("1111 2222 3333 4x "), calls("int f(float x) { return 4; }"), "an overload added by a later run");
+            check_eq(thrice("1555 2666 3777 4888 "), calls("class P { int f(int x) { return 5; } int f(string x) { return 6; } int f(A x) { return 7; } int f(float x) { return 8; } "
+                                                          "string own(var v) { return `${f(v)}`; } } p = P(); h = make_shared<P>();"), "the class declared again");
+            check_eq(thrice("9555 2666 3777 4888 "), calls("int f(int x) { return 9; }"), "a function declared again");
+        });
+
+        test("a_site_that_kept_an_overload_holds_no_argument_of_its_calls", [&]() {
+            auto eng = make_engine();
+            check_eq(std::string("4 5 5"), eng->execute(R"(
+                int dead = 0; class D { ~D() { ++dead; } }
+                int g(D& x) { return 1; } int g(int x) { return 2; } int g(shared_ptr<D> x) { return 3; }
+                class Q { int g(D& x) { return 1; } int g(int x) { return 2; } int g(shared_ptr<D> x) { return 3; } } Q q;
+                void one() { for (int i = 0; i < 4; ++i) { var v = i % 2 == 0 ? D() : make_shared<D>(); g(v); q.g(v); } }
+                one(); string s = `${dead}`;
+                { var v = D(); g(v); q.g(v); v = 3; s += ` ${dead}`; g(v); q.g(v); }
+                s + ` ${dead}`;
+            )").as<std::string>());
+        });
     }
 };
 

@@ -31,8 +31,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html" class="active" aria-current="page">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html" class="active" aria-current="page">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -49,7 +49,7 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <p><a href="index.html">Reference overview</a> &middot; <a href="api-catalog.json" download>Machine-readable catalog</a></p>
 <h2 id="reading-signatures">Reading signatures</h2>
 <p>These signatures use documentation notation, rather than declaration syntax: <code>name(argument: type = default) -&gt; result</code>. <code>T</code>, <code>K</code>, <code>V</code>, and <code>R</code> stand for element, key, value, and callback-result types. <code>number</code> means int or float, <code>text</code> means string or utf8_string, and <code>Self</code> means the receiver&#x27;s text type. An <code>or</code> joins accepted types; it does not introduce a script union type. Optional callback indices appear in brackets. Signal type names describe a host-bound family.</p>
-<p><strong>Effects:</strong> observe reads; copy returns new values; mutate changes the receiver; advance changes a cursor or coroutine; callback may execute script; filesystem, network, output, and audio affect the host environment. Receiver text mutators return text for chaining. Core APIs exist on every engine; stdlib APIs require their registration; runner additions are provided by jaiscript.exe.</p>
+<p><strong>Effects:</strong> observe reads; copy returns new values; mutate changes the receiver; advance changes a cursor or coroutine; callback may execute script; filesystem, network, output, and audio affect the host environment. Core APIs exist on every engine; stdlib APIs require their registration; runner additions are provided by jaiscript.exe.</p>
 <h2 id="sorting-arrays">Sorting arrays</h2>
 <p><code>values.sort()</code> sorts the receiver in place using the language&#x27;s <code>&lt;</code>. A class&#x27;s explicit <code>operator&lt;</code> takes precedence; when absent, <code>operator&lt;=&gt;</code> supplies the comparison with zero. <code>values.sort(predicate)</code> uses a boolean predicate: true means the left item comes before the right. Equal items may be reordered. The receiver method returns no value; <code>array::sort(values[, predicate])</code> returns a sorted copy. Default numeric sorting groups all NaNs last and treats signed zeros as equivalent; an explicit predicate supplies its own ordering.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">array&lt;int&gt; values = [3, 1, 2];
@@ -83,8 +83,8 @@ print(to_json(array::fill(xs, 0)), &quot; &quot;, to_json(xs));</code></pre></di
 print(to_json(array::filter(xs, x =&gt; x &gt; 2)), &quot; &quot;, to_json(xs));</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">[3,4] [1,2,3,4]</code></pre></div>
 </div>
-<div class="api-entry" data-provider="core" data-search="array::map(values: array&lt;t&gt;, callback: function(t[, int]) -&gt; r) -&gt; array&lt;r&gt; copy; callback a declared callback return type r gives array&lt;r&gt;; an undeclared return gives an array of the results&#x27; type when they all share one, and array&lt;var&gt; when they differ. reference callbacks can mutate input elements. every engine"><h3 id="api-9fd5cdd885a3"><code>array::map(values: array&lt;T&gt;, callback: function(T[, int]) -&gt; R) -&gt; array&lt;R&gt;</code></h3><p><strong>Every engine</strong> &middot; copy; callback</p>
-<p>A declared callback return type R gives array&lt;R&gt;; an undeclared return gives an array of the results&#x27; type when they all share one, and array&lt;var&gt; when they differ. Reference callbacks can mutate input elements.</p>
+<div class="api-entry" data-provider="core" data-search="array::map(values: array&lt;t&gt;, callback: function(t[, int]) -&gt; r) -&gt; array&lt;r&gt; copy; callback a declared callback return type r gives array&lt;r&gt;. with none declared the array itself carries no element type: an auto declared from it takes the type its values share, or is an array&lt;var&gt; when they differ, and a var holds it as it is and takes any element. reference callbacks can mutate input elements. every engine"><h3 id="api-9fd5cdd885a3"><code>array::map(values: array&lt;T&gt;, callback: function(T[, int]) -&gt; R) -&gt; array&lt;R&gt;</code></h3><p><strong>Every engine</strong> &middot; copy; callback</p>
+<p>A declared callback return type R gives array&lt;R&gt;. With none declared the array itself carries no element type: an auto declared from it takes the type its values share, or is an array&lt;var&gt; when they differ, and a var holds it as it is and takes any element. Reference callbacks can mutate input elements.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">array&lt;int&gt; xs = [1, 2, 3];
 auto labels = array::map(xs, [](int x) -&gt; string { return &quot;#&quot; + to_string(x); });
 print(to_json(labels), &quot; &quot;, to_json(xs));</code></pre></div>
@@ -333,6 +333,12 @@ print(to_json(xs));</code></pre></div>
 <div class="api-entry" data-provider="stdlib" data-search="atomic&lt;bool&gt;.store(value: bool) -&gt; void mutate writes the value in one atomic step; a = value is the same store. register_atomics()"><h3 id="api-7d305608531f"><code>atomic&lt;bool&gt;.store(value: bool) -&gt; void</code></h3><p><strong>register_atomics()</strong> &middot; mutate</p>
 <p>Writes the value in one atomic step; a = value is the same store.</p>
 </div>
+<div class="api-entry" data-provider="stdlib" data-search="atomic&lt;bool&gt;.to_bool() -&gt; bool observe the value, as load() reads it. register_atomics()"><h3 id="api-93695a18b8ad"><code>atomic&lt;bool&gt;.to_bool() -&gt; bool</code></h3><p><strong>register_atomics()</strong> &middot; observe</p>
+<p>The value, as load() reads it.</p>
+</div>
+<div class="api-entry" data-provider="stdlib" data-search="atomic&lt;bool&gt;.to_string() -&gt; string observe true or false. register_atomics()"><h3 id="api-f0b9524d9286"><code>atomic&lt;bool&gt;.to_string() -&gt; string</code></h3><p><strong>register_atomics()</strong> &middot; observe</p>
+<p>true or false.</p>
+</div>
 </section>
 <section class="api-group"><h2 id="group-atomic-float">atomic&lt;float&gt;</h2>
 <div class="api-entry" data-provider="stdlib" data-search="atomic&lt;float&gt;.compare_exchange(expected: float&amp;, desired: float) -&gt; bool mutate c++&#x27;s compare_exchange_strong: stores desired and yields true when the value equals expected, else writes the value into expected and yields false. register_atomics()"><h3 id="api-e3e5fb82c64a"><code>atomic&lt;float&gt;.compare_exchange(expected: float&amp;, desired: float) -&gt; bool</code></h3><p><strong>register_atomics()</strong> &middot; mutate</p>
@@ -352,6 +358,15 @@ print(to_json(xs));</code></pre></div>
 </div>
 <div class="api-entry" data-provider="stdlib" data-search="atomic&lt;float&gt;.store(value: float) -&gt; void mutate writes the value in one atomic step; a = value is the same store. register_atomics()"><h3 id="api-90516b3dd01d"><code>atomic&lt;float&gt;.store(value: float) -&gt; void</code></h3><p><strong>register_atomics()</strong> &middot; mutate</p>
 <p>Writes the value in one atomic step; a = value is the same store.</p>
+</div>
+<div class="api-entry" data-provider="stdlib" data-search="atomic&lt;float&gt;.to_bool() -&gt; bool observe whether the value is not 0.0. register_atomics()"><h3 id="api-1add268ee52f"><code>atomic&lt;float&gt;.to_bool() -&gt; bool</code></h3><p><strong>register_atomics()</strong> &middot; observe</p>
+<p>Whether the value is not 0.0.</p>
+</div>
+<div class="api-entry" data-provider="stdlib" data-search="atomic&lt;float&gt;.to_float() -&gt; float observe the value, as load() reads it. register_atomics()"><h3 id="api-3174d95d9222"><code>atomic&lt;float&gt;.to_float() -&gt; float</code></h3><p><strong>register_atomics()</strong> &middot; observe</p>
+<p>The value, as load() reads it.</p>
+</div>
+<div class="api-entry" data-provider="stdlib" data-search="atomic&lt;float&gt;.to_string() -&gt; string observe the value as text, as to_string(float) writes it. register_atomics()"><h3 id="api-beafd5d9fddb"><code>atomic&lt;float&gt;.to_string() -&gt; string</code></h3><p><strong>register_atomics()</strong> &middot; observe</p>
+<p>The value as text, as to_string(float) writes it.</p>
 </div>
 </section>
 <section class="api-group"><h2 id="group-atomic-int">atomic&lt;int&gt;</h2>
@@ -381,6 +396,15 @@ print(to_json(xs));</code></pre></div>
 </div>
 <div class="api-entry" data-provider="stdlib" data-search="atomic&lt;int&gt;.store(value: int) -&gt; void mutate writes the value in one atomic step; a = value is the same store. register_atomics()"><h3 id="api-d06dd6f13ac2"><code>atomic&lt;int&gt;.store(value: int) -&gt; void</code></h3><p><strong>register_atomics()</strong> &middot; mutate</p>
 <p>Writes the value in one atomic step; a = value is the same store.</p>
+</div>
+<div class="api-entry" data-provider="stdlib" data-search="atomic&lt;int&gt;.to_bool() -&gt; bool observe whether the value is not 0. register_atomics()"><h3 id="api-434683ed1740"><code>atomic&lt;int&gt;.to_bool() -&gt; bool</code></h3><p><strong>register_atomics()</strong> &middot; observe</p>
+<p>Whether the value is not 0.</p>
+</div>
+<div class="api-entry" data-provider="stdlib" data-search="atomic&lt;int&gt;.to_int() -&gt; int observe the value, as load() reads it. register_atomics()"><h3 id="api-6fa12413f95d"><code>atomic&lt;int&gt;.to_int() -&gt; int</code></h3><p><strong>register_atomics()</strong> &middot; observe</p>
+<p>The value, as load() reads it.</p>
+</div>
+<div class="api-entry" data-provider="stdlib" data-search="atomic&lt;int&gt;.to_string() -&gt; string observe the value as text. register_atomics()"><h3 id="api-18ba2e8217bd"><code>atomic&lt;int&gt;.to_string() -&gt; string</code></h3><p><strong>register_atomics()</strong> &middot; observe</p>
+<p>The value as text.</p>
 </div>
 </section>
 <section class="api-group"><h2 id="group-binary">binary</h2>
@@ -653,8 +677,8 @@ print(where(), &quot; &quot;, debug::stack().size());</code></pre></div>
 </div>
 <div class="api-entry" data-provider="runner" data-search="file::remove(path: string) -&gt; bool filesystem  standalone jaiscript.exe"><h3 id="api-87e573d52c89"><code>file::remove(path: string) -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; filesystem</p>
 </div>
-<div class="api-entry" data-provider="runner" data-search="file::write(path: string, content: string) -&gt; bool filesystem creates missing parent folders. standalone jaiscript.exe"><h3 id="api-3d08db8bfec4"><code>file::write(path: string, content: string) -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; filesystem</p>
-<p>Creates missing parent folders.</p>
+<div class="api-entry" data-provider="runner" data-search="file::write(path: string, content: string) -&gt; bool filesystem creates missing parent folders. false when the file cannot be written, and [[nodiscard]]: check the result, or keep it in the placeholder (auto _ = file::write(path, content);); a statement that drops it fails the load. standalone jaiscript.exe"><h3 id="api-3d08db8bfec4"><code>file::write(path: string, content: string) -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; filesystem</p>
+<p>Creates missing parent folders. False when the file cannot be written, and [[nodiscard]]: check the result, or keep it in the placeholder (auto _ = file::write(path, content);); a statement that drops it fails the load.</p>
 </div>
 </section>
 <section class="api-group"><h2 id="group-global">global</h2>
@@ -749,6 +773,9 @@ print(p.name, &quot; &quot;, p.age);</code></pre></div>
 </div>
 <div class="api-entry" data-provider="core" data-search="parallel_reduce(values: array&lt;t&gt;, init: a, step: function(a, t) -&gt; a, combine: function(a, a) -&gt; a) -&gt; a callback, parallel chunks sized by values.size() alone fold in element order from a copy of init each, then combine left to right in chunk order: the same result on every machine. every engine"><h3 id="api-0ff573305596"><code>parallel_reduce(values: array&lt;T&gt;, init: A, step: function(A, T) -&gt; A, combine: function(A, A) -&gt; A) -&gt; A</code></h3><p><strong>Every engine</strong> &middot; callback, parallel</p>
 <p>Chunks sized by values.size() alone fold in element order from a copy of init each, then combine left to right in chunk order: the same result on every machine.</p>
+</div>
+<div class="api-entry" data-provider="core" data-search="parallel_spinup() -&gt; void configure keeps the pool workers awake for the host&#x27;s spinup window from now (a later call extends it), waking the parked ones, so the parallel regions in it find them awake: nothing with one thread or inside a parallel body. never changes a result. every engine"><h3 id="api-2b0271facf19"><code>parallel_spinup() -&gt; void</code></h3><p><strong>Every engine</strong> &middot; configure</p>
+<p>Keeps the pool workers awake for the host&#x27;s spinup window from now (a later call extends it), waking the parked ones, so the parallel regions in it find them awake: nothing with one thread or inside a parallel body. Never changes a result.</p>
 </div>
 <div class="api-entry" data-provider="core" data-search="parallel_transform(values: array&lt;t&gt;, callback: function(t) -&gt; r, weight: function(t) -&gt; number = default) -&gt; array&lt;r&gt; callback, parallel admission and ordered results follow the parallel contract. every engine"><h3 id="api-ca1e1aead2ea"><code>parallel_transform(values: array&lt;T&gt;, callback: function(T) -&gt; R, weight: function(T) -&gt; number = default) -&gt; array&lt;R&gt;</code></h3><p><strong>Every engine</strong> &middot; callback, parallel</p>
 <p>Admission and ordered results follow the parallel contract.</p>
@@ -904,13 +931,23 @@ print(vformat(pattern, &quot;orc&quot;, 7));</code></pre></div>
 <div class="api-entry" data-provider="core" data-search="template(path: string, names: variable names...) -&gt; web::html execute renders the template file at path, seeing each passed name by reference with its declared type, and the program; every splice html-escaped. a literal path compiles and checks at load; another path at its first render. a render writes at most engine::template_output_limit bytes. every engine (reads the file under the filesystem permission)"><h3 id="api-f26ca47e3461"><code>template(path: string, names: variable names...) -&gt; web::html</code></h3><p><strong>Every engine (reads the file under the filesystem permission)</strong> &middot; execute</p>
 <p>Renders the template file at path, seeing each passed name by reference with its declared type, and the program; every splice HTML-escaped. A literal path compiles and checks at load; another path at its first render. A render writes at most engine::template_output_limit bytes.</p>
 </div>
-<div class="api-entry" data-provider="core" data-search="untrusted_template(path: string, args: map) -&gt; web::html execute renders an untrusted template file over a copy of args, which is the only name it sees; it calls only built-in methods of built-in values and the string::, array:: and map:: functions, always escapes, and writes at most engine::untrusted_template_output_limit bytes. the file is read only from engine::untrusted_template_dirs(): a relative path with no .., the first folder in order that holds it, never through a link out. the untrusted_template permission (on by default)"><h3 id="api-15ba6c420764"><code>untrusted_template(path: string, args: map) -&gt; web::html</code></h3><p><strong>The untrusted_template permission (on by default)</strong> &middot; execute</p>
-<p>Renders an untrusted template file over a copy of args, which is the only name it sees; it calls only built-in methods of built-in values and the string::, array:: and map:: functions, always escapes, and writes at most engine::untrusted_template_output_limit bytes. The file is read only from engine::untrusted_template_dirs(): a relative path with no .., the first folder in order that holds it, never through a link out.</p>
+<div class="api-entry" data-provider="core" data-search="untrusted_template(path: string, args: map) -&gt; web::html execute renders an untrusted template file over a copy of args, which is the only name it sees; it calls only built-in methods of built-in values and the string::, array::, map::, web::attr and web::classes functions, always escapes, and writes at most engine::untrusted_template_output_limit bytes. the file is read only from engine::untrusted_template_dirs(): a relative path with no .., the first folder in order that holds it, never through a link out. the untrusted_template permission (on by default)"><h3 id="api-15ba6c420764"><code>untrusted_template(path: string, args: map) -&gt; web::html</code></h3><p><strong>The untrusted_template permission (on by default)</strong> &middot; execute</p>
+<p>Renders an untrusted template file over a copy of args, which is the only name it sees; it calls only built-in methods of built-in values and the string::, array::, map::, web::attr and web::classes functions, always escapes, and writes at most engine::untrusted_template_output_limit bytes. The file is read only from engine::untrusted_template_dirs(): a relative path with no .., the first folder in order that holds it, never through a link out.</p>
 </div>
 <div class="api-entry" data-provider="core" data-search="untrusted_template_text(text: string, args: map) -&gt; web::html execute untrusted_template over template text instead of a file. the untrusted_template permission (on by default)"><h3 id="api-b5a6f7fda699"><code>untrusted_template_text(text: string, args: map) -&gt; web::html</code></h3><p><strong>The untrusted_template permission (on by default)</strong> &middot; execute</p>
 <p>untrusted_template over template text instead of a file.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">print(untrusted_template_text(&quot;&lt;b&gt;${args[\&quot;name\&quot;]}&lt;/b&gt;&quot;, {&quot;name&quot;: &quot;&lt;i&gt;&quot;}));</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">&lt;b&gt;&amp;lt;i&amp;gt;&lt;/b&gt;</code></pre></div>
+</div>
+</section>
+<section class="api-group"><h2 id="group-mail">mail</h2>
+<div class="api-entry" data-provider="stdlib" data-search="mail::smtp(options: map) -&gt; mail::smtp construct a relay: host, port (587; 465 for tls, 25 for none), security (&quot;starttls&quot;, &quot;tls&quot; or &quot;none&quot;, which reaches loopback only), username and password, from, from_name, reply_to, timeout (30 s). register_mail() + a host transport; send needs the network permission"><h3 id="api-e3507ae45a8d"><code>mail::smtp(options: map) -&gt; mail::smtp</code></h3><p><strong>register_mail() + a host transport; send needs the network permission</strong> &middot; construct</p>
+<p>A relay: host, port (587; 465 for tls, 25 for none), security (&quot;starttls&quot;, &quot;tls&quot; or &quot;none&quot;, which reaches loopback only), username and password, from, from_name, reply_to, timeout (30 s).</p>
+</div>
+</section>
+<section class="api-group"><h2 id="group-mail-smtp">mail::smtp</h2>
+<div class="api-entry" data-provider="stdlib" data-search="mail::smtp.send(message: map) -&gt; string network one message (to, to_name, cc, bcc, from, from_name, reply_to, subject, text, html) over smtp; returns the relay&#x27;s answer (&quot;250 2.0.0 queued as 4f3b2&quot;) and raises on any failure. register_mail() + a host transport; send needs the network permission"><h3 id="api-0e5e5c2ea6c4"><code>mail::smtp.send(message: map) -&gt; string</code></h3><p><strong>register_mail() + a host transport; send needs the network permission</strong> &middot; network</p>
+<p>One message (to, to_name, cc, bcc, from, from_name, reply_to, subject, text, html) over SMTP; returns the relay&#x27;s answer (&quot;250 2.0.0 queued as 4F3B2&quot;) and raises on any failure.</p>
 </div>
 </section>
 <section class="api-group"><h2 id="group-map">map</h2>
@@ -955,8 +992,8 @@ print(stock.get(&quot;axe&quot;), &quot; &quot;, stock.get(&quot;bow&quot;), &qu
 <div class="api-entry" data-provider="core" data-search="map&lt;k,v&gt;.has(key: k) -&gt; bool observe alias of contains. every engine"><h3 id="api-7209fd68c98a"><code>map&lt;K,V&gt;.has(key: K) -&gt; bool</code></h3><p><strong>Every engine</strong> &middot; observe</p>
 <p>Alias of contains.</p>
 </div>
-<div class="api-entry" data-provider="core" data-search="map&lt;k,v&gt;.keys() -&gt; array&lt;var&gt; copy key order; keys become detached values. value results copy, while shared_ptr/weak_ptr handles retain identity. every engine"><h3 id="api-f373781a2c3f"><code>map&lt;K,V&gt;.keys() -&gt; array&lt;var&gt;</code></h3><p><strong>Every engine</strong> &middot; copy</p>
-<p>Key order; keys become detached values. Value results copy, while shared_ptr/weak_ptr handles retain identity.</p>
+<div class="api-entry" data-provider="core" data-search="map&lt;k,v&gt;.keys() -&gt; array&lt;k&gt; copy key order; the keys become detached values in an array&lt;k&gt; (array&lt;var&gt; for a var key), so auto ks = m.keys() is typed. value results copy, while shared_ptr/weak_ptr handles retain identity. every engine"><h3 id="api-64b34fb3c19b"><code>map&lt;K,V&gt;.keys() -&gt; array&lt;K&gt;</code></h3><p><strong>Every engine</strong> &middot; copy</p>
+<p>Key order; the keys become detached values in an array&lt;K&gt; (array&lt;var&gt; for a var key), so auto ks = m.keys() is typed. Value results copy, while shared_ptr/weak_ptr handles retain identity.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">map&lt;string, int&gt; stock = {&quot;bow&quot;: 1, &quot;axe&quot;: 2};
 print(to_json(stock.keys()), &quot; &quot;, to_json(stock.values()));</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">[&quot;axe&quot;,&quot;bow&quot;] [2,1]</code></pre></div>
@@ -989,8 +1026,8 @@ print(stock.remove_if((k, v) =&gt; v == 0), &quot; &quot;, to_json(stock));</cod
 print(to_json(stock.to_array()));</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">[[&quot;axe&quot;,2]]</code></pre></div>
 </div>
-<div class="api-entry" data-provider="core" data-search="map&lt;k,v&gt;.values() -&gt; array&lt;var&gt; copy values in key order. value results copy, while shared_ptr/weak_ptr handles retain identity. every engine"><h3 id="api-64b7d494a0d5"><code>map&lt;K,V&gt;.values() -&gt; array&lt;var&gt;</code></h3><p><strong>Every engine</strong> &middot; copy</p>
-<p>Values in key order. Value results copy, while shared_ptr/weak_ptr handles retain identity.</p>
+<div class="api-entry" data-provider="core" data-search="map&lt;k,v&gt;.values() -&gt; array&lt;v&gt; copy values in key order, in an array&lt;v&gt; (array&lt;var&gt; for a var value), so auto vs = m.values() is typed. value results copy, while shared_ptr/weak_ptr handles retain identity. every engine"><h3 id="api-c0d0cf277440"><code>map&lt;K,V&gt;.values() -&gt; array&lt;V&gt;</code></h3><p><strong>Every engine</strong> &middot; copy</p>
+<p>Values in key order, in an array&lt;V&gt; (array&lt;var&gt; for a var value), so auto vs = m.values() is typed. Value results copy, while shared_ptr/weak_ptr handles retain identity.</p>
 </div>
 </section>
 <section class="api-group"><h2 id="group-math">math</h2>
@@ -1317,7 +1354,8 @@ print(to_json(stock.to_array()));</code></pre></div>
 </div>
 <div class="api-entry" data-provider="runner" data-search="net_channel.connected() -&gt; bool observe  standalone jaiscript.exe"><h3 id="api-c6dd4c9016e8"><code>net_channel.connected() -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; observe</p>
 </div>
-<div class="api-entry" data-provider="runner" data-search="net_channel.listen(port: int) -&gt; bool network  standalone jaiscript.exe"><h3 id="api-422e2ef9fa92"><code>net_channel.listen(port: int) -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; network</p>
+<div class="api-entry" data-provider="runner" data-search="net_channel.listen(port: int, host: string = &quot;0.0.0.0&quot;) -&gt; bool network host is the ipv4 address of this machine to listen on, by default every one; &quot;127.0.0.1&quot; is reached from this machine only. false when the port is taken or host is no ipv4 address, with the reason in status(). standalone jaiscript.exe"><h3 id="api-7ff25b52ae8b"><code>net_channel.listen(port: int, host: string = &quot;0.0.0.0&quot;) -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; network</p>
+<p>host is the IPv4 address of this machine to listen on, by default every one; &quot;127.0.0.1&quot; is reached from this machine only. False when the port is taken or host is no IPv4 address, with the reason in status().</p>
 </div>
 <div class="api-entry" data-provider="runner" data-search="net_channel.pump() -&gt; int network, callback pumps networking and returns fired event count. standalone jaiscript.exe"><h3 id="api-b1b94132c49c"><code>net_channel.pump() -&gt; int</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; network, callback</p>
 <p>Pumps networking and returns fired event count.</p>
@@ -1338,7 +1376,8 @@ print(to_json(stock.to_array()));</code></pre></div>
 </div>
 <div class="api-entry" data-provider="runner" data-search="net_server.kick(client: int) -&gt; void network  standalone jaiscript.exe"><h3 id="api-cc62e7f4a5b4"><code>net_server.kick(client: int) -&gt; void</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; network</p>
 </div>
-<div class="api-entry" data-provider="runner" data-search="net_server.listen(port: int) -&gt; bool network  standalone jaiscript.exe"><h3 id="api-902e43f2f944"><code>net_server.listen(port: int) -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; network</p>
+<div class="api-entry" data-provider="runner" data-search="net_server.listen(port: int, host: string = &quot;0.0.0.0&quot;) -&gt; bool network host is the ipv4 address of this machine to listen on, by default every one; &quot;127.0.0.1&quot; is reached from this machine only. false when the port is taken or host is no ipv4 address. standalone jaiscript.exe"><h3 id="api-43a58979fcf3"><code>net_server.listen(port: int, host: string = &quot;0.0.0.0&quot;) -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; network</p>
+<p>host is the IPv4 address of this machine to listen on, by default every one; &quot;127.0.0.1&quot; is reached from this machine only. False when the port is taken or host is no IPv4 address.</p>
 </div>
 <div class="api-entry" data-provider="runner" data-search="net_server.listening() -&gt; bool observe  standalone jaiscript.exe"><h3 id="api-38d33f8c90af"><code>net_server.listening() -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; observe</p>
 </div>
@@ -1346,6 +1385,31 @@ print(to_json(stock.to_array()));</code></pre></div>
 <p>Pumps networking and returns fired event count.</p>
 </div>
 <div class="api-entry" data-provider="runner" data-search="net_server.send(client: int, bytes: string) -&gt; bool network  standalone jaiscript.exe"><h3 id="api-7e4904706907"><code>net_server.send(client: int, bytes: string) -&gt; bool</code></h3><p><strong>Standalone jaiscript.exe</strong> &middot; network</p>
+</div>
+</section>
+<section class="api-group"><h2 id="group-profile">profile</h2>
+<div class="api-entry" data-provider="core" data-search="profile::count(name: text, n: int = 1) -&gt; void mutate adds n to the profile&#x27;s counter of that name: exact, and nothing unless the host is profiling. an n below 1 adds nothing; the sum stops at the largest count it can hold. every engine"><h3 id="api-e0f9a05146e3"><code>profile::count(name: text, n: int = 1) -&gt; void</code></h3><p><strong>Every engine</strong> &middot; mutate</p>
+<p>Adds n to the profile&#x27;s counter of that name: exact, and nothing unless the host is profiling. An n below 1 adds nothing; the sum stops at the largest count it can hold.</p>
+</div>
+<div class="api-entry" data-provider="core" data-search="profile::scoped(name: text) -&gt; profile::section mutate starts a section of the script profile and returns it; the section ends when the value does (the end of its scope, a return, an error unwinding past it). does nothing unless the host is profiling. the result must be kept: a statement that drops it fails the load. every engine"><h3 id="api-874fc3dd5930"><code>profile::scoped(name: text) -&gt; profile::section</code></h3><p><strong>Every engine</strong> &middot; mutate</p>
+<p>Starts a section of the script profile and returns it; the section ends when the value does (the end of its scope, a return, an error unwinding past it). Does nothing unless the host is profiling. The result must be kept: a statement that drops it fails the load.</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">int load(int n) {
+    auto s = profile::scoped(&quot;load&quot;);
+    return n * 2;
+}
+print(load(21));</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">42</code></pre></div>
+</div>
+<div class="api-entry" data-provider="core" data-search="profile::section() -&gt; profile::section construct the inert section: in no profile, its stop() and start() do nothing. a declaration profile::section s; holds it until it is given a section. every engine"><h3 id="api-e50643ac74f1"><code>profile::section() -&gt; profile::section</code></h3><p><strong>Every engine</strong> &middot; construct</p>
+<p>The inert section: in no profile, its stop() and start() do nothing. A declaration profile::section s; holds it until it is given a section.</p>
+</div>
+</section>
+<section class="api-group"><h2 id="group-profile-section">profile::section</h2>
+<div class="api-entry" data-provider="core" data-search="profile::section.start() -&gt; void mutate puts a stopped section back, the same entry; on a running section it does nothing. every engine"><h3 id="api-55f84d757654"><code>profile::section.start() -&gt; void</code></h3><p><strong>Every engine</strong> &middot; mutate</p>
+<p>Puts a stopped section back, the same entry; on a running section it does nothing.</p>
+</div>
+<div class="api-entry" data-provider="core" data-search="profile::section.stop() -&gt; void mutate takes the section off the profiled stack and stops its stopwatch; on a stopped section it does nothing. every engine"><h3 id="api-ead40df35f55"><code>profile::section.stop() -&gt; void</code></h3><p><strong>Every engine</strong> &middot; mutate</p>
+<p>Takes the section off the profiled stack and stops its stopwatch; on a stopped section it does nothing.</p>
 </div>
 </section>
 <section class="api-group"><h2 id="group-random">random</h2>
@@ -1381,9 +1445,9 @@ print(to_json(stock.to_array()));</code></pre></div>
 <p>Pins receiver; later calls follow reloaded methods.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Orc { int hp = 7; void hit() { hp -= 1; } }
 auto o = new Orc();
-auto hit = reflect::bind(o, &quot;hit&quot;);
-hit();
-hit();
+auto strike = reflect::bind(o, &quot;hit&quot;);
+strike();
+strike();
 print(o.hp);</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">5</code></pre></div>
 </div>
@@ -1465,6 +1529,9 @@ print(reflect::invoke(Orc(), &quot;add&quot;, 2, 3));</code></pre></div>
 <div class="api-entry" data-provider="core" data-search="reflect::untrusted_template_output_limit() -&gt; int observe the bytes one untrusted_template / untrusted_template_text render may write, as the host set it (default 1048576; 0 = no limit); scripts read it, hosts change it. every engine"><h3 id="api-4818076ac1f1"><code>reflect::untrusted_template_output_limit() -&gt; int</code></h3><p><strong>Every engine</strong> &middot; observe</p>
 <p>The bytes one untrusted_template / untrusted_template_text render may write, as the host set it (default 1048576; 0 = no limit); scripts read it, hosts change it.</p>
 </div>
+<div class="api-entry" data-provider="core" data-search="reflect::untrusted_template_step_limit() -&gt; int observe the evaluation steps one untrusted_template / untrusted_template_text render may take, as the host set it (default 10000000; 0 = no limit); scripts read it, hosts change it. every engine"><h3 id="api-55aa6ba2864d"><code>reflect::untrusted_template_step_limit() -&gt; int</code></h3><p><strong>Every engine</strong> &middot; observe</p>
+<p>The evaluation steps one untrusted_template / untrusted_template_text render may take, as the host set it (default 10000000; 0 = no limit); scripts read it, hosts change it.</p>
+</div>
 </section>
 <section class="api-group"><h2 id="group-reflect-type">reflect::type</h2>
 <div class="api-entry" data-provider="core" data-search="reflect::type.name() -&gt; string observe the type&#x27;s canonical spelling: user, array&lt;user&gt;, shared_ptr&lt;shop::product&gt;. every engine"><h3 id="api-be9d06ed8f79"><code>reflect::type.name() -&gt; string</code></h3><p><strong>Every engine</strong> &middot; observe</p>
@@ -1530,7 +1597,8 @@ print(reflect::invoke(Orc(), &quot;add&quot;, 2, 3));</code></pre></div>
 </div>
 </section>
 <section class="api-group"><h2 id="group-shared-ptr-t">shared_ptr&lt;T&gt;</h2>
-<div class="api-entry" data-provider="core" data-search="shared_ptr&lt;t&gt;.cpp_ref_count() -&gt; int observe  every engine"><h3 id="api-2ca9df142699"><code>shared_ptr&lt;T&gt;.cpp_ref_count() -&gt; int</code></h3><p><strong>Every engine</strong> &middot; observe</p>
+<div class="api-entry" data-provider="core" data-search="shared_ptr&lt;t&gt;.cpp_ref_count() -&gt; int observe a host object&#x27;s c++ owners: the std::shared_ptr copies sharing it (the host&#x27;s own and each as&lt;std::shared_ptr&lt;t&gt;&gt;() extraction); for a script instance, every owner, script handles and c++ shares alike; 0 for a null handle. read inside a call running on the object itself, unspecified, as use_count() is there. every engine"><h3 id="api-2ca9df142699"><code>shared_ptr&lt;T&gt;.cpp_ref_count() -&gt; int</code></h3><p><strong>Every engine</strong> &middot; observe</p>
+<p>A host object&#x27;s C++ owners: the std::shared_ptr copies sharing it (the host&#x27;s own and each as&lt;std::shared_ptr&lt;T&gt;&gt;() extraction); for a script instance, every owner, script handles and C++ shares alike; 0 for a null handle. Read inside a call running on the object itself, unspecified, as use_count() is there.</p>
 </div>
 <div class="api-entry" data-provider="core" data-search="shared_ptr&lt;t&gt;.reset() -&gt; void mutate empties the handle its receiver names (a variable, field, element or map entry), as c++ p.reset() does; the object stays with its other owners, and a call result is a temporary it leaves alone. every engine"><h3 id="api-5659aded5fa7"><code>shared_ptr&lt;T&gt;.reset() -&gt; void</code></h3><p><strong>Every engine</strong> &middot; mutate</p>
 <p>Empties the handle its receiver names (a variable, field, element or map entry), as C++ p.reset() does; the object stays with its other owners, and a call result is a temporary it leaves alone.</p>
@@ -1538,9 +1606,11 @@ print(reflect::invoke(Orc(), &quot;add&quot;, 2, 3));</code></pre></div>
 <div class="api-entry" data-provider="core" data-search="shared_ptr&lt;t&gt;.reset(shared_ptr&lt;t&gt; h) -&gt; void mutate points the handle its receiver names at h&#x27;s object, as c++ p.reset(new t()) does: the object it held stays with its other owners, nothing writes through it and no operator= runs. h is a handle (new t(), make_shared&lt;t&gt;() or a shared_ptr; a null one empties the receiver) of a class the receiver admits as a shared_ptr&lt;t&gt; assignment does; a value or a primitive raises. every engine"><h3 id="api-fd8e55043764"><code>shared_ptr&lt;T&gt;.reset(shared_ptr&lt;T&gt; h) -&gt; void</code></h3><p><strong>Every engine</strong> &middot; mutate</p>
 <p>Points the handle its receiver names at h&#x27;s object, as C++ p.reset(new T()) does: the object it held stays with its other owners, nothing writes through it and no operator= runs. h is a handle (new T(), make_shared&lt;T&gt;() or a shared_ptr; a null one empties the receiver) of a class the receiver admits as a shared_ptr&lt;T&gt; assignment does; a value or a primitive raises.</p>
 </div>
-<div class="api-entry" data-provider="core" data-search="shared_ptr&lt;t&gt;.unique() -&gt; bool observe  every engine"><h3 id="api-fc6a62bf89d0"><code>shared_ptr&lt;T&gt;.unique() -&gt; bool</code></h3><p><strong>Every engine</strong> &middot; observe</p>
+<div class="api-entry" data-provider="core" data-search="shared_ptr&lt;t&gt;.unique() -&gt; bool observe whether one script handle owns the object (use_count() is 1); false for a null handle. read inside a call running on the object itself, unspecified, as use_count() is there. every engine"><h3 id="api-fc6a62bf89d0"><code>shared_ptr&lt;T&gt;.unique() -&gt; bool</code></h3><p><strong>Every engine</strong> &middot; observe</p>
+<p>Whether one script handle owns the object (use_count() is 1); false for a null handle. Read inside a call running on the object itself, unspecified, as use_count() is there.</p>
 </div>
-<div class="api-entry" data-provider="core" data-search="shared_ptr&lt;t&gt;.use_count() -&gt; int observe  every engine"><h3 id="api-c15caac1cc5a"><code>shared_ptr&lt;T&gt;.use_count() -&gt; int</code></h3><p><strong>Every engine</strong> &middot; observe</p>
+<div class="api-entry" data-provider="core" data-search="shared_ptr&lt;t&gt;.use_count() -&gt; int observe the object&#x27;s script owners: the handles, fields, elements and captures that hold it (a weak_ptr owns nothing; a host object&#x27;s c++ shares are cpp_ref_count&#x27;s); 0 for a null handle. read inside a call running on the object itself (this.use_count(), shared_from_this().use_count(), a handle taken from the object in its own method or accessor, a [this] lambda or a method coroutine reading its instance), the count is unspecified: whether the running call holds the object is not fixed. the object is destroyed when its last owner lets it go, in such a call as anywhere else. every engine"><h3 id="api-c15caac1cc5a"><code>shared_ptr&lt;T&gt;.use_count() -&gt; int</code></h3><p><strong>Every engine</strong> &middot; observe</p>
+<p>The object&#x27;s script owners: the handles, fields, elements and captures that hold it (a weak_ptr owns nothing; a host object&#x27;s C++ shares are cpp_ref_count&#x27;s); 0 for a null handle. Read inside a call running on the object itself (this.use_count(), shared_from_this().use_count(), a handle taken from the object in its own method or accessor, a [this] lambda or a method coroutine reading its instance), the count is unspecified: whether the running call holds the object is not fixed. The object is destroyed when its last owner lets it go, in such a call as anywhere else.</p>
 </div>
 </section>
 <section class="api-group"><h2 id="group-signal">signal</h2>
@@ -2106,10 +2176,20 @@ print(&quot;[&quot;, s, &quot;] [&quot;, t, &quot;] [&quot;, string::trim(&quot;
 </div>
 </section>
 <section class="api-group"><h2 id="group-web">web</h2>
+<div class="api-entry" data-provider="core" data-search="web::attr(name: string, value: var) -&gt; web::html copy one html attribute for a tag&#x27;s text: &#x27; name=&quot;value&quot;&#x27; with the value escaped, &#x27; name&#x27; for true, nothing for false or null; for class an array or a map of names to bools joins the names. it refuses what escaping cannot protect: an on* event attribute, style, srcdoc, a javascript: or vbscript: url in a url attribute (href, src, action, formaction ...), and a data: url but an image other than svg in src or srcset (every srcset candidate is checked). every engine"><h3 id="api-584d35719f0e"><code>web::attr(name: string, value: var) -&gt; web::html</code></h3><p><strong>Every engine</strong> &middot; copy</p>
+<p>One HTML attribute for a tag&#x27;s text: &#x27; name=&quot;value&quot;&#x27; with the value escaped, &#x27; name&#x27; for true, nothing for false or null; for class an array or a map of names to bools joins the names. It refuses what escaping cannot protect: an on* event attribute, style, srcdoc, a javascript: or vbscript: URL in a URL attribute (href, src, action, formaction ...), and a data: URL but an image other than SVG in src or srcset (every srcset candidate is checked).</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">print(web::attr(&quot;title&quot;, &quot;Tom &amp; Jerry&quot;), web::attr(&quot;checked&quot;, true), web::attr(&quot;class&quot;, [&quot;card&quot;, &quot;active&quot;]));</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output"> title=&quot;Tom &amp;amp; Jerry&quot; checked class=&quot;card active&quot;</code></pre></div>
+</div>
 <div class="api-entry" data-provider="stdlib" data-search="web::build_query(fields: map) -&gt; string copy keys and values form-encoded in the map&#x27;s key order; a number or bool as to_string writes it, an array repeats its key, a null value is left out; anything else raises. register_web()"><h3 id="api-8b3aff6e4f58"><code>web::build_query(fields: map) -&gt; string</code></h3><p><strong>register_web()</strong> &middot; copy</p>
 <p>Keys and values form-encoded in the map&#x27;s key order; a number or bool as to_string writes it, an array repeats its key, a null value is left out; anything else raises.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">print(web::build_query({&quot;q&quot;: &quot;jai script&quot;, &quot;page&quot;: 2, &quot;tags&quot;: [&quot;a&quot;, &quot;b c&quot;], &quot;skip&quot;: null}));</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">page=2&amp;q=jai+script&amp;tags=a&amp;tags=b+c</code></pre></div>
+</div>
+<div class="api-entry" data-provider="core" data-search="web::classes(values: var...) -&gt; string copy class names joined with single spaces: text, arrays of text, and maps of names to bools (a name whose bool is true). every engine"><h3 id="api-ef76652defcb"><code>web::classes(values: var...) -&gt; string</code></h3><p><strong>Every engine</strong> &middot; copy</p>
+<p>Class names joined with single spaces: text, arrays of text, and maps of names to bools (a name whose bool is true).</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">print(web::classes(&quot;card&quot;, [&quot;wide&quot;], {&quot;active&quot;: true, &quot;hidden&quot;: false}));</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">card wide active</code></pre></div>
 </div>
 <div class="api-entry" data-provider="stdlib" data-search="web::form_decode(text: text) -&gt; string copy url_decode that also reads + as a space. register_web()"><h3 id="api-391b74933acf"><code>web::form_decode(text: text) -&gt; string</code></h3><p><strong>register_web()</strong> &middot; copy</p>
 <p>url_decode that also reads + as a space.</p>
@@ -2193,7 +2273,7 @@ print(u.to_string());</code></pre></div>
 <tr><td><code>args</code></td><td>array&lt;string&gt;</td><td>read/write / runner</td><td>Arguments following --, not the executable flags.</td></tr>
 <tr><td><code>skip_flush</code></td><td>print token</td><td>constant / stdlib</td><td></td></tr>
 <tr><td><code>skip_newline</code></td><td>print token</td><td>constant / stdlib</td><td></td></tr>
-<tr><td><code>image.format</code></td><td>string</td><td>read-only / stdlib</td><td>The source file&#x27;s format: &quot;jpeg&quot;, &quot;png&quot; or &quot;gif&quot;; &quot;&quot; for an empty image.</td></tr>
+<tr><td><code>image.format</code></td><td>string</td><td>read-only / stdlib</td><td>The source file&#x27;s format: &quot;jpeg&quot;, &quot;png&quot;, &quot;gif&quot; or &quot;webp&quot;; &quot;&quot; for an empty image.</td></tr>
 <tr><td><code>image.height</code></td><td>int</td><td>read-only / stdlib</td><td>Pixels down, after the EXIF orientation.</td></tr>
 <tr><td><code>image.width</code></td><td>int</td><td>read-only / stdlib</td><td>Pixels across, after the EXIF orientation.</td></tr>
 <tr><td><code>jai::force</code></td><td>import directive</td><td>constant / core</td><td>Trailing argument to import(paths, jai::force).</td></tr>
@@ -2278,7 +2358,7 @@ print(u.to_string());</code></pre></div>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">Source-audited API reference</p>
 </footer>
 <script src="../assets/search-index.js"></script>

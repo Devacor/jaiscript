@@ -33,16 +33,18 @@ namespace jai_runner {
 #ifdef _WIN32
 class winhttp_transport : public jai::http_transport {
 public:
-	winhttp_transport() {
-		session_ = WinHttpOpen(L"jaiscript-spider", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-	}
+	winhttp_transport() = default;
 	winhttp_transport(const winhttp_transport&) = delete;
 	winhttp_transport& operator=(const winhttp_transport&) = delete;
 	~winhttp_transport() override {
 		if (session_) { WinHttpCloseHandle(session_); }
 	}
 
+	bool opened() const { return session_ != nullptr; }
+
 	jai::http_reply exchange(const jai::http_request& a_request) override {
+		// Here and not in the constructor: the session starts threads and loads libraries that most programs never use
+		std::call_once(open_, [this] { session_ = WinHttpOpen(L"jaiscript-spider", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0); });
 		jai::http_reply result;
 		if (!session_) {
 			result.error = "WinHTTP did not start";
@@ -238,6 +240,7 @@ private:
 		}
 	}
 
+	std::once_flag open_;
 	HINTERNET session_ = nullptr;
 };
 #endif

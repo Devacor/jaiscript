@@ -25,6 +25,7 @@ struct deferred_receivers;   // signals/receiver_save.hpp
 #include <jaiscript/core/type_info.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/script_extensible.hpp>
+#include <jaiscript/detail/host_enum.hpp>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -276,6 +277,9 @@ protected:
     void close_coroutine_record() { open_coroutines_.pop_back(); }
     // A function value among what an open coroutine record holds: the load would run on without it
     void refuse_function_in_coroutine(const script_value& a_value) const;
+    // Whether the member `a_name` of a class is declared the enum `a_value` is one of: such a slot saves the number, any other
+    // slot the record that says which enum the number is
+    bool member_declares_enum(const class_definition* a_class, std::string_view a_name, const script_value& a_value) const;
     std::vector<const class_instance*> open_instances_;
     std::vector<const coroutine_handle*> open_coroutines_;
     std::unique_ptr<std::unordered_set<const void*>> written_instances_;
@@ -1571,7 +1575,15 @@ private:
         else if constexpr (std::is_same_v<T, double>) value = self()->read_float64();
         else if constexpr (std::is_same_v<T, bool>) value = self()->read_bool();
         else if constexpr (std::is_same_v<T, std::string>) value = self()->read_string();
-        else if constexpr (std::is_enum_v<T>) { std::underlying_type_t<T> underlying; read_primitive(underlying); value = static_cast<T>(underlying); }
+        else if constexpr (std::is_enum_v<T>) {
+            if (detail::find_host_enum(typeid(T)) && self()->peek_string()) {   // a registered enum's name (JSON: a binary stream is untyped)
+                value = static_cast<T>(static_cast<std::underlying_type_t<T>>(detail::host_enum_named(typeid(T), self()->read_string())));
+            } else {
+                std::underlying_type_t<T> underlying;
+                read_primitive(underlying);
+                value = static_cast<T>(underlying);
+            }
+        }
         else if constexpr (std::is_integral_v<T> && std::is_unsigned_v<T> && sizeof(T) == 8) value = static_cast<T>(self()->read_int64());   // the writer's bit pattern
         else if constexpr (std::is_integral_v<T>) value = archive_integer<T>(self()->read_int64());
         else if constexpr (std::is_floating_point_v<T>) value = static_cast<T>(self()->read_float64());

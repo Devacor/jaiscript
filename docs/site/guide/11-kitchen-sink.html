@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html" class="active" aria-current="page">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html" class="active" aria-current="page">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -41,22 +41,28 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Guide<span class="sidebar-current">Enums, Namespaces, Destructuring &amp; Friends</span></summary><ol class="chapter-list"><li><a href="../guide/01-hello.html">Hello &amp; Basics</a></li><li><a href="../guide/02-type-ladder.html">The Type Ladder: typed, auto, var</a></li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a></li><li><a href="../guide/04-operators.html">Operators &amp; Arithmetic</a></li><li><a href="../guide/05-control-flow.html">Control Flow</a></li><li><a href="../guide/06-functions.html">Functions &amp; Lambdas</a></li><li><a href="../guide/07-classes.html">Classes</a></li><li><a href="../guide/08-coroutines.html">Coroutines</a></li><li><a href="../guide/09-containers-strings.html">Containers &amp; Strings</a></li><li><a href="../guide/10-modules.html">Modules: include vs import</a></li><li class="current"><a href="../guide/11-kitchen-sink.html" aria-current="page">Enums, Namespaces, Destructuring &amp; Friends</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../guide/12-reflection.html">Reflection: reflect::</a></li><li><a href="../guide/13-strict-checking.html">Types That Fail Early: strict checking</a></li><li><a href="../guide/14-time.html">Time: Clocks, Stopwatches &amp; Dates</a></li><li><a href="../guide/15-math.html">Math: Vectors &amp; Colors</a></li><li><a href="../guide/16-parallel.html">Parallel Loops</a></li><li><a href="../guide/17-web.html">The web:: Library</a></li><li><a href="../guide/18-random.html">Random Numbers &amp; Crypto</a></li><li><a href="../guide/19-templates.html">HTML Templates</a></li><li><a href="../guide/20-terminal-games.html">A Terminal Game in One File</a></li><li><a href="../guide/21-generics.html">Generics</a></li></ol></details></aside>
+<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Guide<span class="sidebar-current">Enums, Namespaces, Destructuring &amp; Friends</span></summary><ol class="chapter-list"><li><a href="../guide/01-hello.html">Hello &amp; Basics</a></li><li><a href="../guide/02-type-ladder.html">The Type Ladder: typed, auto, var</a></li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a></li><li><a href="../guide/04-operators.html">Operators &amp; Arithmetic</a></li><li><a href="../guide/05-control-flow.html">Control Flow</a></li><li><a href="../guide/06-functions.html">Functions &amp; Lambdas</a></li><li><a href="../guide/07-classes.html">Classes</a></li><li><a href="../guide/08-coroutines.html">Coroutines</a></li><li><a href="../guide/09-containers-strings.html">Containers &amp; Strings</a></li><li><a href="../guide/10-modules.html">Modules: include vs import</a></li><li class="current"><a href="../guide/11-kitchen-sink.html" aria-current="page">Enums, Namespaces, Destructuring &amp; Friends</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../guide/12-reflection.html">Reflection: reflect::</a></li><li><a href="../guide/13-strict-checking.html">Types That Fail Early: strict checking</a></li><li><a href="../guide/14-time.html">Time: Clocks, Stopwatches &amp; Dates</a></li><li><a href="../guide/15-math.html">Math: Vectors &amp; Colors</a></li><li><a href="../guide/16-parallel.html">Parallel Loops</a></li><li><a href="../guide/17-web.html">The web:: Library</a></li><li><a href="../guide/18-random.html">Random Numbers &amp; Crypto</a></li><li><a href="../guide/19-templates.html">HTML Templates</a></li><li><a href="../guide/20-terminal-games.html">A Terminal Game in One File</a></li><li><a href="../guide/21-generics.html">Generics</a></li><li><a href="../guide/22-profiling.html">Profiling a Script</a></li></ol></details></aside>
 <script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
 var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
 <main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span><a href="index.html">Guide</a><span class="sep" aria-hidden="true">/</span>11</nav>
 <article class="chapter"><h1 id="enums-namespaces-destructuring-friends">Enums, Namespaces, Destructuring &amp; Friends<a class="hlink" href="#enums-namespaces-destructuring-friends" aria-label="link">&#8203;</a></h1>
 <p>The smaller pieces of the language: enums, namespaces and <code>using</code>, destructuring, the conditional operator and null-safe access. Each works as a C++ developer would guess; the differences are stated.</p>
 <h2 id="enums">Enums<a class="hlink" href="#enums" aria-label="link">&#8203;</a></h2>
-<p><strong>An enum is a type.</strong> <code>enum Dir { north, south, east, west }</code> declares <code>Dir</code> and its values, written <code>Dir::south</code> (the dot form <code>Dir.south</code> names the same value).</p>
+<p><strong>An enum is a type.</strong> <code>enum Dir { north, south, east, west }</code> (a <code>;</code> after it, or after a class, is optional) declares <code>Dir</code> and its values, written <code>Dir::south</code> (the dot form <code>Dir.south</code> names the same value). As in C++, the name before <code>::</code> is looked up among namespaces and types only, so <code>Dir::south</code> is the enum&#x27;s value even where a variable is named <code>Dir</code>.</p>
 <ul>
 <li>A <code>Dir</code> slot (variable, parameter, return, field, element, map key or value) holds only <code>Dir</code> values and starts at the first one. <code>auto d = Dir::north;</code> is a <code>Dir</code>.</li>
-<li><strong>Enum to int is implicit</strong>: <code>int n = d + 1;</code>.</li>
-<li><strong>Int to enum needs <code>cast&lt;Dir&gt;(n)</code></strong>, which raises for a number the enum lacks. A bare int or another enum's value into a <code>Dir</code> slot is a load error, and so are <code>d += 1</code> and <code>d++</code>.</li>
-<li>A <code>var</code> holds the integer: <code>reflect::type_of</code> reports <code>"int"</code>, and it enters a <code>Dir</code> slot when it is one of the values.</li>
-<li><code>print</code>, <code>to_string</code>, <code>format</code>, <code>to_json</code> and <code>to_binary</code> show or write the integer; a load restores the enum.</li>
-<li>Overloads tell <code>f(Dir)</code> from <code>f(int)</code>, <code>catch (Dir e)</code> takes a thrown <code>Dir</code>, and a map literal takes values as keys.</li>
-<li>A value that does not exist fails the load: <code>no value 'zzz' in enum 'Dir'</code>.</li>
+<li>A literal whose elements are all values of one enum is a container of that enum under <code>auto</code>: <code>auto all = [Dir::north, Dir::west];</code> is an <code>array&lt;Dir&gt;</code>, and a map literal&#x27;s keys and values are typed the same way (<code>auto names = {Dir::north: "N"};</code> is a <code>map&lt;Dir,string&gt;</code>). A literal that mixes an enum&#x27;s value with an int, or the values of two enums, is a container of ints.</li>
+<li><strong>Enum to int is implicit</strong>: <code>int n = d + 1;</code>. Every <code>int</code> slot (a parameter, a return, an element) holds the plain int, and an int compares with the enum's values by number: <code>n == Dir::east</code>. An <code>int&amp;</code> does not bind an enum's value.</li>
+<li><strong>Int to enum needs <code>cast&lt;Dir&gt;(n)</code></strong>, which raises for a number the enum lacks. A bare int or another enum's value into a <code>Dir</code> slot is a load error, and so are <code>d += 1</code> and <code>d++</code>; through a <code>var&amp;</code> the same statements raise when they run, and <code>d</code> keeps its value.</li>
+<li>A <code>var</code> keeps the enum: <code>reflect::type_of</code> reports <code>"Dir"</code>, and the value enters a <code>Dir</code> slot as one. <strong>Arithmetic on an enum&#x27;s value gives a plain int</strong>, so after <code>v += 1</code> the <code>var</code> holds an int, and <code>cast&lt;Dir&gt;(v)</code> is the way back.</li>
+<li><strong>A range-<code>for</code> over the enum&#x27;s name walks it in declaration order.</strong> <code>for (Dir d : Dir)</code> gives each value once; <code>for (auto [name, d] : Dir)</code> gives every declared name with its value, a name that repeats a number included. The values are constants, so <code>Dir&amp; d</code> fails the load.</li>
+<li><strong>A value shows as its name.</strong> <code>print</code>, <code>to_string</code>, a template splice and <code>format</code>&#x27;s <code>{}</code> give <code>south</code>, bare inside a container too (<code>[south, west]</code>). Two names for one number show as the first declared. A format spec&#x27;s fill, align and width pad the name as text, and any numeric part of a spec formats the number: <code>{:d}</code> is the number in text, as <code>cast&lt;int&gt;(d)</code> and an <code>int</code> slot are in code.</li>
+<li><strong>Saved, a value is its number.</strong> In a slot declared the enum, <code>to_json</code> and <code>to_binary</code> write the integer, and a load takes an int that is one of the enum's numbers or a name the enum declares. Anything else is refused: <code>from_json: 7 is not a value of 'Dir'</code>, <code>from_json: 'lava' is not a value of 'Dir'</code>. Inserting, reordering or removing members changes what the numbers in older saves mean: give the members you save explicit values, and add new ones without reusing a number.</li>
+<li><strong>A slot no type declares keeps the enum through a record.</strong> In a <code>var</code> field, an <code>array&lt;var&gt;</code> element or a value saved whole (<code>to_json(d)</code>), it is written as <code>{"$type": "Dir", "$val": 2}</code>, and any load turns that back into the enum. A function&#x27;s own enum is recorded under its type&#x27;s name (<code>f().Kind</code>); an engine where that function has not run reads the record as plain data.</li>
+<li><strong>A value with no name saves and does not load.</strong> A reload that drops or renumbers a member can leave a live value holding a number no name has: it prints and saves as the number, and a load and <code>cast&lt;Dir&gt;</code> refuse it.</li>
+<li><strong>A reload keeps an enum an enum.</strong> A later run that declares the name as a class fails the load with <code>'Dir' was declared an enum; a reload cannot make it a class</code>, and the other way round.</li>
+<li>Overloads tell <code>f(Dir)</code> from <code>f(int)</code>, <code>catch (Dir e)</code> takes a thrown <code>Dir</code>, and a map literal takes values as keys, written either way: <code>{Dir::north: "N"}</code>, <code>{Dir.north: "N"}</code>.</li>
+<li>A value that does not exist fails the load and says where the enum is declared: <code>no value 'zzz' in enum 'Dir' (declared at dirs.jai:1:6)</code>.</li>
 </ul>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">enum Dir { north, south, east, west }
 Dir d = Dir::south;
@@ -72,29 +78,88 @@ map&lt;Dir, string&gt; short_names = {Dir::north: "N", Dir::south: "S"};
 var v = d;
 print("{} {}", short_names[d], reflect::type_of(v));
 try { d = cast&lt;Dir&gt;(9); } catch (e) { print("caught: {}", e); }</code></pre></div>
-<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">1 Dir 2 east
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">south Dir 2 east
 down
-S int
+S Dir
 caught: Cannot cast 9 to 'Dir': not one of its values</code></pre></div>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">enum Dir { north, south, east, west }
+var v = Dir::south;
+v += 1;                                      // arithmetic gives an int: v = v + 1
+print("{} {} {}", v, reflect::type_of(v), reflect::type_of(cast&lt;Dir&gt;(v)));
+string seen = "";
+for (Dir d : Dir) { seen += d == Dir::east ? "E" : "."; }   // each value, in declaration order
+for (auto [name, d] : Dir) { seen += " " + name; }           // every name beside its value
+print(seen);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">2 int Dir
+..E. north south east west</code></pre></div>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">enum Dir { north, south, east, west }
+int next(int n) { n += 1; return n; }        // an int parameter holds a plain int
+int number(Dir d) { return d; }              // and an int result is one
+Dir d = Dir::south;
+var v = number(d);
+print("{} {} {}", next(d), reflect::type_of(next(d)), reflect::type_of(v));
+try { Dir back = v; } catch (e) { print(e); }</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">2 int int
+Cannot initialize 'back' (declared Dir) with int</code></pre></div>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">enum Dir { north, south, east, west }
 Dir d = 2;</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">jaiscript: static check failed:
 &lt;script&gt;:2:5: error: cannot initialize 'd' declared 'Dir' with 'int': cast&lt;Dir&gt;(n) converts an int that is one of its values
     Dir d = 2;
         ^</code></pre></div>
-<p><strong>Values.</strong> Values count from 0. A value may take a constant integer initializer built from integer and char literals, the enum's earlier values and the integer operators; a value without one is the one before it plus one, and two values may share a number. A name that is not an earlier value, a shift outside 0 to 63 or an overflow fails the load.</p>
-<p><strong>The value table.</strong> The enum's name alone, used as a value, is a <code>map&lt;string,int&gt;</code> from each value's name to its number, walked in key order. An <code>int</code> slot refuses it at load (<code>an enum's name is its value table, a map&lt;string,int&gt;; name one of its values (Dir::north)</code>).</p>
+<p><strong>Values</strong> count from 0. A value may take a constant integer initializer built from integer and char literals, the enum's earlier values and the integer operators; one without is the one before it plus one, and two values may share a number. A comma may follow the last value. A name declared twice fails the load.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">enum Flag { none, read = 1 &lt;&lt; 0, write = 1 &lt;&lt; 1, exec = 1 &lt;&lt; 2, all = read | write | exec, next }
-print("{} {} {} {}", Flag::write, Flag::all, Flag::next, Flag::all &amp; Flag::exec);
-for (auto [name, n] : Flag) { print("{} = {}", name, n); }</code></pre></div>
-<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">2 7 8 4
-all = 7
-exec = 4
-next = 8
+print("{} {:d} {:&gt;6} {}", Flag::write, Flag::write, Flag::next, Flag::all &amp; Flag::exec);
+for (auto [name, flag] : Flag) { print("{} = {:d}", name, flag); }</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">write 2   next 4
 none = 0
 read = 1
-write = 2</code></pre></div>
-<p>An enum declared inside a function or block is local to it. A program-scope enum of the same name keeps its values, and the checker warns when a local one hides it. An enum declared in a namespace is the namespace's, named <code>ns::Dir</code> (<a href="#namespaces">Namespaces</a>).</p>
+write = 2
+exec = 4
+all = 7
+next = 8</code></pre></div>
+<p><strong>The value table.</strong> <code>Dir.keys()</code> lists the names in key order. <code>Dir.values()</code> and <code>Dir.get("north")</code> give the enum values themselves. A copy, <code>auto t = Dir;</code>, is a <code>map&lt;string,int&gt;</code> of those names to their numbers. A loop over the enum's own name walks declaration order. A dot on the enum's name reads a declared value before a map method of the same name: with a value named <code>size</code>, <code>Bag.size</code> is that value and <code>Bag.size()</code> the table's count.</p>
+<p><strong>Where an enum is declared.</strong> In a namespace it is <code>ns::Dir</code> (<a href="#namespaces">Namespaces</a>), in a class <code>Hero::Mood</code> (<a href="07-classes.html#nested-classes">A class or an enum in a class</a>). In a function or a block it is local to it and a type of its own, named for its function: <code>reflect::type_of</code> and every message give <code>f().Kind</code>, and its values enter no slot of another enum of the name (<code>cannot pass 'f().Kind' to 'k' declared 'Kind'</code>). The checker warns when a local one hides a program-scope enum. Outside every function the type is named for its file, <code>{menu.jai}.Kind</code>; two files of one name whose blocks declare the same enum share the type, and with different members the second is a <a href="../reference/errors.html#err-block-enum-shared">load error</a>.</p>
+<h2 id="flags-enums">Flags enums<a class="hlink" href="#flags-enums" aria-label="link">&#8203;</a></h2>
+<p><strong>An <code>enum_flags</code> is an enum whose values combine.</strong> <code>enum_flags Direction { north, east, south, west }</code> declares <code>Direction</code> and its flags. Each flag is one bit, given by its place in the list (<code>north</code> is 1, <code>east</code> 2, <code>south</code> 4, <code>west</code> 8), and a value of the type is any set of them. What <a href="#enums">Enums</a> says holds for a flags enum too, unless this section says otherwise.</p>
+<ul>
+<li><strong>The declaration.</strong> A flag takes no value (<code>an enum_flags member takes no value: its bit is its place in the list ('east' is bit 1)</code>), and a type holds at most 63 flags.</li>
+<li><strong>The empty value is <code>Direction{}</code></strong>, and every <code>Direction</code> slot starts there: a variable, a field, an element a resize adds.</li>
+<li><strong><code>| &amp; ^</code> between two values of one flags type give that type</strong>, and so do <code>~</code> on one and <code>|= &amp;= ^=</code>: <code>~d</code> holds the flags <code>d</code> does not, <code>~Direction{}</code> is every flag. Every other operator gives an int, as on an enum&#x27;s value: arithmetic, shifts, and <code>| &amp; ^</code> beside an int (<code>d | 4</code>). Comparisons compare the numbers.</li>
+<li><strong>Values of two enum types do not mix.</strong> <code>cannot apply '|' to 'Direction' and 'Layer': an enum_flags value combines only with its own type; cast&lt;int&gt; both to mix their bits</code>.</li>
+<li><strong>Precedence is C++&#x27;s.</strong> A comparison binds tighter than <code>| &amp; ^</code>, so <code>x == a | b</code> is <code>(x == a) | b</code>, and a bool is no operand of <code>|</code>. The load fails and names the regrouping: <code>cannot apply '|' to 'bool' and 'Direction' (it raises 'Bitwise | requires integer operands'); '==' binds tighter than '|': write x == (a | b)</code>.</li>
+<li><strong>A <code>switch</code> matches a value exactly.</strong> <code>case Direction.north | Direction.east:</code> takes that pair and nothing else; test one flag with <code>contains</code>.</li>
+<li><strong>A flags value is no condition.</strong> <code>if (d)</code>, <code>!d</code>, a <code>bool</code> slot and <code>cast&lt;bool&gt;(d)</code> fail the load: <code>a 'Direction' is not a condition: write !d.empty()</code>, and for <code>if (d &amp; Direction.north)</code> <code>... write d.contains(Direction.north)</code>.</li>
+<li><strong>Five methods ask what a value holds.</strong> <code>d.contains(f)</code> is true when <code>d</code> holds every flag of <code>f</code>, so <code>contains(Direction{})</code> is true. <code>contains_any(f...)</code>, <code>contains_all(f...)</code> and <code>contains_none(f...)</code> take one or more values and ask for any flag, all or none of them, and <code>empty()</code> is true for no flag. Every argument is a value of the receiver&#x27;s type, a combination too. A flags value has no other member, and an int has none of them: <code>cast&lt;Direction&gt;(n).contains(f)</code>.</li>
+<li><strong>A range-<code>for</code> over a value walks the flags it holds</strong>, in declaration order: <code>for (Direction f : d)</code>, and with names <code>for (auto [name, f] : d)</code>. The empty value runs the body no times.</li>
+<li><strong>A value shows as its flags&#x27; names</strong> in declaration order, joined by <code>|</code>: <code>north|east</code>. A single flag shows as its name and the empty value as <code>{}</code>. A format spec pads that text and formats the number as it does for an enum (<code>{:d}</code>).</li>
+<li><strong>Int to flags needs <code>cast&lt;Direction&gt;(n)</code></strong>, which takes an int made of the type&#x27;s bits, 0 included, and raises for any other: <code>Cannot cast 16 to 'Direction': not one of its values</code>.</li>
+<li><strong>Saved, a value is its number</strong>, as an enum&#x27;s is. A load takes that number, or the value&#x27;s text: names joined by <code>|</code> in any order, or <code>{}</code>. Add new flags at the end, so the numbers in older saves keep their meaning.</li>
+<li><strong>A range-<code>for</code> over the type&#x27;s name walks its flags</strong> in declaration order, each once. The empty value is not one of them.</li>
+<li><strong>A later declaration that moves or drops a flag warns</strong>, as one of a plain enum does: <code>reload of 'Direction' renumbers south (4 -&gt; 2), east (2 -&gt; 4): live values keep their numbers; a hot_reload_migrate hook can remap them</code> (<a href="../embedding/07-hot-reload.html#enum-renumber">remapping live values</a>).</li>
+</ul>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">enum_flags Direction { north, east, south, west }
+Direction none = Direction{};
+Direction ne = Direction.north | Direction.east;
+print("{} {} {:d} {}", none, ne, ne, ~ne);
+for (Direction d : Direction) { print("{} = {:d}", d, d); }
+for (Direction d : ne) { print("holds {}", d); }
+print("{} {} {}", ne.contains(Direction.east), ne.contains_any(Direction.south, Direction.west),
+      (~ne).contains_all(Direction.south, Direction.west));
+class Unit { Direction moves = Direction.north | Direction.south; }
+print(to_json(Unit()));
+Unit u = from_json&lt;Unit&gt;(`{"$type":"Unit","$val":{"moves":"east | west"}}`);
+print(u.moves);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">{} north|east 3 south|west
+north = 1
+east = 2
+south = 4
+west = 8
+holds north
+holds east
+true false true
+{"$type":"Unit","$val":{"moves":5}}
+east|west</code></pre></div>
 <h2 id="namespaces">Namespaces<a class="hlink" href="#namespaces" aria-label="link">&#8203;</a></h2>
 <p><code>namespace name { ... }</code> groups functions, variables, classes and enums behind <code>name::</code>. Blocks reopen: every <code>namespace utils { }</code> in the program, in any file, adds to the one namespace. <code>namespace a::b { }</code> and a block nested in <code>namespace a</code> declare the same <code>a::b</code>.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">int limit = 100;                              // a global of the same name stays separate
@@ -102,7 +167,7 @@ namespace game {
     int limit = 10;
     int bonus = limit * 2;                    // an initializer sees the members above it
     int scale(int v) { return clamp_to(v * 2); }            // declared below: found when called
-    int clamp_to(int v) { return v &gt; limit ? limit : v; }   // game::limit hides the global
+    int clamp_to(int v) { return math::min(v, limit); }     // game::limit hides the global
     int global_limit() { return ::limit; }                  // ::name reaches the global
     enum Mode { idle, busy }
     class Unit { int hp = 5; Mode mode = Mode::busy; }      // the namespace's enum, by its bare name
@@ -113,47 +178,66 @@ namespace game {
 game::limit += 1;
 game::Unit u;
 game::Mode m = u.mode;
-print("{} {} {} {} {}", game::scale(7), game::ai::think(2), game::global_limit(), game::bonus, reflect::type_of(u));
+print("{} {} {} {} {}", game::scale(7), game::ai::think(2),
+      game::global_limit(), game::bonus, reflect::type_of(u));
 print("{} {}", reflect::type_of(m), m == game::Mode::busy);
 try { string::to_lower = 3; } catch (e) { print("caught: {}", e); }</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">11 5 100 20 game::Unit
 game::Mode true
 caught: Cannot assign to 'to_lower': it is read-only</code></pre></div>
-<p id="bare-names-in-a-namespace"><strong>Bare names.</strong> Code in a namespace (its functions, their lambdas and coroutines, its classes' methods and field initializers) looks a bare name up in this order: locals, the namespace's own members, each enclosing namespace innermost first, then globals. The lookup happens when the code runs, so a function declared later, in a reopening or by a reload is found. The load checks a bare member as it checks <code>ns::member</code>: a call&#x27;s arguments and result, a variable&#x27;s declared type. Outside the namespace a member's bare name is <code>use of undeclared identifier</code>.</p>
-<p id="relative-names-in-a-namespace"><strong>Relative names.</strong> The first segment of a qualified name is looked up the same way: in <code>namespace outer</code>, <code>inner::k()</code> names <code>outer::inner::k</code> when any file of the program opens <code>outer::inner</code>, as a call, a value or a type, at any depth (<code>inner::deep::Item</code>). The innermost namespace of that name wins and the search stops there, so with a program-scope <code>namespace inner</code> beside it <code>inner::k</code> is still <code>outer::inner::k</code>, and a member only the program-scope one declares is <code>no member 'only' in namespace 'outer::inner'</code>. <code>::inner::k</code> names the program-scope one.</p>
+<p id="bare-names-in-a-namespace"><strong>Bare names.</strong> Code in a namespace (its functions, their lambdas and coroutines, its classes' methods and field initializers) looks a bare name up in this order: locals, the namespace's own members, each enclosing namespace innermost first, then globals. Outside the namespace a member's bare name is <code>use of undeclared identifier</code>.</p>
+<p>The members it sees are those where it is written: every one its own file declares, in any block of the namespace, and those of the files loaded before it (a file an <code>include</code> line brings in counts from that line on). A member only a later file declares is reached as <code>ns::g</code>; the bare name fails with <code>Undefined variable 'g': 'ns::g' was declared by a unit loaded after this code; write ns::g, or reload this unit</code>.</p>
+<p id="relative-names-in-a-namespace"><strong>Relative names.</strong> The first segment of a qualified name is looked up the same way: in <code>namespace outer</code>, <code>inner::k()</code> names <code>outer::inner::k</code>, as a call, a value or a type, at any depth. The innermost namespace of that name wins and the search stops there; <code>::inner::k</code> names the program-scope one.</p>
 <p id="a-namespace-is-a-scope"><strong>Rules.</strong></p>
 <ul>
+<li>A namespace is declared at program scope or in a namespace. In a block or a function body it is the parse error <code>namespace &#x27;game&#x27; is declared inside a block or a function body: a namespace is declared at program scope or in a namespace</code>.</li>
 <li>A namespace variable is one variable; <code>ns::x = v</code> stores under its declared type. The namespace's top-level code runs in order, as a file's does (<a href="../reference/rules.html#rule-top-level-order">top-level order</a>).</li>
 <li>Functions overload as anywhere (<a href="06-functions.html#redefinition-and-the-duplicate-warning">Functions</a>). Redefining an existing signature needs <code>override</code>: <code>Function 'f' already exists in namespace 'n'. Use 'override' keyword to replace it.</code></li>
-<li>A class declared in a namespace is named <code>ns::Box</code> from every file; that is what <code>reflect::type_of</code> reports and a saved <code>$type</code> carries. Inside the namespace the bare <code>Box</code> works. Two namespaces that each declare a <code>Box</code> declare two classes.</li>
-<li>An enum declared in a namespace is named <code>ns::Mode</code> the same way: <code>reflect::type_of</code> and every message give that name, <code>ns::Mode::busy</code> is a value and <code>ns::Mode</code> the value table. Inside the namespace the bare <code>Mode</code> works as a type, before a value and as the table. A program-scope <code>Mode</code> is another enum, and the namespace's code reads its values as <code>::Mode::busy</code>.</li>
+<li>A class or an enum declared in a namespace is named <code>ns::Box</code> from every file; that is what <code>reflect::type_of</code> reports and a saved <code>$type</code> carries. Inside the namespace the bare name works, and <code>::Box</code> names a program-scope one. Two namespaces that each declare a <code>Box</code> declare two classes.</li>
 <li>A namespace may share a class's name. Its functions replace the class's static methods of matching arity when they say <code>override</code>; without it the collision is an error.</li>
 <li>A qualified name the namespace does not declare fails the load: <code>no member 'sqroot' in namespace 'math'</code>. Every declaration counts (any file, an earlier run, the host), so a script's <code>namespace math { }</code> adds to <code>math::</code>. A file with a dynamic-path include gets a warning instead.</li>
 <li>The host's entries (<code>string::to_lower</code>, <code>time::engine_elapsed</code>) are read-only.</li>
 <li>Any reserved word but <code>this</code> and <code>super</code> names a namespace member or an enum value, reached qualified: <code>spider::catch(url)</code>, <code>Mode::default</code> (<a href="07-classes.html#reference-returns-and-keyword-names">keyword member names</a>).</li>
 </ul>
 <h3 id="using-declarations"><code>using ns::name;</code><a class="hlink" href="#using-declarations" aria-label="link">&#8203;</a></h3>
-<p><code>using geo::twice, geo::Pt;</code> makes each name stand for its qualified form in the rest of that file, as a type, a call or a value. There is no <code>using namespace</code>. It is a rewrite of that file's text: files that include or import this one do not inherit it, a name after <code>.</code>, <code>?.</code>, <code>::</code> or <code>-&gt;</code> is left alone, and declaring the name again in the file is a parse error.</p>
+<p><code>using geo::twice, geo::Ring;</code> makes each name stand for its qualified form in the rest of that file, as a type, a call or a value. There is no <code>using namespace</code>. It is a rewrite of that file's text: files that include or import this one do not inherit it, a name after <code>.</code>, <code>?.</code>, <code>::</code> or <code>-&gt;</code> is left alone, and declaring the name again in the file is a parse error.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">namespace geo {
     float twice(float v) { return v * 2.0; }
-    class Pt { int x = 1; int y = 2; }
+    class Ring { float radius = 1.5; float width = 0.25; }
 }
-using geo::twice, geo::Pt;
-Pt p;
-print("{} {}", twice(3.0), p.x + p.y);</code></pre></div>
-<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">6.0 3</code></pre></div>
+using geo::twice, geo::Ring;
+Ring r;
+print("{} {}", twice(3.0), r.radius + r.width);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">6.0 1.75</code></pre></div>
 <h2 id="destructuring">Destructuring<a class="hlink" href="#destructuring" aria-label="link">&#8203;</a></h2>
-<p><code>auto [a, b, c] = arr;</code> unpacks an array by position. Extra elements are ignored and missing ones bind <code>null</code>. In a range-for over a map, <code>auto [key, value]</code> binds each entry.</p>
+<p><code>auto [a, b, c] = arr;</code> unpacks an array by position. Extra elements are ignored and missing ones bind <code>null</code>. Each name is a local holding a copy of its element (a <code>shared_ptr</code> element shares its object); the declaration statement has no reference form.</p>
+<p>In a range-for, <code>auto [key, value]</code> binds each entry of a map, and <code>auto [a, b, c]</code> unpacks each element that is an array. <code>auto&amp;</code> with two names refers to the element&#x27;s values, or to the map&#x27;s entry (the key is read-only); any other count of names binds copies. A host function&#x27;s <code>std::pair</code> or <code>std::tuple</code> arrives as an array, so <code>auto [count, name] = f();</code> unpacks it (<a href="../reference/host.html#host-tuples">tuples</a>).</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">auto [x, y] = [10, 20, 30];
 auto [p, q, r] = [1, 2];
 print("{} {} {} {} {}", x, y, p, q, r);
 map&lt;string, int&gt; stock = {"ore": 4, "gem": 1};
-for (auto [name, count] : stock) { print("{}: {}", name, count); }</code></pre></div>
+for (auto [name, count] : stock) { print("{}: {}", name, count); }
+for (auto [px, py, pz] : [[1, 2, 3], [4, 5]]) { print("{} {} {}", px, py, pz); }</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">10 20 1 2 null
 gem: 1
-ore: 4</code></pre></div>
+ore: 4
+1 2 3
+4 5 null</code></pre></div>
+<p id="destructuring-keywords">The keyword says what each name is. With <code>var [a, b]</code> each name is a <code>var</code> and takes any value afterwards. With <code>auto [a, b]</code> each name keeps the type of what it copied and refuses another kind (a missing element&#x27;s <code>null</code> locks at its first value); out of a source with no static type (an <code>array&lt;var&gt;</code>, a <code>var</code>, a mixed literal, a host tuple) it is a <code>var</code>, as <code>auto a = row[0];</code> is (<a href="02-type-ladder.html#auto-takes-the-static-type">auto takes the static type</a>). <code>const</code> forms (<code>const [a, b]</code>) are read-only.</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">var [hp, name] = [10, "orc"];
+hp = "fled";                          // var: any value afterwards
+auto [lo, hi] = [1, 9];
+try { lo = "low"; } catch (e) { print("caught: ", e); }
+array&lt;var&gt; row = [1, "two"];
+auto [first, second] = row;           // no static type: vars
+first = "one";
+print(hp, " ", name, " ", lo, " ", hi, " ", first, " ", second);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">caught: Cannot assign string to &#x27;lo&#x27; (declared int)
+fled orc 1 9 one two</code></pre></div>
 <h2 id="ternary">The conditional operator<a class="hlink" href="#ternary" aria-label="link">&#8203;</a></h2>
-<p><code>c ? a : b</code> is right-associative, so a cascade reads top-down without parentheses: <code>hp &gt; 75 ? "healthy" : hp &gt; 25 ? "wounded" : "critical"</code>. With an int arm and a float arm the result is a float. When both arms are lvalues of one type the whole expression is one (<a href="03-value-semantics.html#reference-declarations">Value Semantics</a>).</p>
+<p><code>c ? a : b</code> is right-associative, so a cascade reads top-down without parentheses: <code>hp &gt; 75 ? "healthy" : hp &gt; 25 ? "wounded" : "critical"</code>. Arms of two types make their common type, as in C++, and the arm chosen converts to it wherever the conditional stands: <code>(c ? 1 : 2.5) / 2</code> is <code>0.5</code> or <code>1.25</code>, and <code>var x = c ? 1 : 2.5;</code> holds <code>1.0</code> or <code>2.5</code>. A <code>char</code> and a <code>string</code> make a string; two classes, or two handles, make their nearest shared base, and the object keeps its class. A declared type takes each arm as its declaration would, so <code>float x = c ? 1 : "none";</code> fails the load.</p>
+<p id="ternary-no-common-type">Arms that share no type, as an int and a string, fit only what takes any value: a <code>var</code>, an element of an untyped literal, <code>print</code> and a <code>${}</code> splice (<code>print(found ? count : "none")</code>). An <code>auto</code>, an operator, a member access, a subscript and a call need one type and <a href="../reference/errors.html#err-conditional-no-common-type">fail the load</a>. The full table is in the <a href="../reference/rules.html">reference</a>.</p>
+<p>When both arms are lvalues of one type the whole expression is one (<a href="03-value-semantics.html#reference-declarations">Value Semantics</a>).</p>
 <h2 id="null-safe-access">Null-safe access: <code>?.</code><a class="hlink" href="#null-safe-access" aria-label="link">&#8203;</a></h2>
 <p><code>x?.member</code> and <code>x?.method(...)</code> are <code>null</code> when <code>x</code> is null, and the call's arguments are not evaluated. A null in front of a <code>?.</code> skips the rest of the chain, as in JavaScript and C#. Only the value in front of each <code>?.</code> is tested, so put one on every link that may be null. <code>??</code> supplies a default (<a href="04-operators.html#null-chains-and-defaults">Operators</a>).</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Node { int v = 3; shared_ptr&lt;Node&gt; next; }
@@ -163,11 +247,30 @@ print("{} {} {} {}", head?.v, head?.next?.v, none?.next.v, none?.v ?? -1);
 try { print(head?.next.v); } catch (e) { print("caught: {}", e); }</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">3 null null -1
 caught: Cannot access 'v' on null ('next' is null)</code></pre></div>
-<nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../guide/10-modules.html"><span>&larr; previous</span>Modules: include vs import</a><a class="next" rel="next" href="../guide/12-reflection.html"><span>next &rarr;</span>Reflection: reflect::</a></nav></article>
+<h2 id="snapshots">Snapshots: try it, take it back<a class="hlink" href="#snapshots" aria-label="link">&#8203;</a></h2>
+<p><code>snapshot()</code> marks the state of the program: its variables, the statics, and every object they reach. <code>rollback()</code> puts all of it back. The locals of the function that asked keep their values, so what was learned survives.</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">array&lt;int&gt; board = [0, 0, 0];
+int score = 0;
+void play(int cell) { board[cell] = 1; score += (cell + 1) * 10; }
+
+int best_move() {
+    int best = 0;
+    int best_score = -1;
+    for (int cell = 0; cell &lt; board.size(); ++cell) {
+        auto before = snapshot();
+        play(cell);
+        if (score &gt; best_score) { best_score = score; best = cell; }
+        before.rollback();                  // board and score are as they were
+    }
+    return best;
+}
+print(best_move(), " ", board, " ", score);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">2 [0, 0, 0] 0</code></pre></div>
+<p>The <code>jaiscript</code> runner has it; another host <a href="../embedding/23-snapshot-and-clone.html#script-rollback-scopes">registers it for its scripts</a>, and that page lists what a rollback covers.</p><nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../guide/10-modules.html"><span>&larr; previous</span>Modules: include vs import</a><a class="next" rel="next" href="../guide/12-reflection.html"><span>next &rarr;</span>Reflection: reflect::</a></nav></article>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

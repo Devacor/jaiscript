@@ -9,98 +9,153 @@
 namespace jai::foundry::tests {
 
 class numeric_operator_transition_tests : public suite {
-	void install_operator(engine& a_engine) {
-		a_engine.add_function("+", [](script_int a_left, script_int a_right) {
-			return a_left * a_right;
-		});
-		detail::engine_access::set_has_custom_numeric_operators(a_engine, true);
-	}
-
+	struct money { script_int v = 0; money() = default; money(script_int a_v) : v(a_v) {} };
+	struct coin { script_int v = 0; };
+	struct rate { script_int v = 5; };
 public:
 	numeric_operator_transition_tests() : suite("Numeric Operator Transitions") {}
 
 	void forge_tests() override {
-		// The native callback changes the operator table while this same script frame
-		// is active. The next typed operation must observe the new operator, including
-		// when a future region keeps scalar temporaries unboxed around calls.
-		// A host-registered global <, ==, % or <=> over numbers, typed or raw, reaches every numeric lane (int and float
-		// locals, typed slots, var operands, loop conditions, top-level code) on every backend as the interpreter reads it
-		test("a_global_numeric_comparison_or_modulo_operator_reaches_every_lane", [this]() {
-			const std::string script =
-				"function shapes(int a, int b, var x, var y) {\n"
-				"    int m = a % b; var dm = x % y; bool l = a < b; bool e = a == b; var dl = x < y; var de = x == y;\n"
-				"    float fa = a; float fb = b; bool fl = fa < fb; var s = a <=> b; int loops = 0;\n"
-				"    for (int i = 0; i < 3; i++) { loops++; }\n"
-				"    int w = 0; while (w < 2 && loops < 9) { w++; loops++; }\n"
-				"    if (a == b) { loops += 100; }\n"
-				"    return to_string(m) + \",\" + to_string(dm) + \",\" + to_string(l) + to_string(e) + to_string(dl) + to_string(de) + to_string(fl) + \",\" + to_string(s) + \",\" + to_string(loops);\n"
-				"}\n"
-				"int ta = 7; int tb = 3; int tm = ta % tb; bool tl = ta < tb;\n"
-				"shapes(7, 3, 7, 3) + \"|\" + shapes(2, 2, 2, 2) + \"|\" + to_string(tm) + to_string(tl);\n";
-			auto run = [&](backend_type type, bool reference, bool raw) {
-				auto eng = jai::foundry::make_default_engine();
-				eng->set_backend(type);
-				eng->vm_reference_mode(reference);
-				jai::stdlib::register_all(*eng);
-				engine* raw_engine = eng.get();
-				if (raw) {
-					auto num = [](const script_value& v) { return v.deref().is_int() ? static_cast<double>(v.deref().as_int()) : v.deref().as_float(); };
-					eng->add_function_with_arity("<", [raw_engine, num](const std::vector<script_value>& a) -> checked_result<script_value> {
-						return script_value(num(a[0]) > num(a[1]), raw_engine);
-					}, 2);
-					eng->add_function_with_arity("==", [raw_engine, num](const std::vector<script_value>& a) -> checked_result<script_value> {
-						return script_value(num(a[0]) != num(a[1]), raw_engine);
-					}, 2);
-					eng->add_function_with_arity("%", [raw_engine, num](const std::vector<script_value>& a) -> checked_result<script_value> {
-						return script_value(static_cast<script_int>(num(a[0]) + num(a[1])) + 1000, raw_engine);
-					}, 2);
-					eng->add_function_with_arity("<=>", [raw_engine](const std::vector<script_value>&) -> checked_result<script_value> {
-						return script_value(static_cast<script_int>(77), raw_engine);
-					}, 2);
-				} else {
-					eng->add_function("<", [](script_int a, script_int b) { return a > b; });
-					eng->add_function("==", [](script_int a, script_int b) { return a != b; });
-					eng->add_function("%", [](script_int a, script_int b) { return a + b + 1000; });
-					eng->add_function("<=>", [](script_int, script_int) { return static_cast<script_int>(77); });
-				}
-				try {
-					auto result = eng->execute(script);
-					return result.is_string() ? result.as_string() : std::string("<not a string>");
-				} catch (const std::exception& e) {
-					return std::string("threw: ") + e.what();
-				}
+		// A global operator takes an operand of a class or bound type: one whose operands are all builtin (numbers, chars, bools,
+		// strings, containers, untyped) is refused at registration, and the builtin operators keep their meaning
+		test("a_global_operator_over_builtin_operands_is_refused_at_registration", [this]() {
+			struct thing { script_int n = 0; };
+			const char* const operators[] = {"+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "<=>", "&", "|", "^", "<<", ">>", "[]"};
+			auto eng = make_engine();
+			jai::stdlib::register_all(*eng);
+			dynamic_binder<thing>(*eng, "Thing").constructor<>().property("n", &thing::n).build();
+			auto outcome = [](const std::function<void()>& a_register) {
+				try { a_register(); } catch (const std::exception& e) { return std::string(e.what()); }
+				return std::string("registered");
 			};
-			for (bool raw : {false, true}) {
-				const std::string oracle = run(backend_type::interpreter, false, raw);
-				check_true(oracle.find("1010") != std::string::npos, oracle);
-				check_eq(oracle, run(backend_type::vm, false, raw), raw ? "raw vm" : "typed vm");
-				check_eq(oracle, run(backend_type::vm, true, raw), raw ? "raw vm-reference" : "typed vm-reference");
+			const std::string rule = ": a host operator takes an operand of a class or bound type; operators on builtin operands are never replaced";
+			for (const char* name : operators) {
+				const std::string head = "cannot register operator '" + std::string(name) + "' over ";
+				check_eq(head + "(int, int)" + rule, outcome([&]() { eng->add_function(name, [](script_int a, script_int b) { return a + b; }); }), name);
+				check_eq(head + "(float, int)" + rule, outcome([&]() { eng->add_function(name, [](script_float a, script_int b) { return a + b; }); }), name);
+				check_eq(head + "(char, bool)" + rule, outcome([&]() { eng->add_function(name, [](char a, bool b) { return a + b; }); }), name);
+				check_eq(head + "(string, string)" + rule, outcome([&]() { eng->add_function(name, [](const std::string& a, const std::string& b) { return a + b; }); }), name);
+				check_eq(head + "(array, int)" + rule, outcome([&]() { eng->add_function(name, [](const std::vector<script_int>& a, script_int b) { return static_cast<script_int>(a.size()) + b; }); }), name);
+				check_eq(head + "(var, var)" + rule, outcome([&]() { eng->add_function(name, [](const script_value&, const script_value&) { return true; }); }), name);
+				check_eq(head + "(int)" + rule, outcome([&]() { eng->add_function(name, [](script_int a) { return -a; }); }), name);
+				check_eq(head + "untyped operands" + rule, outcome([&]() {
+					eng->add_function_with_arity(name, [](const std::vector<script_value>& a) -> checked_result<script_value> { return a[0]; }, 2);
+				}), name);
+				check_eq(head + "untyped operands" + rule, outcome([&]() {
+					eng->add_global(name, script_value::make_function([](const std::vector<script_value>& a) -> checked_result<script_value> { return a[0]; }, eng.get()));
+				}), name);
 			}
+			check_eq(std::string("5,1,true,[1,2]"), eng->execute("int a = 2; int b = 3; var x = 7; var y = 3; array<int> v = [2, 1]; v.sort(); `${a + b},${x % y},${a < b},${to_json(v)}`;").as_string(), "the builtins answer");
+			eng->add_function("*", [](const thing& a, script_int b) { return a.n * b; });
+			eng->add_function("*", [](script_int a, const thing& b) { return a * b.n * 10; });
+			eng->add_function("==", [](const thing&, const script_value&) { return true; });
+			check_eq(std::string("12,120,true,6"), eng->execute("Thing t; t.n = 4; int k = 3; `${t * k},${k * t},${t == null},${k * 2}`;").as_string(), "a class operand on either side registers");
 		});
-		test("registered_mid_function_before_next_typed_operation", [this]() {
-			for (bool proofs : {true, false}) {
-				for (bool temporary : {false, true}) {
-					auto eng = make_engine();
-					eng->type_proofs(proofs);
-					eng->add_function("install", [this, raw = eng.get()]() {
-						install_operator(*raw);
-					});
-					eng->add_function("pack", [](script_int a_first, script_int a_second) {
-						return a_first * 100 + a_second;
-					});
-					const std::string expression = temporary ? "(a + b) * 10" : "a + b";
-					const std::string script = "int calc(int a, int b) { int first = " +
-						expression + "; install(); int second = " + expression +
-						"; return pack(first, second); } calc(1, 2);";
-					const script_int expected = temporary ? 3020 : 302;
-					check_eq(expected, eng->execute(script).as_int(), script);
+		// a op= b is a = a op b whoever answers op, for every target a compound writes
+		test("a_global_operator_answers_a_compound_as_its_binary_form", [this]() {
+			auto run = [&](int mode, const std::string& body) {
+				auto eng = make_engine();
+				eng->set_backend(mode == 0 ? backend_type::interpreter : backend_type::vm);
+				eng->vm_reference_mode(mode == 2);
+				jai::stdlib::register_all(*eng);
+				dynamic_binder<money>(*eng, "Money").constructor<>().constructor<script_int>().property("v", &money::v);
+				dynamic_binder<coin>(*eng, "Coin").constructor<>().property("v", &coin::v);
+				dynamic_binder<rate>(*eng, "Rate").constructor<>().property("v", &rate::v).method("-", [](script_int a, const rate& b) { return a - b.v * 100; });
+				const auto takes = [&](const char* op, auto answer) {
+					eng->add_function(op, [answer](script_int a, const money& b) { return answer(a, b.v); });
+					eng->add_function(op, [answer](const money& a, const money& b) { return money(answer(a.v, b.v)); });
+				};
+				takes("+", [](script_int a, script_int b) { return a + b; });
+				takes("-", [](script_int a, script_int b) { return a - b; });
+				takes("*", [](script_int a, script_int b) { return a * b; });
+				takes("/", [](script_int a, script_int b) { return a / b; });
+				takes("%", [](script_int a, script_int b) { return a % b; });
+				takes("&", [](script_int a, script_int b) { return a & b; });
+				takes("|", [](script_int a, script_int b) { return a | b; });
+				takes("^", [](script_int a, script_int b) { return a ^ b; });
+				takes("<<", [](script_int a, script_int b) { return a << b; });
+				takes(">>", [](script_int a, script_int b) { return a >> b; });
+				eng->add_function("+", [](const std::string& a, const money& b) { return a + "$" + std::to_string(b.v); });
+				eng->add_function("+", [](script_float a, const money& b) { return a + static_cast<script_float>(b.v) + 0.5; });
+				eng->add_function("+", [](const std::vector<script_int>& a, const money& b) { auto result = a; result.push_back(b.v); return result; });
+				eng->add_function("+", [](script_int a, coin& b) { b.v += 1; return a + b.v; });
+				eng->add_function("+", [](const money& a, script_int& b) { b += 1; return money(a.v + b); });
+				eng->add_function("^", [](script_int a, const coin& b) { return "s" + std::to_string(a + b.v); });
+				eng->add_function("-", [](script_int, const coin&) -> script_int { throw std::runtime_error("no change"); });
+				script_int bound = 10;
+				eng->add_global_ref("bound", bound);
+				const std::string given = "class H { int x = 10; float f = 10.0; string s = \"a\"; var v = 10; Money n = ten(); array<int> xs = [10]; static int st = 10; shared_ptr<Money> p = make_shared<Money>(10); } "
+					"class W { int v = 3; int operator+(const Money& o) { return 77; } } Money ten() { return Money(10); } Money m = Money(4); Coin c; c.v = 4; Rate r; string out; int px = 10; var pv = 10; ";
+				try {
+					eng->execute(given + body);
+					return eng->execute("out;").as_string();
+				} catch (const std::exception& e) { return "raised: " + std::string(e.what()); }
+			};
+			struct target { const char* before; const char* place; const char* after; };
+			const target targets[] = {
+				{ "int x = 10;", "x", "x" }, { "float x = 10.0;", "x", "x" }, { "string x = \"a\";", "x", "x" }, { "bool x = true;", "x", "x" }, { "auto x = 10;", "x", "x" },
+				{ "var x = 10;", "x", "x" }, { "var x = \"a\";", "x", "x" }, { "var x = \"a\".to_utf8();", "x", "x" }, { "var x = null;", "x", "x" }, { "array<int> x = [10];", "x", "x" },
+				{ "", "px", "px" }, { "", "::px", "px" }, { "", "pv", "pv" }, { "", "bound", "bound" }, { "H h;", "h.x", "h.x" }, { "H h;", "h.f", "h.f" }, { "H h;", "h.s", "h.s" }, { "H h;", "h.v", "h.v" },
+				{ "H::st = 10;", "H::st", "H::st" }, { "auto h = make_shared<H>();", "h.x", "h.x" }, { "array<int> a = [10, 20];", "a[1]", "a" }, { "var a = [10, \"b\"];", "a[0]", "a" },
+				{ "array<string> a = [\"a\"];", "a[0]", "a" }, { "H h;", "h.xs[0]", "h.xs" }, { "map<string, int> a = {\"k\": 10};", "a[\"k\"]", "a" }, { "math::vec2 x = math::vec2(1.0, 2.0);", "x.y", "x" },
+				{ "int y = 10; int& x = y;", "x", "y" }, { "array<int> a = [10, 20]; auto& x = a[1];", "x", "a" }, { "H h; int& x = h.x;", "x", "h.x" }, { "var y = 10; int& x = y;", "x", "y" },
+				{ "int x = 10; auto f = [&]() {", "x", "0); }; f(); out += to_string(x" }, { "Money x = ten();", "x", "x.v" }, { "Money y = ten(); Money& x = y;", "x", "y.v" }, { "H h;", "h.n", "h.n.v" },
+				{ "array<Money> a = [ten()];", "a[0]", "a[0].v" }, { "var x = W();", "x", "x" }, { "int x = 10; for (int i = 0; i < 3; ++i) {", "x", "x); } out += to_string(x" },
+			};
+			std::string failures;
+			const auto compare = [&](const std::string& compound, const std::string& plain) {
+				const std::string wanted = run(0, plain);
+				if (wanted.starts_with("raised")) { failures += plain + "\n  " + wanted + "\n"; }
+				for (int mode = 0; mode < 3; ++mode) {
+					if (const std::string got = run(mode, compound); got != wanted) { failures += std::to_string(mode) + " " + compound + "\n  wanted " + wanted + "\n  got    " + got + "\n"; }
 				}
+				return wanted;
+			};
+			for (const target& t : targets) {
+				std::string compound, plain;
+				int f = 0;
+				for (const std::string with : { "+ m", "- m", "* m", "/ m", "% m", "& m", "| m", "^ m", "<< m", ">> m", "+ ten()", "+ make_shared<Money>(4)", "+ H().n", "+ c", "^ c", "- c", "- r" }) {
+					const std::string op = with.substr(0, with.find(' ')), right = with.substr(op.size()), name = "f" + std::to_string(f++);
+					const auto body = [&](const std::string& store) {
+						return "void " + name + "() { px = 10; pv = 10; bound = 10; c.v = 4; out += \"|\"; " + t.before + " " + store + "; out += to_string(" + t.after + "); } try { " + name + "(); } catch (e) { out += \"!\"; } out += to_string(c.v); ";
+					};
+					compound += body(std::string(t.place) + " " + op + "=" + right);
+					plain += body(std::string(t.place) + " = " + t.place + " " + op + right);
+				}
+				const std::string wanted = compare(compound, plain);
+				if (&t == targets) { check_eq(std::string("|144|64|404|24|24|04|144|144|1604|04|204|144|204|155|!4|!4|-4904"), wanted); }
 			}
+			check_eq(std::string("14 104"), compare("int x = 10; x += m; out += to_string(x); Money n = ten(); int k = 3; n += k; H h; h.n += k; array<Money> a = [ten()]; a[0] += k; out += \" \" + to_string(n.v + h.n.v + a[0].v + k + 53);",
+				"int x = 10; x = x + m; out += to_string(x); Money n = ten(); int k = 3; n = n + k; H h; h.n = h.n + k; array<Money> a = [ten()]; a[0] = a[0] + k; out += \" \" + to_string(n.v + h.n.v + a[0].v + k + 53);"));
+			// a handle's compound writes the object it holds, whoever answers the operator
+			compare("auto x = make_shared<Money>(10); auto y = x; x += m; H h; auto p = h.p; h.p += m; var a = [y]; a[0] += m; out += to_string(x.v) + to_string(y.v) + to_string(h.p.v) + to_string(p.v);", "out += \"18181414\";");
+			compare("int x = 10; try { x -= c; } catch (e) { out += e.message; } out += to_string(x);", "out += \"no change10\";");
+			compare("array<int> a = [10, 20]; int at() { out += \"t\"; return 1; } Money by() { out += \"b\"; return ten(); } a[at()] += by(); out += to_string(a);", "out += \"bt[10, 30]\";");
+			compare("bound %= 3; out += to_string(bound);", "out += \"1\";");
+			check_eq(std::string(), failures);
+		});
+		test("a_compound_registered_as_a_global_operator_is_refused", [this]() {
+			struct thing { script_int n = 0; };
+			auto eng = make_engine();
+			dynamic_binder<thing>(*eng, "Thing").constructor<>().property("n", &thing::n).build();
+			const auto outcome = [&](const std::string& name, bool global) {
+				try {
+					if (global) { eng->add_global(name, script_value(script_int(1), eng.get())); } else { eng->add_function(name, [](thing& a, const thing& b) { a.n += b.n; }); }
+				} catch (const std::exception& e) { return std::string(e.what()); }
+				return std::string("registered");
+			};
+			for (const std::string op : { "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>" }) {
+				const std::string said = "cannot register operator '" + op + "=' as a global function: register '" + op + "', which answers 'a " + op + "= b' too, or bind '" + op + "=' on the class";
+				check_eq(said, outcome(op + "=", false));
+				check_eq(said, outcome(op + "=", true));
+			}
+			for (const std::string op : { "++", "--", "~", "=", "()" }) { check_eq("cannot register operator '" + op + "' as a global function: bind it on the class", outcome(op, false)); }
+			for (const std::string op : { "<=", ">=", "==", "!=", "<=>" }) { check_eq(std::string("registered"), outcome(op, false)); }
 		});
 		// every row runs on the interpreter (the oracle) and on the vm with proofs on and off; the oracle shows the failure rows ran
 		test("numeric_operators_match_the_interpreter_on_every_operand_path", [this]() {
 			const std::tuple<const char*, const char*, const char*> cases[] = {
-				// var operands in frame slots take the dynamic slot-operand ops (op_d_*): every kind pair, landing and failure
+				// var operands in frame slots take the dynamic operators: every kind pair, landing and failure
 				// reads as the interpreter reads it, with proofs and without
 				{"dynamic_slot_operand_ops_match_the_interpreter",
 					"function f(var a, var b) {\n"
@@ -295,17 +350,6 @@ public:
 			check_eq(std::string("[304, 304, 304, 304, 304, 304, 304]"), own_oracle, "the host operator runs for its class");
 			check_eq(own_oracle, run(backend_type::vm, false, true, own), "vm own");
 			check_eq(own_oracle, run(backend_type::vm, true, true, own), "vm-reference own");
-		});
-		// a numeric operator registered while a dynamic op's frame runs is consulted by its next execution
-		test("dynamic_slot_operand_ops_see_an_operator_registered_mid_function", [this]() {
-			for (bool proofs : {true, false}) {
-				auto eng = make_engine();
-				eng->type_proofs(proofs);
-				eng->add_function("install", [this, raw = eng.get()]() { install_operator(*raw); });
-				eng->add_function("pack", [](script_int a_first, script_int a_second) { return a_first * 100 + a_second; });
-				const std::string script = "function calc(var a, var b) { var first = a + b; install(); var second = a + b; return pack(first, second); } calc(3, 4);";
-				check_eq(static_cast<script_int>(712), eng->execute(script).as_int(), script);
-			}
 		});
 	}
 };

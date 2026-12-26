@@ -9,13 +9,14 @@
 
 #include <jaiscript/core/execution_backend.hpp>
 #include <jaiscript/core/overload_resolution.hpp>
+#include <jaiscript/detail/namespace_function.hpp>
 
 namespace jai::detail {
 
     // An earlier run of the unit that is declaring now: its declarations the new run does not repeat are dropped
     inline bool earlier_run(unit_stamp declared, unit_stamp now) { return declared.id == now.id && declared.seq != now.seq; }
 
-    inline const script_callable* script_callable_of(const script_value& v, engine* eng) {
+    inline const script_callable* script_callable_of(const script_value& v, const engine* eng) {
         if (v.raw_storage_index() != script_value::TYPEID_FUNCTION) { return nullptr; }
         const auto* thunk = v.unchecked_as_function().target<script_callable_thunk>();
         return thunk && thunk->eng == eng ? &thunk->payload : nullptr;
@@ -85,7 +86,7 @@ namespace jai::detail {
     }
 
     // The member a call binds: the scorer's best, else the one member the arity admits (its parameters convert or raise their own
-    // text); a tie raises, and no viable member is the overload miss
+    // text); a tie raises, and no viable member is the overload miss (a namespace's set: its static fallback, else its miss)
     inline checked_result<const script_value*> select_overload_member(const function_overload_set& set, const script_value* args, size_t argc, engine* eng) {
         const auto params_of = [](const std::shared_ptr<script_defined_function>& f) -> const std::vector<parameter>& { return f->parameters(); };
         const auto verdict = score_overloads(set.members, params_of, args, argc, eng);
@@ -93,6 +94,7 @@ namespace jai::detail {
             return ambiguous_call(set.name_id, (*verdict.best)->parameters(), (*verdict.rival)->parameters(), args, argc, eng);
         }
         if (verdict.best) { return &set.values[static_cast<size_t>(verdict.best - set.members.data())]; }
+        if (set.last_on_miss) { return &set.values.back(); }
         const script_value* sole = nullptr;
         for (size_t i = 0; i < set.members.size(); ++i) {
             if (!arity_accepts(set.members[i]->parameters(), argc)) { continue; }
@@ -100,6 +102,10 @@ namespace jai::detail {
             sole = &set.values[i];
         }
         if (sole) { return sole; }
+        if (set.home.space) {
+            if (const script_value* static_method = namespace_static_fallback(*eng, set.home)) { return static_method; }
+            return overload_miss(make_error_code(runtime_error_code::not_a_function), set.home.member, args, argc, eng);
+        }
         return overload_miss(make_error_code(runtime_error_code::argument_count_mismatch), set.name_id, args, argc, eng, false);
     }
 

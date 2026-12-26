@@ -33,6 +33,7 @@ function gloom_row_quad(int ry) -> string {
 	array<string> parts = [];
 	int vw = VW;
 	int cells = vw / 2;
+	parts.reserve(cells * 3 + 1);   // a cell pushes at most a foreground, a background and a glyph; the reset closes the row
 	int pfg = -1;
 	int pbg = -1;
 	int itop = ry * 2 * vw;
@@ -104,18 +105,18 @@ public:
 	float planex = 0.0;
 	float planey = 0.0;
 	int mw = 0;
-	array<int> pack = [];         // tile snapshot, 15 cells x 4 bits per int64
+	array<int> kinds = [];        // tile snapshot: a wall kind per cell
 	array<float> odist = [];      // per column: perpendicular distance
 	array<int> oside = [];        // per column: 0 x-side, 1 y-side
 	array<int> okind = [];        // per column: wall kind
 	array<int> otex = [];         // per column: texture column 0..63
 
-	WallChunk(int x0_, int x1_, int vw_, int mw_, array<int> pack_) {
+	WallChunk(int x0_, int x1_, int vw_, int mw_, const array<int>& kinds_) {
 		x0 = x0_;
 		x1 = x1_;
 		vw = vw_;
 		mw = mw_;
-		pack = pack_;
+		kinds = kinds_;
 		for (int k = 0; k < x1_ - x0_; ++k) {
 			odist.push(0.0);
 			oside.push(0);
@@ -324,12 +325,10 @@ public:
 		// the floor or ceiling distance and shade of every pixel row
 		float hz = horizon;
 		for (int y = 0; y < vh; ++y) {
-			float k = y + 0.5 - hz;
-			if (k < 0.0) { k = 0.0 - k; }
+			float k = math::abs(y + 0.5 - hz);
 			float d = k > 0.3 ? vh / (2.0 * k) : 60.0;
 			rowd[y] = d;
-			int shade = 15 - math::itrunc(d * 1.55);
-			rows_shade[y] = shade < 0 ? 0 : shade;
+			rows_shade[y] = math::max(0, 15 - math::itrunc(d * 1.55));
 			rows_far[y] = d > FAR_TEXTURE ? 1 : 0;
 		}
 
@@ -366,8 +365,8 @@ public:
 				float ytop = hz - half;
 				int y0 = 0 - math::itrunc(math::floor(0.5 - ytop));
 				int y1 = math::itrunc(math::floor(hz - 0.5 + half)) + 1;
-				int cy0 = y0 < 0 ? 0 : (y0 > vh ? vh : y0);
-				int cy1 = y1 > vh ? vh : (y1 < cy0 ? cy0 : y1);
+				int cy0 = math::clamp(y0, 0, vh);
+				int cy1 = math::clamp(y1, cy0, vh);
 
 				// ceiling
 				int gi = x;
@@ -387,8 +386,7 @@ public:
 				}
 
 				// wall
-				int shade = 15 - math::itrunc(dist * 1.55);
-				shade = shade < 0 ? 0 : (shade > 15 ? 15 : shade);
+				int shade = math::clamp(15 - math::itrunc(dist * 1.55), 0, 15);
 				float back = dist - 0.03;
 				int wlx = cast<int>((px + rdx * back) * 4.0);
 				int wly = cast<int>((py + rdy * back) * 4.0);
@@ -475,8 +473,8 @@ public:
 		int y0 = math::itrunc((y - radius) * 8.0);
 		int y1 = math::itrunc((y + radius) * 8.0);
 		float r2 = radius * radius * 64.0;
-		for (int sy = imax(0, y0); sy <= imin(world.mh * 8 - 1, y1); ++sy) {
-			for (int sx = imax(0, x0); sx <= imin(mw * 8 - 1, x1); ++sx) {
+		for (int sy = math::max(0, y0); sy <= math::min(world.mh * 8 - 1, y1); ++sy) {
+			for (int sx = math::max(0, x0); sx <= math::min(mw * 8 - 1, x1); ++sx) {
 				float dx = sx + 0.5 - x * 8.0;
 				float dy = sy + 0.5 - y * 8.0;
 				if (dx * dx + dy * dy > r2) { continue; }
@@ -496,7 +494,7 @@ public:
 		int n = stains.size();
 		int slice = n / 30 + 1;
 		int start = (tick % 30) * slice;
-		for (int i = start; i < imin(n, start + slice); ++i) {
+		for (int i = start; i < math::min(n, start + slice); ++i) {
 			if (stains[i] == TONE_BLOOD && (texel_noise(43, i, tick / 30) & 7) == 0) { stains[i] = TONE_BLOOD_DRY; }
 		}
 	}
@@ -544,14 +542,12 @@ public:
 				int px0 = x * pxw;
 				zb[px0] = dist;
 				if (pxw == 2) { zb[px0 + 1] = dist; }
-				int lineh = cast<int>(1.0 * vh / dist);
-				lineh = lineh < 1 ? 1 : lineh;
+				int lineh = math::max(1, cast<int>(1.0 * vh / dist));
 				int y0 = (vh - lineh) / 2;
 				int y1 = y0 + lineh;
-				int cy0 = y0 < 0 ? 0 : y0;
-				int cy1 = y1 > vh ? vh : y1;
-				int shade = 15 - math::itrunc(dist * 1.55) + boost;
-				shade = shade < 0 ? 0 : (shade > 15 ? 15 : shade);
+				int cy0 = math::max(0, y0);
+				int cy1 = math::min(vh, y1);
+				int shade = math::clamp(15 - math::itrunc(dist * 1.55) + boost, 0, 15);
 				int sidx = ((kind * 2 + side) * 16 + shade) * 32 + tx;
 				if (!strip_set[sidx]) {
 					strips[sidx] = build_strip(kind, side, shade, tx);
@@ -622,8 +618,8 @@ private:
 		int per_chunk = (ncols + 15) / 16;
 		int bx0 = 0;
 		while (bx0 < ncols) {
-			int bx1 = imin(bx0 + per_chunk, ncols);
-			wall_ws.push(WallChunk(bx0, bx1, ncols, G.world.mw, G.world.mappack));
+			int bx1 = math::min(bx0 + per_chunk, ncols);
+			wall_ws.push(WallChunk(bx0, bx1, ncols, G.world.mw, G.world.mapkind));
 			bx0 = bx1;
 		}
 	}
@@ -633,51 +629,47 @@ private:
 	void build_reference_tables(int mi) {
 		var theme = MAPS[mi]["theme"];
 		wallt = [];
-		array<float> unseen = [10.0, 10.0, 12.0];
+		math::ivec3 unseen = math::ivec3(10, 10, 12);
 		push_wall_tones(unseen, unseen);
 		for (int k = 0; k < 4; ++k) {
-			array<float> base = theme["walls"][k];
+			math::ivec3 base = rgb_of(theme["walls"][k]);
 			push_wall_tones(base, base);
 		}
 		// kind 5 door, 6 exit, 7 red door, 8 blue door
-		push_wall_tones([138.0, 116.0, 94.0], [188.0, 164.0, 132.0]);
-		push_wall_tones([64.0, 160.0, 84.0], [220.0, 235.0, 120.0]);
-		push_wall_tones([176.0, 50.0, 42.0], [245.0, 130.0, 96.0]);
-		push_wall_tones([62.0, 94.0, 198.0], [136.0, 176.0, 255.0]);
+		push_wall_tones(math::ivec3(138, 116, 94), math::ivec3(188, 164, 132));
+		push_wall_tones(math::ivec3(64, 160, 84), math::ivec3(220, 235, 120));
+		push_wall_tones(math::ivec3(176, 50, 42), math::ivec3(245, 130, 96));
+		push_wall_tones(math::ivec3(62, 94, 198), math::ivec3(136, 176, 255));
 
 		// ceiling / floor gradients, dark at the horizon, quantized to cell rows
 		// so flat regions hit the row builders' uniform-cell fast path
 		ceilp = [];
 		floorp = [];
-		array<float> crgb = theme["ceil"];
-		array<float> frgb = theme["floor"];
+		math::ivec3 ceiling = rgb_of(theme["ceil"]);
+		math::ivec3 floor = rgb_of(theme["floor"]);
 		int half = view_h / 2;
 		for (int y = 0; y < view_h; ++y) {
 			int yq = (y / PIXH) * PIXH;
 			if (y < half) {
 				float t = half > 1 ? 1.0 * yq / (half - 1) : 1.0;
-				float lum = 1.0 - 0.72 * t;
-				ceilp.push(rgb_idx(math::itrunc(crgb[0] * lum), math::itrunc(crgb[1] * lum), math::itrunc(crgb[2] * lum)));
+				ceilp.push(rgb_idx(dimmed(ceiling, 1.0 - 0.72 * t)));
 				floorp.push(0);
 			} else {
-				float t = math::clamp(1.0 * (yq - half) / imax(1, view_h - 1 - half), 0.0, 1.0);
-				float lum = 0.26 + 0.74 * t;
+				float t = math::saturate(1.0 * (yq - half) / math::max(1, view_h - 1 - half));
 				ceilp.push(0);
-				floorp.push(rgb_idx(math::itrunc(frgb[0] * lum), math::itrunc(frgb[1] * lum), math::itrunc(frgb[2] * lum)));
+				floorp.push(rgb_idx(dimmed(floor, 0.26 + 0.74 * t)));
 			}
 		}
 	}
 
-	void push_wall_tones(array<float> base, array<float> accent) {
+	void push_wall_tones(math::ivec3 base, math::ivec3 accent) {
 		for (int side = 0; side < 2; ++side) {
 			float facing = side == 1 ? 0.70 : 1.0;
 			for (int s = 0; s < 16; ++s) {
 				float lum = (0.13 + 0.87 * s / 15.0) * facing;
-				wallt.push(rgb_idx(math::itrunc(base[0] * lum), math::itrunc(base[1] * lum), math::itrunc(base[2] * lum)));
-				float alum = math::min(lum * 1.35, 1.0);
-				wallt.push(rgb_idx(math::itrunc(accent[0] * alum), math::itrunc(accent[1] * alum), math::itrunc(accent[2] * alum)));
-				float mlum = lum * 0.42;
-				wallt.push(rgb_idx(math::itrunc(base[0] * mlum), math::itrunc(base[1] * mlum), math::itrunc(base[2] * mlum)));
+				wallt.push(rgb_idx(dimmed(base, lum)));
+				wallt.push(rgb_idx(dimmed(accent, math::min(lum * 1.35, 1.0))));
+				wallt.push(rgb_idx(dimmed(base, lum * 0.42)));
 			}
 		}
 	}
@@ -725,7 +717,7 @@ private:
 	}
 
 	// palette code -> palette index for an art at a shade band, flashing or not; cached
-	array<int> sprite_lut(string name, int band, int flash, int variant) {
+	array<int>& sprite_lut(string name, int band, int flash, int variant) {
 		string key = `${name}:${band}:${flash}:${variant}`;
 		if (lutc.has(key)) { return lutc[key]; }
 		array<int> lut = [0];
@@ -735,19 +727,12 @@ private:
 			shared_ptr<Art> art = ARTS[name];
 			float lum = band_lum[band];
 			for (int c = 1; c < art.rgb.size(); ++c) {
-				int r = art.rgb[c][0];
-				int g = art.rgb[c][1];
-				int b = art.rgb[c][2];
-				if (flash == 1) {
-					r = imin(255, r + 170);
-					g = imin(255, g + 150);
-					b = imin(255, b + 140);
-				}
-				lut.push(rgb_idx(math::itrunc(r * lum), math::itrunc(g * lum), math::itrunc(b * lum)));
+				math::ivec3 rgb = flash == 1 ? math::min(art.rgb[c] + FLASH_RGB, 255) : art.rgb[c];
+				lut.push(rgb_idx(dimmed(rgb, lum)));
 			}
 		}
 		lutc[key] = lut;
-		return lut;
+		return lutc[key];
 	}
 
 	// ----------------------------------------------------------- sprites ----
@@ -771,18 +756,18 @@ private:
 		int vh = view_h;
 		float depth = rec.depth;
 		float span = 1.0 * vh / depth;
-		int ph = imax(2, math::itrunc(span * rec.size));
+		int ph = math::max(2, math::itrunc(span * rec.size));
 		// pixel aspect: a cell is ~1:2 (w:h) split into PIXW x PIXH
-		int pw = imax(2, ph * aw * 2 * PIXW / (ah * PIXH));
-		int band = iclamp(math::itrunc(depth * 0.85) - (G.player.muzzle > 0 ? 1 : 0), 0, 7);
-		array<int> lut = sprite_lut(rec.art, band, rec.flash, SHOWCASE ? lights.at(rec.wx, rec.wy) : 0);
+		int pw = math::max(2, ph * aw * 2 * PIXW / (ah * PIXH));
+		int band = math::clamp(math::itrunc(depth * 0.85) - (G.player.muzzle > 0 ? 1 : 0), 0, 7);
+		const array<int>& lut = sprite_lut(rec.art, band, rec.flash, SHOWCASE ? lights.at(rec.wx, rec.wy) : 0);
 		int bottom = cast<int>(horizon + span * 0.5 - rec.zlift * span);
 		int top = bottom - ph;
 		int x0 = rec.scx - pw / 2;
-		int cx0 = imax(0, x0);
-		int cx1 = imin(view_w, x0 + pw);
-		int cy0 = imax(0, top);
-		int cy1 = imin(vh, bottom);
+		int cx0 = math::max(0, x0);
+		int cx1 = math::min(view_w, x0 + pw);
+		int cy0 = math::max(0, top);
+		int cy1 = math::min(vh, bottom);
 		auto& pix = PIX;
 		auto& zb = zbuf;
 		int vw = view_w;
@@ -819,10 +804,10 @@ private:
 			if (depth >= zb[scx]) { continue; }
 			float span = 1.0 * vh / depth;
 			int top = cast<int>(half + span * 0.5 - p.z * span);
-			int phase = 3 - imin(3, p.life / 5);
+			int phase = 3 - math::min(3, p.life / 5);
 			int color = colors[kind * 4 + phase];
-			int psz = imin(3, math::itrunc(0.07 * span) + 1);
-			int psx = imax(1, (psz * 2 * pxw) / pxh);    // square-ish in every mode
+			int psz = math::min(3, math::itrunc(0.07 * span) + 1);
+			int psx = math::max(1, (psz * 2 * pxw) / pxh);    // square-ish in every mode
 			for (int oy = 0; oy < psz; ++oy) {
 				int yy = top + oy;
 				if (yy < 0 || yy >= vh) { continue; }
@@ -842,7 +827,7 @@ private:
 		string name = VIEWMODEL_NAMES[player.weapon];
 		if (firing && player.muzzle > 0) { name = `${name}_fire`; }
 		shared_ptr<Art> art = VIEWMODELS[name];
-		array<int> lut = viewmodel_lut(name, player.muzzle > 0, lights.at(player.px, player.py));
+		const array<int>& lut = viewmodel_lut(name, player.muzzle > 0, lights.at(player.px, player.py));
 		int vw = view_w;
 		int vh = view_h;
 		// art pixels are square: a view pixel is PIXW x PIXH of a 1:2 cell
@@ -853,11 +838,11 @@ private:
 		int lift = math::itrunc(math::abs(math::cos(player.bob * 0.5)) * scale * 1.5) + player.gun_kick * math::itrunc(scale * 0.9);
 		int x0 = vw / 2 - pw / 2 + sway;
 		int y0 = vh - ph + lift + (horizon - vh / 2) / 2;
-		int cx0 = imax(0, x0);
-		int cx1 = imin(vw, x0 + pw);
-		int cy1 = imin(vh, y0 + ph);
+		int cx0 = math::max(0, x0);
+		int cx1 = math::min(vw, x0 + pw);
+		int cy1 = math::min(vh, y0 + ph);
 		auto& pix = PIX;
-		for (int y = imax(0, y0); y < cy1; ++y) {
+		for (int y = math::max(0, y0); y < cy1; ++y) {
 			int row = ((y - y0) * art.h / ph) * art.w;
 			int base = y * vw;
 			for (int x = cx0; x < cx1; ++x) {
@@ -868,7 +853,7 @@ private:
 	}
 
 	// palette code -> index for a gun under this floor's light, brighter in its own flash
-	array<int> viewmodel_lut(string name, bool flashing, int variant) {
+	array<int>& viewmodel_lut(string name, bool flashing, int variant) {
 		string key = `${name}:${flashing}:${variant}`;
 		if (lutc.has(key)) { return lutc[key]; }
 		auto& mood = MOODS[G.map_i];
@@ -876,13 +861,13 @@ private:
 		math::color light = math::mix_rgb(mood.light, rgb(255, 255, 255), 0.4) * (flashing ? 1.25 : 0.7) + sprite_light(mood, variant) * 0.8;
 		array<int> lut = [0];
 		for (int c = 1; c < art.rgb.size(); ++c) {
-			math::color color = rgb(art.rgb[c][0], art.rgb[c][1], art.rgb[c][2]);
+			math::color color = rgb(art.rgb[c]);
 			string key_char = art.keys[c];
 			if (key_char >= "A" && key_char <= "Z") { lut.push(color_idx(color)); }
 			else { lut.push(color_idx(math::clamp(color * light, 0.0, 1.0))); }
 		}
 		lutc[key] = lut;
-		return lut;
+		return lutc[key];
 	}
 
 	// ---------------------------------------------------------- overlays ----

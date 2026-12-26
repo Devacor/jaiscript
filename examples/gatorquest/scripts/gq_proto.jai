@@ -21,7 +21,7 @@ string clean_text(string s) {
 	return out;
 }
 
-string enc_item(Item it) {
+string enc_item(const Item& it) {
 	return `${it.base}.${it.qty}.${it.rarity}.${it.prefix}.${it.suffix}.${it.pmag}.${it.smag}.${it.bonus}`;
 }
 
@@ -157,18 +157,23 @@ string snapshot_view(int slot, int w, int x, int y) {
 		Character& c = CHARS[slot];
 		int target = MOB_TARGET[me];
 		int tser = mob_live(target) ? MOB_SER[target] : -1;
-		int left = c.action != 0 ? imax(0, c.action_t - TICK) : 0;
+		int left = c.action != 0 ? math::max(0, c.action_t - TICK) : 0;
 		step_queue_ensure(slot);
 		// the last predicted step this host processed, and where that left the gator (the client replays the rest)
 		out += `Y|${MOB_HP[me]}|${MOB_HPMAX[me]}|${MOB_MP[me]}|${MOB_MPMAX[me]}|${tser}|${c.action}|${left}|${mob_ghost(me) ? 1 : 0}`;
-		out += `|${IN_ACK[slot]}|${MOB_X[me]}|${MOB_Y[me]}|${MOB_SLOW[me] > 0 ? 1 : 0}|${MOB_AUX[me]}\n`;
+		out += `|${IN_ACK[slot]}|${MOB_X[me]}|${MOB_Y[me]}|${MOB_SLOW[me] > 0 ? 1 : 0}|${MOB_AUX[me]}`;
+		if (mob_ghost(me)) {
+			array<int> refuge = ghost_refuge(me);
+			if (refuge.size() == 3) { out += `|${refuge[0]}|${refuge[1]}|${refuge[2]}`; }
+		}
+		out += "\n";
 	}
 	int ww = W_W[w];
 	int wh = W_H[w];
-	int x0 = imax(0, x - VIEW_R);
-	int x1 = imin(ww - 1, x + VIEW_R);
-	int y0 = imax(0, y - VIEW_R);
-	int y1 = imin(wh - 1, y + VIEW_R);
+	int x0 = math::max(0, x - VIEW_R);
+	int x1 = math::min(ww - 1, x + VIEW_R);
+	int y0 = math::max(0, y - VIEW_R);
+	int y1 = math::min(wh - 1, y + VIEW_R);
 	array<int> msers;
 	array<string> mrecs;
 	for (int ty = y0; ty <= y1; ++ty) {
@@ -233,7 +238,7 @@ string sheet_record(int slot) {
 	Character& c = CHARS[slot];
 	string out = `C|${clean_text(c.name)}|${clean_text(player_title(slot))}|${c.hue}|${player_str(slot)}|${player_dex(slot)}|${player_int(slot)}`;
 	out += `|${c.gold}|${c.bank_gold}|${c.fame}|${c.karma}|${player_armor(slot)}|${player_luck(slot)}|${c.pvp ? 1 : 0}|${c.party}`;
-	out += `|${imax(0, c.buff_night - TICK)}|${imax(0, c.buff_fire - TICK)}|${imax(0, c.buff_regen - TICK)}|${c.version}\n`;
+	out += `|${math::max(0, c.buff_night - TICK)}|${math::max(0, c.buff_fire - TICK)}|${math::max(0, c.buff_regen - TICK)}|${c.version}\n`;
 	out += "K|" + enc_ints(c.skill) + "\n";
 	out += "P|" + enc_items(c.pack) + "\n";
 	out += "W|" + enc_items(c.worn) + "\n";
@@ -309,13 +314,19 @@ void cv_apply(ClientView& v, string snap) {
 			v.i_qty = [];
 		} else if (k == "Y" && f.size() >= 9) {
 			v.hp = f[1].to_int(0);
-			v.hpmax = imax(1, f[2].to_int(1));
+			v.hpmax = math::max(1, f[2].to_int(1));
 			v.mp = f[3].to_int(0);
-			v.mpmax = imax(1, f[4].to_int(1));
+			v.mpmax = math::max(1, f[4].to_int(1));
 			v.target_ser = f[5].to_int(-1);
 			v.action = f[6].to_int(0);
 			v.action_left = f[7].to_int(0);
 			v.ghost = f[8].to_int(0);
+			v.guided = f.size() >= 17;
+			if (v.guided) {
+				v.guide_x = f[14].to_int(0);
+				v.guide_y = f[15].to_int(0);
+				v.guide_heals = f[16] == "1";
+			}
 			if (f.size() >= 14) {
 				v.ack = f[9].to_int(0);
 				v.auth_x = f[10].to_int(0);
@@ -352,7 +363,7 @@ void cv_apply(ClientView& v, string snap) {
 				v.m_name.push("");
 			}
 			int mt = f[7].to_int(0);
-			int md = imax(1, f[8].to_int(1));
+			int md = math::max(1, f[8].to_int(1));
 			if (fresh_mob || mt != v.m_mt[i]) {
 				// a new move: the current one becomes the previous (a mobile seen for the first time has none)
 				v.m_ppx[i] = fresh_mob ? f[5].to_int(0) : v.m_px[i];
@@ -360,7 +371,7 @@ void cv_apply(ClientView& v, string snap) {
 				v.m_pmt[i] = fresh_mob ? mt - md : v.m_mt[i];
 				v.m_pmd[i] = fresh_mob ? md : v.m_md[i];
 			}
-			v.m_kind[i] = iclamp(f[2].to_int(0), 0, MONS.size() - 1);
+			v.m_kind[i] = math::clamp(f[2].to_int(0), 0, MONS.size() - 1);
 			v.m_x[i] = f[3].to_int(0);
 			v.m_y[i] = f[4].to_int(0);
 			v.m_px[i] = f[5].to_int(0);

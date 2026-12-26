@@ -1,0 +1,255 @@
+// astar: A* over a weighted grid with walls. A binary heap class holds the open
+// set, an array<bool> is the closed set, and each path is rebuilt from parents.
+
+const int W = 96;
+const int H = 96;
+const int QUERIES = 60;
+const int INF = 1000000000;
+const int HASH_MOD = 1000000007;
+
+array<int> DX = [1, 0, -1, 0];
+array<int> DY = [0, 1, 0, -1];
+
+class Rng {
+    int state = 1;
+    Rng(int seed) { state = seed; }
+    int next() {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        return state;
+    }
+    int below(int n) { return (next() / 65536) % n; }
+}
+
+class Grid {
+    int w = 0;
+    int h = 0;
+    array<int> cost;    // 0 is a wall, 1..9 the cost of entering the cell
+
+    Grid(int width, int height) {
+        w = width;
+        h = height;
+        cost = array<int>(w * h, 1);
+    }
+
+    bool passable(int cell) { return cost[cell] > 0; }
+
+    int heuristic(int a, int b) {
+        return math::abs(a % w - b % w) + math::abs(a / w - b / w);
+    }
+
+    void generate(Rng& rng) {
+        for (int i = 0; i < w * h; i++) {
+            int roll = rng.below(10);
+            cost[i] = roll < 6 ? 1 : roll < 9 ? 3 : 9;
+        }
+        for (int s = 0; s < 70; s++) {
+            int x = rng.below(w);
+            int y = rng.below(h);
+            int len = 5 + rng.below(20);
+            bool horizontal = rng.below(2) == 0;
+            for (int k = 0; k < len; k++) {
+                int cx = horizontal ? x + k : x;
+                int cy = horizontal ? y : y + k;
+                if (cx >= w || cy >= h) {
+                    break;
+                }
+                if (k % 7 != 3) {
+                    cost[cy * w + cx] = 0;
+                }
+            }
+        }
+    }
+
+    int random_open_cell(Rng& rng) {
+        while (true) {
+            int cell = rng.below(w * h);
+            if (passable(cell)) {
+                return cell;
+            }
+        }
+    }
+}
+
+class Entry {
+    int f;
+    int g;
+    int cell;
+}
+
+class MinHeap {
+    array<Entry> data;
+
+    bool empty() { return data.empty(); }
+    int size() { return data.size(); }
+
+    bool before(const Entry& a, const Entry& b) {
+        if (a.f != b.f) {
+            return a.f < b.f;
+        }
+        if (a.g != b.g) {
+            return a.g > b.g;
+        }
+        return a.cell < b.cell;
+    }
+
+    void push(int f, int g, int cell) {
+        data.push(Entry{f, g, cell});
+        int i = data.size() - 1;
+        while (i > 0) {
+            int parent = (i - 1) / 2;
+            if (!before(data[i], data[parent])) {
+                break;
+            }
+            Entry tmp = data[i];
+            data[i] = data[parent];
+            data[parent] = tmp;
+            i = parent;
+        }
+    }
+
+    Entry pop() {
+        Entry top = data[0];
+        Entry last = data.pop();
+        int n = data.size();
+        if (n > 0) {
+            data[0] = last;
+            int i = 0;
+            while (true) {
+                int left = 2 * i + 1;
+                int right = left + 1;
+                int best = i;
+                if (left < n && before(data[left], data[best])) {
+                    best = left;
+                }
+                if (right < n && before(data[right], data[best])) {
+                    best = right;
+                }
+                if (best == i) {
+                    break;
+                }
+                Entry tmp = data[i];
+                data[i] = data[best];
+                data[best] = tmp;
+                i = best;
+            }
+        }
+        return top;
+    }
+}
+
+class PathResult {
+    int cost = -1;
+    int expanded = 0;
+    int max_open = 0;
+    array<int> path;
+}
+
+PathResult find_path(Grid& grid, int start, int goal) {
+    PathResult result;
+    int n = grid.w * grid.h;
+    array<int> best(n, INF);
+    array<int> parent(n, -1);
+    array<bool> closed(n, false);
+    MinHeap open;
+    best[start] = 0;
+    open.push(grid.heuristic(start, goal), 0, start);
+    while (!open.empty()) {
+        if (open.size() > result.max_open) {
+            result.max_open = open.size();
+        }
+        Entry cur = open.pop();
+        if (closed[cur.cell]) {
+            continue;
+        }
+        closed[cur.cell] = true;
+        result.expanded++;
+        if (cur.cell == goal) {
+            break;
+        }
+        int cx = cur.cell % grid.w;
+        int cy = cur.cell / grid.w;
+        for (int d = 0; d < 4; d++) {
+            int nx = cx + DX[d];
+            int ny = cy + DY[d];
+            if (nx < 0 || ny < 0 || nx >= grid.w || ny >= grid.h) {
+                continue;
+            }
+            int next = ny * grid.w + nx;
+            if (!grid.passable(next) || closed[next]) {
+                continue;
+            }
+            int g = cur.g + grid.cost[next];
+            if (g < best[next]) {
+                best[next] = g;
+                parent[next] = cur.cell;
+                open.push(g + grid.heuristic(next, goal), g, next);
+            }
+        }
+    }
+    if (best[goal] == INF) {
+        return result;
+    }
+    result.cost = best[goal];
+    int cell = goal;
+    while (cell != start) {
+        result.path.push(cell);
+        cell = parent[cell];
+    }
+    result.path.push(start);
+    result.path.reverse();
+    return result;
+}
+
+int path_cost(const Grid& grid, const array<int>& path) {
+    int result = 0;
+    for (int i = 1; i < path.size(); i++) {
+        result += grid.cost[path[i]];
+    }
+    return result;
+}
+
+Rng rng(9001);
+Grid grid(W, H);
+grid.generate(rng);
+int walls = 0;
+for (int c : grid.cost) {
+    if (c == 0) {
+        walls++;
+    }
+}
+array<array<int>> queries;
+for (int q = 0; q < QUERIES; q++) {
+    queries.push([grid.random_open_cell(rng), grid.random_open_cell(rng)]);
+}
+print("astar: {}x{} grid, {} walls, {} queries", W, H, walls, queries.size());
+
+print("begin");
+int checksum = 0;
+int found = 0;
+int total_cost = 0;
+int total_steps = 0;
+int total_expanded = 0;
+int peak_open = 0;
+for (const auto& q : queries) {
+    PathResult r = find_path(grid, q[0], q[1]);
+    total_expanded += r.expanded;
+    if (r.max_open > peak_open) {
+        peak_open = r.max_open;
+    }
+    if (r.cost < 0) {
+        checksum = (checksum * 7 + 1) % HASH_MOD;
+        continue;
+    }
+    if (path_cost(grid, r.path) != r.cost) {
+        throw "path cost mismatch";
+    }
+    found++;
+    total_cost += r.cost;
+    total_steps += r.path.size();
+    for (int cell : r.path) {
+        checksum = (checksum * 31 + cell) % HASH_MOD;
+    }
+}
+print("end");
+print("found {} cost {} steps {} expanded {} peak_open {}", found, total_cost, total_steps, total_expanded, peak_open);
+print("checksum {}", checksum);

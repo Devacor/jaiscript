@@ -7,18 +7,12 @@ array<int> DX = [0, 1, 1, 1, 0, -1, -1, -1];
 array<int> DY = [-1, -1, 0, 1, 1, 1, 0, -1];
 array<string> DIR_NAME = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"];
 
-int iabs(int v) { return v < 0 ? -v : v; }
-int imin(int a, int b) { return a < b ? a : b; }
-int imax(int a, int b) { return a > b ? a : b; }
-int iclamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
-int isign(int v) { return v < 0 ? -1 : (v > 0 ? 1 : 0); }
-int cheb(int x0, int y0, int x1, int y1) { return imax(iabs(x0 - x1), iabs(y0 - y1)); }
-int dist2(int x0, int y0, int x1, int y1) { return (x0 - x1) * (x0 - x1) + (y0 - y1) * (y0 - y1); }
+int cheb(int x0, int y0, int x1, int y1) { return math::max(math::abs(x0 - x1), math::abs(y0 - y1)); }
 
 // direction index for a step of (dx, dy) in -1..1
 int dir_of(int dx, int dy) {
 	for (int d = 0; d < 8; ++d) {
-		if (DX[d] == isign(dx) && DY[d] == isign(dy)) { return d; }
+		if (DX[d] == math::sign(dx) && DY[d] == math::sign(dy)) { return d; }
 	}
 	return 4;
 }

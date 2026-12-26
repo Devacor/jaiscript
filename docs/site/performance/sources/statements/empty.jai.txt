@@ -1,0 +1,8 @@
+int run(int n) {
+	int s = 0;
+	for (int i = 0; i < n; ++i) {
+	}
+	return s;
+}
+
+print(run(10000000));

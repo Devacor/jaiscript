@@ -1,0 +1,160 @@
+// A* pathfinding: shortest 4-way paths between random cells of a grid with random walls, each query searched with
+// a binary-heap open list and a Manhattan heuristic.
+const int WIDTH = 160;
+const int HEIGHT = 160;
+const int WALL_PERCENT = 25;
+const int QUERIES = 40;
+
+class Rng {
+	int state = 0;
+
+	Rng(int seed) {
+		state = seed;
+	}
+
+	int next() {
+		state = (state * 1103515245 + 12345) & 0x7FFFFFFF;
+		return state >> 16;
+	}
+}
+
+class Entry {
+	int priority = 0;
+	int cell = 0;
+
+	Entry(int a_priority, int a_cell) {
+		priority = a_priority;
+		cell = a_cell;
+	}
+}
+
+class MinHeap {
+	array<Entry> items;
+
+	bool is_empty() {
+		return items.empty();
+	}
+
+	void push(int priority, int cell) {
+		Entry item = Entry(priority, cell);
+		items.push(item);
+		int i = items.size() - 1;
+		while (i > 0) {
+			int parent = (i - 1) / 2;
+			if (items[parent].priority <= priority) {
+				break;
+			}
+			items[i] = items[parent];
+			i = parent;
+		}
+		items[i] = item;
+	}
+
+	Entry pop() {
+		Entry top = items[0];
+		Entry last = items.pop();
+		int count = items.size();
+		if (count > 0) {
+			int i = 0;
+			while (true) {
+				int child = 2 * i + 1;
+				if (child >= count) {
+					break;
+				}
+				if (child + 1 < count && items[child + 1].priority < items[child].priority) {
+					++child;
+				}
+				if (last.priority <= items[child].priority) {
+					break;
+				}
+				items[i] = items[child];
+				i = child;
+			}
+			items[i] = last;
+		}
+		return top;
+	}
+}
+
+class Grid {
+	int width = 0;
+	int height = 0;
+	array<bool> walls;
+	int expanded = 0;
+
+	Grid(int a_width, int a_height, Rng& rng) {
+		width = a_width;
+		height = a_height;
+		for (int i = 0; i < width * height; ++i) {
+			walls.push(rng.next() % 100 < WALL_PERCENT);
+		}
+	}
+
+	int open_cell(Rng& rng) {
+		while (true) {
+			int cell = rng.next() % (width * height);
+			if (!walls[cell]) {
+				return cell;
+			}
+		}
+	}
+
+	int distance(int cell, int goal) {
+		return math::abs(cell % width - goal % width) + math::abs(cell / width - goal / width);
+	}
+
+	int find_path(int start, int goal) {
+		array<int> cost(width * height, -1);
+		array<bool> closed(width * height, false);
+		array<int> dx = [0, 0, -1, 1];
+		array<int> dy = [-1, 1, 0, 0];
+		MinHeap open;
+		cost[start] = 0;
+		open.push(distance(start, goal), start);
+		while (!open.is_empty()) {
+			int cell = open.pop().cell;
+			if (closed[cell]) {
+				continue;
+			}
+			closed[cell] = true;
+			++expanded;
+			if (cell == goal) {
+				return cost[cell];
+			}
+			int x = cell % width;
+			int y = cell / width;
+			int next_cost = cost[cell] + 1;
+			for (int d = 0; d < 4; ++d) {
+				int nx = x + dx[d];
+				int ny = y + dy[d];
+				if (nx < 0 || ny < 0 || nx >= width || ny >= height) {
+					continue;
+				}
+				int next = ny * width + nx;
+				if (walls[next] || closed[next]) {
+					continue;
+				}
+				if (cost[next] < 0 || next_cost < cost[next]) {
+					cost[next] = next_cost;
+					open.push(next_cost + distance(next, goal), next);
+				}
+			}
+		}
+		return -1;
+	}
+}
+
+time::stopwatch clock;
+clock.start();
+Rng rng = Rng(20261126);
+Grid grid = Grid(WIDTH, HEIGHT, rng);
+int result = 0;
+for (int q = 0; q < QUERIES; ++q) {
+	int start = grid.open_cell(rng);
+	int goal = grid.open_cell(rng);
+	result = (result * 31 + grid.find_path(start, goal) + 1) & 0xFFFFFFFF;
+}
+result = (result * 31 + grid.expanded) & 0xFFFFFFFF;
+float elapsed = clock.elapsed() * 1000.0;
+print("result {}", result);
+print("time_ms {:.3f}", elapsed);

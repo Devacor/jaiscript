@@ -43,7 +43,7 @@ namespace image_detail {
 	// a_pixels of new image memory charged to the engine's memory cap before it is made
 	void charge(engine* a_engine, uint64_t a_pixels) {
 		detail::execution_limits& limits = detail::engine_access::execution_limits(*a_engine);
-		if (a_pixels > SIZE_MAX / 4 || !limits.memory_charge_items(static_cast<size_t>(a_pixels), 4)) [[unlikely]] { detail::throw_memory_cap(limits); }
+		if (a_pixels > SIZE_MAX / 4 || !limits.memory_admits_items(static_cast<size_t>(a_pixels), 4)) [[unlikely]] { detail::throw_memory_cap(limits); }
 	}
 
 	// The bytes of an image argument: an array<uint8> or a string, either way the file's bytes and never a path (a file is
@@ -159,7 +159,7 @@ namespace image_detail {
 		const codec::status outcome = jpeg ? codec::encode_jpeg(source, static_cast<int>(a_quality), work.hook(), bytes) : codec::encode_png(source, work.hook(), bytes);
 		if (outcome != codec::status::ok) { raise(work, outcome); }
 		detail::execution_limits& limits = detail::engine_access::execution_limits(*a_engine);
-		if (!limits.memory_charge_items(bytes.size(), 1)) [[unlikely]] { detail::throw_memory_cap(limits); }
+		if (!limits.memory_admits_items(bytes.size(), 1)) [[unlikely]] { detail::throw_memory_cap(limits); }
 		return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 	}
 
@@ -187,6 +187,7 @@ namespace image_detail {
 } // namespace image_detail
 
 	void register_image(engine& eng_ref, const image_limits& a_limits) {
+		detail::engine_access::library_names own_names(eng_ref);
 		using namespace image_detail;
 		engine* eng = &eng_ref;
 		codec::limits limits;
@@ -221,7 +222,9 @@ namespace image_detail {
 			})
 			.static_method("load", [eng, limits](const script_value& a_source) -> script_image { return load(eng, a_source, limits); })
 			.static_method("data", [eng, limits](const script_value& a_source) -> script_value { return data(eng, a_source, limits); })
+			.clone_by_copy()
 			.build();
+		detail::engine_access::library_class(eng_ref, "image");
 	}
 
 } // namespace stdlib

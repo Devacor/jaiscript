@@ -99,7 +99,7 @@ int run_smoke() {
 	BOTS = [];
 	array<string> names = ["Chomps", "Snappy", "Gumbo", "Bayou Bill"];
 	for (int b = 0; b < bots; ++b) {
-		player_create(b, names[b % names.size()], b);
+		player_create(b, b < names.size() ? names[b] : `Gator ${b}`, b);   // a character's file goes by its name
 		bot_add(b);
 	}
 	int logs = 0;
@@ -122,7 +122,7 @@ int run_smoke() {
 		}
 	}
 	int run_us = cast<int>(lap.delta() * 1000000);
-	print(`ran ${ticks} ticks in ${run_us / 1000} ms (${run_us / imax(1, ticks)} us/tick), ${MOB_LIVE} mobiles alive, kills ${STAT_KILLS}, spawns ${STAT_SPAWNS}`);
+	print(`ran ${ticks} ticks in ${run_us / 1000} ms (${run_us / math::max(1, ticks)} us/tick), ${MOB_LIVE} mobiles alive, kills ${STAT_KILLS}, spawns ${STAT_SPAWNS}`);
 	for (int b = 0; b < bots; ++b) {
 		print_char_summary(b);
 		print("  plan: " + BOTS[b].log);
@@ -180,7 +180,7 @@ int run_play() {
 	print(ESC + "[0m" + ESC + "[?25h" + ESC + "[?1049l", skip_newline);
 	print("Thanks for playing Gator Quest! Your swamp awaits.");
 	if (MAX_FRAMES > 0) {
-		int n = imax(1, STAT_FRAMES);
+		int n = math::max(1, STAT_FRAMES);
 		print(`frames ${STAT_FRAMES}: sim ${STAT_SIM_MS * 1000 / n:.0f} us, render ${STAT_RENDER_MS * 1000 / n:.0f} us, compose ${STAT_COMPOSE_MS * 1000 / n:.0f} us per frame; tick ${TICK}; STATE_HASH ${state_hash()}`);
 	}
 	return 0;
@@ -190,7 +190,7 @@ int run_play() {
 int run_sheet() {
 	sim_init(1);
 	art_init(8);
-	shade_build(18, 22, 48, false, 100, 22);
+	shade_build(math::ivec3(18, 22, 48), false, 100, 22);
 	int cols = 12;
 	int cell = 40;
 	int nspr = SPRITE_SRC.size();
@@ -245,7 +245,7 @@ int run_prepare() {
 	int themes = 0;
 	for (int theme = 0; theme < THEME_TEMPO.size(); ++theme) {
 		string p = dir + "/theme" + to_string(theme) + ".mid";
-		if (!file::exists(p)) { file::write(p, midi_theme(theme)); }
+		if (!file::exists(p)) { auto _ = file::write(p, midi_theme(theme)); }
 		if (file::exists(p)) { themes = themes + 1; }
 	}
 	print(`prepare: ${SFX_PATH.size()} sound effects and ${themes} music themes in ${dir} (${took.elapsed() * 1000:.0f} ms)`);

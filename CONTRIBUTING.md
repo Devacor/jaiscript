@@ -104,9 +104,11 @@ runner's `--backend=` choice (the interpreter unless `--backend=vm`), and that i
 suites reach a test. A test that calls `engine::make()` directly runs the engine's default, the
 VM, in both suites; one that needs a particular backend says so with `set_backend`.
 
-One thing to know about parse errors: a recoverable one makes the parser synchronize, so
-`execute()` may return null rather than throw. That is why "deeply nested input doesn't crash"
-is tested by "execute returns and the engine is still usable", not by `check_throws`.
+One thing to know about parse errors: the parser synchronizes after one so that a single
+`jai::parse_error` lists every syntax error in the source; `execute()` throws it and never returns
+null for a parse failure. Source nested past the host thread's stack fails the same way, so
+"deeply nested input doesn't crash" is tested by catching that error, checking its "nesting too
+deep for the host thread's stack" text, and running the engine again.
 
 Filtering:
 
@@ -202,6 +204,10 @@ prints with the output block after it on the page. A script sample's code is rea
 test registers. `verify_site.py` runs the suite; with `JAI_DOC_SAMPLES_DUMP=<dir>` set, each run writes its output to
 `<dir>/<id>.txt` for pasting.
 
+The rows, the texts and the numbers of the performance page are in `docs/site_tools/performance.json`. A new measurement is
+two commands: `python docs/site_tools/import_performance.py <folder of logs> --runner <jaiscript>` puts its numbers there, and
+`python docs/site_tools/build_performance.py` writes them into every page that shows one.
+
 ## Commits and pull requests
 
 A commit message is a title of at most 256 characters. If the change needs more, add a description after a blank line
@@ -224,7 +230,7 @@ Ubuntu 24.04 — and each of the six builds runs:
 
 - `jaiscript_tests` and `jaiscript_tests --backend=vm`
 - a 300-program differential-fuzz run (`jaiscript_fuzz --isolate`)
-- the example hash gates: GLOOM and GRUBWELL (and, in Release, demoreel and Gator Quest) must
+- the example hash gates: GLOOM and GRUBWELL (and, in Release, old reel and Gator Quest) must
   reproduce their reference hashes; the C++ hosts link the library without the interpreter and run the VM, and
   Gator Quest runs on both backends through the runner
 - the embedding quickstart's host (`embed_quickstart`), whose checks must all hold
@@ -262,8 +268,16 @@ build what they run with `--build`, and end on a one-line verdict.
   configuration and toolchain. `LAND_NO_STAMPS=1` runs every gate.
 - **Battery, at milestones.** `tools/ci/battery.sh` runs everything at depth: the Debug suites on the interpreter, the
   VM and the VM reference, then on the Release build the suites, a 3000-program run of each differential, every example's hashes (GLOOM also with workers and at 600 ticks,
-  and JaiDOOM's timedemo where the checkout has it), the embedding quickstart, the language server and the one-file
-  build's include list. Run it before a release and after a large batch of changes, not per change.
+  and JaiDOOM's timedemo where the checkout has it), the embedding quickstart, the language server, the one-file
+  build's include list, the coverage gate (a `JAISCRIPT_VM_COVERAGE` tree of its own for Path Census and Normal Form,
+  whose checks no other build compiles) and the moves gate (a `JAISCRIPT_STACK_MOVES` tree: every suite on a VM whose stack moves
+  at every push, so a pointer into it kept while script ran fails). Run it before a release and after a large batch of changes, not per change.
+- **Complexity, report-only.** `python tools/ci/complexity.py --check` prints the numbers that say how much machinery the VM holds, from the source
+  tree alone: opcodes by family, the lean lane's cases and off-default rows, the decline vocabularies (graft keep texts, the VM's
+  counters, tuning thresholds), the shape tests, the library, VM and checker sizes and the longest functions, each against
+  `tools/ci/complexity_baseline.json`, with every row that grew marked. `--map <jaiscript.map>` adds the hot-loop function sizes from an
+  LTCG map, `--write-baseline` re-measures, and `--strict` turns growth in the opcode, lane, vocabulary and map rows into a nonzero exit.
+  It exits 0 without `--strict`; each row's pattern is in the script's header.
 
 A measurement takes the machine-wide timing lock, so builds and suites elsewhere cannot skew it; nothing else needs it:
 

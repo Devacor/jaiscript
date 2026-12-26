@@ -25,22 +25,23 @@ namespace jai::detail {
         return target.is_enum || (tag && tag->is_enum);
     }
 
+    // the storage index a value of each base type holds where same_type_payload can find the identity (0xFF: never)
+    inline constexpr uint8_t k_payload_index_of_base[static_cast<size_t>(k_last_script_value_type) + 1] = {
+        0xFF, 0xFF, script_value::TYPEID_INT, script_value::TYPEID_FLOAT, script_value::TYPEID_STRING, script_value::TYPEID_CHAR,
+        script_value::TYPEID_BOOL, 0xFF, 0xFF, script_value::TYPEID_OBJECT, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, script_value::TYPEID_VEC2,
+        script_value::TYPEID_VEC3, script_value::TYPEID_IVEC2, script_value::TYPEID_IVEC3, script_value::TYPEID_VEC4, script_value::TYPEID_COLOR, 0xFF};
+    static_assert(static_cast<size_t>(script_value_type::jai_object_type) == 9 && static_cast<size_t>(script_value_type::jai_vec2_type) == 17 &&
+                  static_cast<size_t>(script_value_type::jai_color_type) == 22 && static_cast<size_t>(k_last_script_value_type) == 23,
+                  "type_proofs: script_value_type moved - re-audit k_payload_index_of_base");
+
     inline bool same_type_payload(const script_value& v, const type_info* target) noexcept {
         if (!target || target->is_enum) return false;   // an enum slot's row decides (it stamps)
         const size_t ri = v.raw_storage_index();
-        const type_info* tag = v.get_type_info().get();
-        const bool tag_agrees = !tag || tag->base_type == script_value_type::jai_any_type ||
-                                (tag->base_type == target->base_type && !tag->is_enum);   // an enum's value sheds its stamp in the int row
-        switch (target->base_type) {
-            case script_value_type::jai_int_type:    return ri == script_value::TYPEID_INT && tag_agrees;
-            case script_value_type::jai_float_type:  return ri == script_value::TYPEID_FLOAT && tag_agrees;
-            case script_value_type::jai_bool_type:   return ri == script_value::TYPEID_BOOL && tag_agrees;
-            case script_value_type::jai_char_type:   return ri == script_value::TYPEID_CHAR && tag_agrees;
-            case script_value_type::jai_string_type: return ri == script_value::TYPEID_STRING && tag_agrees;
-            case script_value_type::jai_object_type: return ri == script_value::TYPEID_OBJECT &&
-                                                            tag == target && !target->type_name.empty();
-            default: return false;   // any/null/array/map/shared_ptr/weak_ptr/reference/function: never
-        }
+        if (ri != k_payload_index_of_base[static_cast<size_t>(target->base_type)]) return false;   // any/null/array/map/handles/functions: never
+        const type_info* tag = v.type_info_raw();
+        if (ri == script_value::TYPEID_OBJECT) return tag == target && !target->type_name.empty();
+        // an enum's value sheds its stamp in the int row
+        return !tag || tag == target || tag->base_type == script_value_type::jai_any_type || (tag->base_type == target->base_type && !tag->is_enum);
     }
 
 } // namespace jai::detail

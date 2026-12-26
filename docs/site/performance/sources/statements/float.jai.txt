@@ -1,0 +1,9 @@
+int run(int n) {
+	float f = 1.0;
+	for (int i = 0; i < n; ++i) {
+		f = f * 0.999999 + 0.5;
+	}
+	return cast<int>(f);
+}
+
+print(run(10000000));

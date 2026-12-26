@@ -36,6 +36,13 @@ namespace records_detail {
 
 	using R = checked_result<script_value>;
 
+	// a record builds on the engine's own load state (its constructor value, the access waiver, the typed-load name), which a
+	// parallel region's chunks share: no chunk builds one
+	JAI_NOINLINE R refused_in_region() {
+		return R(make_error_code(runtime_error_code::unsupported_operation), "jai::make_record was not admitted in this parallel body (a record "
+			"builds on the engine's own load state: a host function that makes one is registered jai::serial)");
+	}
+
 	JAI_NOINLINE R refused(engine& eng, std::string_view who, const std::string& text) {
 		return R(make_error_code(runtime_error_code::type_mismatch), "{0}",
 			detail::engine_access::park_error_text(eng, std::string(who) + ": " + text));
@@ -73,6 +80,38 @@ namespace records_detail {
 		return "object";
 	}
 
+	// The first element of a document a declared container refuses, by its place ("[1]", "[\"k\"]", "[2][0]"), for the refusal's text
+	struct refused_element_place {
+		std::string place;
+		script_value element;
+		type_info_ptr declared;
+	};
+	std::optional<refused_element_place> refused_element(engine& eng, const script_value& a_value, const type_info* type) {
+		const script_value& v = a_value.deref();
+		if (!type) { return std::nullopt; }
+		std::optional<refused_element_place> result;
+		const auto judge = [&](std::string place, const script_value& element, const type_info_ptr& declared) {
+			if (detail::typed_store_convert(element, declared, &eng, [&]() { return detail::slot_site{detail::slot_kind::none, {}, {}}; })) { return false; }
+			std::optional<refused_element_place> deeper = refused_element(eng, element, declared.get());
+			if (deeper) { deeper->place = place + deeper->place; result = std::move(deeper); }
+			else { result = refused_element_place{std::move(place), element.deref(), declared}; }
+			return true;
+		};
+		if (type->base_type == script_value_type::jai_array_type && v.is_array() && type->element_type()) {
+			size_t index = 0;
+			v.unchecked_array_node()->for_each(&eng, [&](const script_value& element) {
+				if (!result) { judge("[" + std::to_string(index) + "]", element, type->element_type()); }
+				++index;
+			});
+		} else if (type->base_type == script_value_type::jai_map_type && v.is_map() && type->value_type()) {
+			for (const auto& [key, item] : v.as_map()) {
+				const script_value& k = key.deref();
+				if (judge("[" + (k.is_string() ? "\"" + std::string(k.as_string()) + "\"" : k.to_string()) + "]", item, type->value_type())) { break; }
+			}
+		}
+		return result;
+	}
+
 	struct record_field {
 		uint64_t id = 0;
 		std::string_view name;
@@ -106,11 +145,20 @@ namespace records_detail {
 
 	R build(engine& eng, const type_info_ptr& type, const script_value& fields, std::string_view who, bool shared);
 
+	// A saved name or number as the enum's value; a text or an int that is none of its values is refused by what it is (any other
+	// kind of value goes on to the store's own refusal)
+	R widen_enum(engine& eng, const script_value& v, const type_info& type, std::string_view who) {
+		if (auto value = detail::enum_slot_value(type, v, &eng, true)) { return std::move(*value); }
+		const std::string misfit = stdlib::enum_misfit_text(type, v);
+		return misfit.empty() ? R(v) : refused(eng, who, misfit);
+	}
+
 	// What a stored value converts from beyond a script store: a row's 0/1 bool and int float, JSON text, a map for a class
 	R widen(engine& eng, const script_value& a_value, const type_info_ptr& declared, std::string_view who) {
 		const type_info* t = declared.get();
 		const script_value& v = a_value.deref();
 		if (!t) { return v; }
+		if (t->is_enum) { return widen_enum(eng, v, *t, who); }
 		switch (t->base_type) {
 			case script_value_type::jai_bool_type:
 				if (v.is_int() && (v.as_int() == 0 || v.as_int() == 1)) { return script_value(v.as_int() == 1, &eng); }
@@ -156,10 +204,13 @@ namespace records_detail {
 		}
 		if (t->base_type == script_value_type::jai_map_type && v.is_map() && t->value_type()) {
 			script_value out = script_value::make_map(nullptr, nullptr, &eng);
+			const bool named_keys = t->key_type() && t->key_type()->is_enum;
 			for (const auto& [key, item] : v.as_map()) {
 				R widened = widen(eng, item, t->value_type(), who);
 				if (!widened) { return widened; }
-				out.as_map()[key] = std::move(widened.value());
+				R widened_key = named_keys ? widen_enum(eng, key.deref(), *t->key_type(), who) : R(key);
+				if (!widened_key) { return widened_key; }
+				out.as_map()[widened_key.value()] = std::move(widened.value());
 			}
 			return out;
 		}
@@ -170,6 +221,13 @@ namespace records_detail {
 	R store_field(engine& eng, class_instance& instance, const std::string& class_name, const record_field& field, const script_value& given, std::string_view who) {
 		R widened = widen(eng, given, field.type, who);
 		if (!widened) { return widened; }
+		// Restore the child itself. Assigning its fields to the default child would lose its pending post_load writes.
+		if (script_class_type(field.type.get()) && widened.value().is_object() && !detail::engine_access::typed_load_who(eng).empty()) {
+			if (auto child = detail::field_store_convert_no_script(widened.value(), field.type, &eng)) {
+				instance.set_field_unchecked(field.id, std::move(*child));
+				return script_value(std::monostate{}, &eng);
+			}
+		}
 		const bool null_given = widened.value().deref().is_null();
 		const std::string given_type = value_type_text(widened.value());
 		auto stored = instance.enforce_field_write(field.id, std::move(widened.value()));
@@ -219,6 +277,8 @@ namespace records_detail {
 			if (!pointee) { pointee = def->get_type_info().get(); }
 			record.set_type_info(detail::engine_access::get_type_info_shared_ptr(eng, pointee));
 		}
+		// Only a document load runs the hook. A host building a row with make_record is not deserializing it.
+		if (!detail::engine_access::typed_load_who(eng).empty()) { detail::engine_access::defer_post_load(eng, record, 1); }
 		return record;
 	}
 
@@ -229,6 +289,7 @@ namespace records_detail {
 	}
 
 	R make(engine& eng, const script_type& type, const script_value& fields, std::string_view who, bool shared) {
+		if (detail::engine_access::parallel_region_active(eng)) [[unlikely]] { return refused_in_region(); }
 		const type_info_ptr t = type.info();
 		if (!script_class_type(t.get())) {
 			return refused(eng, who, "a record is an object of a script class, not " + (t ? t->canonical_name() : std::string("an empty type")));
@@ -261,6 +322,11 @@ checked_result<script_value> make_shared_record(engine& eng, const script_type& 
 }
 
 checked_result<record_field_list> record_fields(engine& eng, const script_value& a_record, std::string_view who) {
+	if (detail::engine_access::parallel_region_active(eng)) [[unlikely]] {   // its archive writer and its texts are the engine's
+		return checked_result<record_field_list>(make_error_code(runtime_error_code::unsupported_operation), "jai::record_fields was not admitted in "
+			"this parallel body (a record's fields are read through the engine's own archive state: a host function that reads them is "
+			"registered jai::serial)");
+	}
 	const script_value& record = a_record.deref();
 	record_field_list out;
 	if (record.is_map()) {
@@ -291,6 +357,7 @@ namespace detail {
 	}
 
 	checked_result<script_value> json_to_type(engine& eng, const script_value& value, const type_info_ptr& type, std::string_view who, std::string_view document) {
+		if (engine_access::parallel_region_active(eng)) [[unlikely]] { return records_detail::refused_in_region(); }
 		if (records_detail::script_class_type(type.get()) && value.is_map() && !records_detail::unread_record_type(value)) {
 			return records_detail::build(eng, type, value, who, false);
 		}
@@ -298,6 +365,11 @@ namespace detail {
 		if (!widened) { return widened; }
 		const std::string spelled = type ? type->canonical_name() : std::string();
 		auto stored = typed_store_convert(widened.value(), type, &eng, [&]() { return slot_site{slot_kind::none, {}, {}}; });
+		std::optional<records_detail::refused_element_place> element = stored ? std::nullopt : records_detail::refused_element(eng, widened.value(), type.get());
+		if (element) {
+			return records_detail::refused(eng, who, "element " + element->place + " of " + std::string(document) + " is " + records_detail::value_type_text(element->element) +
+			                                         ", not " + (element->declared ? element->declared->canonical_name() : std::string("var")));
+		}
 		if (!stored) {
 			return records_detail::refused(eng, who, std::string(document) + " is " + records_detail::value_type_text(widened.value()) + ", not " + spelled);
 		}
@@ -322,6 +394,7 @@ namespace detail {
 			.method("name", &script_type::name)
 			.method("to_string", &script_type::to_string)
 			.build();
+		engine_access::library_class(eng, "reflect::type");
 	}
 
 } // namespace detail

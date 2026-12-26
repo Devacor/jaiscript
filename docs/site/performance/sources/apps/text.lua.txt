@@ -1,0 +1,113 @@
+-- Text processing: a generated corpus of capitalized, punctuated lines is lowercased, cleaned of punctuation, split into
+-- words and rejoined; word frequencies are counted, sorted and the top words title-cased into a report.
+local VOCABULARY <const> = 600
+local LINES <const> = 18000
+local TOP <const> = 20
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+	return setmetatable({state = seed}, Rng)
+end
+
+function Rng:next()
+	self.state = (self.state * 1103515245 + 12345) & 0x7FFFFFFF
+	return self.state >> 16
+end
+
+local function capitalized(word)
+	return word:sub(1, 1):upper() .. word:sub(2)
+end
+
+local function make_vocabulary(rng)
+	local syllables = {"ka", "lo", "mi", "ra", "tu", "sen", "dor", "vel", "an", "is", "or", "eth", "qua", "zim", "pol", "ri"}
+	local words = {}
+	for i = 1, VOCABULARY do
+		local parts = {}
+		for s = 1, 1 + rng:next() % 3 do
+			parts[s] = syllables[rng:next() % #syllables + 1]
+		end
+		words[i] = table.concat(parts)
+	end
+	return words
+end
+
+local function make_corpus(rng, vocabulary)
+	local lines = {}
+	for i = 1, LINES do
+		local parts = {}
+		for w = 1, 6 + rng:next() % 10 do
+			local rank = rng:next() % VOCABULARY
+			local spread = rng:next() % VOCABULARY
+			local word = vocabulary[rank * spread // VOCABULARY + 1]
+			if rng:next() % 5 == 0 then
+				word = capitalized(word)
+			end
+			if rng:next() % 8 == 0 then
+				word = word .. ","
+			end
+			parts[w] = word
+		end
+		lines[i] = table.concat(parts, " ") .. "."
+	end
+	return lines
+end
+
+local function hash_string(text)
+	local h = 17
+	for i = 1, #text do
+		h = (h * 31 + text:byte(i)) & 0xFFFFFFFF
+	end
+	return h
+end
+
+local start = os.clock()
+local rng = Rng.new(20261126)
+local vocabulary = make_vocabulary(rng)
+local corpus = make_corpus(rng, vocabulary)
+
+local counts = {}
+local unique = 0
+local total_words = 0
+local total_chars = 0
+for _, line in ipairs(corpus) do
+	local clean = line:lower():gsub("[,.]", "")
+	local words = {}
+	for word in clean:gmatch("%S+") do
+		words[#words + 1] = word
+		local count = counts[word]
+		if count == nil then
+			unique = unique + 1
+			counts[word] = 1
+		else
+			counts[word] = count + 1
+		end
+	end
+	total_words = total_words + #words
+	total_chars = total_chars + #table.concat(words, "-")
+end
+
+local ranked = {}
+for word, count in pairs(counts) do
+	ranked[#ranked + 1] = {word = word, count = count}
+end
+table.sort(ranked, function(a, b)
+	if a.count ~= b.count then
+		return a.count > b.count
+	end
+	return a.word < b.word
+end)
+local top = {}
+for i = 1, TOP do
+	top[i] = capitalized(ranked[i].word) .. "=" .. ranked[i].count
+end
+local report = table.concat(top, ", ")
+
+local result = total_words
+result = (result * 31 + total_chars) & 0xFFFFFFFF
+result = (result * 31 + unique) & 0xFFFFFFFF
+result = (result * 31 + hash_string(report)) & 0xFFFFFFFF
+local elapsed = (os.clock() - start) * 1000.0
+print(string.format("result %d", result))
+print(string.format("time_ms %.3f", elapsed))

@@ -759,8 +759,9 @@ public:
             eng->debugger().set_enabled(false);
         });
 
-        // Another process's wildcard listener holds the port: a loopback bind beside it would take its local connections
-        test("listen_beside_another_wildcard_listener_on_the_port_fails", [this]() {
+        // Another process holds the port on every address: a loopback bind beside it would take its local connections. It only binds: a
+        // listen on every address makes the Windows firewall ask about each new test program
+        test("listen_beside_another_wildcard_bind_on_the_port_fails", [this]() {
             wsa_up();
             sock_t game = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             check_true(game != kBad);
@@ -770,7 +771,6 @@ public:
             addr.sin_addr.s_addr = htonl(INADDR_ANY);
             addr.sin_port = 0;
             check_eq(0, ::bind(game, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
-            check_eq(0, ::listen(game, 1));
             socklen_t len = sizeof(addr);
             ::getsockname(game, reinterpret_cast<sockaddr*>(&addr), &len);
             const int port = ntohs(addr.sin_port);

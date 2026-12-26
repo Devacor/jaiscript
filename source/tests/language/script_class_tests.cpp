@@ -34,6 +34,10 @@ public:
                        std::string::npos, diagnosed("array<int&> xs;"));
             check_true(diagnosed(h + "map<string, H&> m;").find("A reference cannot be an element: hold a shared_ptr<H> (owning) or a weak_ptr<H> (observing)") !=
                        std::string::npos, diagnosed(h + "map<string, H&> m;"));
+            check_true(diagnosed("map<int&, string> m;").find("A reference cannot be a map key: hold the int itself, or a shared_ptr<T> to the object that owns it") !=
+                       std::string::npos, diagnosed("map<int&, string> m;"));
+            check_true(diagnosed(h + "map<H&, int> m;").find("A reference cannot be a map key: hold a shared_ptr<H> (owning) or a weak_ptr<H> (observing)") !=
+                       std::string::npos, diagnosed(h + "map<H&, int> m;"));
             check_true(diagnosed(h + "class C { H& get() { return g; } }").empty(), "a reference-returning method stays a method");
         });
 
@@ -64,6 +68,198 @@ public:
             check_eq((int64_t)6, v[2].as_int());
             check_eq((int64_t)9, v[3].as_int(), "reference-return function unchanged");
             check_eq((int64_t)2, v[4].as_int());
+        });
+
+        // `this` names the object as C++'s *this does: a T& parameter binds it on every call form, and a store through the
+        // parameter lands on the object
+        test("this_binds_a_reference_parameter_as_the_object", [this]() {
+            const std::string classes = R"(
+                class Thing {
+                    int n = 0;
+                    void poke(World& w) { w.count += 1; n += 1; }
+                }
+                class Spike : Thing {
+                    void poke(World& w) override { w.count += 10; }
+                }
+                class Probe {
+                    int seen = 0;
+                    Probe(World& w) { w.count += 1000; seen = w.count; }
+                }
+                class World {
+                    int count = 0;
+                    array<shared_ptr<Thing>> handles;
+                    array<Thing> values;
+                    Thing one;
+                    void by_field() { one.poke(this); }
+                    void by_element() { values[0].poke(this); }
+                    void by_handle() { handles[0].poke(this); }
+                    void by_function() { bump(this); }
+                    void passed_on() { relay(this); }
+                    void reset() { renew(this); }
+                    void by_var() { touch(this); }
+                    int by_constructor() { Probe p = Probe(this); auto q = new Probe(this); return p.seen + q.seen; }
+                }
+                void bump(World& w) { w.count += 100; }
+                void relay(World& w) { bump(w); w.count += 1; }
+                void renew(World& w) { World fresh; fresh.count = 42; w = fresh; }
+                void touch(var& w) { w.count += 7; }
+            )";
+            const std::pair<const char*, const char*> cases[] = {
+                {"World w; w.one = Thing(); w.by_field(); `${w.count} ${w.one.n}`;", "1 1"},
+                {"World w; w.values.push(Thing()); w.by_element(); `${w.count} ${w.values[0].n}`;", "1 1"},
+                {"World w; w.handles.push(make_shared<Spike>()); w.by_handle(); w.count;", "10"},
+                {"World w; w.by_function(); w.count;", "100"},
+                {"World w; w.passed_on(); w.count;", "101"},
+                {"World w; w.count = 5; w.reset(); w.count;", "42"},
+                {"World w; w.by_var(); w.count;", "7"},
+                {"World w; `${w.by_constructor()} ${w.count}`;", "3000 2000"},
+                {"auto h = make_shared<World>(); h.by_function(); h.reset(); h.by_var(); h.count;", "49"},
+                {"array<World> ws = [World()]; ws[0].by_function(); ws[0].passed_on(); ws[0].count;", "201"},
+            };
+            for (const auto& [program, want] : cases) {
+                auto e = make_engine();
+                std::string got;
+                try { got = e->execute(classes + program).to_string(); } catch (const std::exception& ex) { got = ex.what(); }
+                check_eq(std::string(want), got, program);
+            }
+        });
+
+        // A const object's method that hands `this` to a non-const T& it writes through writes its receiver: refused on a const
+        // return this; from a method that returns T is a copy (C++'s return *this;), from one that returns T& the object
+        test("a_method_that_returns_this_by_value_returns_a_copy", [this]() {
+            auto e = make_engine();
+            stdlib::register_all(*e);
+            const std::string got = e->execute(R"(
+                string log;
+                class Base {
+                    int ticks = 0;
+                    ~Base() { log += "~"; }
+                    Base copy_of() { return this; }
+                    auto copy_auto() { return this; }
+                    var copy_var() { return this; }
+                    Base& self() { return this; }
+                    Base pick(bool mine, Base& other) { return mine ? this : other; }
+                    var or_self(var other) { return other ?? this; }
+                    Base bump() { ticks += 100; return this; }
+                    string who() { return "Base"; }
+                }
+                class Derived : Base {
+                    int extra = 5;
+                    string who() override { return "Derived"; }
+                }
+                string run() {
+                    string out;
+                    Base h; h.ticks = 42;
+                    Base c = h.copy_of(); c.ticks += 1; out += `c${c.ticks}/${h.ticks} `;
+                    auto e = h.copy_auto(); e.ticks += 1; out += `e${e.ticks}/${h.ticks} `;
+                    var v = h.copy_var(); v.ticks += 1; out += `v${v.ticks}/${h.ticks} `;
+                    Base f; f = h.copy_of(); f.ticks += 1; out += `f${f.ticks}/${h.ticks} `;
+                    Base& r = h.self(); r.ticks += 1; out += `r${r.ticks}/${h.ticks} `;
+                    h.self().ticks += 1; out += `s${h.ticks} `;
+                    Base other; other.ticks = 7;
+                    Base p = h.pick(true, other); p.ticks += 1; Base q = h.pick(false, other); q.ticks += 1; out += `p${p.ticks}/${h.ticks} q${q.ticks}/${other.ticks} `;
+                    var o = h.or_self(null); o.ticks += 1; out += `o${o.ticks}/${h.ticks} `;
+                    try { h.copy_of().ticks += 50; } catch (err) { out += `[${err}] `; }
+                    out += `t${h.ticks} `;
+                    Base b2 = h.bump().bump(); out += `b${b2.ticks}/${h.ticks} `;
+                    Derived d; d.ticks = 3;
+                    Base bd = d.copy_of(); bd.ticks += 1; out += `d${bd.ticks}/${d.ticks}${bd.who()} `;
+                    auto sp = make_shared<Base>(); sp.ticks = 9;
+                    Base sc = sp.copy_of(); sc.ticks += 1; out += `sp${sc.ticks}/${sp.ticks} `;
+                    int total = 0;
+                    for (int i = 0; i < 6; i++) { Base x = h.copy_of(); x.ticks += i; total += x.ticks - h.ticks; }
+                    out += `loop${total}/${h.ticks}`;
+                    return out;
+                }
+                string first = run();
+                string dtors = log;
+                log = "";
+                string second = run();
+                return `${first}|${dtors.size()} ${log.size()} ${first == second}`;
+            )").as_string();
+            check_eq(std::string("c43/42 e43/42 v43/42 f43/42 r43/43 s44 p45/44 q8/7 o45/44 [Cannot assign to a member of a temporary: store the value in a variable first] t44 "
+                                 "b244/144 d4/3Derived sp10/9 loop15/144|23 23 true"), got);
+        });
+
+        test("this_of_a_const_object_does_not_bind_a_writing_reference_parameter", [this]() {
+            const std::string classes = "class World { int count = 0; void a() { bump(this); } }\nvoid bump(World& w) { w.count += 1; }\n";
+            const auto outcome = [this](const std::string& program) {
+                auto e = make_engine();
+                try { return e->execute(program).to_string(); } catch (const std::exception& ex) { return std::string(ex.what()); }
+            };
+            const std::string at_load = outcome(classes + "const World cw;\ncw.a();");
+            check_true(at_load.find("cannot call 'a' on 'cw': 'cw' is const and 'a' writes its receiver (line 1)") != std::string::npos, at_load);
+            const std::string by_parameter = outcome(classes + "void f(const World& w) { w.a(); }\nWorld x;\nf(x);");
+            check_true(by_parameter.find("cannot call 'a' on 'w': 'w' is const and 'a' writes its receiver (line 1)") != std::string::npos, by_parameter);
+            check_eq(std::string("Cannot call 'a' on 'v': 'v' is const and 'a' writes its receiver (line 1)|0"),
+                     outcome(classes + "const World cw;\nconst var& v = cw;\nstring s = \"ran\";\ntry { v.a(); } catch (e) { s = `${e}`; }\n`${s}|${cw.count}`;"),
+                     "through a var, at run time");
+        });
+
+        // A namespace's code calls its own function by a bare name before a program-scope one of that name, in the judgment of whether
+        // a method writes its receiver too: at load for a typed const, when the call runs through a const var
+        test("a_const_receivers_method_judges_the_namespace_function_its_bare_name_calls", [this]() {
+            const auto outcome = [this](const std::string& program) {
+                auto e = make_engine();
+                try { return e->execute(program).to_string(); } catch (const std::exception& ex) { return std::string(ex.what()); }
+            };
+            const std::string reads = "void helper(int& x) { x++; }\nnamespace ns {\n    void helper(int& x) { }\n    class C { int n = 0; void m() { helper(this.n); } }\n}\n";
+            const std::string writes = "void helper(int& x) { }\nnamespace ns {\n    void helper(int& x) { x++; }\n    class C { int n = 0; void m() { helper(this.n); } }\n}\n";
+            const std::string typed = "const ns::C c;\nc.m();\nc.n;";
+            const std::string by_var = "const ns::C c;\nconst var& v = c;\nstring s = \"ran\";\ntry { v.m(); } catch (e) { s = `${e}`; }\n`${s}|${c.n}`;";
+            check_eq(std::string("0"), outcome(reads + typed), "the namespace's reading function, at load");
+            check_eq(std::string("ran|0"), outcome(reads + by_var), "the namespace's reading function, through a var");
+            const std::string refused = outcome(writes + typed);
+            check_true(refused.find("cannot call 'm' on 'c': 'c' is const and 'm' writes its receiver (line 4)") != std::string::npos, refused);
+            check_eq(std::string("Cannot call 'm' on 'v': 'v' is const and 'm' writes its receiver (line 4)|0"), outcome(writes + by_var), "the namespace's writing function, through a var");
+        });
+
+        // A namespace function's or a namespaced class's method's own body calls its namespace's function by a bare name first when a call
+        // judges whether it writes through its T& parameter: a literal binds where that function reads and is refused where it writes,
+        // whatever the program-scope function of the name does, at load for a method and at run time for a qualified call (register O74)
+        test("a_namespace_functions_own_body_judges_the_namespace_function_its_bare_name_calls", [this]() {
+            const auto outcome = [this](const std::string& program) {
+                auto e = make_engine();
+                try { return e->execute(program).to_string(); } catch (const std::exception& ex) { return std::string(ex.what()); }
+            };
+            const auto declared = [](const char* global_body, const char* own_body) {
+                return std::string("void helper(int& x) { ") + global_body + " }\nnamespace ns {\n    void helper(int& x) { " + own_body + " }\n"
+                       "    void outer(int& y) { helper(y); }\n    void inside() { outer(5); }\n"
+                       "    class C { C() {} C(int& y) { helper(y); } void m(int& y) { helper(y); } }\n}\n"
+                       "namespace ns::deeper { void twice(int& y) { helper(y); } }\n";
+            };
+            const std::string reads = declared("x++;", "");
+            const std::string writes = declared("", "x++;");
+            const char* calls[] = { "ns::outer(5);", "ns::inside();", "ns::C c; c.m(5);", "ns::C c = ns::C(6);", "ns::deeper::twice(7);" };
+            for (const char* call : calls) {
+                check_eq(std::string("ran"), outcome(reads + call + "\n\"ran\";"), std::string("the namespace's reading function: ") + call);
+                const std::string refused = outcome(writes + call + "\n\"ran\";");
+                check_true(refused.find("reference parameter 'y'") != std::string::npos || refused.find("writes through parameter 'y'") != std::string::npos,
+                           std::string("the namespace's writing function: ") + call + " -> " + refused);
+            }
+            // a method keeps the namespace it is written in when a class at program scope inherits it
+            const std::string inherited = "void helper(int& x) { x++; }\nnamespace a {\n    void helper(int& x) { }\n    class B { int n = 0; void m() { helper(this.n); } }\n}\nclass D : a::B { }\n";
+            check_eq(std::string("0"), outcome(inherited + "const D d;\nd.m();\nd.n;"), "an inherited method on a typed const, at load");
+            check_eq(std::string("ran|0"), outcome(inherited + "const D d;\nconst var& v = d;\nstring s = \"ran\";\ntry { v.m(); } catch (e) { s = `${e}`; }\n`${s}|${d.n}`;"),
+                     "an inherited method through a var, at run time");
+        });
+
+        // A T& parameter given no storage names itself and its function
+        test("a_reference_parameter_given_no_storage_is_named_with_its_function", [this]() {
+            const std::pair<const char*, const char*> cases[] = {
+                {"[[warn_mode]]; void inc(int& x) { x += 1; }\nstring s = \"\"; try { inc(5); } catch (e) { s = `${e}`; } s;",
+                 "Cannot pass non-lvalue to reference parameter 'x' of 'inc'"},
+                {"[[warn_mode]]; class C { void m(int& x) { x += 1; } }\nC c; string s = \"\"; try { c.m(5); } catch (e) { s = `${e}`; } s;",
+                 "Cannot pass non-lvalue to reference parameter 'x' of 'm'"},
+                {"var f = [](int& x) { x += 1; };\nstring s = \"\"; try { f(5); } catch (e) { s = `${e}`; } s;",
+                 "Cannot pass non-lvalue to reference parameter 'x' of lambda"},
+            };
+            for (const auto& [program, want] : cases) {
+                auto e = make_engine();
+                std::string got;
+                try { got = e->execute(program).to_string(); } catch (const std::exception& ex) { got = ex.what(); }
+                check_eq(std::string(want), got, program);
+            }
         });
 
         test("classes_hold_fields_construct_and_call_methods", [this]() {
@@ -593,6 +789,7 @@ public:
                 "the depth limit through method and sibling frames");
             e->execution_budget(0.05);
             check_throws([&]() { e->execute("class Spin { int n = 0; void bump() { n = n + 1; } int get() { return n; } } Spin s = Spin(); while (true) { s.bump(); s.get(); }"); });
+            e->execution_budget(jai::foundry::k_test_budget_seconds);
             check_eq((int64_t)4, e->execute("2 + 2").as_int());
         });
 
@@ -625,10 +822,10 @@ public:
         });
 
         test("class_destructor_basic", [this]() {
+            int destructor_count = 0;
             auto js_engine = make_engine();
             stdlib::register_all(*js_engine);
             
-            int destructor_count = 0;
 
             // Use getter/setter functions instead of direct variable binding
             js_engine->add_function("get_destructor_count", [&destructor_count]() { return destructor_count; });
@@ -2131,6 +2328,48 @@ public:
             }
         });
 
+        // C++ `h.reset()` on an empty handle: nothing happens, wherever the handle lives, and reset(h) judges by the type declared there
+        test("handle_reset_of_an_empty_handle", [this]() {
+            const std::string prelude =
+                "class C { int v = 1; } class U { int u = 3; } class H { shared_ptr<C> p; weak_ptr<C> w; shared_ptr<C> n = null; "
+                "void clear() { p.reset(); w.reset(); this.n.reset(); } } class I : H { int k = 0; } "
+                "shared_ptr<C> fresh(int v) { shared_ptr<C> c = new C(); c.v = v; return c; } var other() { return new U(); } "
+                "void pass(shared_ptr<C>& h, int v) { h.reset(); h.reset(fresh(v)); } int one = 1; ";
+            const std::pair<const char*, const char*> cases[] = {
+                {"H h; h.p.reset(); h.w.reset(); h.n.reset(); to_string(h.p == null) + to_string(h.w == null) + to_string(h.n == null)", "truetruetrue"},
+                {"I i; i.clear(); i.p.reset(fresh(5)); to_string(i.p.v)", "5"},
+                {"var h = new H(); h.p.reset(fresh(6)); h.n.reset(fresh(7)); to_string(h.p.v + h.n.v)", "13"},
+                {"H h; to_string(h.p.use_count()) + to_string(h.n.use_count())", "00"},
+                {"H h; pass(h.p, 8); shared_ptr<C>& r = h.n; r.reset(); r.reset(fresh(1)); to_string(h.p.v + h.n.v)", "9"},
+                {"array<shared_ptr<C>> a = [null, fresh(2)]; a[0].reset(); a[one - 1].reset(fresh(3)); to_string(a[0].v + a[1].v)", "5"},
+                {"array<shared_ptr<C>> a; a.resize(2); a.push(null); a[1] = null; for (auto& h : a) { h.reset(); } pass(a[one + 1], 4); to_string(a[2].v) + to_string(a[1].use_count())", "40"},
+                {"array<shared_ptr<C>> a = [null]; auto h = a[0]; h.reset(); a.back().reset(); for (auto e : a) { e.reset(); } to_string(a[0] == null)", "true"},
+                {"map<string, shared_ptr<C>> m = {\"a\": null}; m[\"a\"].reset(); m[\"b\"] = null; m[\"b\"].reset(fresh(9)); to_string(m[\"b\"].v)", "9"},
+                {"array<array<shared_ptr<C>>> a = [[null]]; a[0][0].reset(); a[0][one - 1].reset(fresh(3)); to_string(a[0][0].v)", "3"},
+                {"array<map<string, shared_ptr<C>>> a = [{\"a\": null}]; a[0][\"a\"].reset(fresh(4)); a.push({\"b\": null}); a[1][\"b\"].reset(fresh(5)); to_string(a[0][\"a\"].v + a[1][\"b\"].v)", "9"},
+                {"int f(array<shared_ptr<C>> a) { a[0].reset(fresh(6)); return a[0].v; } var v = [null]; array<shared_ptr<C>> a; a = v; a[0].reset(fresh(3)); to_string(f(v) + a[0].v) + to_string(v[0] == null)", "9true"},
+                {"array<weak_ptr<C>> a; a.push(null); a.resize(2); a[0].reset(); a[one].reset(); to_string(a[1] == null)", "true"},
+                {"H h; string m = \"\"; try { h.p.reset(other()); } catch (err) { m = err; } m + \" \" + to_string(h.p == null)", "Cannot reset shared_ptr<C> to a shared_ptr<U> true"},
+                {"array<shared_ptr<C>> a = [null]; string m = \"\"; try { a[0].reset(other()); } catch (err) { m = err; } m", "Cannot reset shared_ptr<C> to a shared_ptr<U>"},
+                {"H h; weak_ptr<C> w = fresh(1); string m = \"\"; try { h.w.reset(other()); } catch (err) { m = err; } m", "reset() takes no arguments"},
+                {"array<weak_ptr<C>> a = [null]; map<string, weak_ptr<C>> k = {\"k\": null}; string m = \"\"; try { a[one - 1].reset(other()); } catch (err) { m = err; } try { k[\"k\"].reset(fresh(1)); } catch (err) { m += \"; \" + to_string(err); } m",
+                 "reset() takes no arguments; reset() takes no arguments"},
+                {"class A { var any; } A a; string m = \"\"; try { a.any.reset(); } catch (err) { m = err; } m", "Cannot call 'reset' on null ('any' is null)"},
+                {"array<var> a = [null]; string m = \"\"; try { a[0].reset(); } catch (err) { m = err; } m", "Cannot call 'reset' on null"},
+            };
+            for (const auto& [source, expected] : cases) {
+                auto e = make_engine();
+                stdlib::register_all(*e);
+                std::string got;
+                try { got = e->execute(prelude + source).as<std::string>(); } catch (const std::exception& error) { got = std::string("THREW ") + error.what(); }
+                check_eq(std::string(expected), got, source);
+            }
+            auto e = make_engine();   // a reload gives an empty handle the type its field has now
+            e->execute(prelude + "class K { shared_ptr<C> p; } K k;");
+            e->execute("class K { shared_ptr<U> p; }");
+            check_eq((int64_t)3, e->execute("k.p.reset(new U()); k.p.u").as_int());
+        });
+
         test("shared_ptr_construction_across_hot_reload", [this]() {
             for (bool use_vm : {false, true}) {
                 auto e = jai::foundry::make_default_engine();
@@ -2169,7 +2408,7 @@ public:
         });
 
         test("method_ic_base_reload_invalidates_derived_site", [this]() {
-            // Epoch propagation through derived_classes_: redefining the BASE must
+            // Epoch propagation through derived_classes(): redefining the BASE must
             // invalidate a hot site whose cached receiver class is the DERIVED.
             for (bool use_vm : {false, true}) {
                 auto e = jai::foundry::make_default_engine();
@@ -2242,31 +2481,32 @@ public:
             }
         });
 
-        test("method_ic_host_added_field_shadows_method_at_hot_site", [this]() {
-            // Host C++ set_field can add an instance field named like a method
-            // (insert_or_assign contract); the hit path re-probes has_field, so the
-            // shadow must take effect at an already-hot site, backend-identically.
-            std::array<std::string, 2> outcomes;
-            for (bool use_vm : {false, true}) {
-                auto e = jai::foundry::make_default_engine();
-                e->set_backend(use_vm ? jai::backend_type::vm : jai::backend_type::interpreter);
-                e->execute(R"(
-                    class S { int f() { return 1; } }
-                    var s = S();
-                    var hot() { var msg = "ok"; try { msg = s.f(); } catch (err) { msg = err; } return msg; }
-                )");
-                check_eq((int64_t)1, e->execute("hot()").as_int());
-                check_eq((int64_t)1, e->execute("hot()").as_int(), "site hot before shadow");
-                auto sv = e->execute("s");
-                auto holder = sv.get_object_holder();
-                check_not_null(holder.get(), "instance holder");
-                auto instance = holder->instance_handle();
-                instance->set_field(detail::engine_access::symbolize(*e, "f"), jai::script_value((int64_t)42, e.get()));
-                auto after = e->execute("hot()");
-                outcomes[use_vm ? 1 : 0] = after.is_string() ? after.as<std::string>()
-                                                             : std::to_string(after.as_int());
-            }
-            check_eq(outcomes[0], outcomes[1], "backends agree on field-shadow outcome");
+        test("an_object_holds_only_its_declared_fields", [this]() {
+            // C++ rules: the host's set_field of a name the class does not declare raises the store's text and adds nothing, so a
+            // hot method site, a method's bare name and a member read all still answer what the class declares
+            auto e = make_engine();
+            e->execute(R"(
+                const int K = 5;
+                class S { public: int x = 1; int f() { return 1; } int readk() { return K; } }
+                var s = S();
+                int hot() { int t = 0; for (int i = 0; i < 3; ++i) { t += s.f() + s.readk(); } return t; }
+            )");
+            check_eq((int64_t)18, e->execute("hot()").as_int(), "site hot before the host's store");
+            auto instance = e->execute("s").get_object_holder()->instance_handle();
+            auto refused = [&](const char* name, bool unchecked) {
+                std::string message;
+                const uint64_t id = detail::engine_access::symbolize(*e, name);
+                const jai::script_value value((int64_t)42, e.get());
+                try { if (unchecked) { instance->set_field_unchecked(id, value); } else { instance->set_field(id, value); } }
+                catch (const std::exception& error) { message = error.what(); }
+                return message;
+            };
+            check_eq(std::string("Cannot assign to 'f': S has no such member"), refused("f", false), "a method's name");
+            check_eq(std::string("Cannot assign to 'K': S has no such member"), refused("K", true), "a program-scope name");
+            check_eq((int64_t)18, e->execute("hot()").as_int(), "the method and the bare name answer as declared");
+            check_throws([&]() { e->execute("var v = s; v.K;"); }, "no member K");
+            instance->set_field(detail::engine_access::symbolize(*e, "x"), jai::script_value((int64_t)7, e.get()));
+            check_eq((int64_t)7, e->execute("s.x").as_int(), "a declared field stores");
         });
 
         test("field_read_ic_reload_at_hot_site", [this]() {
@@ -2334,11 +2574,30 @@ public:
             }
         });
 
+        // A field has no accessor methods of its own: obj._get_x() names no member, and a member read or store, reflect::get
+        // and reflect::set reach the field
+        test("a_field_has_no_synthesized_accessors", [this]() {
+            auto e = make_engine();
+            jai::stdlib::register_all(e);
+            const std::string script = R"(
+class A { int x = 1; }
+A a; var v = a;
+string r = "";
+try { r += to_string(v._get_x()); } catch (e) { r += e; }
+r += "|";
+try { v._set_x(5); r += "set"; } catch (e) { r += e; }
+r += "|" + to_string(a.x) + "|" + to_string(reflect::get(a, "x")) + "|" + to_string(reflect::methods(a).size());
+reflect::set(a, "x", 7); a.x += 1;
+r + "|" + to_string(a.x);
+)";
+            check_eq(std::string("A has no member '_get_x'|A has no member '_set_x'|1|1|0|8"), e->execute(script).as_string());
+        });
+
         test("field_store_ic_reload_and_setter_shadow", [this]() {
             // Write-side twin of field_read_ic: the vm SET_MEMBER site IC revalidates on
             // method_epoch — a user _set_ added by reload fires at an already-hot store
             // site (declared field or not), typed-store conversion errors stay
-            // backend-identical, and the synthesized setter never blocks the slot path.
+            // backend-identical, and a plain field takes the slot path.
             std::array<std::string, 2> badstore;
             for (bool use_vm : {false, true}) {
                 auto e = jai::foundry::make_default_engine();
@@ -2402,7 +2661,7 @@ public:
                          use_vm ? "vm siblings inside coroutine body" : "interp siblings inside coroutine body");
                 check_eq((int64_t)9, e->execute("s.grab()").as_int(), "thunk as stored first-class value");
                 err[use_vm ? 1 : 0] = e->execute(
-                    "var m = \"\"; try { var t = s.v; class X {} var q = X(); m = \"pre\"; } catch (er0) { m = er0; } "
+                    "class X {} var m = \"\"; try { var t = s.v; var q = X(); m = \"pre\"; } catch (er0) { m = er0; } "
                     "try { var t2 = s.outer(); s.helper([1]); m = \"ran\"; } catch (er) { m = er; } m").as<std::string>();
             }
             check_eq(err[0], err[1], "backends agree on typed-arg decline outcome");
@@ -2593,6 +2852,33 @@ public:
             check_true(v[2].as<std::string>().find("field 'x'") != std::string::npos, "the field's own conversion text: " + v[2].as<std::string>());
             check_eq(std::string("No constructor of 'H' takes (int)"), v[3].as<std::string>(), "a private field: not an aggregate");
             check_eq(std::string("No constructor of 'Derived' takes (int, int)"), v[4].as<std::string>(), "a base with a constructor: not an aggregate");
+        });
+
+        test("aggregate_initialization_gives_a_field_no_default_constructor_makes", [this]() {
+            const std::string classes = "class C { int n; C(int a) : n(a) {} }\nclass H { C c; int k = 3; }\nclass K { H h; int z = 1; }\nclass D : H { int e = 5; }\n";
+            const auto run = [&](const std::string& source) {
+                auto e = make_engine();
+                stdlib::register_all(*e);
+                try { return e->execute(classes + source).to_string(); } catch (const std::exception& ex) { return std::string(ex.what()); }
+            };
+            const std::pair<const char*, const char*> made[] = {
+                {"H h{C(4)}; `${h}`;", "H{c: C{n: 4}, k: 3}"}, {"H h(C(4), 7); `${h}`;", "H{c: C{n: 4}, k: 7}"}, {"`${H{C(4)}} ${H(C(5))}`;", "H{c: C{n: 4}, k: 3} H{c: C{n: 5}, k: 3}"},
+                {"auto h = make_shared<H>(C(2)); auto g = new H(C(3)); `${h.c.n} ${g.c.n}`;", "2 3"}, {"K k{H{C(1)}}; `${k}`;", "K{h: H{c: C{n: 1}, k: 3}, z: 1}"},
+                {"D d{C(1), 2}; `${d}`;", "D{c: C{n: 1}, k: 2, e: 5}"}, {"H a{C(4)}; H b = a; b.c.n = 8; `${a.c.n} ${b.c.n}`;", "4 8"}, {"array<H> hs = [H{C(1)}]; hs.push(H{C(2), 5}); `${hs[1].k} ${hs.size()}`;", "5 2"},
+                {"map<string, H> m; m[\"a\"] = H{C(3)}; `${m[\"a\"].c.n}`;", "3"}, {"H f(int n) { return H{C(n)}; } `${f(6).c.n}`;", "6"},
+                {"class L { H h; L(int n) : h(C(n)) {} } L l(9); `${l.h.c.n}`;", "9"}, {"class I { H h = H{C(7)}; } I i; `${i.h.c.n}`;", "7"}, {"array<H> none; `${none.size()}`;", "0"},
+            };
+            for (const auto& [source, expected] : made) { check_eq(std::string(expected), run(source), source); }
+            const std::string field = "error: 'H' needs a value for field 'c': 'C' has no default constructor";
+            const std::pair<const char*, std::string> refused[] = {
+                {"H h;", field}, {"H h{};", field}, {"auto h = H();", field}, {"auto h = make_shared<H>();", field}, {"auto h = new H();", field}, {"class I { H h; I() {} }", field},
+                {"K k;", "error: 'K' needs a value for field 'h': 'H' has no default constructor"}, {"D d;", "error: 'D' needs a value for field 'c': 'C' has no default constructor"},
+                {"class E { int a; C c; } E e{1};", "error: 'E' needs a value for field 'c': 'C' has no default constructor"},
+                {"class M : H { M() {} }", "error: Base 'H' has no default constructor; call super(...)"},
+                // no aggregate: nothing could give the field its value
+                {"class P { private: C c; }", "error: 'C' expects 1 argument(s), got 0"}, {"class Q { C c; Q() {} }", "error: 'C' expects 1 argument(s), got 0"},
+            };
+            for (const auto& [source, text] : refused) { const std::string message = run(source); check_true(message.find(text) != std::string::npos, std::string(source) + " -> " + message); }
         });
 
         // a call that ends without a value yields null whatever it was called on: only a constructor's call yields its object

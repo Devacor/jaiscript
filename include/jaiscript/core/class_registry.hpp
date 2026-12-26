@@ -72,9 +72,6 @@ public:
         std::shared_ptr<function_decl> declaration;
     };
     std::vector<waiting_function> waiting_functions_;       // in the order offered
-
-private:
-    void validate_class_hierarchy(const std::string& class_name);
 };
 
 namespace detail {
@@ -95,9 +92,18 @@ namespace detail {
     // (class_decl::instance_stamp, method_instances) is defined here when all it is built on is declared, else it waits; a
     // generic class's marker (generic_marker) and every class defined define the instances that waited for them.
     checked_result<void> declare_script_class(class_decl* decl, const class_declaration_host& host);
+    // An enum's declaration ran: the instances that waited for it are defined
+    checked_result<void> declare_waiting_instances(engine& eng);
+
+    // Every super:: call in a class's code (each overload of its methods, the generic ones' instances, its constructors and field
+    // initializers) stamped off the live classes (call_expr::pure_super); true when a stamp moved
+    bool restamp_super_calls(const script_class_definition& cls);
+
     // A function declaration's last step, the one both backends run: the name is bound to the function in `env`, alone or
     // in the overload set of its name (detail::declare_function_overload). A generic's instance (fn->generic_stamp) is bound
     // the moment its generic is declared: offered before that, it waits and is bound as the generic's declaration runs.
+    // A reference argument naming a function's cell (engine::function_cell): C++ gives the name no lvalue
+    std::string function_reference_text(std::string_view name);
     checked_result<void> declare_script_function(engine& eng, const function_decl& decl, const std::shared_ptr<environment>& env,
                                                  const std::shared_ptr<script_defined_function>& fn, script_value value);
     // A namespace's function that is a generic's instance, offered before its generic's declaration ran: true, and it joins

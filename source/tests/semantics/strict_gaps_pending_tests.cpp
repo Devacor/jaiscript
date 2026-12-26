@@ -1,5 +1,4 @@
 // Strict-rule cases. Register accepted cases individually.
-// Accepted rules are active; the two deferred proposals remain unregistered.
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/jaibite.hpp>
@@ -19,7 +18,6 @@ public:
 		rules_456_and_controls();
 		element_rules();
 		element_rule_boundaries();
-		// deferred_proposals();            // not registered
 	}
 
 private:
@@ -86,7 +84,9 @@ private:
 				"class A {} function f = A();",
 				"void g(function cb) {} g(42);"
 			};
-			for (const char* source : sources) {
+			// an index, not a range-for: MSVC 19.52 reads a range-for's element in a catch funclet through a register it lacks
+			for (std::size_t i = 0; i < std::size(sources); ++i) {
+				const char* source = sources[i];
 				auto eng = make_engine();
 				check_report report;
 				try { report = eng->check(source); }
@@ -331,7 +331,7 @@ private:
 				{R"jai(class A {} class B : A {} array<A> a = [new B()];)jai"},
 				{R"jai(array<int> a = [0]; auto x = (a[0] = true); int& r = x;)jai"},
 				{R"jai(map<string,int> m = {{"a",0}}; auto x = (m["a"] = true); int& r = x;)jai"},
-				{R"jai(array<string> a = ["x"]; auto x = (a[0] += 1); string& r = x;)jai"},
+				{R"jai(array<string> a = ["x"]; auto x = (a[0] += "1"); string& r = x;)jai"},
 				{R"jai(var huge = 1e30; int x = huge;)jai"},
 			};
 			check_each(sources, [&](const auto& c) {
@@ -490,22 +490,6 @@ private:
 			}
 		});
 
-	}
-
-	void deferred_proposals() {
-		test("pending_reject_auto_no_initializer", [this]() {
-			auto engine = make_engine();
-			const std::string source = R"jai(auto x; x = 1; x = "bad"; x;)jai";
-			const auto report = engine->check(source);
-			check_true(report.has_errors());
-		});
-
-		test("pending_reject_function_call_argument", [this]() {
-			auto engine = make_engine();
-			const std::string source = R"jai(function f = [](int x) -> int { return x; }; f("bad");)jai";
-			const auto report = engine->check(source);
-			check_true(report.has_errors());
-		});
 	}
 };
 

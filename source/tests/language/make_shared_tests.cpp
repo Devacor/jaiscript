@@ -1,5 +1,6 @@
 #include <jaiscript/jaiscript.hpp>
 #include <jaiscript/core/dynamic_binder.hpp>
+#include <jaiscript/stdlib/stdlib.hpp>
 #include <jaiscript/testing/foundry.hpp>
 #include "../case_table.hpp"
 
@@ -15,8 +16,9 @@ class make_shared_tests : public suite {
 public:
 	make_shared_tests() : suite("Make Shared") {}
 
-	std::string outcome(const std::string& a_source) {
+	std::string outcome(const std::string& a_source, bool a_library = false) {
 		auto eng = make_engine();
+		if (a_library) { stdlib::register_all(eng); }
 		dynamic_binder<MakeSharedVec>(*eng, "Vec")
 			.constructor<>()
 			.constructor<int>()
@@ -55,6 +57,31 @@ public:
 			check_eq(std::string("error: Reference target is null"), outcome("class U { int hp = 10; }\nshared_ptr<U> n = null;\nvoid f(U& a) {}\nf(n);\n0;"));
 			check_eq(std::string("true"), outcome(u + "var& v = p;\np = null;\nv == null;"));
 			check_eq(std::string("true"), outcome(u + "shared_ptr<U>& h = p;\np = null;\nh == null;"));
+		});
+
+		// null has no object: a U& over any slot that holds it raises where it binds, as over a null handle variable
+		test("a_class_reference_over_null_raises_where_it_binds", [this]() {
+			check_eq(std::string(3 * 42, '.'), outcome(R"jai(class U { int hp = 1; int eat(U& u) { return 1; } int operator+(U& u) { return 1; } int operator-(const U& u) { return 1; } int operator[](U& u) { return 1; } int operator()(U& u) { return 1; } }
+class O { shared_ptr<U> h; var v = null; U& obj() { return h; } U& any() { return v; } int inside() { U& r = h; return 1; } }
+O o; U me; shared_ptr<U> gh; var gv = null; string said = "";
+array<shared_ptr<U>> hs = [null]; array<var> vs = [null]; map<string, shared_ptr<U>> ms = {"a": null}; map<string, var> mv = {"a": null};
+int take(U& u) { return 1; } int look(const U& u) { return 1; } var nothing() { return null; }
+void row(function<void()> f) { try { f(); said += "bound "; } catch (e) { said += `${e}` == "Reference target is null" ? "." : `${e} `; } }
+for (int i = 0; i < 3; ++i) {
+	row([]() { U& r = gh; }); row([]() { U& r = gv; }); row([]() { U& r = hs[0]; }); row([]() { U& r = vs[0]; }); row([]() { U& r = ms["a"]; }); row([]() { U& r = mv["a"]; }); row([]() { U& r = o.h; }); row([]() { U& r = o.v; }); row([]() { U& r = o.obj(); }); row([]() { U& r = o.any(); }); row([]() { const U& r = hs[0]; }); row([]() { const U& r = o.h; }); row([]() { o.inside(); }); row([]() { shared_ptr<U> l; U& r = l; }); row([]() { var l = null; U& r = l; });
+	row([]() { shared_ptr<U> l; take(l); }); row([]() { var l = null; take(l); }); row([]() { take(gh); }); row([]() { take(gv); }); row([]() { take(hs[0]); }); row([]() { take(vs[0]); }); row([]() { take(ms["a"]); }); row([]() { take(mv["a"]); }); row([]() { take(o.h); }); row([]() { take(o.v); }); row([]() { take(o.obj()); }); row([]() { take(nothing()); }); row([]() { look(hs[0]); }); row([]() { look(vs[0]); }); row([]() { look(o.h); }); row([]() { look(nothing()); });
+	row([]() { me.eat(hs[0]); }); row([]() { me.eat(o.h); }); row([]() { me + hs[0]; }); row([]() { me - hs[0]; }); row([]() { me[hs[0]]; }); row([]() { me(hs[0]); }); row([]() { for (U& u : hs) {} }); row([]() { for (const U& u : vs) {} }); row([]() { hs.for_each([](U& u) {}); }); row([]() { auto f = [](U& u) { return 1; }; f(hs[0]); }); row([]() { function<int(U&)> f = take; f(hs[0]); });
+}
+said)jai"));
+		});
+
+		test("a_var_given_null_keeps_nothing_of_the_handle_it_held", [this]() {
+			check_eq(std::string("null null null null object"), outcome("class U { int hp = 10; }\n"
+				"string local() { var w = make_shared<U>(); w = null; return reflect::type_of(w); }\n"
+				"string parameter(var w) { w = null; return reflect::type_of(w); }\n"
+				"string captured() { var w = make_shared<U>(); auto f = [&w]() { w = null; }; f(); return reflect::type_of(w); }\n"
+				"var g = make_shared<U>(); g = null; shared_ptr<U> h = make_shared<U>(); h = null;\n"
+				"`${local()} ${parameter(make_shared<U>())} ${captured()} ${reflect::type_of(g)} ${reflect::type_of(h)}`", true));
 		});
 
 		test("make_shared_answers_as_new_spells_it", [this]() {

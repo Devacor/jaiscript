@@ -1,0 +1,11 @@
+local function run(n)
+	local s = 0
+	local x, y = "ab", "cd"
+	for i = 0, n - 1 do
+		local t = x .. y
+		s = s + #t
+	end
+	return s
+end
+
+print(run(10000000))

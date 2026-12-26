@@ -2,8 +2,8 @@
 
 // Block shapes: loops the vm's region compiler closes into cell blocks, drawn as sub-rolls of the generator's other parts (a bug
 // that fires only inside a block is invisible to a part whose loops never close). The main program's statements run inside a
-// function (program-scope loops are never translated), counted loops over typed locals, typed local and program-scope arrays read
-// and written at plain [i], typed accumulators, branches, math intrinsics, nested counted loops and calls to grafted and kept
+// function (program-scope loops are never translated), counted loops over typed locals, typed arrays read, written, copied and
+// swapped at [i] and [(i + k) % n] (locals, program scope, a class's statics, a namespace's, a field, a getter's, an entry), typed accumulators, branches, math intrinsics, nested counted loops and calls to grafted and kept
 // helpers land among its statements, and the math band gains a function whose math locals the vm lowers to scalars. Its own RNG
 // stream and name prefix `zb`: the parts' own draws and text are unchanged when its roll is off, and generate_program's default
 // (never) keeps the programs of the gates that replay seeds.
@@ -39,6 +39,7 @@ namespace jai::fuzz {
 				arrays_.push_back(name);
 			}
 			if (rng_.chance(45)) arrays_.push_back(global_int_array());
+			for (int p = 0; p < 2; ++p) { if (rng_.chance(40)) arrays_.push_back(place()); }
 			floats_.clear();
 			if (rng_.chance(40)) {
 				const std::string name = "zbF" + id;
@@ -114,7 +115,7 @@ namespace jai::fuzz {
 	private:
 		fuzz_rng rng_;
 		int loops_ = 0, globals_ = 0, helpers_ = 0;
-		bool counter_ = false;
+		bool counter_ = false, places_ = false;
 		std::vector<std::string> prelude_, arrays_, floats_, outer_;
 		std::string acc_, facc_, iv_;
 		int len_ = 0;
@@ -142,7 +143,24 @@ namespace jai::fuzz {
 			prelude_.push_back("array<float> " + name + " = " + float_list(k_global_len) + ";");
 			return name;
 		}
-		std::string element(const std::vector<std::string>& from) { return from[rng_.below(static_cast<uint32_t>(from.size()))] + "[" + iv_ + "]"; }
+		// an array of k_global_len ints that is no plain variable
+		std::string place() {
+			if (!places_) {
+				places_ = true;
+				const auto ints = [this]() { return int_list(k_global_len); };
+				prelude_.push_back("class zbC { array<int> f = " + ints() + "; static array<int> s = " + ints() + "; array<int>& at() { return f; } }");
+				prelude_.push_back("class zbD : zbC { }");
+				prelude_.push_back("namespace zbM { array<int> a = " + ints() + "; namespace zbK { array<int> b = " + ints() + "; } }");
+				prelude_.push_back("zbC zbo = zbC(); array<zbC> zbr = [zbC(), zbC()]; map<string, array<int>> zbe = {{\"k\", " + ints() + "}};");
+			}
+			static constexpr const char* const names[] = {"zbC::s", "zbD::s", "zbM::a", "zbM::zbK::b", "zbo.f", "zbo.at()", "zbr[1].f", "zbe[\"k\"]"};
+			return names[rng_.below(8)];
+		}
+		std::string element(const std::vector<std::string>& from) {
+			const std::string name = from[rng_.below(static_cast<uint32_t>(from.size()))];
+			if (rng_.chance(75)) return name + "[" + iv_ + "]";
+			return name + "[(" + iv_ + " + " + std::to_string(rng_.range(1, 3)) + ") % " + std::to_string(len_) + "]";
+		}
 		std::string helper(int argc) {
 			const std::string name = "zbh" + std::to_string(helpers_++);
 			std::string sig = "int " + name + "(", expr;
@@ -162,7 +180,7 @@ namespace jai::fuzz {
 		std::string bounded(const std::string& e) { return "(" + e + ") % 100003"; }
 		std::string statement(bool cfor, int depth) {
 			const std::string& a = acc_;
-			switch (rng_.below(depth == 0 && cfor ? 13 : 12)) {
+			switch (rng_.below(depth == 0 && cfor ? 17 : 16)) {
 				case 0: return a + " = " + bounded(a + " + " + element(arrays_) + " * " + std::to_string(rng_.range(1, 13))) + ";";
 				case 1: return a + " += " + element(arrays_) + ";";
 				case 2: return element(arrays_) + " = (" + a + " + " + iv_ + ") % 101;";
@@ -191,6 +209,23 @@ namespace jai::fuzz {
 				case 11: {
 					const std::string t = "zbt" + std::to_string(rng_.below(1000000));
 					return "int " + t + " = " + element(arrays_) + " + " + iv_ + "; " + a + " = " + bounded(a + " + " + t) + ";";
+				}
+				case 12: return element(arrays_) + " = " + element(arrays_) + ";";
+				case 13: return element(arrays_) + " = " + bounded(element(arrays_) + " + " + element(arrays_)) + ";";
+				case 14: {
+					const std::string t = "zbt" + std::to_string(rng_.below(1000000)), x = element(arrays_), y = element(arrays_);
+					return "{ int " + t + " = " + x + "; " + x + " = " + y + "; " + y + " = " + t + "; }";
+				}
+				case 15: {   // what stands behind a T& local under a branch, one or two calls down
+					static constexpr const char* const behind[] = {"throw \"zbx\";", "zbq = zbq / (zbp - zbp);", "zbq += zbp;", "return zbq * 3 + zbp;", "return math::max(zbq, zbp);", "zbq = @(zbq, zbp);"};
+					const std::string f = "zbx" + std::to_string(helpers_++), g = global_int_array();
+					arrays_.push_back(g);
+					std::string rest = behind[rng_.below(6)];
+					if (const size_t at = rest.find('@'); at != std::string::npos) rest.replace(at, 1, helper(2));
+					prelude_.push_back("int " + f + "(int zbp) { if (zbp % " + std::to_string(rng_.range(1, 3)) + " == 0) { " + (rng_.chance(50) ? "auto" : "int") + "& zbq = " + g + "[zbp]; " + rest + " } return zbp; }");
+					const bool two = rng_.chance(60);
+					if (two) prelude_.push_back("int " + f + "w(int zbp) { return " + f + "(zbp) + 1; }");
+					return "try { " + a + " = " + bounded(a + " + " + f + (two ? "w(" : "(") + iv_ + ")") + "; } catch (zbe) { " + a + " += 2; }";
 				}
 				default: {   // a nested counted loop over the same arrays
 					const std::string outer_iv = iv_;

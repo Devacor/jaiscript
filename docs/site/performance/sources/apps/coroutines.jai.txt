@@ -1,0 +1,73 @@
+// Coroutines: generator pipelines (a number source, a filter and a scaler chained as coroutines, each value passing
+// through all three) and hundreds of actor behaviours that each run one step per frame.
+const int ROUNDS = 60;
+const int VALUES = 4000;
+const int ACTORS = 400;
+const int FRAMES = 900;
+
+coroutine int numbers(int seed, int count) {
+	int state = seed;
+	for (int i = 0; i < count; ++i) {
+		state = (state * 1103515245 + 12345) & 0x7FFFFFFF;
+		yield state >> 16;
+	}
+}
+
+coroutine int evens(coroutine<int> source) {
+	for (int value : source) {
+		if (value % 2 == 0) {
+			yield value;
+		}
+	}
+}
+
+coroutine int scaled(coroutine<int> source, int factor) {
+	for (int value : source) {
+		yield value * factor % 1000;
+	}
+}
+
+coroutine int behaviour(int id) {
+	int x = id;
+	while (true) {
+		int steps = 3 + id % 5;
+		for (int i = 0; i < steps; ++i) {
+			++x;
+			yield x;
+		}
+		int pause = 1 + id % 3;
+		for (int i = 0; i < pause; ++i) {
+			yield x;
+		}
+		x = x * 3 % 1009;
+		yield -x;
+	}
+}
+
+time::stopwatch clock;
+clock.start();
+int result = 0;
+for (int round = 0; round < ROUNDS; ++round) {
+	int total = 0;
+	int count = 0;
+	for (int value : scaled(evens(numbers(20261126 + round, VALUES)), 3 + round)) {
+		total += value;
+		++count;
+	}
+	result = (result * 31 + total) & 0xFFFFFFFF;
+	result = (result * 31 + count) & 0xFFFFFFFF;
+}
+array<coroutine<int>> actors;
+for (int id = 0; id < ACTORS; ++id) {
+	actors.push(behaviour(id));
+}
+for (int frame = 0; frame < FRAMES; ++frame) {
+	int total = 0;
+	for (auto& actor : actors) {
+		total += actor.next();
+	}
+	result = (result * 31 + (total & 0xFFFF)) & 0xFFFFFFFF;
+}
+float elapsed = clock.elapsed() * 1000.0;
+print("result {}", result);
+print("time_ms {:.3f}", elapsed);

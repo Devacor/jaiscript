@@ -20,6 +20,7 @@
 #include "fetch.hpp"   // download, zip_entries, zip_extract (runner host API)
 #include "sound.hpp"   // load_sound, play_sound, stop_sounds (runner host API)
 #include "http_transport.hpp"   // spider::catch / sling / get / post over WinHTTP or sockets
+#include "mail_transport.hpp"   // mail::smtp over sockets
 #endif
 
 #include <algorithm>
@@ -106,7 +107,9 @@ struct console_state {
 		SetConsoleCP(CP_UTF8);
 		DWORD pids[4];
 		solo_console = GetConsoleProcessList(pids, 4) == 1;
-		timeBeginPeriod(1);   // 1ms Sleep granularity for sleep-paced game loops
+		// 1ms Sleep granularity for sleep-paced game loops: kernel32's own, where winmm.dll need not load for it
+		const auto period = reinterpret_cast<UINT(WINAPI*)(UINT)>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "timeBeginPeriod"));
+		(period ? period : &timeBeginPeriod)(1);
 #else
 		out_tty = vt = isatty(STDOUT_FILENO) != 0;
 		in_tty = isatty(STDIN_FILENO) != 0;
@@ -133,6 +136,14 @@ struct options {
 	std::vector<std::string> sources;      // -e <source>, in order, one engine: a file run of text
 	std::string backend = "vm";
 	uint32_t miss_every = 0;               // --miss-every=<n>: the miss injection lever (a build with JAISCRIPT_MISS_INJECTION)
+	bool boxed_elements = false;           // --boxed-elements: arrays of class values keep boxed elements (the inline layout's twin)
+	bool register_vm = false;              // --regvm: function bodies in register form, in vm-reference too
+	jai::detail::engine_access::loops register_loops = jai::detail::engine_access::loops::when_hot;   // --regvm-loops
+	std::optional<uint32_t> inline_words;  // --inline-words=<n>: engine::inline_word_cutoff
+	bool register_stats = false;           // --regvm-stats
+	uint32_t leaf_exit_every = 0;          // --regvm-exit-every=<n>
+	uint32_t register_slots = 0;           // --regvm-slots=<n>
+	uint8_t inline_forms = 3;              // --regvm-inline=old|copied|both
 	size_t workers = 0;                    // --workers=<n>: the parallel regions' worker count (0: the engine's own)
 	double budget = 0.0;                   // seconds per execute; 0 = unlimited (runner default —
 	                                       // the ENGINE default is 5.0s, deliberately overridden:
@@ -144,14 +155,18 @@ struct options {
 	bool param_alias = true;               // engine::parameter_alias (--no-param-alias: every by-value parameter clones)
 	bool local_alias = true;               // engine::local_alias (--no-local-alias: every by-value local declaration clones)
 	bool type_proofs = true;               // engine::type_proofs (--no-proofs: no proofs, typed ops or cell blocks; the general form)
+	bool normalize = true;                 // the vm's normal form (--no-normalize: the vm compiles the program as written)
 	int debug_port = 0;                    // --debug-port=N, which implies --debug; 0 = default base (see attach_debugger)
 	std::vector<std::string> breaks;       // --break=<file:line[ if condition]>: print the stack and locals there and go on
 	bool dump_on_error = false;            // --dump-on-error: an uncaught error prints the stack and every frame's locals
 	int pause_mode = -1;                   // -1 auto (solo console), 0 never, 1 always
 	bool selftest = false;
-	std::string disasm;                    // --disasm=<file>: every chunk the VM compiles, disassembled with its regions' IR, in compile order
+	std::string disasm;                    // --disasm=<file>: every chunk the VM compiles, disassembled, in compile order
 	std::string manifest;                  // --manifest=<file>: the same chunks' semantic manifests (the identity gate's text)
+	std::string normal_form;               // --normal-form=<file>: the trees those chunks compiled (a test instrument: tree equality, node counts)
 	std::string coverage;                  // --coverage=<file>: the vm's execution-coverage census at exit (a build with JAISCRIPT_VM_COVERAGE)
+	bool profile = false;                  // --profile: the script profiler's tables on stderr at exit
+	std::string profile_file;              // --profile=<file>: its speedscope document there instead
 	std::string load_report;               // --load-report[=json]: where the load spent its time, on stderr ("table" or "json"); empty = off
 	int benchmark_main = 0;               // file execution warms main; then call it N more times
 	std::vector<std::string> script_args;  // everything after `--`, exposed as the global `args`
@@ -225,15 +240,26 @@ void print_usage() {
 		"  --backend=vm|interp|vm-reference   execution backend (default vm; interp = tree-walking interpreter; vm-reference =\n"
 		"                        the vm with every optimization off, engine::vm_reference_mode)\n"
 #ifdef JAISCRIPT_MISS_INJECTION
-		"  --miss-every=<n>      the vm misses at every nth plain cell instruction (the flush at every position)\n"
+		"  --miss-every=<n>      the vm misses at every nth guarded fast row (the general path behind each)\n"
 #endif
 		"  --workers=<n>         the worker count of parallel_for, parallel_transform and parallel_reduce (default: the engine's own)\n"
-		"  --disasm=<file>       write every chunk the VM compiles, disassembled with its regions' IR, to <file>\n"
+		"  --boxed-elements      arrays of class values keep each element as its own object (the inline layout's twin, to compare)\n"
+		"  --regvm               in register form, the default but in vm-reference (--disasm lists them, and last how often one left it over a wrong kind)\n"
+		"  --inline-words=<n>    a call takes its function's words in its place up to this many of them (engine::inline_word_cutoff; 0: none)\n"
+		"  --regvm-stats         last, on stderr: the time translating took, the bodies, the words copied in place of a call and how often one\n"
+		"                        was left to the function's own code; then those exits by word (a * is a word that did not go on)\n"
+		"  --regvm-slots=<n>     a function of more variables than this keeps the rest outside its registers (a test of those reads and writes)\n"
+		"  --regvm-exit-every=<n>  every nth word copied in place of a call is left to the function's own code (a test of those exits)\n"
+		"  --regvm-inline=<how>  old (the leaf words alone), copied (the copied words alone) or both\n"
+		"  --disasm=<file>       write every chunk the VM compiles, disassembled, to <file>\n"
 		"  --manifest=<file>     write the same chunks' semantic manifests (every field, exact constant bits) to <file>\n"
 #ifdef JAISCRIPT_VM_COVERAGE
-		"  --coverage=<file>     write the vm's execution-coverage census (cells / typed / general, the reasons and their\n"
-		"                        source sites) to <file> at exit\n"
+		"  --coverage=<file>     write the vm's execution-coverage census (the stack loop's operations by instruction\n"
+		"                        family with their source sites) to <file> at exit\n"
 #endif
+		"  --profile             profile the run: where the script's time went, by function and line, and the host functions\n"
+		"                        and builtins it called, printed on stderr at exit\n"
+		"  --profile=<file>      write the profile as a speedscope document (https://www.speedscope.app) to <file> instead\n"
 		"  --budget=N            execution budget in seconds per execute; overruns raise a script\n"
 		"                        error (default 0 = unlimited - infinite loops are your business;\n"
 		"                        the embedded-engine default of 5.0s is deliberately lifted here)\n"
@@ -249,6 +275,9 @@ void print_usage() {
 		"  --no-param-alias      bind every by-value parameter with a clone (the read-only elision off)\n"
 		"  --no-local-alias      copy every by-value local declaration (the read-only local elision off)\n"
 		"  --no-proofs           run without type proofs and the typed instructions they enable (the general form)\n"
+		"  --no-normalize        a diagnostic: the vm compiles each body as written, not its normal form\n"
+		"  --normal-form=<file>  a diagnostic: write the trees the vm's chunks compiled (their normal form, one node a line) to <file>\n"
+		"  --vm-layout           a diagnostic: print the vm's compiler and backend sizes and where its run state starts, and exit\n"
 		"  --debug-port=N        --debug, with N the first port the listener tries (default 52477, probing +10)\n"
 		"  --break=FILE:LINE     each time the script reaches LINE of FILE, print the call stack and every frame's\n"
 		"                        locals on stderr and run on; \"FILE:LINE if CONDITION\" prints only while the\n"
@@ -362,6 +391,12 @@ int parse_args(int argc, char** argv, options& opt, const console_state& con) {
 			opt.sources.push_back(argv[++i]);
 		}
 		else if (a == "--watch") { opt.watch = true; }
+		else if (a == "--profile") { opt.profile = true; }
+		else if (a.rfind("--profile=", 0) == 0) {
+			opt.profile = true;
+			opt.profile_file = a.substr(std::strlen("--profile="));
+			if (opt.profile_file.empty()) { return usage_error("missing value for --profile="); }
+		}
 		else if (a == "--time") { opt.time_runs = true; }
 		else if (a == "--warnings") { opt.warnings = true; }
 		else if (a == "--debug") { opt.debug = true; }
@@ -374,8 +409,34 @@ int parse_args(int argc, char** argv, options& opt, const console_state& con) {
 		else if (a == "--no-param-alias") { opt.param_alias = false; }
 		else if (a == "--no-local-alias") { opt.local_alias = false; }
 		else if (a == "--no-proofs") { opt.type_proofs = false; }
+		else if (a == "--no-normalize") { opt.normalize = false; }
 		else if (a == "--pause") { opt.pause_mode = 1; }
 		else if (a == "--no-pause") { opt.pause_mode = 0; }
+		else if (a == "--boxed-elements") { opt.boxed_elements = true; }
+		else if (a == "--regvm") { opt.register_vm = true; }
+		else if (a == "--regvm-loops=hot") { opt.register_loops = jai::detail::engine_access::loops::when_hot; }
+		else if (a == "--regvm-loops=never" || a == "--no-cells") { opt.register_loops = jai::detail::engine_access::loops::never; }
+		else if (a == "--regvm-loops=at-once") { opt.register_loops = jai::detail::engine_access::loops::at_once; }
+		else if (a == "--regvm-loops=watched") { opt.register_loops = jai::detail::engine_access::loops::watched; }
+		else if (a == "--regvm-stats") { opt.register_stats = true; }
+		else if (a == "--regvm-inline=old") { opt.inline_forms = 1; }
+		else if (a == "--regvm-inline=copied") { opt.inline_forms = 2; }
+		else if (a == "--regvm-inline=both") { opt.inline_forms = 3; }
+		else if (is_flag("--inline-words")) {
+			auto n = number_of("--inline-words", uint32_t{0}, UINT32_MAX, "a count from 0; 0 takes no function in");
+			if (!n) { return 2; }
+			opt.inline_words = *n;
+		}
+		else if (is_flag("--regvm-slots")) {
+			auto n = number_of("--regvm-slots", uint32_t{0}, UINT32_MAX, "a count from 0");
+			if (!n) { return 2; }
+			opt.register_slots = *n;
+		}
+		else if (is_flag("--regvm-exit-every")) {
+			auto n = number_of("--regvm-exit-every", uint32_t{0}, UINT32_MAX, "a count from 0");
+			if (!n) { return 2; }
+			opt.leaf_exit_every = *n;
+		}
 		else if (a == "--selftest") { opt.selftest = true; }
 		else if (a == "--load-report") { opt.load_report = "table"; }
 		else if (a == "--load-report=json") { opt.load_report = "json"; }
@@ -408,7 +469,9 @@ int parse_args(int argc, char** argv, options& opt, const console_state& con) {
 		else if (is_flag("--backend")) { if (!text_of("--backend", opt.backend)) { return 2; } }
 		else if (is_flag("--disasm")) { if (!text_of("--disasm", opt.disasm)) { return 2; } }
 		else if (is_flag("--manifest")) { if (!text_of("--manifest", opt.manifest)) { return 2; } }
+		else if (is_flag("--normal-form")) { if (!text_of("--normal-form", opt.normal_form)) { return 2; } }
 		else if (is_flag("--coverage")) { if (!text_of("--coverage", opt.coverage)) { return 2; } }
+		else if (a == "--vm-layout") { std::printf("%s\n", jai::detail::engine_access::vm_layout(*jai::engine::make()).c_str()); std::exit(0); }
 		else if (a == "--version" || a == "-v") { std::printf("JaiScript %s\n", jai::version().c_str()); std::exit(0); }
 		else if (a == "--help" || a == "-h" || a == "/?") { print_usage(); std::exit(0); }
 		else if (!a.empty() && a[0] == '-') { return usage_error("unknown flag: " + a + " (jaiscript --help lists the flags)"); }
@@ -871,7 +934,12 @@ int runner_exit(int code) {
 	std::fflush(stdout);
 	std::fflush(stderr);
 	restore_terminal_output();
+#ifdef _WIN32
+	_cexit();   // what exit() runs; its own way out would load a library to ask how a process ends
+	ExitProcess(static_cast<UINT>(code));
+#else
 	return code;
+#endif
 }
 
 // -------------------------------------------------------------- networking ---
@@ -895,22 +963,11 @@ public:
 	net_channel() = default;
 	~net_channel() { drop_sockets(); }
 
-	bool listen(jai::script_int port) {
-		if (!net_ready()) { return fail("winsock unavailable"); }
+	bool listen(jai::script_int port, const std::string& host = "0.0.0.0") {
 		drop_sockets();
-		listener_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		if (listener_ == net_bad_socket) { return fail("socket() failed"); }
-		net_listen_options(listener_);
-		sockaddr_in address{};
-		address.sin_family = AF_INET;
-		address.sin_port = htons(static_cast<unsigned short>(port));
-		address.sin_addr.s_addr = htonl(INADDR_ANY);
-		if (::bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0
-				|| ::listen(listener_, 1) != 0) {
-			drop_sockets();
-			return fail("bind/listen failed (port taken?)");
-		}
-		net_set_nonblocking(listener_);
+		std::string error;
+		listener_ = net_listen(host, port, 1, error);
+		if (listener_ == net_bad_socket) { return fail(error); }
 		state_ = "listening";
 		return true;
 	}
@@ -1087,24 +1144,11 @@ public:
 	net_server() = default;
 	~net_server() { close(); }
 
-	bool listen(jai::script_int port) {
-		if (!net_ready()) { return false; }
+	bool listen(jai::script_int port, const std::string& host = "0.0.0.0") {
 		close();
-		listener_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-		if (listener_ == net_bad_socket) { return false; }
-		net_listen_options(listener_);
-		sockaddr_in address{};
-		address.sin_family = AF_INET;
-		address.sin_port = htons(static_cast<unsigned short>(port));
-		address.sin_addr.s_addr = htonl(INADDR_ANY);
-		if (::bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0
-				|| ::listen(listener_, 8) != 0) {
-			net_close_socket(listener_);
-			listener_ = net_bad_socket;
-			return false;
-		}
-		net_set_nonblocking(listener_);
-		return true;
+		std::string error;
+		listener_ = net_listen(host, port, 8, error);
+		return listening();
 	}
 
 	bool send(jai::script_int id, const std::string& bytes) {
@@ -1239,6 +1283,7 @@ private:
 void register_net_channel(jai::engine& eng) {
 	jai::dynamic_binder<net_server>(eng, "net_server")
 		.constructor<>()
+		.method("listen", [](net_server& server, jai::script_int port) { return server.listen(port); })
 		.method("listen", &net_server::listen)
 		.method("send", &net_server::send)
 		.method("broadcast", &net_server::broadcast)
@@ -1250,6 +1295,7 @@ void register_net_channel(jai::engine& eng) {
 		.build();
 	jai::dynamic_binder<net_channel>(eng, "net_channel")
 		.constructor<>()
+		.method("listen", [](net_channel& channel, jai::script_int port) { return channel.listen(port); })
 		.method("listen", &net_channel::listen)
 		.method("connect", &net_channel::connect)
 		.method("send", &net_channel::send)
@@ -1311,25 +1357,36 @@ std::shared_ptr<jai::engine> make_runner_engine(const options& opt, std::ostream
 	eng->set_backend(opt.backend == "interp" ? jai::backend_type::interpreter : jai::backend_type::vm);
 	eng->vm_reference_mode(opt.backend == "vm-reference");
 	if (opt.workers) { eng->parallel_thread_count(opt.workers); }
+	if (opt.boxed_elements) { jai::detail::engine_access::inline_elements(*eng, false); }
+	if (opt.register_vm) { jai::detail::engine_access::register_vm(*eng, true); }
+	jai::detail::engine_access::register_loops(*eng, opt.register_loops);
+	jai::detail::engine_access::leaf_exit_every(*eng, opt.leaf_exit_every);
+	jai::detail::engine_access::register_slot_limit(*eng, opt.register_slots);
+	jai::detail::engine_access::inline_forms(*eng, opt.inline_forms);
 	if (opt.miss_every) {
 		if (!jai::engine::miss_injection_available()) { std::fprintf(stderr, "--miss-every: this build carries no miss injection (configure with -DJAISCRIPT_MISS_INJECTION=ON)\n"); std::exit(2); }
 		eng->cells_miss_every(opt.miss_every);
 	}
+	if (opt.inline_words) { eng->inline_word_cutoff(*opt.inline_words); }
 	eng->execution_budget(opt.budget);
 	eng->parameter_alias(opt.param_alias);
 	eng->local_alias(opt.local_alias);
 	eng->type_proofs(opt.type_proofs);
-	if (!opt.disasm.empty() || !opt.manifest.empty()) {
+	jai::detail::engine_access::normalize(*eng, opt.normalize);
+	if (!opt.disasm.empty() || !opt.manifest.empty() || !opt.normal_form.empty()) {
 		auto listing = opt.disasm.empty() ? nullptr : std::make_shared<std::ofstream>(opt.disasm, std::ios::binary | std::ios::trunc);
 		auto manifest = opt.manifest.empty() ? nullptr : std::make_shared<std::ofstream>(opt.manifest, std::ios::binary | std::ios::trunc);
-		eng->disassembly_sink([listing, manifest](const std::string& text, const std::string& facts) {
+		auto trees = opt.normal_form.empty() ? nullptr : std::make_shared<std::ofstream>(opt.normal_form, std::ios::binary | std::ios::trunc);
+		eng->disassembly_sink([listing, manifest, trees](const std::string& text, const std::string& facts) {
 			if (listing) { (*listing) << text << "\n"; listing->flush(); }
+			if (const size_t at = trees ? text.find("\nnormal form\n") : std::string::npos; at != std::string::npos) { (*trees) << text.substr(at + 13); trees->flush(); }
 			if (manifest) { (*manifest) << facts << "\n"; manifest->flush(); }
 		});
 	}
 	eng->set_output_stream(std::shared_ptr<std::ostream>(engine_out ? engine_out : &g_watched_out, [](std::ostream*) {}));
 	jai::stdlib::register_all(eng);
 	jai::stdlib::register_web(eng);
+	jai::stdlib::register_rollback(eng);
 #ifdef JAISCRIPT_ENABLE_IMAGE
 	jai::stdlib::register_image(*eng);
 #endif
@@ -1341,6 +1398,7 @@ std::shared_ptr<jai::engine> make_runner_engine(const options& opt, std::ostream
 	jai_runner::register_fetch(*eng);
 	jai_runner::register_sound(*eng);
 	jai_runner::register_http_client(*eng);
+	jai_runner::register_mail_client(*eng);
 
 	jai::script_value args = jai::script_value::make_array(nullptr, eng.get());
 	auto& arg_storage = args.as_array();
@@ -1538,6 +1596,7 @@ int run_file_mode(const options& opt, const console_state& con) {
 	wire_debugger(opt, *eng, con, debug_note);
 	if (!debug_note.str().empty()) { std::fputs(debug_note.str().c_str(), stderr); }
 	if (!wire_headless_debugging(opt, *eng)) { return 2; }
+	if (opt.profile) { eng->profile(true); }
 
 	if (opt.benchmark_main > 0) { std::cout << "JAI_BENCHMARK_PHASE warmup\n"; }
 	run_result r = opt.sources.empty() ? run_file_in_engine(*eng, opt.script, opt.warnings) : run_sources_in_engine(*eng, opt.sources, opt.warnings);
@@ -1580,6 +1639,32 @@ int run_file_mode(const options& opt, const console_state& con) {
 		out << "script " << (opt.sources.empty() ? opt.script : std::string("-e")) << "\n" << eng->vm_coverage_report();
 		if (!out) { std::fprintf(stderr, "%s\n", con.red("jaiscript: cannot write " + opt.coverage).c_str()); }
 	}
+	if (opt.profile) {
+		eng->profile(false);
+		const jai::profile_report report = eng->profile_report();
+		if (opt.profile_file.empty()) {
+			std::fputs(report.text().c_str(), stderr);
+		} else {
+			std::ofstream out(opt.profile_file, std::ios::binary | std::ios::trunc);
+			out << report.speedscope();
+			if (!out) {
+				std::fprintf(stderr, "%s\n", con.red("jaiscript: cannot write " + opt.profile_file).c_str());
+			} else {
+				char text[160];
+				std::snprintf(text, sizeof(text), "jaiscript: profile written to %s (%llu samples, %.1f ms sampled)", opt.profile_file.c_str(),
+				              static_cast<unsigned long long>(report.samples()), static_cast<double>(report.sampled_ns()) / 1e6);
+				std::fprintf(stderr, "%s\n", con.dim(text).c_str());
+			}
+		}
+	}
+	if (jai::detail::engine_access::register_vm(*eng) && !opt.disasm.empty()) {
+		std::ofstream(opt.disasm, std::ios::binary | std::ios::app) << "kind exits " << jai::detail::engine_access::cells_counters(*eng).kind_exits << "\n";
+	}
+	if (opt.register_stats) {
+		const jai::cell_counters counted = jai::detail::engine_access::cells_counters(*eng);
+		std::fprintf(stderr, "regvm: translate %.3f ms, bodies %llu, words copied %llu, exits %llu, leaves given back %llu\n", static_cast<double>(counted.translation_ns) / 1e6, counted.translations, counted.copied_words, counted.leaf_exits, counted.leaves_given_back);
+		std::fprintf(stderr, "regvm exits: %s\n", jai::detail::engine_access::leaf_exits(*eng).c_str());
+	}
 	if (opt.time_runs) {
 		char text[64];
 		std::snprintf(text, sizeof(text), "[%.3f ms]", r.ms);
@@ -1592,6 +1677,7 @@ int run_file_mode(const options& opt, const console_state& con) {
 		std::string line;
 		std::getline(std::cin, line);
 	}
+	jai::detail::engine_access::process_ends(*eng);
 	return r.exit_code;
 }
 
@@ -2173,7 +2259,7 @@ int run_selftest(const console_state& con) {
 		bool exact = disk.size() == 260 && disk[13] == '\x0D' && disk[256] == '\x0D' && disk[257] == '\x0A' && disk[258] == '\0';
 		for (int i = 0; i < 256 && exact; ++i) { exact = static_cast<unsigned char>(disk[i]) == i; }
 		expect(exact, name("the file on disk holds exactly those bytes").c_str());
-		expect(run("binary::writer w; w.uint32(0xCAFEBABE).text(\"hdr\", 8).float64(-0.5); file::write(bin_path, w.to_string()); "
+		expect(run("binary::writer w; w.uint32(0xCAFEBABE).text(\"hdr\", 8).float64(-0.5); auto _ = file::write(bin_path, w.to_string()); "
 			"var r = file::read(bin_path).reader(); to_string(r.uint32()) + \" \" + r.text(8) + \" \" + to_string(r.float64()) + \" \" + to_string(r.at_end());") ==
 			"3405691582 hdr -0.5 true", name("a binary::writer file reads back through binary::reader").c_str());
 		expect(run("file::read(empty_path).size();") == "0", name("an empty file reads as \"\"").c_str());
@@ -2282,7 +2368,7 @@ int run_selftest(const console_state& con) {
 			};
 			const std::pair<const char*, const char*> denied_calls[] = {
 				{"file::read(fixture + \"/content.txt\")", "file::read"},
-				{"file::write(fixture + \"/content.txt\", \"changed\")", "file::write"},
+				{"auto _ = file::write(fixture + \"/content.txt\", \"changed\")", "file::write"},
 				{"file::exists(fixture + \"/content.txt\")", "file::exists"},
 				{"file::remove(fixture + \"/removable.txt\")", "file::remove"},
 				{"file::move(fixture + \"/removable.txt\", fixture + \"/moved.txt\")", "file::move"},

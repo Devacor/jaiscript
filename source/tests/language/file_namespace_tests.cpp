@@ -73,7 +73,7 @@ public:
 		test("file_functions_keep_the_filesystem_permission", [this]() {
 			auto e = library_engine();
 			e->disable(permissions::filesystem);
-			for (const char* call : {"file::data(\"p\")", "file::read(\"p\")", "file::write(\"p\", \"t\")", "file::exists(\"p\")", "file::remove(\"p\")",
+			for (const char* call : {"file::data(\"p\")", "file::read(\"p\")", "auto _ = file::write(\"p\", \"t\")", "file::exists(\"p\")", "file::remove(\"p\")",
 			                         "file::move(\"a\", \"b\")", "file::directory_exists(\"p\")", "file::make_directories(\"p\")",
 			                         "file::list_directory(\"p\")", "file::ensure_writable_directory(\"p\")"}) {
 				const std::string caught = e->execute("var m = \"\"; try { " + std::string(call) + "; } catch (error) { m = error; } m;").to_string();
@@ -86,6 +86,15 @@ public:
 			check_true(!load_errors("file::read();").empty(), "a path is required");
 			check_true(!load_errors("int n = file::read(\"p\");").empty(), "file::read gives a string");
 			check_true(load_errors("string s = file::read(\"p\"); bool b = file::exists(\"p\");").empty(), "declared results");
+		});
+
+		// They change the filesystem and answer whether they did: a statement may drop the answer, except write's, which is [[nodiscard]]
+		test("file_functions_that_change_the_filesystem_may_be_statements", [this]() {
+			const std::string source = "auto _ = file::write(\"p\", \"x\");\nfile::remove(\"p\");\nfile::make_directories(\"d\");\nfile::move(\"a\", \"b\");\nfile::ensure_writable_directory(\"d\");\nprint(1);";
+			check_eq(std::string(), load_errors(source), "dropped answers of filesystem changes");
+			check_true(load_errors("file::write(\"p\", \"x\");\nprint(1);").find("the result of 'file::write' is discarded, but 'file::write' is [[nodiscard]]: use it, or keep it in the placeholder (auto _ = file::write(...);)") != std::string::npos,
+				"a dropped write fails the load");
+			check_eq(std::string(), load_errors("if (!file::write(\"p\", \"x\")) { print(0); }\nprint(1);"), "a checked write loads");
 		});
 
 		test("a_script_may_name_its_own_variable_file", [this]() {

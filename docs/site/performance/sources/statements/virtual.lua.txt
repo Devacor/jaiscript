@@ -1,0 +1,22 @@
+local Base = {}; Base.__index = Base
+
+function Base:virt(x)
+	return x + self.k
+end
+
+local Derived = setmetatable({}, {__index = Base}); Derived.__index = Derived
+
+function Derived:virt(x)
+	return x + self.k + 1
+end
+
+local function run(n)
+	local p = setmetatable({k = 3}, Derived)
+	local s = 0
+	for i = 0, n - 1 do
+		s = s + p:virt(i)
+	end
+	return s
+end
+
+print(run(10000000))

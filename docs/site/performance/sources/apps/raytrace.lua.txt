@@ -1,0 +1,119 @@
+-- Ray tracer: renders four spheres over a checkered floor lit by one light, with diffuse shading, shadow rays and mirror
+-- reflections, through a small vector class with operators, and hashes the 8-bit pixels.
+local WIDTH <const> = 96
+local HEIGHT <const> = 72
+local MAX_DEPTH <const> = 3
+local EPSILON <const> = 0.0001
+local FAR <const> = 1000.0
+
+local Vec = {}
+Vec.__index = Vec
+
+local function vec(x, y, z)
+	return setmetatable({x = x, y = y, z = z}, Vec)
+end
+
+function Vec.__add(a, b) return vec(a.x + b.x, a.y + b.y, a.z + b.z) end
+function Vec.__sub(a, b) return vec(a.x - b.x, a.y - b.y, a.z - b.z) end
+function Vec.__mul(a, k) return vec(a.x * k, a.y * k, a.z * k) end
+function Vec:times(o) return vec(self.x * o.x, self.y * o.y, self.z * o.z) end
+function Vec:dot(o) return self.x * o.x + self.y * o.y + self.z * o.z end
+
+function Vec:normalized()
+	local scale = 1.0 / math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
+	return vec(self.x * scale, self.y * scale, self.z * scale)
+end
+
+local function sphere(center, radius, color, reflect)
+	return {center = center, radius = radius, color = color, reflect = reflect}
+end
+
+local Scene = {}
+Scene.__index = Scene
+
+function Scene.new()
+	return setmetatable({
+		spheres = {
+			sphere(vec(0.0, 0.0, 3.0), 1.0, vec(0.9, 0.2, 0.2), 0.3),
+			sphere(vec(-2.0, -0.25, 4.0), 0.75, vec(0.2, 0.8, 0.3), 0.1),
+			sphere(vec(2.0, -0.4, 2.5), 0.6, vec(0.3, 0.4, 0.9), 0.5),
+			sphere(vec(0.6, -0.75, 1.4), 0.25, vec(0.9, 0.8, 0.2), 0.0),
+		},
+		light = vec(-3.0, 5.0, -2.0),
+	}, Scene)
+end
+
+function Scene:closest(origin, direction)
+	local hit = {distance = FAR}
+	for _, s in ipairs(self.spheres) do
+		local offset = origin - s.center
+		local b = offset:dot(direction)
+		local c = offset:dot(offset) - s.radius * s.radius
+		local discriminant = b * b - c
+		if discriminant > 0.0 then
+			local t = -b - math.sqrt(discriminant)
+			if t > EPSILON and t < hit.distance then
+				hit.distance = t
+				hit.point = origin + direction * t
+				hit.normal = (hit.point - s.center):normalized()
+				hit.color = s.color
+				hit.reflect = s.reflect
+			end
+		end
+	end
+	if direction.y < -EPSILON then
+		local t = (-1.0 - origin.y) / direction.y
+		if t > EPSILON and t < hit.distance then
+			hit.distance = t
+			hit.point = origin + direction * t
+			hit.normal = vec(0.0, 1.0, 0.0)
+			local light_square = (math.floor(hit.point.x + 2000.0) + math.floor(hit.point.z + 2000.0)) % 2 == 0
+			hit.color = light_square and vec(0.9, 0.9, 0.9) or vec(0.2, 0.2, 0.2)
+			hit.reflect = 0.15
+		end
+	end
+	return hit
+end
+
+function Scene:trace(origin, direction, depth)
+	local hit = self:closest(origin, direction)
+	if hit.distance >= FAR then
+		local sky = 0.5 + 0.5 * direction.y
+		return vec(0.4, 0.6, 1.0) * sky
+	end
+	local start = hit.point + hit.normal * EPSILON
+	local to_light = self.light - hit.point
+	local light_distance = math.sqrt(to_light:dot(to_light))
+	local light_direction = to_light * (1.0 / light_distance)
+	local diffuse = math.max(0.0, hit.normal:dot(light_direction))
+	if diffuse > 0.0 and self:closest(start, light_direction).distance < light_distance then
+		diffuse = 0.0
+	end
+	local result = hit.color * (0.1 + 0.9 * diffuse)
+	if hit.reflect > 0.0 and depth < MAX_DEPTH then
+		local bounce = direction - hit.normal * (2.0 * direction:dot(hit.normal))
+		result = result * (1.0 - hit.reflect) + self:trace(start, bounce, depth + 1) * hit.reflect
+	end
+	return result
+end
+
+local function to_byte(channel)
+	return math.floor(math.max(0.0, math.min(1.0, channel)) * 255.0 + 0.5)
+end
+
+local start = os.clock()
+local scene = Scene.new()
+local eye = vec(0.0, 0.5, -1.5)
+local result = 0
+for py = 0, HEIGHT - 1 do
+	for px = 0, WIDTH - 1 do
+		local direction = vec((px - WIDTH * 0.5) / HEIGHT, (HEIGHT * 0.5 - py) / HEIGHT, 1.0):normalized()
+		local color = scene:trace(eye, direction, 0)
+		result = (result * 31 + to_byte(color.x)) & 0xFFFFFFFF
+		result = (result * 31 + to_byte(color.y)) & 0xFFFFFFFF
+		result = (result * 31 + to_byte(color.z)) & 0xFFFFFFFF
+	end
+end
+local elapsed = (os.clock() - start) * 1000.0
+print(string.format("result %d", result))
+print(string.format("time_ms %.3f", elapsed))

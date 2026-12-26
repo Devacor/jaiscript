@@ -207,6 +207,10 @@ namespace property_serialization {
 			value = ar.read_uint8();
 		} else if constexpr (std::is_enum_v<T>) {
 			using underlying = std::underlying_type_t<T>;
+			if (::jai::detail::find_host_enum(typeid(T)) && ar.peek_string()) {   // a registered enum's name
+				value = static_cast<T>(static_cast<underlying>(::jai::detail::host_enum_named(typeid(T), ar.read_string())));
+				return;
+			}
 			underlying temp;
 			read_primitive_templated(ar, temp);
 			value = static_cast<T>(temp);

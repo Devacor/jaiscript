@@ -1,4 +1,4 @@
-// The stage gator.jai plays on: the cake and the Mob base class. The landing page runs it once, before gator.jai.
+// The stage gator.jai plays on: the cake and the Mob base class. The tour runs it once, before gator.jai.
 class Cake {
     int x = 530;
     int left = 6;

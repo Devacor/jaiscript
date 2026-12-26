@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html" class="active" aria-current="page">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html" class="active" aria-current="page">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -41,7 +41,7 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Embedding<span class="sidebar-current">jai_spider: a Web Application Host</span></summary><ol class="chapter-list"><li><a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a></li><li><a href="../embedding/02-dynamic-binder.html">dynamic_binder: Binding C++ Classes</a></li><li><a href="../embedding/03-backends.html">Backends: Interpreter vs VM</a></li><li><a href="../embedding/04-jaibite.html">jaibite: Parse Once, Ship Precompiled</a></li><li><a href="../embedding/05-safety-rails.html">Safety Rails</a></li><li><a href="../embedding/06-static-checking.html">Static Checking</a></li><li><a href="../embedding/07-hot-reload.html">Hot Reload</a></li><li><a href="../embedding/08-serialization.html">Serialization</a></li><li><a href="../embedding/09-coroutine-hosting.html">Coroutine Hosting</a></li><li><a href="../embedding/10-signals-properties.html">Signals &amp; Observable Properties</a></li><li><a href="../embedding/11-performance.html">Performance Notes</a></li><li><a href="../embedding/12-debugging.html">Debugging</a></li><li><a href="../embedding/13-script-extensible.html">Script-Extensible Objects: extend</a></li><li><a href="../embedding/14-language-server.html">Editor Support: the Language Server</a></li><li><a href="../embedding/15-math-adapters.html">Math Adapters: Host Vector Types</a></li><li><a href="../embedding/16-thread-pool.html">Thread Pool for Host Work</a></li><li><a href="../embedding/17-host-api.html">Host API in Depth</a></li><li><a href="../embedding/18-build-integration.html">Building JaiScript into a Host</a></li><li class="current"><a href="../embedding/19-jai-spider.html" aria-current="page">jai_spider: a Web Application Host</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../embedding/20-foundry.html">Foundry: Testing a Host</a></li><li><a href="../embedding/21-visual-studio.html">Visual Studio, Step by Step</a></li></ol></details></aside>
+<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Embedding<span class="sidebar-current">jai_spider: a Web Application Host</span></summary><ol class="chapter-list"><li><a href="../embedding/01-embedding-quickstart.html">Embedding Quickstart</a></li><li><a href="../embedding/02-dynamic-binder.html">dynamic_binder: Binding C++ Classes</a></li><li><a href="../embedding/03-backends.html">Backends: Interpreter vs VM</a></li><li><a href="../embedding/04-jaibite.html">jaibite: Parse Once, Ship Precompiled</a></li><li><a href="../embedding/05-safety-rails.html">Safety Rails</a></li><li><a href="../embedding/06-static-checking.html">Static Checking</a></li><li><a href="../embedding/07-hot-reload.html">Hot Reload</a></li><li><a href="../embedding/08-serialization.html">Serialization</a></li><li><a href="../embedding/09-coroutine-hosting.html">Coroutine Hosting</a></li><li><a href="../embedding/10-signals-properties.html">Signals &amp; Observable Properties</a></li><li><a href="../embedding/11-performance.html">Performance for Hosts</a></li><li><a href="../embedding/12-debugging.html">Debugging</a></li><li><a href="../embedding/13-script-extensible.html">Script-Extensible Objects: extend</a></li><li><a href="../embedding/14-language-server.html">Editor Support: the Language Server</a></li><li><a href="../embedding/15-math-adapters.html">Math Adapters: Host Vector Types</a></li><li><a href="../embedding/16-thread-pool.html">Thread Pool for Host Work</a></li><li><a href="../embedding/17-host-api.html">Host API in Depth</a></li><li><a href="../embedding/18-build-integration.html">Building JaiScript into a Host</a></li><li class="current"><a href="../embedding/19-jai-spider.html" aria-current="page">jai_spider: a Web Application Host</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../embedding/20-foundry.html">Foundry: Testing a Host</a></li><li><a href="../embedding/21-visual-studio.html">Visual Studio, Step by Step</a></li><li><a href="../embedding/22-profiler.html">The Script Profiler</a></li><li><a href="../embedding/23-snapshot-and-clone.html">Snapshots &amp; Engine Cloning</a></li></ol></details></aside>
 <script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
 var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
 <main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span><a href="index.html">Embedding</a><span class="sep" aria-hidden="true">/</span>19</nav>
@@ -61,7 +61,7 @@ edit that fails its check is logged and the app keeps serving the code it had.</
 </ul>
 <h2 id="running">Running an app<a class="hlink" href="#running" aria-label="link">&#8203;</a></h2>
 <div class="codeblock cb-plain"><span class="cb-label">shell</span><pre><code class="lang-plain">jai_spider tools/jai_spider/examples/guestbook/app.jai
-/\(o.o)/\  jai_spider 0.6.0-beta
+/\(o.o)/\  jai_spider 0.8.0-beta
 jai_spider: spinning tools/jai_spider/examples/guestbook/app.jai on http://127.0.0.1:8080/ (files from .../guestbook/public)
 jai_spider: 8 workers, a fresh engine for each request (the first build took 23.5 ms); edits apply on the next request; Ctrl+C stops
 GET / 200 1.21 ms
@@ -190,7 +190,8 @@ still so when it writes. <code>begin</code>, <code>commit</code>,
 <p>Given a class as a <a href="../guide/06-functions.html#type-arguments">type argument</a>, <code>query</code> and
 <code>query_one</code> answer records instead of maps, and <code>insert</code> and <code>update</code> write one back.
 The SQL text is a constant as before, and so is the table's name.</p>
-<div class="codeblock cb-jai" data-host="jai_spider"><span class="cb-label">jaiscript (under jai_spider)</span><pre><code class="lang-jai">db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, handle TEXT NOT NULL, admin INTEGER NOT NULL DEFAULT 0, tags TEXT NOT NULL DEFAULT '[]')");
+<div class="codeblock cb-jai" data-host="jai_spider"><span class="cb-label">jaiscript (under jai_spider)</span><pre><code class="lang-jai">db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, handle TEXT NOT NULL, "
+         + "admin INTEGER NOT NULL DEFAULT 0, tags TEXT NOT NULL DEFAULT '[]')");
 class User {
     int id;
     string handle;
@@ -230,12 +231,14 @@ primary key, which update needs</code>, <code>SQLite error: the record has no fi
 'users'</code>, <code>SQLite error: the record has no column of 'users' to update besides its primary key</code>.</li>
 </ul>
 <h2 id="images">Uploaded images<a class="hlink" href="#images" aria-label="link">&#8203;</a></h2>
-<p>The host registers <a href="../reference/library.html#images"><code>image::</code></a> in a build with <code>JAISCRIPT_ENABLE_IMAGE</code> on, so a route can check an upload, scale it and store the result: <code>image::data</code> reads a file&#x27;s format and size from its header alone, <code>image::load</code> decodes it upright, <code>fit</code> and <code>crop_fill</code> scale it and <code>encode</code> writes a JPEG or PNG with no metadata, so a phone photo&#x27;s GPS position never reaches the site. The argument is always the image&#x27;s bytes, never a path, so an upload goes in as it came; a file on disk is <code>image::load(file::read(path))</code>.</p>
+<p>The host registers <a href="../reference/library.html#images"><code>image::</code></a> in a build with <code>JAISCRIPT_ENABLE_IMAGE</code> on, so a route can check an upload, scale it and store the result: <code>image::data</code> reads a file&#x27;s format (JPEG, PNG, GIF or WebP) and size from its header alone, <code>image::load</code> decodes it upright, <code>fit</code> and <code>crop_fill</code> scale it and <code>encode</code> writes a JPEG or PNG with no metadata, so a phone photo&#x27;s GPS position never reaches the site. The argument is always the image&#x27;s bytes, never a path, so an upload goes in as it came; a file on disk is <code>image::load(file::read(path))</code>.</p>
 <div class="codeblock cb-jai" data-host="jai_spider"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">routes.post(&quot;/avatar/:id&quot;, (spider::request req) =&gt; {
     int id = req.param(&quot;id&quot;).to_int();   // a number, so the file name below is never a path a stranger wrote
     image picture = image::load(req.files()[&quot;picture&quot;].data);
     picture.crop_fill(256, 256);
-    file::write(&quot;public/avatars/&quot; + to_string(id) + &quot;.jpg&quot;, picture.encode(&quot;jpeg&quot;, 85));
+    if (!file::write(&quot;public/avatars/&quot; + to_string(id) + &quot;.jpg&quot;, picture.encode(&quot;jpeg&quot;, 85))) {
+        return spider::plain_text(&quot;the picture could not be stored&quot;, 500);
+    }
     return spider::redirect(&quot;/profile&quot;);
 });</code></pre></div>
 <h2 id="sessions">Sessions<a class="hlink" href="#sessions" aria-label="link">&#8203;</a></h2>
@@ -265,8 +268,11 @@ routes.post("/sign-in", (spider::request req) =&gt; {
 <code>network</code> permission. <code>spider::catch(url)</code> fetches and <code>spider::sling(content, url)</code>
 sends; both return a <code>spider::response</code>, which a handler can return as it came:</p>
 <div class="codeblock cb-jai" data-host="jai_spider"><span class="cb-label">jaiscript (under jai_spider)</span><pre><code class="lang-jai">routes.get("/weather/:city", (spider::request req) =&gt; {
-    spider::response upstream = spider::catch("https://weather.example/v1/now?city=" + web::url_encode(req.param("city")), {"timeout": 5});
-    if (!upstream.ok()) { return spider::json({"error": "the weather service answered " + to_string(upstream.status)}, 502); }
+    string city = web::url_encode(req.param("city"));
+    spider::response upstream = spider::catch("https://weather.example/v1/now?city=" + city, {"timeout": 5});
+    if (!upstream.ok()) {
+        return spider::json({"error": "the weather service answered " + to_string(upstream.status)}, 502);
+    }
     return upstream;                              // the upstream answer, passed through as it came
 });</code></pre></div>
 <ul>
@@ -278,6 +284,58 @@ connection (<code>Connection</code>, <code>Keep-Alive</code>, <code>Proxy-Connec
 <strong>Its cookies pass through,</strong> so clear <code>cookies</code> when they are not yours to set.</li>
 <li>Which transport carries the call, and whether it speaks HTTPS, is in
 <a href="17-host-api.html#http-transport">The HTTP transport</a>.</li>
+</ul>
+<h2 id="mail">Sending email<a class="hlink" href="#mail" aria-label="link">&#8203;</a></h2>
+<p>jai_spider also installs the <code>mail::</code> client, for the mail a site sends: a sign-up&#x27;s verification, an order&#x27;s
+receipt. <code>mail::smtp(options)</code> names a relay and what its messages share; its <code>send(message)</code> sends one
+message over SMTP and returns the relay&#x27;s answer, or raises.</p>
+<div class="codeblock cb-jai" data-host="jai_spider"><span class="cb-label">jaiscript (under jai_spider)</span><pre><code class="lang-jai">// a relay on this machine: it takes the message at once, keeps the provider's password and retries
+mail::smtp relay = mail::smtp({"host": "127.0.0.1", "security": "none",
+                               "from": "shop@snapjaw.example", "from_name": "Snap Jaw"});
+
+void send_verification(string email, string handle, string token) {
+    string link = "https://snapjaw.example/verify?token=" + token;
+    relay.send({"to": email, "to_name": handle, "subject": "Confirm your email for Snap Jaw",
+        "text": `Hi ${handle},\n\nConfirm your email by opening ${link}\n`,
+        "html": `&lt;p&gt;Hi ${web::html_escape(handle)},&lt;/p&gt;&lt;p&gt;&lt;a href="${link}"&gt;Confirm your email&lt;/a&gt;&lt;/p&gt;`});
+}
+
+routes.post("/sign-up", (spider::request req) =&gt; {
+    map&lt;string, string&gt; form = req.form();
+    string token = crypto::random_hex(16);
+    db.execute("INSERT INTO users (email, handle, token) VALUES (?, ?, ?)", form["email"], form["handle"], token);
+    try {
+        send_verification(form["email"], form["handle"], token);
+    } catch (e) {
+        print(e);                                  // mail::smtp.send: 127.0.0.1:25: ...
+        return spider::html("&lt;p&gt;We could not send the email. Try again in a minute.&lt;/p&gt;", 503);
+    }
+    return spider::redirect("/check-your-email");
+});</code></pre></div>
+<div class="tablewrap"><table><thead><tr><th>Option of mail::smtp</th><th>What it sets</th></tr></thead><tbody>
+<tr><td><code>host</code></td><td>The relay; the only option it needs.</td></tr>
+<tr><td><code>security</code></td><td><code>"starttls"</code> (the default): the conversation turns to TLS before the login or the message, and a server that does not offer it is refused. <code>"tls"</code>: TLS from the first byte. <code>"none"</code>: in the clear, and only to a host whose every address is loopback.</td></tr>
+<tr><td><code>port</code></td><td>587 for <code>starttls</code>, 465 for <code>tls</code>, 25 for <code>none</code> unless given.</td></tr>
+<tr><td><code>username</code>, <code>password</code></td><td>The login, both or neither: AUTH PLAIN when the server offers it, else AUTH LOGIN. No error text, print or <code>to_json</code> shows them.</td></tr>
+<tr><td><code>from</code>, <code>from_name</code>, <code>reply_to</code></td><td>The sender, its display name and the Reply-To address, for every message that does not give its own.</td></tr>
+<tr><td><code>timeout</code></td><td>The seconds the whole conversation may take, 30 by default; every connect, read and write waits at most until then (name resolution aside).</td></tr>
+</tbody></table></div>
+<div class="tablewrap"><table><thead><tr><th>Field of a message</th><th>What it sets</th></tr></thead><tbody>
+<tr><td><code>to</code></td><td>An address or an array of them; <code>to_name</code> names a single one.</td></tr>
+<tr><td><code>cc</code>, <code>bcc</code></td><td>An address or an array of them. Bcc recipients get the message and appear in no header.</td></tr>
+<tr><td><code>from</code>, <code>from_name</code>, <code>reply_to</code></td><td>As the options, for this message.</td></tr>
+<tr><td><code>subject</code></td><td>One line; non-ASCII text is written as RFC 2047 encoded words.</td></tr>
+<tr><td><code>text</code>, <code>html</code></td><td>The body: <code>text/plain</code>, <code>text/html</code>, or both as <code>multipart/alternative</code>, in UTF-8 and quoted-printable.</td></tr>
+</tbody></table></div>
+<ul>
+<li><strong>A line break is refused, never stripped.</strong> An address with CR, LF, a space, a quote, a bracket or a comma, and a
+subject or display name with CR, LF or NUL, raise before anything is sent, so no input reaches a header of its own.</li>
+<li><strong>Each message gets a <code>Date</code> and a random <code>Message-ID</code></strong> at the sender&#x27;s domain, and
+the sender&#x27;s domain is the EHLO name.</li>
+<li><strong>A send blocks its worker</strong> until the relay takes the message, as <code>spider::catch</code> does; a relay on
+the same machine answers at once. Every failure raises <code>mail::smtp.send: HOST:PORT: why</code>
+(<a href="../reference/errors.html#errors-mail">mail errors</a>).</li>
+<li>Which builds speak TLS, Windows among them, is in <a href="17-host-api.html#smtp-transport">The SMTP transport</a>.</li>
 </ul>
 <h2 id="workers">Workers and request isolation<a class="hlink" href="#workers" aria-label="link">&#8203;</a></h2>
 <p>One network thread accepts connections, reads requests, serves static files and writes responses. Each complete
@@ -388,7 +446,7 @@ connections and the queue each answer with their own status. Every failure with 
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

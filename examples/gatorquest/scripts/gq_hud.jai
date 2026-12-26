@@ -14,17 +14,12 @@ void minimap_init() {
 	MINI_COL = [];
 	for (int t = 0; t < TILES_DEF.size(); ++t) {
 		int off = TEX_OFF[(t * 4) * 4];
-		int r = 0;
-		int g = 0;
-		int b = 0;
+		math::ivec3 sum;
 		int n = TS * TS;
 		for (int k = 0; k < n; ++k) {
-			int c = TEX[off + k];
-			r = r + PAL_R[c];
-			g = g + PAL_G[c];
-			b = b + PAL_B[c];
+			sum += PAL_RGB[TEX[off + k]];
 		}
-		MINI_COL.push(rgb(r / n, g / n, b / n));
+		MINI_COL.push(rgb_of(sum / n));
 	}
 }
 
@@ -93,7 +88,7 @@ array<string> LOG_SGR = ["38;2;230;230;230", "38;2;140;140;140", "38;2;240;90;80
 string rule(string label, int width) {
 	pane_begin(width);
 	pane_add(SGR_HEAD, " " + label + " ");
-	pane_add(SGR_FRAME, " " + string::repeat("\xe2\x94\x80", imax(0, width - label.size() - 3)));
+	pane_add(SGR_FRAME, " " + string::repeat("\xe2\x94\x80", math::max(0, width - label.size() - 3)));
 	return pane_end();
 }
 
@@ -116,7 +111,7 @@ array<string> wrap(string text, int width) {
 	return out;
 }
 
-string item_label(Item it) { return item_name(it); }
+string item_label(const Item& it) { return item_name(it); }
 
 // the list a menu mode shows: labels, colors and how many entries
 array<string> MENU_LABELS;
@@ -168,7 +163,7 @@ void build_menu(ClientView& v) {
 	string mode = UI_MODE;
 	if (mode == "pack" || mode == "shop_sell" || mode == "bank_put") {
 		for (int i = 0; i < v.pack.size(); ++i) {
-			Item it = v.pack[i];
+			const Item& it = v.pack[i];
 			string extra = "";
 			if (mode == "shop_sell") { extra = `  ${sell_price(it)}g`; }
 			else if (item_equippable(it)) { extra = ""; }
@@ -177,14 +172,14 @@ void build_menu(ClientView& v) {
 		if (v.pack.size() == 0) { menu_add("(empty)", SGR_DIM, -1); }
 	} else if (mode == "worn") {
 		for (int s = 0; s < v.worn.size(); ++s) {
-			Item it = v.worn[s];
+			const Item& it = v.worn[s];
 			string label = SLOT_NAME[s] + ": " + (it.base >= 0 ? item_label(it) : "-");
 			menu_add(label, it.base >= 0 ? rarity_sgr(it.rarity) : SGR_DIM, s);
 		}
 	} else if (mode == "skills") {
 		for (int k = 0; k < v.skills.size(); ++k) {
 			int s = v.skills[k];
-			string rank = s >= 300 ? " " + RANK_NAME[imin(7, s / 100 - 3)] : "";
+			string rank = s >= 300 ? " " + RANK_NAME[math::min(7, s / 100 - 3)] : "";
 			menu_add(`${SKILL_NAME[k]:<17}${tenths(s):>5}${rank}`, s >= 700 ? SGR_GOLD : (s > 0 ? SGR_TEXT : SGR_DIM), k);
 		}
 	} else if (mode == "journal") {
@@ -193,7 +188,7 @@ void build_menu(ClientView& v) {
 	} else if (mode == "spells") {
 		array<int> known = known_spells(v);
 		for (int i = 0; i < known.size(); ++i) {
-			SpellDef s = SPELLS[known[i]];
+			const SpellDef& s = SPELLS[known[i]];
 			bool have = true;
 			for (int r = 0; r < s.reg.size(); ++r) {
 				if (cv_pack_count(v, s.reg[r]) < 1) { have = false; }
@@ -203,7 +198,7 @@ void build_menu(ClientView& v) {
 		}
 	} else if (mode == "craft") {
 		for (int r = 0; r < RECIPES.size(); ++r) {
-			RecipeDef d = RECIPES[r];
+			const RecipeDef& d = RECIPES[r];
 			if (d.station != 0 && station_near(v, d.station) == 0) { continue; }
 			if (d.station == 0 && d.tool >= 0 && cv_pack_count(v, d.tool) == 0) { continue; }
 			bool have = v.skills.size() > d.skill && v.skills[d.skill] >= d.min;
@@ -218,7 +213,7 @@ void build_menu(ClientView& v) {
 	} else if (mode == "dialog") {
 		int role = v.dlg_role;
 		if (role >= 0) {
-			NpcRole r = ROLES[role];
+			const NpcRole& r = ROLES[role];
 			if (r.shop >= 0) { menu_add("Buy", SGR_TEXT, 1); menu_add("Sell", SGR_TEXT, 2); }
 			if (r.heals) { menu_add(v.ghost != 0 ? "Resurrect me" : "Heal me (15g)", SGR_TEXT, 3); }
 			if (r.banks) { menu_add("Open bank box", SGR_TEXT, 4); }
@@ -251,7 +246,7 @@ void build_menu(ClientView& v) {
 		if (LIVE_PATH != "" && DEV_ON) { menu_add(`Next season: ${SEASON_NAMES[(SEASON + 1) % 4]} (hot reload)`, "38;2;120;255;240", 11); }
 		menu_add("Help", SGR_TEXT, 6);
 		if (net_hosting()) { menu_add(`Stop hosting (${net_player_count()} joined)`, SGR_TEXT, 9); }
-		else if (!NET_CLIENT) { menu_add(`Host this game (port ${TM_PORT})`, SGR_TEXT, 8); }
+		else if (ONLINE && !NET_CLIENT) { menu_add(`Host this game (port ${TM_PORT})`, SGR_TEXT, 8); }
 		menu_add(NET_CLIENT ? "Leave to title" : "Save and leave to title", SGR_TEXT, 10);
 		menu_add(NET_CLIENT ? "Leave and quit" : "Save and quit", SGR_TEXT, 7);
 	} else if (mode == "help") {
@@ -259,7 +254,7 @@ void build_menu(ClientView& v) {
 			"arrows/WASD  move (bump to attack/talk)", "space or E   use: talk, fish, mine, chop", "F or tab     next target", "G  pick up    H  bandage    Q  potion",
 			"1-9  cast spell    R  recast last", "I pack  P paperdoll  K skills", "J journal  B spellbook  C craft", "M world map  X hide  Z zoom",
 			"enter  chat (/pvp /who /invite name", "   /accept /leave /p msg /home)", "esc  menu: save, load, music, quit",
-			"In lists: up/down, enter, esc.", "Pack: enter use/equip, D drop.", "Die? walk your ghost to a healer."];
+			"In lists: up/down, enter, esc.", "Pack: enter use/equip, D drop.", "Die? Follow the arrow to a healer."];
 		for (int i = 0; i < help.size(); ++i) { menu_add(help[i], SGR_TEXT, i); }
 	}
 }
@@ -289,7 +284,7 @@ array<string> build_pane(ClientView& v, int w, int rows) {
 	array<string> out;
 	pane_begin(w);
 	pane_add("1;38;2;40;30;10;48;2;120;190;70", " \xe2\x98\xbc GATOR QUEST ");
-	pane_add("38;2;120;190;70", " " + string::repeat("\xe2\x96\x93", imax(0, w - 16)));
+	pane_add("38;2;120;190;70", " " + string::repeat("\xe2\x96\x93", math::max(0, w - 16)));
 	out.push(pane_end());
 	string title = v.name != "" ? v.name + " " + v.title : "connecting...";
 	out.push(pane_line(SGR_TITLE, title, w));
@@ -329,7 +324,7 @@ array<string> build_pane(ClientView& v, int w, int rows) {
 	pane_begin(w);
 	pane_add(daylight ? "38;2;252;214;90" : "38;2;170;186;255", daylight ? "\xe2\x98\xbc " : "\xe2\x98\x85 ");
 	pane_add(SGR_TEXT, `Day ${v.day} ${time_label(v)}`);
-	pane_add(SGR_DIM, `, ${wx[iclamp(v.weather, 0, 5)]}${buffs}`);
+	pane_add(SGR_DIM, `, ${wx[math::clamp(v.weather, 0, 5)]}${buffs}`);
 	out.push(pane_end());
 	// target
 	int ti = cv_find(v, v.target_ser);
@@ -347,14 +342,14 @@ array<string> build_pane(ClientView& v, int w, int rows) {
 	} else if (v.action != 0) {
 		array<string> acts = ["", "Fishing", "Mining", "Chopping", "Bandaging", "Crafting"];
 		pane_begin(w);
-		pane_add("38;2;120;220;240", acts[iclamp(v.action, 0, 5)] + "... ");
+		pane_add("38;2;120;220;240", acts[math::clamp(v.action, 0, 5)] + "... ");
 		out.push(pane_end());
 	} else {
 		out.push(pane_line(SGR_DIM, "no target  (F to pick one)", w));
 	}
 	// the tabbed panel gets what the minimap and log leave
 	int mini_rows = rows >= 40 ? 8 : (rows >= 30 ? 6 : 4);
-	int log_rows = imax(4, rows / 5);
+	int log_rows = math::max(4, rows / 5);
 	int panel_rows = rows - out.size() - 1 - mini_rows - 1 - log_rows - 1;
 	if (panel_rows < 3) { panel_rows = 3; }
 	string mode = UI_MODE;
@@ -366,7 +361,7 @@ array<string> build_pane(ClientView& v, int w, int rows) {
 			if (s == Slot.neck || s == Slot.ring || s == Slot.trinket) {
 				if (v.worn[s].base < 0) { continue; }
 			}
-			Item it = v.worn[s];
+			const Item& it = v.worn[s];
 			pane_begin(w);
 			pane_add(SGR_DIM, `${SLOT_NAME[s]:<8}`);
 			pane_add(it.base >= 0 ? rarity_sgr(it.rarity) : SGR_DIM, it.base >= 0 ? item_label(it) : "-");
@@ -388,7 +383,7 @@ array<string> build_pane(ClientView& v, int w, int rows) {
 		out.push(rule(mode_title(v), w));
 		build_menu(v);
 		int n = MENU_LABELS.size();
-		if (UI_SEL >= n) { UI_SEL = imax(0, n - 1); }
+		if (UI_SEL >= n) { UI_SEL = math::max(0, n - 1); }
 		if (UI_SEL < 0) { UI_SEL = 0; }
 		if (UI_SEL < UI_SCROLL) { UI_SCROLL = UI_SEL; }
 		if (UI_SEL >= UI_SCROLL + panel_rows) { UI_SCROLL = UI_SEL - panel_rows + 1; }
@@ -419,7 +414,7 @@ array<string> build_pane(ClientView& v, int w, int rows) {
 	for (int r = log_rows - 1; r >= 0; --r) {
 		if (r >= lines.size()) { out.push(pane_line(SGR_DIM, "", w)); continue; }
 		int age = r;
-		string sgr = LOG_SGR[iclamp(cols[r], 0, LOG_SGR.size() - 1)];
+		string sgr = LOG_SGR[math::clamp(cols[r], 0, LOG_SGR.size() - 1)];
 		if (age >= 6) { sgr = SGR_DIM; }
 		out.push(pane_line(sgr, " " + lines[r], w));
 	}
@@ -433,7 +428,7 @@ void draw_world_map(ClientView& v) {
 	int ww = W_W[w];
 	int wh = W_H[w];
 	fill_px(0, 0, VW, VH, rgb(10, 12, 16));
-	int sc = imax(1, imin(VW / ww, VH / wh));
+	int sc = math::max(1, math::min(VW / ww, VH / wh));
 	float fx = ww * 1.0 / VW;
 	float fy = wh * 1.0 / VH;
 	float f = fx > fy ? fx : fy;

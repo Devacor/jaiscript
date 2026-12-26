@@ -27,7 +27,7 @@ namespace jai {
     }
 
     template<typename T>
-    script_value script_value::make_cpp_bound(T* target, engine* eng) {
+    script_value script_value::make_cpp_bound(T* target, engine* eng, const class_definition* known) {
         script_value val(std::monostate{}, eng);
 
         // Use const_cast since the binding box is type-erased storage
@@ -41,19 +41,10 @@ namespace jai {
                 val.set_stamp(cpp_bound_type_info(eng, encoding::semantic_index));
                 val.storage_ = make_strong<cpp_bound_holder>(boundPtr, sizeAndSign, encoding::semantic_index, eng);
             } else if constexpr (std::is_class_v<T>) {
-                if (std::shared_ptr<detail::first_type_t<class_definition, T>> bound_def = detail::engine_access::get_class_definition_by_type(*eng, std::type_index(typeid(T)))) {
-                    // This enables non-owning reference semantics for T& returns
-                    auto holder = acquire_object_holder(eng);
-                    holder->set_type(bound_def->interned_name(), bound_def->interned_name_id());
-                    holder->hold(nullptr);  // Non-owning! bound_ptr holds the pointer
-                    holder->bind_object(boundPtr);
-
-                    val.set_stamp(detail::engine_access::get_type_info_object(*eng, holder->type_id()));
-                    val.storage_ = std::move(holder);
-                } else {
-                    val.set_stamp(detail::engine_access::get_type_info_object(*eng, typeid(T).name()));
-                    val.storage_ = make_strong<cpp_bound_holder>(boundPtr, sizeAndSign, static_cast<uint8_t>(TYPEID_NULL), eng);
-                }
+                if (known) { return make_bound_object(*known, boundPtr, eng); }
+                if (const auto bound_def = detail::engine_access::get_class_definition_by_type(*eng, std::type_index(typeid(T)))) { return make_bound_object(*bound_def, boundPtr, eng); }
+                val.set_stamp(detail::engine_access::get_type_info_object(*eng, typeid(T).name()));
+                val.storage_ = make_strong<cpp_bound_holder>(boundPtr, sizeAndSign, static_cast<uint8_t>(TYPEID_NULL), eng);
             } else {
                 val.set_stamp(detail::engine_access::get_type_info_object(*eng, typeid(T).name()));
                 val.storage_ = make_strong<cpp_bound_holder>(boundPtr, sizeAndSign, static_cast<uint8_t>(TYPEID_NULL), eng);

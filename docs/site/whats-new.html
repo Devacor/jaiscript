@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What&#x27;s New — JaiScript docs</title>
+<meta name="description" content="What each JaiScript release changed: new features, speed against Lua, the edits an older script needs, and the fixes.">
+<meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="JaiScript docs">
+<meta property="og:title" content="What&#x27;s New — JaiScript docs">
+<meta property="og:description" content="What each JaiScript release changed: new features, speed against Lua, the edits an older script needs, and the fixes.">
+<meta property="og:image" content="https://jaiscript.com/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://jaiscript.com/assets/og-card.png">
+<link rel="canonical" href="https://jaiscript.com/whats-new.html">
+<meta property="og:url" content="https://jaiscript.com/whats-new.html">
+<link rel="icon" href="favicon.ico" sizes="32x32">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&amp;family=Chakra+Petch:wght@500;600;700&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap">
+<link rel="stylesheet" href="assets/style.css">
+<script>(function(){var t=null;try{t=localStorage.getItem("jai-theme")}catch(e){}
+if(!t)t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";
+document.documentElement.setAttribute("data-theme",t);}())</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+<a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="whats-new.html" aria-current="page">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="tour/index.html">Tour</a><a href="bridges/index.html">Bridges</a><a href="guide/index.html">Guide</a><a href="embedding/index.html">Embedding</a><a href="play/index.html">Demos</a><a href="performance/index.html">Performance</a><a href="reference/index.html">Reference</a></nav>
+<div class="header-tools">
+<div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
+<a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
+<button id="theme-toggle" type="button" aria-label="Switch to light theme" title="Switch to light theme">&#9681;</button>
+</div>
+</header>
+<div class="layout">
+<aside class="sidebar" aria-label="On this page"><details class="sidebar-box" open><summary class="sidebar-title">On this page</summary><ol class="page-toc" data-page-toc data-toc-h3></ol></details></aside>
+<script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
+var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
+<main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="index.html">Docs</a><span class="sep" aria-hidden="true">/</span>What&#x27;s New</nav><article class="chapter"><h1 id="whats-new">What's New<a class="hlink" href="#whats-new" aria-label="link">&#8203;</a></h1>
+<p>What each release changed, newest first. The rest of these docs describe the current version, and <a href="stability.html">Stability</a> says what a later one may still change.</p>
+<h2 id="v0-8-0">0.8.0<a class="hlink" href="#v0-8-0" aria-label="link">&#8203;</a></h2>
+<ul>
+<li><strong>Speed.</strong> Ordinary programs take <a href="#v0-8-0-faster">about as long as in Lua 5.4</a>; 0.6.0 was far behind.</li>
+<li><strong>Language.</strong> Flags enums, pure methods, static locals, classes and enums inside a class.</li>
+<li><strong>Snapshots</strong> take back everything a stretch of code did, and a loaded engine can be cloned.</li>
+<li><strong>A profiler</strong> shows where a script's time goes.</li>
+<li><strong>Parallel loops</strong> accept many more bodies, and refuse the ones whose result depended on luck.</li>
+<li><strong>Stricter loading.</strong> Some programs <a href="#v0-8-0-edit">need a small edit</a>.</li>
+</ul>
+<div class="tabs" id="v0-8-0-tabs">
+<div class="tab-list" role="tablist" aria-label="What changed in 0.8.0" hidden>
+<button type="button" role="tab" id="v0-8-0-tab-new" aria-controls="v0-8-0-new" aria-selected="true">New</button>
+<button type="button" role="tab" id="v0-8-0-tab-faster" aria-controls="v0-8-0-faster" aria-selected="false" tabindex="-1">Faster</button>
+<button type="button" role="tab" id="v0-8-0-tab-edit" aria-controls="v0-8-0-edit" aria-selected="false" tabindex="-1">May need an edit</button>
+<button type="button" role="tab" id="v0-8-0-tab-fixed" aria-controls="v0-8-0-fixed" aria-selected="false" tabindex="-1">Fixed</button>
+</div>
+<div class="tab-panel" id="v0-8-0-new" role="tabpanel" aria-labelledby="v0-8-0-tab-new" tabindex="0">
+<h3 id="new-language">Language<a class="hlink" href="#new-language" aria-label="link">&#8203;</a></h3>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">class Shape {
+    enum Kind { round, square }       // Shape::Kind outside the class
+    float area() = 0;                 // no body: a subclass supplies one
+    Kind kind() = 0;
+}
+class Disc : Shape {
+    float r = 2.0;
+    float area() override { return 3.0 * r * r; }
+    Kind kind() override { return Kind::round; }
+}
+int next_id() {
+    static int last = 100;            // one variable for every call
+    last += 1;
+    return last;
+}
+Disc d;
+print(d.kind(), " ", d.area(), " ", next_id(), " ", next_id());
+for (Shape::Kind k : Shape::Kind) { print("{} is {:d}", k, k); }</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">round 12.0 101 102
+round is 0
+square is 1</code></pre></div>
+<ul>
+<li><a href="guide/07-classes.html#pure-methods">Pure methods</a>, <a href="guide/06-functions.html#static-locals">static locals</a>, and <a href="guide/07-classes.html#nested-classes">classes and enums inside a class</a>.</li>
+<li>An <a href="guide/11-kitchen-sink.html#enums">enum</a> prints its names, and a loop walks its values.</li>
+</ul>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">enum_flags Walls { north, east, south, west }
+Walls w = Walls::north | Walls::east;
+print(w, " ", w.contains(Walls::east), " ", ~w);
+for (Walls side : w) { print("a wall on the ", side); }</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">north|east true south|west
+a wall on the north
+a wall on the east</code></pre></div>
+<ul>
+<li><a href="guide/11-kitchen-sink.html#flags-enums">Flags enums</a>: values that combine with <code>|</code>, <code>&amp;</code>, <code>^</code> and <code>~</code>.</li>
+<li><a href="guide/03-value-semantics.html#reference-declarations">References follow their element</a>: after <code>int&amp; r = a[1]; a.insert(0, 7);</code> <code>r</code> still names the same element.</li>
+<li><a href="guide/11-kitchen-sink.html#destructuring">Destructuring</a>: <code>var [a, b] = row;</code> makes names that take any value, and <code>for (auto&amp; [a, b] : pairs)</code> writes into an array of pairs.</li>
+<li>Any expression is a <a href="guide/09-containers-strings.html#maps">map literal's key</a>: <code>{-4: 3, f(x): 2}</code>.</li>
+<li>A <a href="guide/02-type-ladder.html#conversion-table-typed-locked-auto-targets">constructor of one parameter</a> converts whatever that parameter takes: <code>size([1, 2, 3])</code> for <code>int size(Bag b)</code> with <code>Bag(array&lt;int&gt; xs)</code>.</li>
+<li><a href="guide/05-control-flow.html#try-catch-throw"><code>catch</code></a> takes a math vector, a <code>weak_ptr&lt;T&gt;</code> or a <code>function&lt;int(int)&gt;</code> by its type.</li>
+</ul>
+<h3 id="new-snapshots">Snapshots<a class="hlink" href="#new-snapshots" aria-label="link">&#8203;</a></h3>
+<p>Run some code, look at what it did, take it all back. <a href="guide/11-kitchen-sink.html#snapshots">Snapshots</a> work from script, where the host allows it, and <a href="embedding/23-snapshot-and-clone.html">from C++</a>. A loaded engine can also be <a href="embedding/23-snapshot-and-clone.html#cloning-a-loaded-engine">cloned</a>, one copy per worker thread. <a href="play/index.html#rollback_duel">Rollback Duel</a> winds back 300 frames this way.</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">int gold = 100;
+array&lt;string&gt; bag = ["rope"];
+void try_a_trade() {
+    auto before = snapshot();
+    gold -= 80;
+    bag.push("lamp");
+    print("in the trade: ", gold, " ", bag);
+    before.rollback();
+}
+try_a_trade();
+print("afterwards: ", gold, " ", bag);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">in the trade: 20 ["rope", "lamp"]
+afterwards: 100 ["rope"]</code></pre></div>
+<h3 id="new-profiler">Profiler<a class="hlink" href="#new-profiler" aria-label="link">&#8203;</a></h3>
+<p><a href="guide/22-profiling.html">The profiler</a> prints which functions and lines the time went to. A script can name a stretch of its own with <code>profile::scoped("physics")</code>, and a host can <a href="embedding/22-profiler.html">switch it on</a> around any part of its run.</p>
+<div class="codeblock cb-shell"><span class="cb-label">shell</span><pre><code class="lang-shell">jaiscript --profile game.jai
+jaiscript --profile=game.json game.jai    # a flame graph for speedscope.app</code></pre></div>
+<h3 id="new-parallel">Parallel loops<a class="hlink" href="#new-parallel" aria-label="link">&#8203;</a></h3>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">namespace sky { float move(float x) { return x + 0.5; } }
+class Star {
+    float x = 0.0;
+    void look() { seen += 1; }
+private:
+    int seen = 0;
+}
+array&lt;Star&gt; stars = [Star(), Star(), Star()];
+parallel_for (Star&amp; s, int i : stars, [0, 1, 2]) {
+    s.x = sky::move(i);
+    s.look();
+    print("star {} at {}", i, s.x);      // printed in the loop&#x27;s order
+}</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">star 0 at 0.5
+star 1 at 1.5
+star 2 at 2.5</code></pre></div>
+<p><a href="guide/16-parallel.html#what-a-body-may-do">A parallel body may now</a> print, call overloaded functions, functions of a namespace, static methods and <code>super::</code>, use classes with private members, call methods of the object it stands in, and read any element of an array the loop does not write.</p>
+<h3 id="new-library">Library<a class="hlink" href="#new-library" aria-label="link">&#8203;</a></h3>
+<ul>
+<li><a href="guide/19-templates.html#code-lines">Templates</a>: a line that starts with <code>$ </code> is code, so a loop or an <code>if</code> spans the text under it. <code>web::attr</code> and <code>web::classes</code> write a tag's attributes.</li>
+<li><a href="embedding/19-jai-spider.html#mail">E-mail</a>: <code>mail::smtp(options).send(message)</code>.</li>
+<li><a href="guide/17-web.html#images"><code>image::</code></a> reads WebP.</li>
+<li><code>net_server.listen(port, "127.0.0.1")</code> accepts connections from <a href="reference/host.html#runner-host-api">this machine only</a>.</li>
+</ul>
+<h3 id="new-hosts">C++ hosts<a class="hlink" href="#new-hosts" aria-label="link">&#8203;</a></h3>
+<ul>
+<li><a href="embedding/02-dynamic-binder.html#cpp-enums"><code>jai::enum_registrar&lt;E&gt;</code></a> gives scripts your C++ enum, with its own numbers.</li>
+<li><a href="embedding/02-dynamic-binder.html#strict-parallel"><code>jai::strict_parallel</code></a>: parallel loops call only the C++ functions you marked as safe.</li>
+<li>The <a href="embedding/05-safety-rails.html#2-memory-cap-live-bytes-one-catchable-raise-then-terminal">memory cap</a> counts what a script holds at the moment, not all it ever allocated.</li>
+<li>A <code>std::pair</code> or <code>std::tuple</code> arrives in script <a href="reference/host.html#registering-the-host-surface">as an array</a>, and a move-only class can be <a href="embedding/02-dynamic-binder.html#automatic-surface">returned by value</a>.</li>
+</ul>
+<h3 id="new-demos">Demos<a class="hlink" href="#new-demos" aria-label="link">&#8203;</a></h3>
+<p>Four programs are new in the <a href="play/index.html">browser</a>: <a href="play/index.html#jaiscript_intro">JaiScript Intro</a>, <a href="play/index.html#jaidoom">JaiDoom</a> on Freedoom's levels, <a href="play/index.html#rollback_duel">Rollback Duel</a>, and <a href="play/index.html#gatorquest">Gator Quest</a> for one player. In the <a href="play/index.html#sandbox">sandbox</a> a number dragged in the code changes the picture beside it. Phones get touch controls.</p>
+</div>
+<div class="tab-panel" id="v0-8-0-faster" role="tabpanel" aria-labelledby="v0-8-0-tab-faster" tabindex="0">
+<p>The goal: a program written the ordinary way takes about as long as the same program in Lua 5.4.</p>
+<!-- FINAL-NUMBERS: every measured number of this page is between here and /FINAL-NUMBERS (source: the final run of 26 December 2026) -->
+<div class="tablewrap"><table class="snug"><thead><tr><th>Time, Lua 5.4 = 1</th><th>0.6.0</th><th>0.8.0</th></tr></thead><tbody>
+<tr><td>12 benchmark programs</td><td>2.70</td><td><strong>0.85</strong></td></tr>
+<tr><td>6 games, a minute each, one core</td><td>2.83</td><td><strong>0.90</strong></td></tr>
+<tr><td>10 programs nobody tuned</td><td>5.72 *</td><td><strong>1.06</strong></td></tr>
+<tr><td>All 28</td><td>3.29 *</td><td><strong>0.93</strong></td></tr>
+</tbody></table></div>
+<p>Below 1 is faster than Lua. Each row is a geometric mean of whole programs, timed from start to exit, loading included. 0.8.0 loads its <a href="embedding/04-jaibite.html"><code>.jaibite</code> files</a>; with a first run, which compiles everything, the last row is at 0.95. * Four of the ten do not run on 0.6.0; its means leave them out. On the 24 programs both versions run, 0.8.0 is 3.7 times as fast.</p>
+<p><strong>Still behind Lua:</strong> reading a map whose keys are texts takes 1.4 times as long, walking a list 1.9 times, and a card game whose cards are closures 1.8 times. Calling a one-line lambda held in a variable costs more than it did in 0.6.0.</p>
+<p><a href="play/index.html">JaiScript Intro</a> draws a frame of 120 by 40 cells in 8.2 ms on eight workers and in 48 ms on one; Lua takes 69 ms.</p>
+<h3 id="cheaper">What got cheaper<a class="hlink" href="#cheaper" aria-label="link">&#8203;</a></h3>
+<ul>
+<li><strong>Calls.</strong> A small function or method runs in place of its call, so a getter is nearly as cheap as its field. Overloads are picked when the script loads.</li>
+<li><strong>Objects.</strong> Making one costs about a third. An array keeps small class values side by side. An operator of your class (<code>a &lt; b</code>, <code>g[i]</code>) and a getter that returns a <code>T&amp;</code> cost what a method call costs; each was ten times dearer or more.</li>
+<li><strong>Vectors.</strong> <code>p += v * dt</code> works on the numbers inside a field or an element and makes no vector on the way, in a parallel body too.</li>
+<li><strong>Arithmetic.</strong> Chains like <code>a * b + c</code>, and a cast inside an index, <code>table[cast&lt;int&gt;(x) &amp; 7]</code>, take fewer steps.</li>
+<li><strong>Text.</strong> Joining and comparing texts takes about a third of the time.</li>
+<li><strong>Parallel loops.</strong> One starts without copying the arrays it reads, and an element costs about what it costs in a plain <code>for</code>.</li>
+<li><strong>Constants.</strong> A <code>const</code> number and an enum's value cost nothing to look up.</li>
+<li><strong>Loading.</strong> A program of more than 64 files loads each file once; 0.6.0 loaded some of them again and again.</li>
+</ul>
+<!-- /FINAL-NUMBERS -->
+<p>How it is measured, and what to write in a hot loop: <a href="embedding/11-performance.html">Performance Notes</a>.</p>
+</div>
+<div class="tab-panel" id="v0-8-0-edit" role="tabpanel" aria-labelledby="v0-8-0-tab-edit" tabindex="0">
+<p>0.8.0 finds more mistakes, most of them when the script loads, with the line and the fix in the message. These are the ones a working 0.6.0 program is likely to meet.</p>
+<h3 id="edit-load">Fails to load<a class="hlink" href="#edit-load" aria-label="link">&#8203;</a></h3>
+<div class="tablewrap"><table class="stacked"><thead><tr><th>You wrote</th><th>Now</th><th>Write instead</th></tr></thead><tbody>
+<tr><td><code>"items: " + xs</code></td><td>an array, a map, a vector or an object does not join a text (unless its class has <code>to_string()</code>)</td><td><code>`items: ${xs}`</code> or <code>to_string(xs)</code></td></tr>
+<tr><td><code>if (xs)</code>, <code>!xs</code>, <code>n &gt; 0 &amp;&amp; name</code></td><td>arrays, maps, texts and plain objects are no conditions</td><td><code>!xs.empty()</code>; for a class, declare <code>bool to_bool()</code></td></tr>
+<tr><td><code>s.substr(1);</code><br><code>file::write(path, text);</code></td><td>a result that must be used is dropped</td><td><code>s = s.substr(1);</code><br><code>if (!file::write(path, text)) { ... }</code></td></tr>
+<tr><td><code>auto x = ok ? 5 : "none";</code></td><td>the two sides have no common type</td><td><code>var x = ok ? 5 : "none";</code></td></tr>
+<tr><td><code>if (dev) { class Probe { } }</code></td><td>a class in a block</td><td>declare it at the top, in a namespace or in a class</td></tr>
+<tr><td>two <code>class Hero</code> in one file</td><td>the second is an error; a hot reload may still declare it again</td><td>delete one</td></tr>
+<tr><td><code>for (...) { void show() { print(i); } }</code></td><td>a named function does not see the variables around it</td><td><code>auto show = [i]() { print(i); };</code></td></tr>
+<tr><td><code>for (auto&amp; [k, v] : m) { k = "z"; }</code></td><td>a map's keys are read-only (the write was lost)</td><td><code>m["z"] = m["a"]; m.erase("a");</code></td></tr>
+<tr><td><code>map&lt;shared_ptr&lt;Unit&gt;, int&gt;</code></td><td>a handle is no key</td><td><code>map&lt;Unit, int&gt;</code>, or key by a number of its own</td></tr>
+<tr><td><code>cell.x = 2.7;</code> on a <code>math::ivec2</code></td><td>a float in a whole-number vector (it was cut off)</td><td><code>cell.x = cast&lt;int&gt;(2.7);</code></td></tr>
+<tr><td><code>void hit(int&amp; n) override</code> over <code>void hit(int n)</code></td><td>an override passes each parameter as its base does</td><td>the base's form</td></tr>
+<tr><td><code>const auto&amp; r = hero; r.name() = "x";</code></td><td>a write into a <code>const</code> through a call (it was written)</td><td>copy it first, or drop <code>const</code></td></tr>
+</tbody></table></div>
+<h3 id="edit-run">Raises when it runs<a class="hlink" href="#edit-run" aria-label="link">&#8203;</a></h3>
+<div class="tablewrap"><table class="stacked"><thead><tr><th>You wrote</th><th>Now</th><th>Write instead</th></tr></thead><tbody>
+<tr><td><code>if (t)</code> or <code>bool b = t;</code> where <code>var t</code> holds a text or an array</td><td>raises; any text was true, <code>"false"</code> too</td><td><code>t == "yes"</code>, <code>!t.empty()</code>, <code>t != null</code></td></tr>
+<tr><td><code>make().items[0] = 1;</code></td><td>raises; the write went into an object that was gone</td><td><code>auto s = make(); s.items[0] = 1;</code></td></tr>
+<tr><td><code>smooth(h, h)</code>, where a parallel loop writes <code>to[i]</code> and reads <code>from[i - 1]</code></td><td>raises; the result depended on the workers</td><td><code>auto old = h; smooth(h, old);</code></td></tr>
+<tr><td><code>units.sort()</code> or <code>a &lt; b</code> on handles whose class has no <code>&lt;</code></td><td>raises; the order meant nothing</td><td>an <code>operator&lt;</code> in the class, or <code>units.sort(f)</code></td></tr>
+<tr><td><code>for (auto&amp; x : c) { x = 5; }</code> over a <code>const var c</code></td><td>raises; it wrote the constant</td><td>loop over a copy</td></tr>
+</tbody></table></div>
+<h3 id="edit-result">Runs, with another result<a class="hlink" href="#edit-result" aria-label="link">&#8203;</a></h3>
+<div class="tablewrap"><table class="stacked"><thead><tr><th>You wrote</th><th>Now</th><th>Write instead</th></tr></thead><tbody>
+<tr><td><code>print(Mode::hard)</code>, <code>`mode_${m}`</code></td><td>the name, <code>hard</code>; it was the number</td><td><code>cast&lt;int&gt;(m)</code> or <code>{:d}</code> for the number</td></tr>
+<tr><td><code>Path to(int n) { ...; return this; }</code>, then <code>p.to(1).to(2)</code></td><td>each call returns a copy, as in C++, so only <code>to(1)</code> reaches <code>p</code></td><td><code>Path&amp; to(int n)</code></td></tr>
+<tr><td><code>a == b</code> on two handles</td><td>asks the class's <code>operator==</code>; it compared the handles</td><td><code>same_object(a, b)</code> for identity</td></tr>
+<tr><td><code>var x = ok ? 1 : 2.5;</code></td><td><code>1.0</code>: both sides take one type; it was <code>1</code></td><td>an <code>if</code>, where the <code>int</code> matters</td></tr>
+<tr><td><code>to_json(data)</code> with an enum's value in a <code>var</code> or an untyped map</td><td><code>{"$type":"Mode","$val":1}</code>; it was <code>1</code>. A field declared <code>Mode</code> still saves <code>1</code>.</td><td><code>cast&lt;int&gt;(m)</code>, or declare the type</td></tr>
+<tr><td><code>auto b = a;</code> where <code>a</code> is an <code>array&lt;var&gt;</code></td><td><code>b</code> is an <code>array&lt;var&gt;</code> too; it took the type its values shared</td><td>spell the type you want</td></tr>
+<tr><td><code>var xs = reflect::get(bag, "items"); xs.push(2);</code></td><td><code>xs</code> is a copy, as from <code>bag.items</code>; it was the object's own array</td><td><code>reflect::set(bag, "items", xs)</code> to store it</td></tr>
+<tr><td><code>to_json(m)</code> of a <code>map&lt;utf8_string, int&gt;</code></td><td><code>{"$map":[[{"$utf8":"cat"},1]]}</code>; it was <code>{"cat":1}</code>, which still loads into a map declared that way. The new form does not load as a <code>map&lt;string, int&gt;</code></td><td>a <code>map&lt;string, int&gt;</code> for a plain JSON object</td></tr>
+</tbody></table></div>
+<h3 id="edit-host">In the C++ host<a class="hlink" href="#edit-host" aria-label="link">&#8203;</a></h3>
+<div class="tablewrap"><table class="stacked"><thead><tr><th>You wrote</th><th>Now</th><th>Write instead</th></tr></thead><tbody>
+<tr><td><code>eng-&gt;add_global("cfg", cfg);</code> with an object of a bound class</td><td>copies it in; it kept the address</td><td><code>eng-&gt;add_global_ref("cfg", cfg);</code> to share it</td></tr>
+<tr><td><code>eng-&gt;add_function("+=", f);</code></td><td>throws; scripts never asked it</td><td>register <code>"+"</code>, which answers <code>a += b</code> too, or bind <code>"+="</code> on the class</td></tr>
+<tr><td>a shipped <code>.jaibite</code> built by 0.6.0</td><td>does not load</td><td>build it again with 0.8.0</td></tr>
+</tbody></table></div>
+<details><summary>Rare ones</summary>
+<h4 id="edit-rare-load">Fails to load<a class="hlink" href="#edit-rare-load" aria-label="link">&#8203;</a></h4>
+<ul>
+<li>A default argument that names a local of the function around it: <code>[n](int a, int b = n)</code>. Pass the value.</li>
+<li><code>m.contains(1)</code>, <code>get</code> or <code>erase</code> with a key of another type than the map's; it found nothing.</li>
+<li>A private <code>to_string()</code>, conversion or operator used from outside its class, <code>print(orc)</code> included. Make it public.</li>
+<li><code>f = [](int n) { ... };</code> where <code>f</code> is a declared function. Use a variable: <code>function g = f;</code>.</li>
+<li><code>auto n = f.count(); n = "none";</code> where <code>f</code> is a reference: <code>n</code> is an <code>int</code>, as it is without the reference. Write <code>var n</code>.</li>
+<li><code>auto ps = [P(), P()]; auto p = ps[0]; p = 5;</code>: <code>p</code> is a <code>P</code>. Write <code>var p</code>.</li>
+<li><code>auto ks = m.keys(); ks.push(5);</code>: the keys of a <code>map&lt;string, int&gt;</code> are an <code>array&lt;string&gt;</code>.</li>
+<li>More writes into a <code>const</code>: <code>h.reset()</code> on a <code>const</code> handle, <code>(ok ? a : b).name += "x"</code>, <code>rng.shuffle(xs)</code>, <code>array::map(xs, f)</code> where <code>f</code> writes its element, an operator that changes its object.</li>
+<li>An element of a <code>const</code> array, by <code>us.front()</code>, given to a parameter <code>Unit&amp; u</code>. Take it as <code>const Unit&amp; u</code>.</li>
+<li>In <code>parallel_for (auto&amp; f : xs)</code>, a member that only a subclass has. Write <code>var&amp; f</code>.</li>
+<li>An enum that declares one name twice.</li>
+</ul>
+<h4 id="edit-rare-run">Raises when it runs<a class="hlink" href="#edit-rare-run" aria-label="link">&#8203;</a></h4>
+<ul>
+<li>A parallel loop over <code>yard.trees</code> that reads <code>yard.trees[0]</code>, or one over an array and a part of its own elements.</li>
+<li>A <code>parallel_reduce</code> step that writes <code>out[x]</code> where two elements give one <code>x</code>.</li>
+<li><code>h?.f(3)</code> where <code>h</code> is there and its field <code>f</code> holds no function; it gave <code>null</code>.</li>
+</ul>
+<h4 id="edit-rare-result">Runs, with another result<a class="hlink" href="#edit-rare-result" aria-label="link">&#8203;</a></h4>
+<ul>
+<li>A temporary object lives to the end of its statement, as in C++: in <code>T().len() + g()</code> its destructor runs after <code>g</code>.</li>
+<li>A map copies an object used as a key, where its class has <code>&lt;</code>, <code>&lt;=&gt;</code> or <code>hash()</code>: changing the object later no longer changes the key.</li>
+</ul>
+</details>
+</div>
+<div class="tab-panel" id="v0-8-0-fixed" role="tabpanel" aria-labelledby="v0-8-0-tab-fixed" tabindex="0">
+<p>Each of these is a fault of 0.6.0.</p>
+<h3 id="fixed-coroutines">Coroutines did not convert their arguments<a class="hlink" href="#fixed-coroutines" aria-label="link">&#8203;</a></h3>
+<p>In 0.5.4 and 0.6.0 a number given to a coroutine keeps its own type instead of the parameter's. With <code>coroutine half(float x) { yield x / 2; }</code>, <code>half(7)</code> yields <code>3</code>; it should be <code>3.5</code>, and is now. If you stay on 0.6.0, write <code>half(7.0)</code>.</p>
+<h3 id="fixed-wrong">Wrong results<a class="hlink" href="#fixed-wrong" aria-label="link">&#8203;</a></h3>
+<ul>
+<li><code>for (auto b : bags)</code> skipped elements, or ended the program over a map, where the class's copy constructor has a loop of its own.</li>
+<li><code>from_json&lt;Cart&gt;(text)</code> and <code>from_binary&lt;Cart&gt;(data)</code> did not call <code>post_load</code> for objects written without a type tag.</li>
+<li>A <code>utf8_string</code> in an array or a map of a class was lost when the object was loaded, and a map with the keys <code>"cat"</code> and <code>utf8_string("cat")</code> saved only one of them.</li>
+<li><code>reflect::set</code>, <code>reflect::invoke</code>, <code>reflect::bind</code> and a getter called by <code>reflect::get</code> could change a <code>const</code> object, a static field took a value of any type, and inherited static members were not found.</li>
+<li>Of a method whose overloads differ, a <code>const</code> object ran the ones that write too: beside <code>int value()</code>, <code>c.value(7)</code> changed a const <code>c</code>.</li>
+<li><code>auto best = team.reduce(better);</code>, where <code>better</code> returns a <code>Player&amp;</code>, gave the array's own element: a later <code>best.score = 12</code> changed <code>team</code>.</li>
+<li>Two value fields loaded from one saved handle shared one object. Each has its own copy.</li>
+<li>What <code>post_load</code> changed was lost for objects in an array or a map inside a map with <code>enum</code> keys, and where an old save's <code>array&lt;shared_ptr&lt;Price&gt;&gt;</code> loads as <code>array&lt;Price&gt;</code>.</li>
+<li>A loaded map did not find a class key that its own <code>post_load</code> had changed, though a loop over the map listed it.</li>
+<li><code>fallthrough;</code> skipped a <code>default:</code> that was not written last.</li>
+<li><code>rows[i + 1].name.append("x")</code> changed a copy, and so did <code>(first ? a : b()).append("x")</code>.</li>
+<li><code>mine = b.all();</code>, with <code>array&lt;int&gt;&amp; all()</code>, shared <code>b</code>'s array: a later <code>mine.push(2)</code> changed <code>b</code>. <code>auto d = o.obj();</code> over a handle shared the object the same way.</li>
+<li>Inside a function, <code>x + f(++x)</code> read <code>x</code> too late, and <code>g.place(1) = next(20)</code> stored nothing.</li>
+<li><code>box.pos += v</code> with the class's own <code>+=</code> did not run the property's setter, so the change was lost.</li>
+<li>An object passed by value could change during the call when the function wrote to the original.</li>
+<li><code>auto a = make().xs;</code> came back empty where the class's destructor clears <code>xs</code>.</li>
+<li>In a chain of objects that let go of each other in their destructors, only the first 150 or so destructors ran.</li>
+<li>In a parallel loop inside a method, or in <code>parallel_transform</code> inside a namespace, a name could mean the program's variable instead of the field's or the namespace's.</li>
+<li>A refused store, <code>m["a"] = v</code>, left an entry in the map.</li>
+</ul>
+<h3 id="fixed-crash">Could end the host program<a class="hlink" href="#fixed-crash" aria-label="link">&#8203;</a></h3>
+<ul>
+<li>Changing a <code>var</code> field through a reference a function returned: <code>pick(g.any) += 1</code>.</li>
+<li>A callback of <code>remove_if</code>, <code>map::filter</code> or <code>sort</code> that returns <code>bool&amp;</code>.</li>
+<li><code>Row r{["a", "b"]}</code> for a class without a constructor.</li>
+<li>A parallel loop that passes a namespace's object to a function.</li>
+<li>Letting go of a long chain of paused coroutines; tens of thousands of comment lines in a row.</li>
+<li>A hot reload that turned a class's subclass into its base.</li>
+</ul>
+<h3 id="fixed-refused">Correct programs that were refused<a class="hlink" href="#fixed-refused" aria-label="link">&#8203;</a></h3>
+<ul>
+<li><code>super::name()</code> in a chain of three classes never returned.</li>
+<li><code>f(const A&amp;)</code> beside <code>f(shared_ptr&lt;A&gt;)</code> was called ambiguous.</li>
+<li>A class that overrides two overloads of one name did not load.</li>
+<li><code>: super(7, "y")</code> to a base class without a constructor.</li>
+<li><code>auto [a, b] = rows[1];</code>, <code>fleet[i + 1].at.x = 4.0</code>, and <code>m["k"] = 5</code> where the class has <code>operator=(int)</code>.</li>
+<li><code>reset()</code>, <code>expired()</code> and <code>lock()</code> on a handle or <code>weak_ptr</code> in a field that was never given one.</li>
+<li><code>from_binary</code> of a map whose keys are objects.</li>
+<li><code>spider::response r(200, "x");</code>, where only <code>auto r = spider::response(200, "x");</code> worked.</li>
+</ul>
+<details><summary>Rare ones</summary>
+<ul>
+<li>A static once passed to a <code>T&amp;</code> was read too late in <code>C::n + C::up()</code>.</li>
+<li>A method's default argument, in a namespace, took the namespace's variable instead of the class's.</li>
+<li>A name captured by a lambda stayed hidden after an inner block had declared it again.</li>
+<li>The value of <code>r = 3</code> through a <code>float&amp;</code> was <code>3</code>, not <code>3.0</code>.</li>
+<li><code>[cast&lt;int&amp;&gt;(s), s = 8]</code> gave <code>[8, 8]</code>.</li>
+<li><code>a[0] = a[0] + f() + "x"</code> read the element after <code>f</code> ran.</li>
+<li><code>c.f(swap())</code> called the function that <code>swap</code> had just stored.</li>
+<li>A coroutine's handle in a <code>var</code> was accepted as an object of any class.</li>
+<li>A <code>weak_ptr</code> made in a <code>var</code> was unequal to its own object.</li>
+<li>An operator with a <code>T&amp;</code> parameter could not take a <code>var</code>.</li>
+<li><code>throw ["a"]</code> raised inside a <code>try</code> whose first clause is <code>catch (array&lt;int&gt; e)</code>.</li>
+</ul>
+</details>
+</div>
+</div>
+<h2 id="v0-6-0">0.6.0<a class="hlink" href="#v0-6-0" aria-label="link">&#8203;</a></h2>
+<p>22 November 2026.</p>
+<ul>
+<li><strong><a href="guide/21-generics.html">Generics</a>:</strong> classes, functions and methods with type parameters, bounds and deduction. <code>function&lt;int(string)&gt;</code> and <code>coroutine&lt;int&gt;</code> are checked types.</li>
+<li><strong><a href="guide/03-value-semantics.html">References</a></strong> name one object for life, and raise once it is gone.</li>
+<li><strong>Conditions</strong> declare variables: <code>if (auto t = find(id)) { ... }</code>.</li>
+<li><strong><a href="guide/15-math.html"><code>math::</code></a></strong> gives the same bits on every platform.</li>
+<li><strong><a href="guide/17-web.html#images"><code>image::</code></a></strong> reads, scales and writes pictures.</li>
+<li><strong><a href="guide/08-coroutines.html#saving">Paused coroutines</a></strong> and signal connections save and load.</li>
+<li><strong><a href="embedding/12-debugging.html">The debugger</a></strong> sets variables, evaluates expressions and stops on conditions; the runner has <code>--break</code> and <code>--dump-on-error</code>.</li>
+<li><strong><a href="embedding/19-jai-spider.html">jai_spider</a></strong> gained a worker pool, background tasks and typed rows.</li>
+</ul>
+<details><summary>What a 0.5 program had to change</summary>
+<div class="tablewrap"><table class="stacked"><thead><tr><th>0.5</th><th>0.6.0</th></tr></thead><tbody>
+<tr><td><code>shared_ptr&lt;T&gt; p = value;</code></td><td><code>auto p = make_shared&lt;T&gt;(value);</code></td></tr>
+<tr><td><code>x instanceof T</code></td><td><code>dynamic_cast&lt;T&gt;(x)</code>, or <code>reflect::is_instance_of</code></td></tr>
+<tr><td>a reference as a field or an element</td><td><code>shared_ptr&lt;T&gt;</code> or <code>weak_ptr&lt;T&gt;</code></td></tr>
+<tr><td><code>type_of(x)</code>, <code>read_file(p)</code>, <code>write_file(p, s)</code></td><td><code>reflect::type_of(x)</code>, <code>file::read(p)</code>, <code>file::write(p, s)</code></td></tr>
+<tr><td><code>time::now()</code>, <code>crypto::equals</code>, <code>to_base64(v)</code></td><td><code>time::engine_elapsed()</code>, <code>crypto::constant_time_equals</code>, <code>base64_encode(to_binary(v))</code></td></tr>
+<tr><td>a chaining method without <code>return this;</code></td><td>a method that ends without <code>return</code> gives <code>null</code></td></tr>
+<tr><td>C++: <code>jai::T</code></td><td><code>jai::type_arg</code></td></tr>
+</tbody></table></div>
+</details>
+<h2 id="v0-5">0.5<a class="hlink" href="#v0-5" aria-label="link">&#8203;</a></h2>
+<ul>
+<li><strong>0.5.4</strong> (12 November 2026): <code>JAI_METHOD</code> declares a C++ method and binds it in one line; permissions for a host's own functions.</li>
+<li><strong>0.5.3</strong> (11 November 2026): JaiScript in the browser, with a Run button on the samples; the error catalogue.</li>
+<li><strong>0.5.2</strong> (9 November 2026): the terminal games guide.</li>
+<li><strong>0.5.1</strong> (7 November 2026): a build fix.</li>
+<li><strong>0.5.0</strong> (7 November 2026): the first public release.</li>
+</ul>
+</article>
+</main>
+</div>
+<footer class="site-footer">
+<p>JaiScript 0.8 beta &middot; <a href="whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
+</footer>
+<script src="assets/search-index.js"></script>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -12,6 +12,7 @@
 #include <type_traits>
 #include <utility>
 #include <functional>
+#include <string>
 #ifdef JAISCRIPT_DIAG_ATOMIC_RC
 #include <atomic>
 #endif
@@ -81,6 +82,16 @@ inline constexpr uint32_t cb_magic_live = 0x5B0CB10C;
 inline constexpr uint32_t cb_magic_dead = 0x0DEADCB0;
 #endif
 
+// The lanes of one parallel region count on no node in common, since the counts are plain words. A Debug build holds them to it: a lane's
+// thread carries the lane's number while its chunk runs, a node keeps the number that moved its counts last, and another lane of that region
+// asserts, whether or not the two met. JAISCRIPT_NO_LANE_COUNTS leaves the question out
+#if !defined(NDEBUG) && !defined(JAISCRIPT_NO_LANE_COUNTS)
+#define JAISCRIPT_LANE_COUNTS
+inline constexpr uint32_t k_lane_bits = 10;
+inline constexpr uint32_t k_no_lane = (1u << k_lane_bits) - 1;
+inline constinit thread_local uint32_t counting_lane = 0;   // the region's number above the lane's; 0: this thread runs no chunk
+#endif
+
 /**
  * @brief Base control block with reference counts and type-erased deallocation
  *
@@ -105,7 +116,30 @@ struct control_block_base {
     void (*dealloc_fn)(control_block_base*) = nullptr;
 #ifndef NDEBUG
     uint32_t magic = cb_magic_live;  // asserted at every cb derivation, scrambled in dealloc (D8)
+    uint32_t counted_by = 0;         // the lane that moved these counts last (counting_lane)
 #endif
+    JAI_FORCEINLINE void note_lane() noexcept {
+#ifdef JAISCRIPT_LANE_COUNTS
+        if (const uint32_t lane = counting_lane) {
+            assert((counted_by == lane || (counted_by ^ lane) >> k_lane_bits) && "two lanes of one parallel region count on one node, or one of them on a node of the program's they only read");
+            counted_by = lane;
+        }
+#endif
+    }
+    // a node the lanes of a region only read carries the region's number and no lane's: a count by any one of them asserts
+    void lanes_only_read(uint32_t region) noexcept {
+#ifdef JAISCRIPT_LANE_COUNTS
+        counted_by = region << k_lane_bits | k_no_lane;
+#else
+        (void)region;
+#endif
+    }
+    // one lane leaves the node to another under a lock both take
+    void pass_to_another_lane() noexcept {
+#ifndef NDEBUG
+        counted_by = 0;
+#endif
+    }
 #ifdef JAISCRIPT_DIAG_XTHREAD_RC
     // Canary build: blocks tagged single-thread (AST literal strings) report AT the
     // cross-thread refcount touch — the hook (installed by the test runner) prints the
@@ -120,25 +154,27 @@ struct control_block_base {
     control_block_base& operator=(const control_block_base&) = delete;
 
 #ifdef JAISCRIPT_DIAG_XTHREAD_RC
-    void add_strong() noexcept { diag_check(); assert(strong_count != UINT32_MAX && "strong count overflow"); ++strong_count; }
-    uint32_t drop_strong() noexcept { diag_check(); return --strong_count; }
+    void add_strong() noexcept { diag_check(); note_lane(); assert(strong_count != UINT32_MAX && "strong count overflow"); ++strong_count; }
+    uint32_t drop_strong() noexcept { diag_check(); note_lane(); return --strong_count; }
 #else
-    void add_strong() noexcept { assert(strong_count != UINT32_MAX && "strong count overflow"); ++strong_count; }
+    JAI_FORCEINLINE void add_strong() noexcept { note_lane(); assert(strong_count != UINT32_MAX && "strong count overflow"); ++strong_count; }
     // The count left after a drop; callers test it against 0 themselves, which MSVC folds into one flag-setting decrement
     // (a bool compare returned from here compiles to a load, a store and a compare)
-    uint32_t drop_strong() noexcept { return --strong_count; }
+    JAI_FORCEINLINE uint32_t drop_strong() noexcept { note_lane(); return --strong_count; }
 #endif
-    void add_weak() noexcept { assert(weak_count != UINT32_MAX && "weak count overflow"); ++weak_count; }
-    uint32_t drop_weak() noexcept { return --weak_count; }
+    void add_weak() noexcept { note_lane(); assert(weak_count != UINT32_MAX && "weak count overflow"); ++weak_count; }
+    uint32_t drop_weak() noexcept { note_lane(); return --weak_count; }
 
-    bool try_add_strong() noexcept {
+    // forced: left to the inliner, the register loop's element pin called it or not as the loop's size moved (35 thousand calls a window of astar)
+    JAI_FORCEINLINE bool try_add_strong() noexcept {
         if (strong_count == 0) return false;
+        note_lane();
         assert(strong_count != UINT32_MAX && "strong count overflow");
         ++strong_count;
         return true;
     }
 
-    size_t get_strong_count() const noexcept { return strong_count; }
+    JAI_FORCEINLINE size_t get_strong_count() const noexcept { return strong_count; }
 };
 
 /**
@@ -153,7 +189,8 @@ struct control_block_base {
  */
 template<typename T>
 struct control_block : control_block_base {
-    alignas(T) unsigned char storage[sizeof(T)] = {};
+    // at least 8: every payload a value holds starts one distance past the counts on a 32-bit target too (detail::k_instance_cb_offset)
+    alignas(alignof(T) > 8 ? alignof(T) : 8) unsigned char storage[sizeof(T)] = {};
 
     control_block() {
         dealloc_fn = [](control_block_base* base) {
@@ -190,7 +227,7 @@ inline constexpr size_t cb_storage_offset = offsetof(control_block<T>, storage);
 // the combined block outlives every non-null handle — the derivation stays valid for the
 // handle's whole life, including expired weaks (which touch only counts, never object bytes).
 template<typename T>
-inline control_block_base* cb_from_object(T* p) noexcept {
+JAI_FORCEINLINE control_block_base* cb_from_object(T* p) noexcept {
     if (!p) return nullptr;
     auto* cb = static_cast<control_block_base*>(reinterpret_cast<control_block<T>*>(
         reinterpret_cast<unsigned char*>(p) - cb_storage_offset<T>));
@@ -231,6 +268,50 @@ template<>
 struct strong_last_release<class_instance> {
     static void run(class_instance* object, control_block_base* cb) noexcept;
 };
+
+// The block of a payload engine::memory_cap counts (a string, utf8_string, array, map or function node; detail/execution_limits.hpp): the
+// control block, then its home, which leads to the engine's memory account: an engine pool's block names the pool, a plain block
+// the account itself. Both start with an account_link
+template<typename T>
+struct homed_block : control_block<T> {
+    void* home = nullptr;
+};
+struct memory_account;
+struct account_link {
+    memory_account* account = nullptr;
+};
+// A counted payload's charge, in units: its control block's weak count less the strong family's own reference. Nothing ever takes a
+// weak handle to these five kinds, so the word is free; 1 (every producer's start) is no charge
+inline constexpr size_t k_charge_unit = 16;
+inline uint32_t charged_units(const control_block_base* cb) noexcept { return cb->weak_count - 1; }
+void credit_charged_block(void* home, uint32_t units) noexcept;   // value.cpp
+// A counted payload dies: its charge goes back to the account its home leads to, and its block is given back (no weak family to wait on)
+template<typename T>
+struct charged_last_release {
+    static void run(T* object, control_block_base* cb) noexcept {
+        const uint32_t units = charged_units(cb);
+        object->~T();
+        if (units) [[unlikely]] { credit_charged_block(static_cast<homed_block<T>*>(static_cast<control_block<T>*>(cb))->home, units); }
+        cb->dealloc_fn(cb);
+    }
+};
+} // namespace detail
+class script_array;
+class script_map;
+struct script_utf8;
+struct script_function_node;
+template<typename T> class weaker_ptr;
+template<> class weaker_ptr<std::string>;
+template<> class weaker_ptr<script_utf8>;
+template<> class weaker_ptr<script_array>;
+template<> class weaker_ptr<script_map>;
+template<> class weaker_ptr<script_function_node>;
+namespace detail {
+template<> struct strong_last_release<std::string> : charged_last_release<std::string> {};
+template<> struct strong_last_release<script_utf8> : charged_last_release<script_utf8> {};
+template<> struct strong_last_release<script_array> : charged_last_release<script_array> {};
+template<> struct strong_last_release<script_map> : charged_last_release<script_map> {};
+template<> struct strong_last_release<script_function_node> : charged_last_release<script_function_node> {};
 
 // Reserved for engine-owned block pools (script_value's reference_holder pool,
 // value.cpp): adopt a strong count already established on a reused control_block<T>.
@@ -291,6 +372,13 @@ public:
     JAI_FORCEINLINE strong_ptr(strong_ptr&& other) noexcept
         : ptr_(other.ptr_) {
         other.ptr_ = nullptr;
+    }
+
+    // The handle given up where the caller has proved that another owner keeps the object: a count, and no release to call
+    JAI_FORCEINLINE void drop_shared() noexcept {
+        assert(use_count() >= 2 && "the last owner's handle dies by its destructor");
+        cb()->drop_strong();
+        ptr_ = nullptr;
     }
 
     // ===== Destructor =====
@@ -357,14 +445,21 @@ public:
 
     // ===== Observers =====
 
-    [[nodiscard]] T* get() const noexcept { return ptr_; }
-    [[nodiscard]] T& operator*() const noexcept { return *ptr_; }
-    [[nodiscard]] T* operator->() const noexcept { return ptr_; }
+    [[nodiscard]] JAI_FORCEINLINE T* get() const noexcept { return ptr_; }
+    [[nodiscard]] JAI_FORCEINLINE T& operator*() const noexcept { return *ptr_; }
+    [[nodiscard]] JAI_FORCEINLINE T* operator->() const noexcept { return ptr_; }
 
-    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+    [[nodiscard]] JAI_FORCEINLINE explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
-    [[nodiscard]] size_t use_count() const noexcept {
+    [[nodiscard]] JAI_FORCEINLINE size_t use_count() const noexcept {
         return ptr_ ? cb()->get_strong_count() : 0;
+    }
+
+    JAI_FORCEINLINE void retain() const noexcept {
+        if (ptr_) {
+            cb()->add_strong();
+            JAI_SP_CENSUS_ADD();
+        }
     }
 
     [[nodiscard]] bool unique() const noexcept {
@@ -386,7 +481,7 @@ public:
 private:
     T* ptr_ = nullptr;
 
-    detail::control_block_base* cb() const noexcept { return detail::cb_from_object(ptr_); }
+    JAI_FORCEINLINE detail::control_block_base* cb() const noexcept { return detail::cb_from_object(ptr_); }
 
     // The last strong reference: the object dies, then the strong family's collective weak reference
     // (memory is freed when every weaker_ptr is gone too)
@@ -506,7 +601,7 @@ public:
 
     // ===== Observers =====
 
-    [[nodiscard]] size_t use_count() const noexcept {
+    [[nodiscard]] JAI_FORCEINLINE size_t use_count() const noexcept {
         return ptr_ ? cb()->get_strong_count() : 0;
     }
 
@@ -535,7 +630,7 @@ public:
 private:
     T* ptr_ = nullptr;
 
-    detail::control_block_base* cb() const noexcept { return detail::cb_from_object(ptr_); }
+    JAI_FORCEINLINE detail::control_block_base* cb() const noexcept { return detail::cb_from_object(ptr_); }
 
     template<typename U> friend weaker_ptr<U> detail::weak_from_object(U*) noexcept;
 };

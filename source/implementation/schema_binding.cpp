@@ -3,6 +3,7 @@
 #include <jaiscript/properties/property_manager.hpp>
 #include <jaiscript/core/engine_impl.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
+#include <jaiscript/detail/host_enum.hpp>
 #include <jaiscript/properties/property_serialization.hpp>
 #include <jaiscript/serialization/json_archive.hpp>
 #include <jaiscript/serialization/binary_archive.hpp>
@@ -60,7 +61,7 @@ std::shared_ptr<const host_member_lane> make_schema_member_lane(const std::strin
 		lane->locate = &schema_member_locate<ValueT>;
 		return lane;
 	} else {
-		return nullptr;
+		return std::make_shared<const host_member_lane>();
 	}
 }
 
@@ -109,7 +110,7 @@ void ensure_observable_ref_type_registered(engine& a_engine) {
 
 template<typename Getter, typename Setter>
 void register_schema_property(engine& a_engine, class_definition& class_def, serialization::class_metadata& metadata,
-		const std::string& name, const schema_property_access& access, Getter getter, Setter setter) {
+		const std::string& name, const schema_property_access& access, Getter getter, Setter setter, parallel_mark mark = parallel_mark::parallel) {
 	class_def.add_field(name, script_value(std::monostate{}, &a_engine));
 
 	serialization::property_metadata prop_meta;
@@ -123,7 +124,7 @@ void register_schema_property(engine& a_engine, class_definition& class_def, ser
 			throw runtime_error("Property getter called without 'this' object");
 		}
 		return getter(access.extract(args[0], native_type_id));
-	});
+	}, SIZE_MAX, {}, {}, mark);
 	class_def.register_property_getter(engine_access::symbolize(a_engine, name), engine_access::symbolize(a_engine, "_get_" + name));
 
 	class_def.add_method("_set_" + name, [setter = std::move(setter), access, engine_ptr = &a_engine, native_type_id = class_def.get_type_id()](const std::vector<script_value>& args) -> script_value {
@@ -133,12 +134,12 @@ void register_schema_property(engine& a_engine, class_definition& class_def, ser
 		void* cpp_obj = access.extract(args[0], native_type_id);
 		setter(cpp_obj, args[1]);
 		return script_value(std::monostate{}, engine_ptr);
-	});
+	}, SIZE_MAX, {}, {}, mark);
 
 	uint64_t field_id = engine_access::symbolize(a_engine, name);
 	uint64_t setter_id = engine_access::symbolize(a_engine, "_set_" + name);
 	class_def.register_property_setter(field_id, setter_id);
-	class_def.register_host_member_lane(field_id, nullptr);
+	class_def.register_host_member_lane(field_id, std::make_shared<const host_member_lane>());
 }
 
 template<typename ValueT>
@@ -226,7 +227,7 @@ bool bind_schema_typed(engine& a_engine, class_definition& class_def, serializat
 			}
 		};
 
-		register_schema_property(a_engine, class_def, metadata, prop_name, access, std::move(getter), std::move(setter));
+		register_schema_property(a_engine, class_def, metadata, prop_name, access, std::move(getter), std::move(setter), parallel_mark::unmarked);   // a store fires host receivers
 		bind_observable_change_method<ValueT>(a_engine, class_def, prop_name, access);
 	} else {
 		auto getter = [prop_name, eng, access](void* self) -> script_value {
@@ -253,6 +254,45 @@ bool bind_schema_typed(engine& a_engine, class_definition& class_def, serializat
 	return true;
 }
 
+// A JAI_PROPERTY of a C++ enum its registrar names reads as the script enum and takes its values only, through the property's storage
+int64_t host_enum_storage(const void* a_bytes, const host_enum& a_enum) {
+	switch (a_enum.size) {
+		case 1: return a_enum.is_signed ? int64_t{*static_cast<const int8_t*>(a_bytes)} : int64_t{*static_cast<const uint8_t*>(a_bytes)};
+		case 2: return a_enum.is_signed ? int64_t{*static_cast<const int16_t*>(a_bytes)} : int64_t{*static_cast<const uint16_t*>(a_bytes)};
+		case 4: return a_enum.is_signed ? int64_t{*static_cast<const int32_t*>(a_bytes)} : int64_t{*static_cast<const uint32_t*>(a_bytes)};
+		default: return *static_cast<const int64_t*>(a_bytes);
+	}
+}
+
+bool bind_schema_host_enum(engine& a_engine, class_definition& class_def, serialization::class_metadata& metadata,
+		const std::string& prop_name, std::type_index value_type, const schema_property_access& access) {
+	const host_enum* registered = find_host_enum(value_type);
+	if (!registered) {
+		return false;
+	}
+	engine* eng = &a_engine;
+	auto getter = [prop_name, eng, access, value_type, registered](void* self) -> script_value {
+		const jai::property_base* prop = access.find(self, prop_name);
+		const void* bytes = prop ? prop->erased_value_ptr() : nullptr;
+		return bytes ? host_enum_value(host_enum_storage(bytes, *registered), eng, value_type) : script_value(std::monostate{}, eng);
+	};
+	auto setter = [prop_name, eng, access, value_type, registered](void* self, const script_value& arg) {
+		const int64_t number = host_enum_argument(arg, eng, value_type);
+		jai::property_base* prop = access.find(self, prop_name);
+		if (!prop) return;
+		alignas(int64_t) unsigned char bytes[8] = {};
+		switch (registered->size) {
+			case 1: *reinterpret_cast<uint8_t*>(bytes) = static_cast<uint8_t>(number); break;
+			case 2: *reinterpret_cast<uint16_t*>(bytes) = static_cast<uint16_t>(number); break;
+			case 4: *reinterpret_cast<uint32_t*>(bytes) = static_cast<uint32_t>(number); break;
+			default: *reinterpret_cast<int64_t*>(bytes) = number; break;
+		}
+		prop->erased_assign(bytes);
+	};
+	register_schema_property(a_engine, class_def, metadata, prop_name, access, std::move(getter), std::move(setter));
+	return true;
+}
+
 } // namespace
 
 void bind_pending_math_properties(engine& a_engine, class_definition& class_def, serialization::class_metadata& metadata,
@@ -270,7 +310,7 @@ void register_read_only_setter(engine& a_engine, class_definition& class_def, co
 	class_def.add_method("_set_" + name, [field_id](const std::vector<script_value>&) -> checked_result<script_value> {
 		return checked_result<script_value>(make_error_code(runtime_error_code::invalid_assignment_target),
 		                                    "Cannot assign to '{0}': it is read-only", field_id);
-	});
+	}, SIZE_MAX, {}, {}, parallel_mark::parallel);
 	class_def.register_property_setter(field_id, setter_id);
 	class_def.register_property_read_only(field_id);
 }
@@ -314,7 +354,8 @@ bool bind_schema_primitive_property(engine& a_engine, class_definition& class_de
 		bind_schema_typed<int16_t>(a_engine, class_def, metadata, prop_name, value_type, is_observable, access) ||
 		bind_schema_typed<uint16_t>(a_engine, class_def, metadata, prop_name, value_type, is_observable, access) ||
 		bind_schema_typed<int8_t>(a_engine, class_def, metadata, prop_name, value_type, is_observable, access) ||
-		bind_schema_typed<uint8_t>(a_engine, class_def, metadata, prop_name, value_type, is_observable, access);
+		bind_schema_typed<uint8_t>(a_engine, class_def, metadata, prop_name, value_type, is_observable, access) ||
+		bind_schema_host_enum(a_engine, class_def, metadata, prop_name, value_type, access);
 }
 
 std::shared_ptr<class_definition> make_class_definition(std::string_view name, uint64_t type_id, engine* eng) {
@@ -330,10 +371,21 @@ strong_ptr<class_instance> make_native_instance(class_definition& def, std::stri
 void note_region_made(const script_value& value, engine* eng) {
 	const script_value& self = value.deref();
 	if (self.raw_storage_index() != script_value::TYPEID_OBJECT) { return; }
-	const auto holder = self.get_object_holder();
-	if (holder && holder->is_instance()) {
+	const auto& holder = self.unchecked_object_handle();
+	if (!holder) { return; }
+	if (holder->is_instance()) {
 		holder->unchecked_instance()->region_tag(engine_access::parallel_region_serial(*eng));
+	} else {
+		holder->host().region_tag = engine_access::parallel_region_serial(*eng);
 	}
+}
+
+void note_region_part(const script_value& part, const script_value& owner, engine* eng) {
+	if (!part.is_non_owning_object()) { return; }
+	const script_value& self = owner.deref();
+	const auto* holder = self.raw_storage_index() == script_value::TYPEID_OBJECT ? self.peek_object_holder() : nullptr;
+	const uint32_t tag = !holder ? 0 : holder->is_instance() ? holder->unchecked_instance()->region_tag() : holder->host().region_tag;
+	if (tag != 0 && tag == engine_access::parallel_region_serial(*eng)) { part.unchecked_object_handle()->host().region_tag = tag; }
 }
 
 script_value bound_class_conversion::wrap(std::shared_ptr<void> object, engine* eng) const {
@@ -363,15 +415,59 @@ void bound_class_conversion::require_object(const script_value& v) const {
 void ensure_signal_view_type_registered(engine& a_engine) {
 	if (a_engine.is_type_registered("signal")) { return; }
 	engine* eng = &a_engine;
+	const engine_access::library_names own_names(a_engine);
 	dynamic_binder<signal_script_ops> builder(a_engine, "signal");
+	auto capture_replaced_ops = [](signal_script_ops& self, const std::string& id, sandbox_signal_undo& undo) {
+		if (!self.valid() || !self.connection_fn || !self.undo_connect_fn) { return; }
+		undo.state = self.source;
+		undo.id = id;
+		undo.undo = self.undo_connect_fn;
+		std::shared_ptr<void> replaced = self.connection_fn(self.source.get(), id);
+		if (!replaced) { return; }
+		bool is_source = false;
+		if (self.extract_script_cb_fn) {
+			if (const script_value* cb_val = self.extract_script_cb_fn(replaced, is_source)) {
+				if (engine_access::sandbox_extract_weak_signal_fn(*cb_val, undo)) {
+					undo.replaced_is_source = is_source;
+					undo.reconnect_script = self.reconnect_script_cb_fn;
+					replaced.reset();
+				}
+			}
+		}
+		if (replaced) { undo.replaced = std::move(replaced); }
+		if (self.disconnect_fn) { self.disconnect_fn(self.source.get(), id); }
+	};
 	// serial: a receiver list other objects' code reads and fires
-	builder.method("connect", [eng](signal_script_ops& self, const std::string& id, const script_value& cb) {
+	builder.method("connect", [eng, capture_replaced_ops](signal_script_ops& self, const std::string& id, const script_value& cb) {
+		const bool record = engine_access::in_sandbox(*eng);
+		sandbox_signal_undo undo;
+		if (record) [[unlikely]] { capture_replaced_ops(self, id, undo); }
 		if (!self.valid() || !self.connect_fn(self.source.get(), id, cb, eng)) { throw runtime_error("Signal view is not backed by a live signal"); }
+		if (record && !undo.state.expired()) [[unlikely]] {
+			undo.added = self.connection_fn(self.source.get(), id);
+			engine_access::sandbox_register_signal_undo(*eng, std::move(undo));
+		}
 	}, serial);
-	builder.method("connect_source", [](signal_script_ops& self, const std::string& id, const script_value& lambda) {
+	builder.method("connect_source", [eng, capture_replaced_ops](signal_script_ops& self, const std::string& id, const script_value& lambda) {
+		const bool record = engine_access::in_sandbox(*eng);
+		sandbox_signal_undo undo;
+		if (record) [[unlikely]] { capture_replaced_ops(self, id, undo); }
 		if (!self.valid() || self.connect_source_fn == nullptr || !self.connect_source_fn(self.source.get(), id, lambda)) { throw runtime_error("Signal view is not backed by a live signal"); }
+		if (record && !undo.state.expired()) [[unlikely]] {
+			undo.added = self.connection_fn(self.source.get(), id);
+			engine_access::sandbox_register_signal_undo(*eng, std::move(undo));
+		}
 	}, serial);
-	builder.method("disconnect", [](signal_script_ops& self, const std::string& id) {
+	builder.method("disconnect", [eng, capture_replaced_ops](signal_script_ops& self, const std::string& id) {
+		const bool record = engine_access::in_sandbox(*eng);
+		if (record) [[unlikely]] {
+			sandbox_signal_undo undo;
+			capture_replaced_ops(self, id, undo);
+			if (undo.replaced || undo.replaced_fn_node) {
+				engine_access::sandbox_register_signal_undo(*eng, std::move(undo));
+			}
+			return;
+		}
 		if (self.disconnect_fn != nullptr) { self.disconnect_fn(self.source.get(), id); }
 	}, serial);
 	builder.method("connected", [](signal_script_ops& self, const std::string& id) {

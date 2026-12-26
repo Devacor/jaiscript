@@ -26,6 +26,21 @@ namespace jai::detail {
         static void submit_batch(thread_pool& pool, std::vector<thread_pool::task_type> tasks, thread_pool::task_type then,
                                  thread_pool::then_on where, const fault_injection* faults);
 
+        // How long a joiner spins before it parks: the spin budget while batches arrive that densely, else 0
+        static int64_t join_spin_ns(const thread_pool& pool) noexcept;
+        // Opens or extends a window `nanoseconds` long in which no worker parks; parked ones wake and spin
+        static void spinup(thread_pool& pool, int64_t nanoseconds);
+        // The pool's wake counts under its lock (a parked worker is waiting, never between its count and its check): workers a spinup
+        // woke, pinned tasks that found their worker parked, workers parked now, tasks submitted and not finished (a revoked one included)
+        struct wake_counts {
+            uint64_t spinup_wakes = 0;
+            uint64_t submit_wakes = 0;
+            size_t parked = 0;
+            size_t outstanding = 0;
+        };
+        static wake_counts wakes(const thread_pool& pool);
+        // One step of a spin wait: pause hints for a burst, then a yield to the OS each step
+        static void spin_pause(uint32_t& spins) noexcept;
         // Every submit_to(worker, ...) task observes exactly this id from std::this_thread::get_id().
         static std::thread::id worker_thread_id(const thread_pool& pool, size_t worker);
     };

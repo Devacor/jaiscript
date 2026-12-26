@@ -596,83 +596,17 @@ public:
             bite->execute();
         });
 
-        benchmark("BST insert/sum/rotate (15 nodes) [naive by-value]", [this]() {
-            if (!bite) {
-                test_engine->execute(R"(
-                    class TreeNode {
-                        int value = 0;
-                        TreeNode left = null;
-                        TreeNode right = null;
-                        TreeNode(int val) { value = val; }
-                    }
-                    function insertNode(TreeNode root, int val) -> TreeNode {
-                        if (root == null) { return TreeNode(val); }
-                        if (val < root.value) {
-                            root.left = insertNode(root.left, val);
-                        } else {
-                            root.right = insertNode(root.right, val);
-                        }
-                        return root;
-                    }
-                    function inorderSum(TreeNode node) -> int {
-                        if (node == null) { return 0; }
-                        return inorderSum(node.left) + node.value + inorderSum(node.right);
-                    }
-                    function treeHeight(TreeNode node) -> int {
-                        if (node == null) { return 0; }
-                        auto leftH = treeHeight(node.left);
-                        auto rightH = treeHeight(node.right);
-                        if (leftH > rightH) { return 1 + leftH; }
-                        return 1 + rightH;
-                    }
-                    function rotateRight(TreeNode y) -> TreeNode {
-                        if (y == null) { return null; }
-                        if (y.left == null) { return y; }
-                        auto x = y.left;
-                        y.left = x.right;
-                        x.right = y;
-                        return x;
-                    }
-                )");
-                bite = test_engine->jaibite(R"(
-                    auto tree_root = TreeNode(8);
-                    tree_root = insertNode(tree_root, 4);
-                    tree_root = insertNode(tree_root, 12);
-                    tree_root = insertNode(tree_root, 2);
-                    tree_root = insertNode(tree_root, 6);
-                    tree_root = insertNode(tree_root, 10);
-                    tree_root = insertNode(tree_root, 14);
-                    tree_root = insertNode(tree_root, 1);
-                    tree_root = insertNode(tree_root, 3);
-                    tree_root = insertNode(tree_root, 5);
-                    tree_root = insertNode(tree_root, 7);
-                    tree_root = insertNode(tree_root, 9);
-                    tree_root = insertNode(tree_root, 11);
-                    tree_root = insertNode(tree_root, 13);
-                    tree_root = insertNode(tree_root, 15);
-
-                    auto tree_sum = inorderSum(tree_root);
-                    auto tree_height = treeHeight(tree_root);
-                    tree_root = rotateRight(tree_root);
-                    tree_sum = inorderSum(tree_root);
-                )");
-            }
-            bite->execute();
-        });
-
         benchmark("BST shared_ptr insert/sum (15 nodes)", [this]() {
-            // Reference-semantic variant: apples-to-apples with Squirrel/Lua instances
-            // (the value-semantic BST above deep-copies subtrees per by-value pass).
-            // var params preserve shared_ptr sharing; typed SNode params would clone.
+            // Reference-semantic variant: apples-to-apples with Squirrel/Lua instances; var params preserve shared_ptr sharing
             if (!bite) {
                 test_engine->execute(R"(
                     class SNode {
                         int value = 0;
-                        SNode left = null;
-                        SNode right = null;
+                        shared_ptr<SNode> left = null;
+                        shared_ptr<SNode> right = null;
                         SNode(int val) { value = val; }
                     }
-                    function sInsert(var root, int val) -> SNode {
+                    function sInsert(var root, int val) -> shared_ptr<SNode> {
                         if (root == null) { return shared_ptr<SNode>(val); }
                         if (val < root.value) {
                             root.left = sInsert(root.left, val);
@@ -710,22 +644,20 @@ public:
         });
 
         benchmark("BST by-ref insert/sum (15 nodes)", [this]() {
-            // Reference-parameter variant: field lvalues bind by ref, the tree is
-            // mutated in place with zero deep copies (the value-semantic BST above
-            // stays as the value-semantics feature-cost number)
+            // Reference-parameter variant: field lvalues bind by ref, the tree is mutated in place with zero deep copies
             if (!bite) {
                 test_engine->execute(R"(
                     class RNode {
                         int value = 0;
-                        RNode left = null;
-                        RNode right = null;
+                        shared_ptr<RNode> left = null;
+                        shared_ptr<RNode> right = null;
                         RNode(int val) { value = val; }
                     }
-                    function rInsert(RNode& node, int val) {
-                        if (node == null) { node = RNode(val); return; }
+                    function rInsert(shared_ptr<RNode>& node, int val) {
+                        if (node == null) { node = make_shared<RNode>(val); return; }
                         if (val < node.value) { rInsert(node.left, val); } else { rInsert(node.right, val); }
                     }
-                    function rSum(RNode& node) -> int {
+                    function rSum(shared_ptr<RNode>& node) -> int {
                         if (node == null) { return 0; }
                         return rSum(node.left) + node.value + rSum(node.right);
                     }

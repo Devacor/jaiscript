@@ -282,6 +282,52 @@ public:
             });
         });
 
+        // each `override` is looked for in the bases, also where the class has an overload of the name already
+        test("a_class_overrides_two_overloads_of_one_name", [this]() {
+            const std::string bases = R"(
+                class V { int sub(int o) { return o; } int sub() { return 1; } int both() { return sub(3) * 100 + sub(); } }
+                class M : V { int kept() { return 7; } }
+                class L : M { int sub(int o) override { return o + 5; } int sub() override { return super::sub() + 1; } }
+                class N : L { int sub() override { return super::sub() + 10; } int sub(int o) override { return super::sub(o) * 2; } }
+                int through(V& v) { return v.sub(3) * 100 + v.sub(); }
+            )";
+            auto engine = make_engine();
+            check_eq(std::string("301 301 802 802 1612 1612"), engine->execute(bases + R"(
+                V v = V(); L l = L(); N n = N();
+                `${v.both()} ${through(v)} ${l.both()} ${through(l)} ${n.both()} ${through(n)}`;
+            )").as_string());
+            check_eq(std::string("1013 2020 103320"), engine->execute(R"(
+                class V { int sub(int o) { return o + 1000; } int sub() { return 2000; } int both() { return sub(3) * 100 + sub(); } }
+                class T : V { int sub(int o) override { return super::sub(o) + 10; } int sub() override { return super::sub() + 20; } }
+                T t = T(); `${t.sub(3)} ${t.sub()} ${t.both()}`;
+            )").as_string());
+            check_eq(std::string("13 21 1321"), engine->execute(R"(
+                class V { int sub(int o) { return o; } int sub() { return 1; } int both() { return sub(3) * 100 + sub(); } }
+                `${t.sub(3)} ${t.sub()} ${t.both()}`;
+            )").as_string(), "a reload of the base under both");
+            const std::pair<const char*, const char*> kinds[] = {   // of one count, told by type; a pure pair; three
+                {R"(class V { string f(int a) { return "Vi"; } string f(string s) { return "Vs"; } }
+                    class L : V { string f(int a) override { return "Li"; } string f(string s) override { return "Ls"; } }
+                    L l = L(); V& v = l; `${l.f(1)} ${l.f("a")} ${v.f(1)} ${v.f("a")}`;)", "Li Ls Li Ls"},
+                {R"(class V { int f(int a) = 0; int f() = 0; int all() { return f(3) + f(); } }
+                    class L : V { int f(int a) override { return a + 100; } int f() override { return 7; } }
+                    L l = L(); V& v = l; `${l.f(3)} ${l.f()} ${v.f(3)} ${v.f()} ${l.all()}`;)", "103 7 103 7 110"},
+                {R"(class V { int f(int a) { return a; } int f() { return 1; } int f(int a, int b) { return 2; } }
+                    class L : V { int f(int a, int b) override { return 12; } int f(int a) override { return a + 10; } int f() override { return 11; } }
+                    L l = L(); V& v = l; `${l.f(5)} ${l.f()} ${l.f(1, 1)} ${v.f(5)} ${v.f()} ${v.f(1, 1)}`;)", "15 11 12 15 11 12"},
+            };
+            for (const auto& [code, expected] : kinds) { check_eq(std::string(expected), make_engine()->execute(code).as_string(), code); }
+            const char* const refused[] = {
+                "class A { int f() { return 1; } } class B : A { int g(int a) { return a; } int g() override { return 2; } }",
+                "class C { int g(int a) { return a; } int g() override { return 2; } }",
+                "class V { void f(int& a) { a = 1; } void f() { } } class L : V { void f() override { } void f(int a) override { } }",
+            };
+            check_each(refused, [](const char* code) {
+                auto each = make_engine();
+                check_throws([&]() { each->execute(code); });
+            });
+        });
+
         // static methods answer only Class::method() and instance methods only obj.method(); an instance method hides a base's
         // static of the same name (C++ name hiding)
         test("same_named_static_and_instance_methods_across_a_base_and_derived_class", [this]() {
@@ -399,6 +445,169 @@ public:
             // Static method sees accumulated total
             auto result3 = engine->execute("Counter::getValue();");
             check_eq(result3.as<int>(), 15);
+        });
+        // super:: names the parent of the class the method was written in, whatever class the receiver has (C++'s B::m naming A::m)
+        test("super_names_the_parent_of_the_class_the_method_was_written_in", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            check_eq(std::string("CBA CBA"), eng->execute(R"(
+                class A { string m() { return "A"; } }
+                class B : A { string m() override { return "B" + super::m(); } }
+                class C : B { string m() override { return "C" + super::m(); } }
+                C c;
+                shared_ptr<A> p = make_shared<C>();
+                c.m() + " " + p.m();
+            )").to_string());
+        });
+
+        test("super_in_an_inherited_method_reaches_its_own_parent", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            check_eq(std::string("A A"), eng->execute(R"(
+                class A { string g() { return "A"; } }
+                class B : A { string g() override { return "B"; } string f() { return super::g(); } }
+                class C : B { string g() override { return "C"; } }
+                C c;
+                shared_ptr<B> p = make_shared<C>();
+                c.f() + " " + p.f();
+            )").to_string());
+        });
+
+        test("super_in_a_lambda_or_a_function_written_in_a_method", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            check_eq(std::string("A A"), eng->execute(R"(
+                class A { string g() { return "A"; } }
+                class B : A {
+                    string g() override { return "B"; }
+                    string via_lambda() { function f = [this]() { return super::g(); }; return f(); }
+                    string via_nested() { function f() { return super::g(); } return f(); }
+                }
+                class C : B { string g() override { return "C"; } }
+                C c;
+                c.via_lambda() + " " + c.via_nested();
+            )").to_string());
+        });
+
+        test("super_in_a_constructor", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            check_eq(std::string("A"), eng->execute(R"(
+                class A { string g() { return "A"; } }
+                class B : A { string seen = ""; B() { seen = super::g(); } string g() override { return "B"; } }
+                class C : B { C() : B() {} string g() override { return "C"; } }
+                C c;
+                c.seen;
+            )").to_string());
+        });
+
+        test("super_after_a_reload_that_puts_a_class_between", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            eng->execute(R"(
+                class A { string g() { return "A"; } }
+                class B : A { string g() override { return "B" + super::g(); } }
+                class C : B { string g() override { return "C" + super::g(); } }
+                C c;
+            )");
+            check_eq(std::string("CBA"), eng->execute("c.g();").to_string());
+            eng->execute(R"(
+                class X : A { string g() override { return "X" + super::g(); } }
+                class B : X { string g() override { return "B" + super::g(); } }
+            )");
+            check_eq(std::string("CBXA"), eng->execute("c.g();").to_string(), "the reloaded B's parent");
+        });
+
+        // a super:: call site keeps what it found for the class its code is written in; a reload of that class or of any class above it finds again
+        test("super_call_site_takes_a_reloaded_parent_method", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            eng->execute(R"(
+                class A { int g(int x) { return x + 1; } }
+                class B : A { int g(int x) override { return x + 100; } int f(int n) { int s = 0; for (int i = 0; i < n; ++i) { s += super::g(i); } return s; } }
+                class C : B { int g(int x) override { return x + 1000; } }
+                C c;
+                B b;
+            )");
+            check_eq(std::string("55 55"), eng->execute(R"(to_string(c.f(10)) + " " + to_string(b.f(10));)").to_string());
+            eng->execute(R"(class A { int g(int x) { return x * 2; } })");
+            check_eq(std::string("90 90"), eng->execute(R"(to_string(c.f(10)) + " " + to_string(b.f(10));)").to_string(), "the reloaded A::g");
+        });
+
+        // one super:: site met by receivers of two classes in turn, an argument that runs code ahead of the call, and a reload of the class above
+        test("super_call_site_over_receivers_of_several_classes", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            eng->execute(R"(
+                class A { int g(int x) { return x; } }
+                class B : A {
+                    int g(int x) override { return 10 + super::g(x); }
+                    int f(int x) { return super::g(x + 1); }
+                    int h(int& n) { return super::g(bump(n)); }
+                }
+                class C : B { int g(int x) override { return 100 + super::g(x); } }
+                int bump(int& n) { n = n + 1; return n; }
+                int run() {
+                    array<shared_ptr<B>> rs = [make_shared<B>(), make_shared<C>(), make_shared<C>(), make_shared<B>()];
+                    int s = 0;
+                    int n = 0;
+                    for (int i = 0; i < 40; ++i) {
+                        shared_ptr<B> r = rs[i % 4];
+                        s = s + r.g(i) + r.f(i) + r.h(n);
+                    }
+                    return s;
+                }
+            )");
+            check_eq((int64_t)4820, eng->execute("run();").as_int());
+            eng->execute(R"(class A { int g(int x) { return x * 2; } })");
+            check_eq((int64_t)7240, eng->execute("run();").as_int(), "the reloaded A::g");
+        });
+
+        test("super_call_site_follows_its_written_class_to_a_new_parent", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            eng->execute(R"(
+                class A { int g(int x) { return x + 1; } }
+                class B : A { int g(int x) override { return x + 100; } function make() { return [this](int x) { return super::g(x); }; } }
+                class C : B { int g(int x) override { return x + 1000; } }
+                C c;
+                function keep = c.make();
+                int sum(int n) { int s = 0; for (int i = 0; i < n; ++i) { s += keep(i); } return s; }
+            )");
+            check_eq((int64_t)55, eng->execute("sum(10);").as_int());
+            eng->execute(R"(
+                class X : A { int g(int x) override { return x * 10; } }
+                class B : X { int g(int x) override { return x + 100; } function make() { return [this](int x) { return super::g(x); }; } }
+            )");
+            check_eq((int64_t)450, eng->execute("sum(10);").as_int(), "the kept lambda's B now derives from X");
+        });
+
+        test("super_call_site_reaches_a_method_a_middle_class_gains", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            eng->execute(R"(
+                class A { int g(int x) { return x + 1; } }
+                class B : A { int h() { return 0; } }
+                class C : B { int g(int x) override { return x + 1000; } int f(int n) { int s = 0; for (int i = 0; i < n; ++i) { s += super::g(i); } return s; } }
+                C c;
+            )");
+            check_eq((int64_t)55, eng->execute("c.f(10);").as_int());
+            eng->execute(R"(class B : A { int h() { return 0; } int g(int x) override { return x + 7; } })");
+            check_eq((int64_t)115, eng->execute("c.f(10);").as_int(), "B::g, declared by the reload");
+        });
+
+        test("super_call_site_of_an_inherited_method_over_two_receiver_classes", [this]() {
+            auto eng = make_engine();
+            jai::stdlib::register_all(eng);
+            check_eq(std::string("A3 A3 A3 A3"), eng->execute(R"(
+                class A { string g(int x) { return "A" + to_string(x); } }
+                class B : A { string g(int x) override { return "B"; } string f(int x) { return super::g(x); } }
+                class C : B { string g(int x) override { return "C"; } }
+                array<shared_ptr<B>> all = [make_shared<B>(), make_shared<C>(), make_shared<B>(), make_shared<C>()];
+                string out = "";
+                for (int i = 0; i < 4; ++i) { out += (i > 0 ? " " : "") + all[i].f(3); }
+                out;
+            )").to_string());
         });
     }
 };

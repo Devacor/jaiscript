@@ -442,10 +442,9 @@ returned string (`\x1b[H` + frame + reset) and supplies §2.
   over the pool). `--workers 0` runs the SAME functions in a serial loop with
   identical results — ports should implement the serial form; outputs are
   defined to be identical.
-- The map snapshot for rays is packed 15 tiles per int64, 4-bit render kinds
-  (secret → kind 1; red/blue doors → 7/8), rebuilt only when a tile changes.
-  Ports without the value-isolation constraint may simply read their tile
-  array — the packing exists for the parallel contract, not the game.
+- The map snapshot for rays is a render kind per tile (secret → kind 1;
+  red/blue doors → 7/8), rebuilt only when a tile changes. A port may read its
+  tile array through the kind table instead.
 
 ### 4.3 Particle pool
 
@@ -528,9 +527,7 @@ pass (measure → chunked rays → strip cache → bg prefill → row fast paths
   `render_view()` → `render_view_impl(G.pix, ...)` entry-point pattern).
   Each rule is fine; the asymmetries between them are the tax.
 - **No string subscript** (`s[i]` errors; `at()` returns a 1-char string).
-  Fine for text, painful for bytes-as-data; the map snapshot ended up
-  bit-packed in int64s (which was faster anyway, but the language pushed me
-  there).
+  Fine for text, painful for bytes-as-data.
 - **The pure-value `parallel_transform` contract makes shared inputs
   expensive** — the natural per-column element wants the map snapshot; at 200
   columns that's ~9 ms/frame of input building, so you hand-chunk into 16

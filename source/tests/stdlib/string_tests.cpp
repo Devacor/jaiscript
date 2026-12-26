@@ -5,6 +5,7 @@
 #include <jaiscript/detail/float_text.hpp>
 #include "../case_table.hpp"
 #include <charconv>
+#include <clocale>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -323,7 +324,17 @@ public:
                 check_eq(std::string("String index 3 out of bounds for string of size 3"), caught("var u3 = utf8_string(\"\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\"); u3[3] = \"x\";"));
                 check_eq(std::string("Cannot assign int to a string character (it takes a char or a string)"), caught("var si = \"hello\"; si[0] = 5;"));
                 check_eq(std::string("Cannot assign int to a string character (it takes a char or a string)"), caught("var sc = \"hi\"; sc[0] += 1;"));
-                check_eq(std::string("Cannot assign to rvalue expression"), caught("var gl = [](){ return \"ab\"; }; gl()[0] = 'x';"));
+                // the text is itself an element: of a var, of a typed array, of a map, and deeper
+                check_eq(std::string("abYYc|axb|abcZ|a\xC3\xA9xc|ab!c"), es("array<var> ev = [\"abc\"]; ev[0][1] += \"YY\"; array<string> et = [\"ab\"]; et[0][0] += \"x\"; map<string, var> em = {\"k\": \"abc\"}; em[\"k\"][2] += \"Z\"; "
+                    "array<var> eu = [utf8_string(\"a\xC3\xA9" "c\")]; eu[0][1] += \"x\"; array<var> deep = [[[\"abc\"]]]; deep[0][0][0][1] += \"!\"; `${ev[0]}|${et[0]}|${em[\"k\"]}|${eu[0]}|${deep[0][0][0]}`;"));
+                check_eq(std::string("Cannot assign int to a string character (it takes a char or a string)"), caught("array<var> ec = [\"hi\"]; ec[0][0] += 1;"));
+                check_eq(std::string("Cannot assign int to a string character (it takes a char or a string)"), caught("map<string, var> es = {\"k\": \"hi\"}; es[\"k\"][0]++;"));
+                check_eq(std::string("String index 7 out of bounds for string of size 2"), caught("array<var> eo = [\"hi\"]; eo[0][7] += \"x\";"));
+                engine->execute("class ByValue { int operator[](int i) { return i; } }");
+                check_eq(std::string("Cannot assign to a call result: 'operator[]' returns by value"), caught("array<var> eb = [ByValue()]; eb[0][0] += 1;"));
+                check_eq(std::string("Cannot assign to a call result: 'operator[]' returns by value"), caught("array<var> ei = [ByValue()]; ei[0][0]++;"));
+                check_eq(std::string("Cannot assign to rvalue expression: store the value in a variable first"), caught("var gc = [](){ return \"ab\"; }; gc()[0] += 1;"));
+                check_eq(std::string("Cannot assign to rvalue expression: store the value in a variable first"), caught("var gl = [](){ return \"ab\"; }; gl()[0] = 'x';"));
                 try {
                     engine->execute("string s = \"hi\"; s[0] = 5;");
                     check_true(false, "a non-text store into a string character is a load error");
@@ -431,6 +442,23 @@ public:
             // Map literals are primaries now: postfix applies directly
             check_eq((int64_t)1, engine->execute(R"({"k": 1}["k"];)").as_int());
             check_eq((int64_t)2, engine->execute(R"({"a": 1, "b": 2}.size();)").as_int());
+        });
+
+        // the string:: case functions map ASCII letters only, as the methods do, whatever locale the host process set
+        test("string_namespace_case_mapping_is_ascii_whatever_the_host_locale", [this]() {
+            const char* previous = std::setlocale(LC_CTYPE, nullptr);
+            const std::string saved = previous ? previous : "C";
+            const bool latin = std::setlocale(LC_CTYPE, ".1252") != nullptr || std::setlocale(LC_CTYPE, "en_US.ISO-8859-1") != nullptr ||
+                               std::setlocale(LC_CTYPE, "de_DE.ISO-8859-1") != nullptr;
+            auto engine = make_engine();
+            stdlib::register_all(*engine);
+            const std::string lower = engine->execute(R"(string::to_lower("\xC4ABCz\xE4");)").as<std::string>();
+            const std::string upper = engine->execute(R"(string::to_upper("\xC4abcZ\xE4");)").as<std::string>();
+            const std::string method_lower = engine->execute(R"(string s = "\xC4ABCz\xE4"; s.to_lower(); s;)").as<std::string>();
+            std::setlocale(LC_CTYPE, saved.c_str());
+            check_eq(std::string("\xC4" "abcz" "\xE4"), lower, std::string("string::to_lower") + (latin ? " under a Latin-1 locale" : ""));
+            check_eq(std::string("\xC4" "ABCZ" "\xE4"), upper, std::string("string::to_upper") + (latin ? " under a Latin-1 locale" : ""));
+            check_eq(method_lower, lower, "the method and the function agree");
         });
 
         // ============================================================
@@ -656,6 +684,21 @@ public:
             check_throws([&]() { eval("`${\"s\":05}`;"); });   // zero padding is numeric only
         });
 
+        test("utf8_string_edits_whole_characters", [this]() {
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"utf8_string s = \"\xC3\xA9" "a\"; s.remove_prefix(1); print(s, s.is_valid_utf8()); s.remove_prefix(9); print(s.size());", "atrue\n0"},
+                {"utf8_string s = \"a\xC3\xA9\"; s.remove_suffix(1); print(s); s.remove_suffix(-1); print(s); s.remove_suffix(2); print(s.size());", "a\na\n0"},
+                {"utf8_string s = \"\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\"; s.remove_prefix(1); print(s, s.size()); s.remove_suffix(1); print(s, s.size());", "\xE6\x9C\xAC\xE8\xAA\x9E" "2\n\xE6\x9C\xAC" "1"},
+                {"utf8_string s = \"\xC3\xA9" "a\"; s.trim(\"\xC3\xB6\"); print(s, s.is_valid_utf8());", "\xC3\xA9" "atrue"},
+                {"utf8_string s = \"\xC3\xA9\xC3\xB6" "a\xC3\xA9\xC3\xB6\"; s.trim_left(\"\xC3\xA9\"); print(s); s.trim_right(\"\xC3\xB6\"); print(s); s.trim(\"\xC3\xA9\xC3\xB6\"); print(s); s.trim(\"a\xC3\xB6\"); print(s.size());", "\xC3\xB6" "a\xC3\xA9\xC3\xB6\n\xC3\xB6" "a\xC3\xA9\na\n0"},
+                {"utf8_string s = \" \xC3\xA9" "a \"; s.trim(); print(s); s.trim(\"a\"); print(s);", "\xC3\xA9" "a\n\xC3\xA9"},
+                {"utf8_string s = \"a\"; print(string::pad_left(s, 3, \"\xC3\xA9\"), \"|\", string::pad_right(s, 4, \"\xC3\xA9\xC3\xB6\"), \"|\", string::pad_left(s, 3), \"|\", string::pad_right(s, 1, \"\xC3\xA9\"), \"|\", string::pad_left(\"\xC3\xA9" "a\", 3, \"\xC3\xA9\").size());", "\xC3\xA9\xC3\xA9" "a|a\xC3\xA9\xC3\xB6\xC3\xA9|  a|a|3"},
+                {"print(string::pad_left(\"\", 2, \"a \"), \"|\", string::pad_right(\"x\", 6, \"abc\"), \"|\", string::pad_left(\"x\", 4, 'z'), \"|\", string::pad_left(\"xyz\", 2, \"ab\"));", "a |xabcab|zzzx|xyz"},
+                {"utf8_string s = \"\xC3\xA9" "a\"; print(s.split(\"\", 5), s.explode(\"\", 5), s.split(\"\", 1).size(), s.split(\"a\", 1));", "[\"\xC3\xA9\", \"a\"][\"\xC3\xA9\", \"a\"]2[\"\xC3\xA9\", \"\"]"},
+                {"utf8_string s = \"\"; print(s.find(\"\", 3), s.find(\"\", 0)); utf8_string t = \"\xC3\xA9" "a\"; print(t.find(\"\", 3), t.find(\"\", 2), t.find(\"a\", 1), t.rfind(\"a\", 9), t.find(\"\xC3\xA9\", -2));", "-10\n-12110"},
+            }, {}, true);
+        });
+
         test("utf8_string_counts_characters", [this, es, ei, eb]() {
             check_eq(script_int(4), ei("utf8_string u = \"a\xC3\xB1\xE6\x97\xA5" "b\"; u.size();"));
             check_eq(script_int(4), ei("utf8_string u = \"a\xC3\xB1\xE6\x97\xA5" "b\"; u.length();"));
@@ -673,7 +716,7 @@ public:
         test("utf8_string_operators_and_slots", [this, es, ei, eb]() {
             check_eq(std::string("utf8_string|utf8_string|utf8_string|string"), es("utf8_string u = \"\xC3\xA9\"; reflect::type_of(u + \"x\") + \"|\" + reflect::type_of(\"x\" + u) + \"|\" + reflect::type_of(u + \"5\") + \"|\" + reflect::type_of(\"x\" + \"y\");"));
             check_eq(true, eb("utf8_string u = \"a\xC3\xB1\"; u == \"a\xC3\xB1\" && \"a\xC3\xB1\" == u && !(u != \"a\xC3\xB1\") && u < \"b\" && \"\xC3\xA9\" > u;"));
-            check_eq(true, eb("utf8_string u = \"\"; utf8_string v = \"x\"; !u && v;"));
+            check_eq(true, eb("utf8_string u = \"\"; utf8_string v = \"x\"; u.empty() && !v.empty();"));
             check_eq(std::string("string|3|utf8_string|2"), es("utf8_string u = \"a\xC3\xB1\"; string s = u; utf8_string back = s; reflect::type_of(s) + \"|\" + to_string(s.size()) + \"|\" + reflect::type_of(back) + \"|\" + to_string(back.size());"));
             check_eq(std::string("utf8_string|12"), es("utf8_string n = to_string(12); `${reflect::type_of(n)}|${n}`;"));
             check_eq(script_int(2), ei("function f(utf8_string t) -> utf8_string { return t + \"x\"; } f(\"\xC3\xBC\").size();"));
@@ -727,9 +770,9 @@ public:
                 out;)"));
             check_eq(std::string("find() first argument must be a string|at() index out of bounds|substr() start argument must be an integer|05"), es(R"(
                 string s = "hello"; var n = 3; var t = "x"; string out = "";
-                try { s.find(n); } catch (e) { out = out + e; }
-                try { s.at(9); } catch (e) { out = `${out}|${e}`; }
-                try { s.substr(t); } catch (e) { out = `${out}|${e}`; }
+                try { auto _ = s.find(n); } catch (e) { out = out + e; }
+                try { auto _ = s.at(9); } catch (e) { out = `${out}|${e}`; }
+                try { auto _ = s.substr(t); } catch (e) { out = `${out}|${e}`; }
                 out = `${out}|${s.substr(99).size()}${s.size()}`;
                 out;)"));
             check_eq(std::string("3"), es(R"(

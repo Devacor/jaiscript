@@ -163,7 +163,7 @@ public:
             auto declarations = parse(*eng, "int f(int n) { return n; } 0;");
             auto fn = std::static_pointer_cast<function_decl>(declarations.front());
             detail::body_walker walk{
-                [&](identifier_expr* id) { id->slot_index = fn->local_count + 99; },
+                [&](identifier_expr* id) { id->binding.slot_index = fn->local_count + 99; },
                 {}, detail::engine_access::get_symbolizer(*eng)
             };
             walk.stmt(fn->body);
@@ -431,7 +431,7 @@ public:
             }
             check_not_null(inner, "fixture must nest a function");
             check_true(outer->local_count >= 3 && inner->local_count < 3, "the outer frame holds slots the inner one does not");
-            first_identifier(*eng, inner)->slot_index = 2;
+            first_identifier(*eng, inner)->binding.slot_index = 2;
             check_eq(std::string("jaibite: invalid program: local slot out of range"), refusal(*eng, declarations));
         });
 
@@ -448,7 +448,7 @@ public:
         });
 
         // The context section is read as the rest of a bite is: a '<' answer that is none of the three, a settled flag that is
-        // no flag and a query that names no string are each refused
+        // no flag, a query that names no string and a count of spliced files the bytes cannot hold are each refused
         test("a_malformed_context_section_is_refused", [this]() {
             auto eng = make_engine();
             detail::jaibite_context context;
@@ -458,9 +458,10 @@ public:
             const std::vector<declaration_ptr> none;
             const auto bytes = detail::serialize_jaibite(none, *detail::engine_access::get_symbolizer(*eng), eng->registration_fingerprint(), 0, {}, {}, &context);
             check_eq(uint8_t(0), bytes.back(), "fixture ends on its empty declaration list");
-            check_eq(uint8_t(1), bytes[bytes.size() - 2], "before it, the settled flag");
-            check_eq(uint8_t(detail::k_less_nothing), bytes[bytes.size() - 3], "before it, the one answer");
-            check_eq(uint8_t(0), bytes[bytes.size() - 4], "before it, the one query's string");
+            check_eq(uint8_t(0), bytes[bytes.size() - 2], "before it, the count of spliced files");
+            check_eq(uint8_t(1), bytes[bytes.size() - 3], "before it, the settled flag");
+            check_eq(uint8_t(detail::k_less_nothing), bytes[bytes.size() - 4], "before it, the one answer");
+            check_eq(uint8_t(0), bytes[bytes.size() - 5], "before it, the one query's string");
             const auto refusal_of = [&](size_t a_from_end, uint8_t a_value) {
                 auto changed = bytes;
                 changed[changed.size() - a_from_end] = a_value;
@@ -469,10 +470,11 @@ public:
                 try { eng->jaibite_load_bytes(changed); } catch (const std::exception& error) { text = error.what(); }
                 return text;
             };
-            check_eq(std::string(), refusal_of(2, 1), "as written it loads");
-            check_eq(std::string("jaibite: corrupt flag"), refusal_of(2, 2));
-            check_eq(std::string("jaibite: corrupt '<' answer"), refusal_of(3, uint8_t('x')));
-            check_eq(std::string("jaibite: context name out of range"), refusal_of(4, 0x7F));
+            check_eq(std::string(), refusal_of(3, 1), "as written it loads");
+            check_eq(std::string("jaibite: corrupt flag"), refusal_of(3, 2));
+            check_eq(std::string("jaibite: corrupt '<' answer"), refusal_of(4, uint8_t('x')));
+            check_eq(std::string("jaibite: context name out of range"), refusal_of(5, 0x7F));
+            check_eq(std::string("jaibite: corrupt count"), refusal_of(2, 0x7F));
         });
 
         test("a_parameters_slot_must_be_its_position", [this]() {
@@ -491,18 +493,26 @@ public:
 
         test("a_corrupted_bite_of_a_generic_unit_throws_or_runs_never_crashes", [this]() { sweep_bite(true); });
 
-        test("valid_default_argument_outer_slots_preserve_bytes", [this]() {
-            auto eng = make_engine();
-            auto bite = eng->jaibite(R"(
+        test("a_default_argument_names_no_slot_of_the_function_around_it", [this]() {
+            const std::string source = R"(
+                int seed = 9;
                 int outer() {
-                    int a = 1; int b = 2; int seed = 3;
-                    int inner(int value = seed) { return value; }
-                    return 0;
+                    static int a = 1; int b = 2;
+                    auto inner = [](int value = a + math::abs(-seed)) { int math = 4; return value + math; };
+                    return inner() + b;
                 }
-                0;
-            )");
-            auto loaded = load_unchanged(*eng, bite.save_bytes());
-            check_eq(script_int(0), loaded.execute().as_int());
+                outer();
+            )";
+            auto eng = stdlib_engine();
+            auto loaded = load_unchanged(*eng, eng->jaibite(source).save_bytes());
+            check_eq(script_int(16), loaded.execute().as_int());
+
+            auto nodes = parse(*eng, "int seed = 9; int outer() { int b = 2; int inner(int value = seed) { return value; } return inner() + b; }");
+            auto outer = std::dynamic_pointer_cast<function_decl>(nodes[1]);
+            auto inner = std::dynamic_pointer_cast<function_decl>(outer->body->declarations[1]);
+            check_not_null(inner.get(), "fixture must declare the nested function");
+            static_cast<identifier_expr*>(inner->parameters[0].default_value.get())->binding.slot_index = 0;
+            check_eq(std::string("jaibite: invalid program: local slot out of range"), refusal(*eng, nodes));
         });
 
         test("valid_constructor_initializer_preserves_bytes", [this]() {

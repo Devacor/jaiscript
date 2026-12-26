@@ -17,7 +17,7 @@ import sys
 
 SITE = pathlib.Path(__file__).resolve().parent.parent / "site"
 
-VERSION = "0.6 beta"
+VERSION = "0.8 beta"
 REPO = "https://github.com/Devacor/jaiscript"
 SITE_URL = "https://jaiscript.com/"
 NOT_FOUND = "404.html"   # Apache serves it for any missing path, so its chrome links from the site root
@@ -80,6 +80,8 @@ GUIDE = [
      "A real-time game run by the standalone runner: read_key and key_down polling, frame pacing with a stopwatch and sleep, frames drawn with ANSI escape codes, the terminal's size, sound, and saves."),
     ("21-generics.html", "Generics",
      "Classes, functions and methods with type parameters, instantiated at load and checked as if written by hand: deduction, bounds, generic methods, where the errors of an instance are reported, and how instances travel across modules, hot reload and jaibite."),
+    ("22-profiling.html", "Profiling a Script",
+     "jaiscript --profile: where a script's time goes by function and line, the host functions and builtins it calls with their exact call counts, sections and counters a script places with profile::scoped and profile::count, how the samples are taken, what a profile cannot show, and a speedscope flame graph."),
 ]
 
 EMBEDDING = [
@@ -103,8 +105,8 @@ EMBEDDING = [
      "Driving script coroutines from C++: next, completion, and the shapes that fit per-entity behavior and cutscenes."),
     ("10-signals-properties.html", "Signals &amp; Observable Properties",
      "Firing and receiving signals across the boundary, the three routes a signal takes to become script-connectable, and values that announce their own changes."),
-    ("11-performance.html", "Performance Notes",
-     "What the VM does for you, what idiomatic-fast code looks like, the honest cost model, and real measured numbers."),
+    ("11-performance.html", "Performance for Hosts",
+     "What a C++ host pays to run scripts, the settings that change it, how to time a script without fooling yourself, and where the time of a load goes."),
     ("12-debugging.html", "Debugging",
      "Breakpoints, stepping, and live variable reads and writes on both backends, plus a VS Code attach that costs nothing until it is used."),
     ("13-script-extensible.html", "Script-Extensible Objects: extend",
@@ -125,6 +127,10 @@ EMBEDDING = [
      "Foundry is the test framework JaiScript's own suite is written in, one header and one runner source file: suites, checks, the runner's flags, and a test executable for a project of your own."),
     ("21-visual-studio.html", "Visual Studio, Step by Step",
      "From a fresh Windows install to a C++ program that runs a script: install Visual Studio's C++ workload, then add JaiScript to a Console App project or open a CMake folder, with the errors a missed step gives and their fixes."),
+    ("22-profiler.html", "The Script Profiler",
+     "engine::profile(true) and profile_report(): what the VM's sampling profiler measures and costs, host functions and builtins named and counted automatically, parallel regions, step budgets, and the report's rows, text and speedscope document."),
+    ("23-snapshot-and-clone.html", "Snapshots &amp; Engine Cloning",
+     "engine::snapshot(), snapshot_execute(), opt-in script snapshot() scopes, rollback lifecycle hooks, measured 60-frame sliding rings, and engine::clone() for independent worker threads."),
 ]
 
 LANGUAGE_BRIDGES = [
@@ -178,26 +184,28 @@ SECTION_INDEX_DESC = {
     "bridges/index.html":
         "Language bridges for programmers arriving from JavaScript, C++ or C#, and code migrations for C++ code moving to JaiScript from Cereal, Boost.Signals2, ChaiScript, sol2, Squirrel, pybind11, nlohmann::json, Qt properties or C++20 coroutines.",
     "guide/index.html":
-        "Twenty chapters covering the whole core language, the opt-in web:: library, random numbers and crypto, HTML templates and a terminal game - every standalone sample runs on both backends, with the output it prints.",
+        "Twenty-two chapters covering the whole core language, the opt-in web:: library, random numbers and crypto, HTML templates and a terminal game - every standalone sample runs on both backends, with the output it prints.",
     "embedding/index.html":
-        "Twenty chapters on hosting JaiScript in a C++ engine: binding classes, choosing a backend, safety rails, hot reload, shipping, editor support, host math types, a thread pool for host work, a web application host, and a test framework.",
-    "examples/index.html":
-        "Complete, playable programs written in JaiScript - a raycast shooter, a dungeon crawler, a demoscene reel, an online RPG and a DOOM port - and what each one proves.",
+        "Twenty-three chapters on hosting JaiScript in a C++ engine: binding classes, choosing a backend, safety rails, hot reload, shipping, editor support, host math types, a thread pool for host work, a web application host, and a test framework.",
     "play/index.html":
-        "Write JaiScript and run it in the page, or play GLOOM, GRUBWELL and the demo reel: the JaiScript engine compiled to WebAssembly runs the scripts.",
+        "JaiScript programs that run in the page: JaiScript Intro, a DOOM engine, a fighting game that winds back, a raycast shooter, a dungeon crawler, and a sandbox for your own.",
+    "performance/index.html":
+        "JaiScript against Lua 5.4: whole programs, games, small operations and what a host pays, with the source of every row, and the habits that make a script fast.",
     "reference/index.html":
         "The lookup pages: language rules, the error catalogue, the library, the host and runner API, and full signatures.",
     "index.html":
         "An embedded scripting language for C++ engines: C++-flavored syntax, script classes with hot reload, coroutines, and gradual typing.",
     "stability.html":
         "What is settled in the language and the embedding API, and what a 0.x release may still change before 1.0.",
+    "whats-new.html":
+        "What each JaiScript release changed: new features, speed against Lua, the edits an older script needs, and the fixes.",
     NOT_FOUND:
         "No page lives at this address. Start from the tour, the guide or the reference, or search the docs.",
 }
 
 SECTION_TITLE = {"tour": "The Ten-Minute Tour", "bridges": "Bridges",
                  "guide": "The Language Guide", "embedding": "Embedding &amp; Engine Guide",
-                 "examples": "The Example Games", "play": "Play in the Browser", "reference": "Reference"}
+                 "play": "Demos", "performance": "Performance", "reference": "Reference"}
 
 # ---------------------------------------------------------------- chrome parts
 
@@ -248,7 +256,7 @@ def head(title, desc, root, rel):
     ])
 
 
-def header(section, root):
+def header(section, root, rel):
     def nav(key, label):
         mark = ' class="active" aria-current="page"' if key == section else ""
         return '<a href="%s%s/index.html"%s>%s</a>' % (root, key, mark, label)
@@ -257,10 +265,11 @@ def header(section, root):
         '<a class="skip" href="#main">Skip to content</a>',
         '<header class="site-header">',
         '<a class="brand" href="%sindex.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript'
-        '<span class="brand-sub">docs</span></a>' % root,
+        '</a><a class="whats-new-link" href="%swhats-new.html"%s>New in %s</a>'
+        % (root, root, ' aria-current="page"' if rel == "whats-new.html" else "", VERSION.split()[0]),
         '<nav class="site-nav" aria-label="Sections">'
         + nav("tour", "Tour") + nav("bridges", "Bridges") + nav("guide", "Guide") + nav("embedding", "Embedding")
-        + nav("examples", "Examples") + nav("play", "Play") + nav("reference", "Reference") + "</nav>",
+        + nav("play", "Demos") + nav("performance", "Performance") + nav("reference", "Reference") + "</nav>",
         '<div class="header-tools">',
         '<div class="search" role="search"><input id="search-box" type="search" '
         'placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" '
@@ -324,9 +333,10 @@ def page_sidebar(with_h3):
 def footer(root):
     return "\n".join([
         '<footer class="site-footer">',
-        '<p>JaiScript %s &middot; <a href="%s/blob/main/LICENSE">MIT license</a> &middot; '
+        '<p>JaiScript %s &middot; <a href="%swhats-new.html">what&#x27;s new</a> &middot; '
+        '<a href="%s/blob/main/LICENSE">MIT license</a> &middot; '
         '<a href="%s">source</a> &middot; <a href="%s/issues">report a docs bug</a></p>'
-        % (VERSION, REPO, REPO, REPO),
+        % (VERSION, root, REPO, REPO, REPO),
         '<p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>',
         "</footer>",
         '<script src="%sassets/search-index.js"></script>' % root,
@@ -336,8 +346,10 @@ def footer(root):
     ])
 
 
+PAGE_CRUMB = {"stability.html": "Stability", "whats-new.html": "What&#x27;s New", NOT_FOUND: "404"}
+
 SECTION_CRUMB = {"tour": "Tour", "bridges": "Bridges", "guide": "Guide", "embedding": "Embedding",
-                 "examples": "Examples", "play": "Play", "reference": "Reference"}
+                 "play": "Demos", "performance": "Performance", "reference": "Reference"}
 
 
 def crumbs(rel, section, root):
@@ -347,7 +359,7 @@ def crumbs(rel, section, root):
     parts = ['<a href="%sindex.html">Docs</a>' % root]
     name = rel.split("/")[-1]
     if not section:
-        parts.append(name[:-len(".html")].capitalize())
+        parts.append(PAGE_CRUMB[name])
     elif name == "index.html":
         parts.append(SECTION_CRUMB[section])
     else:
@@ -381,6 +393,7 @@ def build_pages():
 
     pages.append(("index.html", None, "", SECTION_INDEX_DESC["index.html"], "", ""))
     pages.append(("stability.html", None, "", SECTION_INDEX_DESC["stability.html"], page_sidebar(True), ""))
+    pages.append(("whats-new.html", None, "", SECTION_INDEX_DESC["whats-new.html"], page_sidebar(True), ""))
     pages.append((NOT_FOUND, None, "/", SECTION_INDEX_DESC[NOT_FOUND], "", ""))
 
     pages.append(("tour/index.html", "tour", "../", SECTION_INDEX_DESC["tour/index.html"], page_sidebar(True),
@@ -418,25 +431,19 @@ def build_pages():
     for i, (name, title, desc) in enumerate(EMBEDDING):
         prev = embed_index if i == 0 else \
             ("../embedding/" + EMBEDDING[i - 1][0], "previous", EMBEDDING[i - 1][1])
-        nxt = ("../examples/index.html", "next &middot; examples", SECTION_TITLE["examples"]) \
+        nxt = ("../play/index.html", "next &middot; demos", SECTION_TITLE["play"]) \
             if i == len(EMBEDDING) - 1 else \
             ("../embedding/" + EMBEDDING[i + 1][0], "next", EMBEDDING[i + 1][1])
         pages.append(("embedding/" + name, "embedding", "../", desc,
                       chapter_sidebar("embedding", EMBEDDING, name, "../"), prevnext(prev, nxt)))
 
-    pages.append(("examples/index.html", "examples", "../",
-                  SECTION_INDEX_DESC["examples/index.html"], page_sidebar(False),
-                  prevnext(("../embedding/" + EMBEDDING[-1][0], "previous &middot; embedding",
-                            EMBEDDING[-1][1]),
-                           ("../reference/index.html", "next &middot; reference",
-                            SECTION_TITLE["reference"]))))
-
     pages.append(("play/index.html", "play", "../", SECTION_INDEX_DESC["play/index.html"], "", ""))
+    pages.append(("performance/index.html", "performance", "../", SECTION_INDEX_DESC["performance/index.html"], page_sidebar(True), ""))
 
     reference_index = ("../reference/index.html", "reference", SECTION_TITLE["reference"])
     pages.append(("reference/index.html", "reference", "../",
                   SECTION_INDEX_DESC["reference/index.html"], chapter_sidebar("reference", REFERENCE, None, "../"),
-                  prevnext(("../examples/index.html", "previous &middot; examples", SECTION_TITLE["examples"]),
+                  prevnext(("../play/index.html", "previous &middot; demos", SECTION_TITLE["play"]),
                            ("../reference/" + REFERENCE[0][0], "next", REFERENCE[0][1]))))
     for i, (name, title, desc) in enumerate(REFERENCE):
         prev = reference_index if i == 0 else ("../reference/" + REFERENCE[i - 1][0], "previous", REFERENCE[i - 1][1])
@@ -476,7 +483,7 @@ def rewrite(src, rel, section, root, desc, sidebar, nav):
     else:
         body = PREVNEXT_RE.sub("", body)
 
-    out = (prologue + head(title, desc, root, rel) + "\n<body>\n" + header(section, root)
+    out = (prologue + head(title, desc, root, rel) + "\n<body>\n" + header(section, root, rel)
            + '\n<div class="layout">\n' + sidebar
            + '\n<main class="content" id="main" tabindex="-1">' + crumbs(rel, section, root) + body
            + "</main>\n</div>\n"
@@ -501,7 +508,9 @@ def main():
         out = rewrite(src, rel, section, root, desc, sidebar, nav)
         if rel == "index.html":
             out = out.replace('<script src="assets/site.js"></script>',
-                              '<script src="assets/site.js"></script>\n<script src="assets/hero.js"></script>')
+                              '<script src="assets/site.js"></script>\n'
+                              + "\n".join(f'<script src="{name}" defer></script>' for name in (
+                                  "play/play-screen.js", "play/play-audio.js", "play/play-host.js", "assets/intro.js")))
         if rel == "reference/api.html":
             out = out.replace("</body>", '<script src="../assets/api-reference.js"></script>\n</body>')
             out = re.sub(r'<p class="foot-note">.*?</p>', '<p class="foot-note">Source-audited API reference</p>', out)

@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -58,7 +58,7 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <tr><td><code>chai.eval_file(path)</code></td><td><code>eng-&gt;execute_file(path)</code></td></tr>
 <tr><td><code>use("file.chai")</code> in script</td><td><code>import "file.jai";</code> (runs once and is cached; <code>include</code> runs the file each time)</td></tr>
 <tr><td>the search paths passed to the <code>ChaiScript</code> constructor</td><td><code>eng-&gt;add_include_path(dir)</code></td></tr>
-<tr><td>one engine shared by threads (unless <code>CHAISCRIPT_NO_THREADS</code>)</td><td>one engine per thread at a time; engines share nothing, so a second thread makes its own</td></tr>
+<tr><td>one engine shared by threads (unless <code>CHAISCRIPT_NO_THREADS</code>)</td><td>one engine per thread at a time; engines share no script state, so a second thread makes its own</td></tr>
 </tbody></table></div>
 <h3 id="functions">Functions<a class="hlink" href="#functions" aria-label="link">&#8203;</a></h3>
 <div class="tablewrap"><table><thead><tr><th>ChaiScript</th><th>JaiScript</th></tr></thead><tbody>
@@ -98,7 +98,7 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 </tbody></table></div>
 
 <h2 id="a-host-converted">A host converted<a class="hlink" href="#a-host-converted" aria-label="link">&#8203;</a></h2>
-<p><a href="../examples/index.html#gloom">GLOOM</a>, the raycast shooter, runs on one shared C++ host with an adapter per language: the JaiScript original and comparison ports, one of them in ChaiScript. Each adapter binds the same host API: a seeded random generator class (<code>seeded_rng</code> in JaiScript, <code>Rng</code> in ChaiScript), host services such as <code>host_log</code>, and flags such as <code>host_seed</code> (<code>HOST_SEED</code> in ChaiScript). Three things change beyond the spellings in the tables:</p>
+<p><a href="../play/index.html#gloom">GLOOM</a>, the raycast shooter, runs on one shared C++ host with an adapter per language: the JaiScript original and comparison ports, one of them in ChaiScript. Each adapter binds the same host API: a seeded random generator class (<code>seeded_rng</code> in JaiScript, <code>Rng</code> in ChaiScript), host services such as <code>host_log</code>, and flags such as <code>host_seed</code> (<code>HOST_SEED</code> in ChaiScript). Three things change beyond the spellings in the tables:</p>
 <ul>
 <li><strong>The class is one statement.</strong> ChaiScript registers the type, its constructor and each method as separate engine entries; a method is a free function that dot syntax reaches through its first argument. The binder makes them members of <code>seeded_rng</code>, and <code>build()</code> registers the class (<a href="#classes-in-full">below</a>).</li>
 <li><strong>The math whitelist goes.</strong> ChaiScript's core has no math library, so its adapter binds <code>sqrt</code>, <code>cos</code>, <code>sin</code>, <code>atan2</code> and <code>floor</code> itself. The JaiScript standard library has them as <code>math::sqrt</code> and the rest.</li>
@@ -126,6 +126,12 @@ struct Monster : Entity {
     std::string describe() const override { return "monster " + name; }
     bool operator==(const Monster&amp; o) const { return name == o.name &amp;&amp; hp == o.hp; }
 };</code></pre></div>
+<div class="tabs" id="monster-tabs">
+<div class="tab-list" role="tablist" aria-label="The binding in ChaiScript and in JaiScript" hidden>
+<button type="button" role="tab" id="monster-tab-chai" aria-controls="monster-chai" aria-selected="true">ChaiScript</button>
+<button type="button" role="tab" id="monster-tab-jai" aria-controls="monster-jai" aria-selected="false" tabindex="-1">JaiScript</button>
+</div>
+<div class="tab-panel" id="monster-chai" role="tabpanel" aria-labelledby="monster-tab-chai" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (ChaiScript)</span><pre><code class="lang-cpp">chai.add(chaiscript::user_type&lt;Entity&gt;(), "Entity");
 chai.add(chaiscript::fun(&amp;Entity::name), "name");
 chai.add(chaiscript::fun(&amp;Entity::describe), "describe");
@@ -140,6 +146,8 @@ chai.add(chaiscript::fun(&amp;Monster::alive), "alive");
 chai.add(chaiscript::fun(&amp;Monster::health), "health");
 chai.add(chaiscript::fun(&amp;Monster::setHealth), "set_health");
 chai.add(chaiscript::fun(&amp;Monster::operator==), "==");</code></pre></div>
+</div>
+<div class="tab-panel" id="monster-jai" role="tabpanel" aria-labelledby="monster-tab-jai" tabindex="0">
 <div class="codeblock cb-cpp" data-sample="chai-monster-binding"><span class="cb-label">C++ (JaiScript)</span><pre><code class="lang-cpp">jai::dynamic_binder&lt;Entity&gt;(*eng, "Entity")
     .property("name", &amp;Entity::name)
     .method("describe", &amp;Entity::describe);
@@ -156,6 +164,8 @@ jai::dynamic_binder&lt;Monster&gt;(*eng, "Monster")
     .property("maxHp", [](const Monster&amp;) { return int64_t{100}; }, nullptr);
 
 eng-&gt;add_function("describe", [](std::shared_ptr&lt;Entity&gt; e) { return e-&gt;describe(); });</code></pre></div>
+</div>
+</div>
 <p>Script reads the getter and setter as one property, and a value made in script passes to a function that takes the base:</p>
 <div class="codeblock cb-jai" data-host="Entity / Monster registration" data-sample="chai-monster"><span class="cb-label">jaiscript (with the host above)</span><pre><code class="lang-jai">var m = Monster("ogre", 30);
 m.damage(5);
@@ -177,6 +187,12 @@ caught: Cannot assign to 'maxHp': it is read-only</code></pre></div>
 
 <h2 id="errors">Errors<a class="hlink" href="#errors" aria-label="link">&#8203;</a></h2>
 <p>The ChaiScript adapter wraps every call in a guard that turns ChaiScript's two failure shapes into one:</p>
+<div class="tabs" id="guard-tabs">
+<div class="tab-list" role="tablist" aria-label="The error guard in ChaiScript and in JaiScript" hidden>
+<button type="button" role="tab" id="guard-tab-chai" aria-controls="guard-chai" aria-selected="true">ChaiScript</button>
+<button type="button" role="tab" id="guard-tab-jai" aria-controls="guard-jai" aria-selected="false" tabindex="-1">JaiScript</button>
+</div>
+<div class="tab-panel" id="guard-chai" role="tabpanel" aria-labelledby="guard-tab-chai" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (ChaiScript)</span><pre><code class="lang-cpp">try {
     fn();
 } catch (const chaiscript::exception::eval_error&amp; e) {
@@ -187,6 +203,8 @@ caught: Cannot assign to 'maxHp': it is read-only</code></pre></div>
     try { msg = chaiscript::boxed_cast&lt;std::string&gt;(bv); } catch (...) {}
     throw std::runtime_error(msg);
 }</code></pre></div>
+</div>
+<div class="tab-panel" id="guard-jai" role="tabpanel" aria-labelledby="guard-tab-jai" tabindex="0">
 <p>Every JaiScript exception derives from <code>std::exception</code>, so the guard is ordinary <code>catch</code> clauses, and the most specific ones are optional:</p>
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (JaiScript)</span><pre><code class="lang-cpp">try {
     eng-&gt;execute_file(scripts_dir + "/main.jai");
@@ -195,6 +213,8 @@ caught: Cannot assign to 'maxHp': it is read-only</code></pre></div>
 } catch (const jai::exception&amp; e) {            // parse_error, runtime_error, script_exception
     std::cerr &lt;&lt; e.what() &lt;&lt; "\n" &lt;&lt; eng-&gt;format_stack_trace();
 }</code></pre></div>
+</div>
+</div>
 <p>The checker reads a whole program before its first statement runs, so mistakes ChaiScript reports when control reaches them (a misspelled name, a wrong argument count to a typed function) arrive as one <code>jai::static_check_error</code> at load. Names the host registers before the script loads are visible to it; a name the host adds later is declared in script with <code>extern</code> (<a href="../embedding/06-static-checking.html">Static Checking</a>).</p>
 
 <h2 id="script-habits">Script habits that get a different answer<a class="hlink" href="#script-habits" aria-label="link">&#8203;</a></h2>
@@ -218,14 +238,14 @@ print(a[0], " ", a.size());</code></pre></div>
 <h3 id="integers-are-64-bit">Integers are 64-bit, and overflow is an error<a class="hlink" href="#integers-are-64-bit" aria-label="link">&#8203;</a></h3>
 <p>A ChaiScript integer literal is a C++ <code>int</code>, so <code>2147483647 + 1</code> overflows 32 bits. A JaiScript <code>int</code> is 64-bit (that sum is <code>2147483648</code>), and an operation that overflows it raises an error a <code>catch</code> sees, <code>Integer overflow in '+'</code> (<a href="../guide/04-operators.html#checked-overflow-raises-never-wraps-never-ub">Checked overflow</a>).</p>
 <h3 id="conditions-test-values">Conditions test values<a class="hlink" href="#conditions-test-values" aria-label="link">&#8203;</a></h3>
-<p>ChaiScript requires a <code>bool</code> condition and rejects <code>if (0)</code>. JaiScript tests a value the C++ way: <code>0</code>, the empty string and <code>null</code> are false.</p>
+<p>ChaiScript requires a <code>bool</code> condition and rejects <code>if (0)</code>. JaiScript tests a value the C++ way: <code>0</code> and <code>null</code> are false. A string or a container is refused, as in C++: <code>a string is not a condition: write !s.empty()</code>.</p>
 <h3 id="classes-declare-their-fields">Classes declare their fields<a class="hlink" href="#classes-declare-their-fields" aria-label="link">&#8203;</a></h3>
-<p>A ChaiScript class declares <code>var x;</code> and a constructor <code>def Point(px, py) { this.x = px; }</code>, and methods reach fields through <code>this</code>. A JaiScript class types its fields, names the constructor like C++, and reads fields without <code>this</code>: <code>class Point { float x; Point(float px) { x = px; } }</code>. An instance is a value, and assignment copies it (<a href="../guide/07-classes.html">Classes</a>). A script class can also derive a bound C++ class, which ChaiScript has no counterpart for (<a href="../embedding/13-script-extensible.html">Script-Extensible Objects</a>).</p>
+<p>A ChaiScript class declares <code>var hp;</code> and a constructor <code>def Hero(h) { this.hp = h; }</code>, and methods reach fields through <code>this</code>. A JaiScript class types its fields, names the constructor like C++, and reads fields without <code>this</code>: <code>class Hero { int hp; Hero(int h) { hp = h; } }</code>. An instance is a value, and assignment copies it (<a href="../guide/07-classes.html">Classes</a>). A script class can also derive a bound C++ class, which ChaiScript has no counterpart for (<a href="../embedding/13-script-extensible.html">Script-Extensible Objects</a>).</p>
 <nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../bridges/index.html"><span>&larr; bridges</span>Bridges</a><a class="next" rel="next" href="../embedding/index.html"><span>next &middot; embedding &rarr;</span>Embedding &amp; Engine Guide</a></nav></article>
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

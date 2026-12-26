@@ -1,0 +1,2064 @@
+local function build()
+	return {
+	units = {
+		unit_0 = {name = "Unit 0", hp = 545, armor = 29, speed = 4.0, cost = {gold = 51, wood = 66}, tags = {"magic", "boss"}, weapon = "weapon_69", upgrades = {42, 25, 7}},
+		unit_1 = {name = "Unit 1", hp = 718, armor = 5, speed = 6.25, cost = {gold = 88, wood = 84}, tags = {"ranged", "swarm", "ground", "armored"}, weapon = "weapon_54", upgrades = {15, 40}},
+		unit_2 = {name = "Unit 2", hp = 219, armor = 29, speed = 2.75, cost = {gold = 85, wood = 83}, tags = {"swarm", "armored", "melee", "ground"}, weapon = "weapon_9", upgrades = {37, 50}},
+		unit_3 = {name = "Unit 3", hp = 44, armor = 1, speed = 1.0, cost = {gold = 262, wood = 14}, tags = {"air"}, weapon = "weapon_71", upgrades = {31, 28, 45, 15, 25, 13}},
+		unit_4 = {name = "Unit 4", hp = 732, armor = 13, speed = 10.0, cost = {gold = 287, wood = 5}, tags = {"ground"}, weapon = "weapon_21", upgrades = {4, 45}},
+		unit_5 = {name = "Unit 5", hp = 565, armor = 16, speed = 5.75, cost = {gold = 100, wood = 66}, tags = {"magic", "ground", "swarm", "armored"}, weapon = "weapon_5", upgrades = {47, 47, 2, 32, 1, 29}},
+		unit_6 = {name = "Unit 6", hp = 512, armor = 12, speed = 3.25, cost = {gold = 38, wood = 48}, tags = {"armored", "ground", "air", "magic"}, weapon = "weapon_54", upgrades = {43, 12}},
+		unit_7 = {name = "Unit 7", hp = 427, armor = 24, speed = 4.25, cost = {gold = 9, wood = 40}, tags = {"boss", "swarm"}, weapon = "weapon_26", upgrades = {12, 9, 15, 14, 26, 22}},
+		unit_8 = {name = "Unit 8", hp = 131, armor = 7, speed = 6.25, cost = {gold = 145, wood = 60}, tags = {"swarm", "air", "melee", "boss"}, weapon = "weapon_79", upgrades = {45, 5, 28, 29}},
+		unit_9 = {name = "Unit 9", hp = 875, armor = 10, speed = 7.5, cost = {gold = 129, wood = 45}, tags = {"boss", "armored"}, weapon = "weapon_9", upgrades = {46, 21}},
+		unit_10 = {name = "Unit 10", hp = 112, armor = 13, speed = 1.75, cost = {gold = 41, wood = 85}, tags = {"ranged", "boss"}, weapon = "weapon_57", upgrades = {12, 13, 22}},
+		unit_11 = {name = "Unit 11", hp = 552, armor = 6, speed = 9.5, cost = {gold = 299, wood = 17}, tags = {"magic", "boss", "swarm"}, weapon = "weapon_18", upgrades = {50, 42, 18, 6}},
+		unit_12 = {name = "Unit 12", hp = 247, armor = 13, speed = 3.5, cost = {gold = 38, wood = 41}, tags = {"melee", "ground", "armored"}, weapon = "weapon_23", upgrades = {32, 13, 1, 13}},
+		unit_13 = {name = "Unit 13", hp = 645, armor = 20, speed = 2.0, cost = {gold = 286, wood = 0}, tags = {"magic", "boss", "melee", "ground"}, weapon = "weapon_115", upgrades = {11, 17, 27}},
+		unit_14 = {name = "Unit 14", hp = 509, armor = 24, speed = 7.25, cost = {gold = 235, wood = 1}, tags = {"boss", "magic", "ground", "swarm"}, weapon = "weapon_36", upgrades = {17, 32, 49, 23}},
+		unit_15 = {name = "Unit 15", hp = 790, armor = 30, speed = 8.75, cost = {gold = 71, wood = 67}, tags = {"armored", "ranged", "magic", "melee"}, weapon = "weapon_73", upgrades = {18, 21}},
+		unit_16 = {name = "Unit 16", hp = 804, armor = 9, speed = 3.0, cost = {gold = 152, wood = 58}, tags = {"armored", "melee", "swarm", "air"}, weapon = "weapon_10", upgrades = {27, 31, 47, 31, 17}},
+		unit_17 = {name = "Unit 17", hp = 454, armor = 13, speed = 5.75, cost = {gold = 272, wood = 64}, tags = {"ranged", "magic", "boss"}, weapon = "weapon_110", upgrades = {38, 19}},
+		unit_18 = {name = "Unit 18", hp = 620, armor = 26, speed = 5.25, cost = {gold = 179, wood = 39}, tags = {"armored", "ground", "magic", "melee"}, weapon = "weapon_57", upgrades = {1, 40, 3, 16}},
+		unit_19 = {name = "Unit 19", hp = 812, armor = 17, speed = 7.5, cost = {gold = 173, wood = 3}, tags = {"ranged", "air", "armored"}, weapon = "weapon_68", upgrades = {24, 38, 19, 34, 16, 31}},
+		unit_20 = {name = "Unit 20", hp = 104, armor = 24, speed = 5.5, cost = {gold = 120, wood = 11}, tags = {"melee", "boss", "magic"}, weapon = "weapon_54", upgrades = {49, 8, 35, 24, 15, 50}},
+		unit_21 = {name = "Unit 21", hp = 639, armor = 18, speed = 9.75, cost = {gold = 166, wood = 10}, tags = {"magic", "boss", "air"}, weapon = "weapon_108", upgrades = {39, 30, 4, 46}},
+		unit_22 = {name = "Unit 22", hp = 152, armor = 15, speed = 3.75, cost = {gold = 57, wood = 43}, tags = {"air", "melee", "magic"}, weapon = "weapon_34", upgrades = {33, 3, 8}},
+		unit_23 = {name = "Unit 23", hp = 447, armor = 21, speed = 5.25, cost = {gold = 9, wood = 32}, tags = {"melee"}, weapon = "weapon_70", upgrades = {25, 19, 36}},
+		unit_24 = {name = "Unit 24", hp = 124, armor = 22, speed = 4.75, cost = {gold = 129, wood = 81}, tags = {"armored", "melee", "air", "swarm"}, weapon = "weapon_76", upgrades = {4, 18, 14}},
+		unit_25 = {name = "Unit 25", hp = 360, armor = 13, speed = 8.25, cost = {gold = 238, wood = 55}, tags = {"magic", "air", "boss"}, weapon = "weapon_110", upgrades = {13, 10, 35}},
+		unit_26 = {name = "Unit 26", hp = 337, armor = 15, speed = 4.75, cost = {gold = 85, wood = 84}, tags = {"ranged"}, weapon = "weapon_89", upgrades = {36, 40}},
+		unit_27 = {name = "Unit 27", hp = 525, armor = 29, speed = 8.75, cost = {gold = 135, wood = 82}, tags = {"boss", "swarm", "air", "melee"}, weapon = "weapon_18", upgrades = {14, 38, 41, 31, 10}},
+		unit_28 = {name = "Unit 28", hp = 323, armor = 15, speed = 5.25, cost = {gold = 151, wood = 38}, tags = {"ranged", "boss", "air"}, weapon = "weapon_97", upgrades = {44, 50, 15, 26, 3, 4}},
+		unit_29 = {name = "Unit 29", hp = 351, armor = 21, speed = 9.0, cost = {gold = 23, wood = 12}, tags = {"melee", "boss", "ground"}, weapon = "weapon_104", upgrades = {28, 24, 20}},
+		unit_30 = {name = "Unit 30", hp = 250, armor = 0, speed = 5.5, cost = {gold = 235, wood = 19}, tags = {"ground", "ranged", "armored"}, weapon = "weapon_97", upgrades = {25, 24}},
+		unit_31 = {name = "Unit 31", hp = 565, armor = 1, speed = 5.25, cost = {gold = 45, wood = 3}, tags = {"air", "boss", "magic", "melee"}, weapon = "weapon_107", upgrades = {43, 44, 24, 47, 21, 44}},
+		unit_32 = {name = "Unit 32", hp = 622, armor = 25, speed = 1.0, cost = {gold = 225, wood = 58}, tags = {"ground", "magic"}, weapon = "weapon_17", upgrades = {39, 6}},
+		unit_33 = {name = "Unit 33", hp = 756, armor = 18, speed = 1.0, cost = {gold = 104, wood = 46}, tags = {"boss", "armored", "magic", "air"}, weapon = "weapon_11", upgrades = {14, 42, 19}},
+		unit_34 = {name = "Unit 34", hp = 319, armor = 23, speed = 7.75, cost = {gold = 74, wood = 10}, tags = {"boss", "swarm", "magic", "melee"}, weapon = "weapon_57", upgrades = {20, 25, 8, 21, 4}},
+		unit_35 = {name = "Unit 35", hp = 520, armor = 10, speed = 1.75, cost = {gold = 78, wood = 62}, tags = {"ground"}, weapon = "weapon_38", upgrades = {5, 46, 10, 46, 8, 41}},
+		unit_36 = {name = "Unit 36", hp = 600, armor = 17, speed = 8.75, cost = {gold = 159, wood = 0}, tags = {"melee", "swarm"}, weapon = "weapon_117", upgrades = {22, 3}},
+		unit_37 = {name = "Unit 37", hp = 494, armor = 4, speed = 4.75, cost = {gold = 290, wood = 38}, tags = {"armored"}, weapon = "weapon_56", upgrades = {28, 21, 41, 9, 37}},
+		unit_38 = {name = "Unit 38", hp = 52, armor = 12, speed = 1.0, cost = {gold = 206, wood = 83}, tags = {"magic", "ground"}, weapon = "weapon_93", upgrades = {33, 22}},
+		unit_39 = {name = "Unit 39", hp = 244, armor = 12, speed = 10.0, cost = {gold = 87, wood = 1}, tags = {"ground"}, weapon = "weapon_28", upgrades = {11, 7, 24, 26, 27, 47}},
+		unit_40 = {name = "Unit 40", hp = 55, armor = 13, speed = 3.25, cost = {gold = 192, wood = 43}, tags = {"ranged", "boss", "magic"}, weapon = "weapon_30", upgrades = {42, 39, 25}},
+		unit_41 = {name = "Unit 41", hp = 683, armor = 2, speed = 7.0, cost = {gold = 284, wood = 65}, tags = {"ranged", "magic", "melee", "boss"}, weapon = "weapon_28", upgrades = {34, 22, 9, 46}},
+		unit_42 = {name = "Unit 42", hp = 545, armor = 10, speed = 9.25, cost = {gold = 260, wood = 70}, tags = {"melee"}, weapon = "weapon_84", upgrades = {13, 13, 35, 43}},
+		unit_43 = {name = "Unit 43", hp = 628, armor = 12, speed = 8.75, cost = {gold = 95, wood = 81}, tags = {"ranged", "boss", "swarm", "armored"}, weapon = "weapon_20", upgrades = {20, 17, 1}},
+		unit_44 = {name = "Unit 44", hp = 628, armor = 28, speed = 6.75, cost = {gold = 281, wood = 15}, tags = {"swarm", "boss", "air", "magic"}, weapon = "weapon_19", upgrades = {7, 33, 18, 45, 18}},
+		unit_45 = {name = "Unit 45", hp = 231, armor = 11, speed = 6.25, cost = {gold = 55, wood = 1}, tags = {"boss", "swarm", "ground"}, weapon = "weapon_13", upgrades = {6, 33, 39, 4}},
+		unit_46 = {name = "Unit 46", hp = 346, armor = 0, speed = 5.5, cost = {gold = 88, wood = 6}, tags = {"ranged", "air"}, weapon = "weapon_69", upgrades = {42, 23, 36}},
+		unit_47 = {name = "Unit 47", hp = 470, armor = 11, speed = 7.75, cost = {gold = 66, wood = 30}, tags = {"boss", "air", "magic", "swarm"}, weapon = "weapon_31", upgrades = {41, 42, 23, 1, 4, 22}},
+		unit_48 = {name = "Unit 48", hp = 517, armor = 8, speed = 7.0, cost = {gold = 190, wood = 63}, tags = {"melee", "ground"}, weapon = "weapon_91", upgrades = {43, 32, 8}},
+		unit_49 = {name = "Unit 49", hp = 329, armor = 9, speed = 3.25, cost = {gold = 210, wood = 77}, tags = {"melee", "armored", "boss", "ground"}, weapon = "weapon_42", upgrades = {14, 3, 8}},
+		unit_50 = {name = "Unit 50", hp = 134, armor = 20, speed = 1.0, cost = {gold = 157, wood = 2}, tags = {"ranged", "swarm", "melee"}, weapon = "weapon_80", upgrades = {21, 26, 1, 20, 5}},
+		unit_51 = {name = "Unit 51", hp = 549, armor = 16, speed = 6.25, cost = {gold = 296, wood = 68}, tags = {"boss"}, weapon = "weapon_41", upgrades = {35, 35, 50, 17}},
+		unit_52 = {name = "Unit 52", hp = 256, armor = 15, speed = 5.75, cost = {gold = 138, wood = 74}, tags = {"armored", "boss", "air"}, weapon = "weapon_43", upgrades = {48, 46, 36, 19, 10}},
+		unit_53 = {name = "Unit 53", hp = 327, armor = 10, speed = 3.25, cost = {gold = 7, wood = 75}, tags = {"air", "boss", "ranged", "ground"}, weapon = "weapon_104", upgrades = {13, 40, 20, 11, 9}},
+		unit_54 = {name = "Unit 54", hp = 629, armor = 15, speed = 8.0, cost = {gold = 111, wood = 1}, tags = {"magic", "air"}, weapon = "weapon_109", upgrades = {27, 4, 5, 27, 28}},
+		unit_55 = {name = "Unit 55", hp = 184, armor = 15, speed = 5.5, cost = {gold = 60, wood = 11}, tags = {"swarm"}, weapon = "weapon_108", upgrades = {50, 4, 10, 21}},
+		unit_56 = {name = "Unit 56", hp = 255, armor = 9, speed = 7.25, cost = {gold = 199, wood = 54}, tags = {"ranged"}, weapon = "weapon_26", upgrades = {4, 48}},
+		unit_57 = {name = "Unit 57", hp = 380, armor = 6, speed = 8.5, cost = {gold = 259, wood = 49}, tags = {"air", "magic"}, weapon = "weapon_21", upgrades = {17, 14, 28}},
+		unit_58 = {name = "Unit 58", hp = 46, armor = 13, speed = 9.75, cost = {gold = 87, wood = 38}, tags = {"melee"}, weapon = "weapon_89", upgrades = {30, 47, 9, 38}},
+		unit_59 = {name = "Unit 59", hp = 767, armor = 3, speed = 5.75, cost = {gold = 123, wood = 45}, tags = {"magic", "armored", "melee", "boss"}, weapon = "weapon_30", upgrades = {33, 3, 36, 24, 29, 31}},
+		unit_60 = {name = "Unit 60", hp = 696, armor = 29, speed = 10.0, cost = {gold = 210, wood = 15}, tags = {"magic", "ground", "armored", "ranged"}, weapon = "weapon_110", upgrades = {25, 2, 50, 20, 20, 10}},
+		unit_61 = {name = "Unit 61", hp = 167, armor = 9, speed = 2.5, cost = {gold = 252, wood = 24}, tags = {"melee"}, weapon = "weapon_108", upgrades = {2, 49, 44, 8}},
+		unit_62 = {name = "Unit 62", hp = 72, armor = 23, speed = 5.0, cost = {gold = 260, wood = 8}, tags = {"swarm", "armored"}, weapon = "weapon_46", upgrades = {5, 40, 1, 20, 18}},
+		unit_63 = {name = "Unit 63", hp = 527, armor = 24, speed = 4.75, cost = {gold = 88, wood = 7}, tags = {"ranged"}, weapon = "weapon_101", upgrades = {34, 40, 15, 4, 11, 26}},
+		unit_64 = {name = "Unit 64", hp = 845, armor = 29, speed = 8.25, cost = {gold = 62, wood = 21}, tags = {"boss", "air", "ground", "magic"}, weapon = "weapon_22", upgrades = {22, 23, 7}},
+		unit_65 = {name = "Unit 65", hp = 665, armor = 15, speed = 2.75, cost = {gold = 272, wood = 4}, tags = {"boss", "swarm", "air"}, weapon = "weapon_60", upgrades = {23, 43, 19, 30}},
+		unit_66 = {name = "Unit 66", hp = 269, armor = 2, speed = 7.0, cost = {gold = 20, wood = 34}, tags = {"armored"}, weapon = "weapon_63", upgrades = {12, 11, 10, 38, 45}},
+		unit_67 = {name = "Unit 67", hp = 613, armor = 13, speed = 7.25, cost = {gold = 229, wood = 63}, tags = {"melee", "armored", "swarm", "ranged"}, weapon = "weapon_44", upgrades = {14, 23, 25, 12}},
+		unit_68 = {name = "Unit 68", hp = 581, armor = 4, speed = 9.0, cost = {gold = 13, wood = 37}, tags = {"air"}, weapon = "weapon_14", upgrades = {17, 10, 8}},
+		unit_69 = {name = "Unit 69", hp = 835, armor = 22, speed = 7.75, cost = {gold = 149, wood = 70}, tags = {"ranged", "magic", "ground"}, weapon = "weapon_102", upgrades = {41, 35, 36, 33, 35}},
+		unit_70 = {name = "Unit 70", hp = 498, armor = 10, speed = 6.75, cost = {gold = 206, wood = 28}, tags = {"swarm", "armored", "ground", "air"}, weapon = "weapon_58", upgrades = {32, 10, 43, 42, 34}},
+		unit_71 = {name = "Unit 71", hp = 160, armor = 8, speed = 7.5, cost = {gold = 123, wood = 52}, tags = {"melee", "magic", "ground"}, weapon = "weapon_19", upgrades = {3, 46, 37}},
+		unit_72 = {name = "Unit 72", hp = 467, armor = 0, speed = 2.75, cost = {gold = 168, wood = 38}, tags = {"air", "ranged", "swarm", "melee"}, weapon = "weapon_45", upgrades = {24, 40, 49}},
+		unit_73 = {name = "Unit 73", hp = 616, armor = 12, speed = 6.0, cost = {gold = 129, wood = 30}, tags = {"ranged", "air"}, weapon = "weapon_98", upgrades = {9, 16, 14, 12, 25, 21}},
+		unit_74 = {name = "Unit 74", hp = 128, armor = 22, speed = 9.5, cost = {gold = 30, wood = 20}, tags = {"melee", "magic"}, weapon = "weapon_29", upgrades = {30, 28}},
+		unit_75 = {name = "Unit 75", hp = 138, armor = 28, speed = 7.5, cost = {gold = 60, wood = 30}, tags = {"magic", "air"}, weapon = "weapon_92", upgrades = {1, 50, 33, 38, 34}},
+		unit_76 = {name = "Unit 76", hp = 521, armor = 6, speed = 1.0, cost = {gold = 279, wood = 52}, tags = {"melee"}, weapon = "weapon_50", upgrades = {47, 19, 42, 42, 30, 49}},
+		unit_77 = {name = "Unit 77", hp = 125, armor = 13, speed = 9.75, cost = {gold = 268, wood = 50}, tags = {"ranged", "melee", "boss"}, weapon = "weapon_107", upgrades = {45, 36, 41, 49, 21, 20}},
+		unit_78 = {name = "Unit 78", hp = 250, armor = 21, speed = 7.5, cost = {gold = 129, wood = 32}, tags = {"ground", "air"}, weapon = "weapon_87", upgrades = {3, 18, 23, 21}},
+		unit_79 = {name = "Unit 79", hp = 490, armor = 10, speed = 9.0, cost = {gold = 56, wood = 19}, tags = {"ranged", "ground"}, weapon = "weapon_5", upgrades = {33, 49}},
+		unit_80 = {name = "Unit 80", hp = 614, armor = 15, speed = 1.0, cost = {gold = 79, wood = 29}, tags = {"ground", "swarm"}, weapon = "weapon_47", upgrades = {34, 38, 1, 28, 39}},
+		unit_81 = {name = "Unit 81", hp = 573, armor = 0, speed = 3.25, cost = {gold = 175, wood = 30}, tags = {"melee"}, weapon = "weapon_9", upgrades = {11, 29, 50, 32, 44}},
+		unit_82 = {name = "Unit 82", hp = 80, armor = 9, speed = 2.75, cost = {gold = 69, wood = 15}, tags = {"ranged"}, weapon = "weapon_27", upgrades = {23, 1, 7, 3}},
+		unit_83 = {name = "Unit 83", hp = 319, armor = 26, speed = 3.0, cost = {gold = 234, wood = 28}, tags = {"boss", "swarm", "ground", "magic"}, weapon = "weapon_106", upgrades = {4, 33, 23, 15, 18}},
+		unit_84 = {name = "Unit 84", hp = 740, armor = 2, speed = 9.0, cost = {gold = 24, wood = 2}, tags = {"air"}, weapon = "weapon_9", upgrades = {21, 27, 13}},
+		unit_85 = {name = "Unit 85", hp = 62, armor = 2, speed = 2.25, cost = {gold = 194, wood = 43}, tags = {"ground"}, weapon = "weapon_72", upgrades = {36, 24}},
+		unit_86 = {name = "Unit 86", hp = 204, armor = 8, speed = 2.0, cost = {gold = 108, wood = 2}, tags = {"ranged", "ground", "swarm"}, weapon = "weapon_61", upgrades = {14, 27, 22, 37, 16}},
+		unit_87 = {name = "Unit 87", hp = 617, armor = 11, speed = 4.75, cost = {gold = 278, wood = 70}, tags = {"magic", "armored", "ranged", "swarm"}, weapon = "weapon_6", upgrades = {21, 31}},
+		unit_88 = {name = "Unit 88", hp = 579, armor = 19, speed = 6.0, cost = {gold = 12, wood = 9}, tags = {"melee", "armored", "ground", "magic"}, weapon = "weapon_47", upgrades = {23, 3}},
+		unit_89 = {name = "Unit 89", hp = 887, armor = 17, speed = 4.0, cost = {gold = 9, wood = 20}, tags = {"armored", "magic", "melee", "boss"}, weapon = "weapon_98", upgrades = {28, 48, 44, 37, 12}},
+		unit_90 = {name = "Unit 90", hp = 259, armor = 24, speed = 2.75, cost = {gold = 84, wood = 12}, tags = {"air", "armored", "melee", "magic"}, weapon = "weapon_37", upgrades = {12, 35}},
+		unit_91 = {name = "Unit 91", hp = 236, armor = 3, speed = 3.0, cost = {gold = 186, wood = 81}, tags = {"melee"}, weapon = "weapon_6", upgrades = {49, 25, 24, 3, 28, 17}},
+		unit_92 = {name = "Unit 92", hp = 616, armor = 7, speed = 7.25, cost = {gold = 284, wood = 53}, tags = {"ranged", "magic", "armored"}, weapon = "weapon_33", upgrades = {47, 13, 48, 41, 27}},
+		unit_93 = {name = "Unit 93", hp = 847, armor = 15, speed = 4.25, cost = {gold = 17, wood = 69}, tags = {"melee"}, weapon = "weapon_8", upgrades = {36, 36, 1, 22, 40}},
+		unit_94 = {name = "Unit 94", hp = 245, armor = 10, speed = 4.0, cost = {gold = 36, wood = 9}, tags = {"air", "ground"}, weapon = "weapon_37", upgrades = {38, 25, 5, 24}},
+		unit_95 = {name = "Unit 95", hp = 701, armor = 20, speed = 7.25, cost = {gold = 34, wood = 73}, tags = {"swarm"}, weapon = "weapon_93", upgrades = {8, 39, 26, 49, 6, 14}},
+		unit_96 = {name = "Unit 96", hp = 145, armor = 23, speed = 2.25, cost = {gold = 38, wood = 51}, tags = {"melee", "ground"}, weapon = "weapon_32", upgrades = {8, 38}},
+		unit_97 = {name = "Unit 97", hp = 244, armor = 19, speed = 7.0, cost = {gold = 100, wood = 67}, tags = {"armored", "melee"}, weapon = "weapon_56", upgrades = {14, 30, 19, 1, 7}},
+		unit_98 = {name = "Unit 98", hp = 283, armor = 21, speed = 5.5, cost = {gold = 133, wood = 13}, tags = {"boss", "melee", "ground"}, weapon = "weapon_46", upgrades = {4, 34, 27}},
+		unit_99 = {name = "Unit 99", hp = 208, armor = 15, speed = 1.5, cost = {gold = 30, wood = 69}, tags = {"ground", "boss", "air"}, weapon = "weapon_31", upgrades = {46, 26}},
+		unit_100 = {name = "Unit 100", hp = 491, armor = 30, speed = 3.0, cost = {gold = 294, wood = 47}, tags = {"magic", "melee", "boss", "ground"}, weapon = "weapon_28", upgrades = {6, 6, 2, 6, 41}},
+		unit_101 = {name = "Unit 101", hp = 451, armor = 14, speed = 8.0, cost = {gold = 66, wood = 11}, tags = {"ranged", "air", "ground"}, weapon = "weapon_32", upgrades = {23, 50, 34, 42, 8, 35}},
+		unit_102 = {name = "Unit 102", hp = 117, armor = 9, speed = 7.25, cost = {gold = 300, wood = 9}, tags = {"armored", "boss", "magic", "ranged"}, weapon = "weapon_58", upgrades = {19, 21, 28, 34, 36, 16}},
+		unit_103 = {name = "Unit 103", hp = 734, armor = 26, speed = 7.5, cost = {gold = 125, wood = 69}, tags = {"ranged", "boss", "swarm", "melee"}, weapon = "weapon_35", upgrades = {36, 12}},
+		unit_104 = {name = "Unit 104", hp = 292, armor = 26, speed = 7.25, cost = {gold = 147, wood = 5}, tags = {"ground"}, weapon = "weapon_99", upgrades = {14, 8, 28, 10, 27, 50}},
+		unit_105 = {name = "Unit 105", hp = 459, armor = 24, speed = 2.25, cost = {gold = 145, wood = 68}, tags = {"magic", "armored", "melee", "boss"}, weapon = "weapon_9", upgrades = {28, 41, 18}},
+		unit_106 = {name = "Unit 106", hp = 367, armor = 27, speed = 8.0, cost = {gold = 171, wood = 88}, tags = {"magic", "melee", "armored"}, weapon = "weapon_42", upgrades = {5, 2, 28, 46}},
+		unit_107 = {name = "Unit 107", hp = 502, armor = 1, speed = 9.25, cost = {gold = 144, wood = 19}, tags = {"magic", "armored", "swarm"}, weapon = "weapon_111", upgrades = {2, 23, 38, 34}},
+		unit_108 = {name = "Unit 108", hp = 621, armor = 24, speed = 3.75, cost = {gold = 237, wood = 28}, tags = {"air"}, weapon = "weapon_87", upgrades = {30, 28, 50, 33, 29}},
+		unit_109 = {name = "Unit 109", hp = 844, armor = 14, speed = 1.75, cost = {gold = 11, wood = 51}, tags = {"swarm"}, weapon = "weapon_84", upgrades = {15, 12, 25, 31, 48, 48}},
+		unit_110 = {name = "Unit 110", hp = 607, armor = 23, speed = 8.25, cost = {gold = 204, wood = 10}, tags = {"swarm", "magic"}, weapon = "weapon_66", upgrades = {8, 21}},
+		unit_111 = {name = "Unit 111", hp = 503, armor = 20, speed = 7.5, cost = {gold = 9, wood = 0}, tags = {"armored"}, weapon = "weapon_4", upgrades = {47, 50}},
+		unit_112 = {name = "Unit 112", hp = 829, armor = 23, speed = 1.5, cost = {gold = 196, wood = 17}, tags = {"boss"}, weapon = "weapon_94", upgrades = {2, 23}},
+		unit_113 = {name = "Unit 113", hp = 271, armor = 11, speed = 6.25, cost = {gold = 206, wood = 76}, tags = {"melee", "swarm", "armored", "ranged"}, weapon = "weapon_7", upgrades = {50, 26}},
+		unit_114 = {name = "Unit 114", hp = 338, armor = 20, speed = 6.0, cost = {gold = 80, wood = 62}, tags = {"magic"}, weapon = "weapon_84", upgrades = {31, 43}},
+		unit_115 = {name = "Unit 115", hp = 587, armor = 2, speed = 3.0, cost = {gold = 296, wood = 24}, tags = {"air", "ground", "boss", "armored"}, weapon = "weapon_110", upgrades = {26, 39}},
+		unit_116 = {name = "Unit 116", hp = 422, armor = 23, speed = 9.5, cost = {gold = 222, wood = 8}, tags = {"air", "magic", "ranged"}, weapon = "weapon_70", upgrades = {2, 37}},
+		unit_117 = {name = "Unit 117", hp = 43, armor = 5, speed = 6.5, cost = {gold = 117, wood = 22}, tags = {"boss"}, weapon = "weapon_117", upgrades = {33, 45, 32, 37}},
+		unit_118 = {name = "Unit 118", hp = 790, armor = 16, speed = 7.5, cost = {gold = 146, wood = 28}, tags = {"melee", "armored", "magic", "boss"}, weapon = "weapon_53", upgrades = {27, 35, 8}},
+		unit_119 = {name = "Unit 119", hp = 370, armor = 7, speed = 7.5, cost = {gold = 261, wood = 83}, tags = {"magic", "air", "melee"}, weapon = "weapon_11", upgrades = {46, 12, 23, 25}},
+		unit_120 = {name = "Unit 120", hp = 237, armor = 1, speed = 6.75, cost = {gold = 24, wood = 83}, tags = {"swarm", "armored", "ground"}, weapon = "weapon_19", upgrades = {7, 22, 47, 46}},
+		unit_121 = {name = "Unit 121", hp = 295, armor = 30, speed = 7.0, cost = {gold = 34, wood = 49}, tags = {"ground", "ranged", "magic"}, weapon = "weapon_51", upgrades = {9, 18}},
+		unit_122 = {name = "Unit 122", hp = 268, armor = 14, speed = 9.5, cost = {gold = 61, wood = 88}, tags = {"armored", "boss"}, weapon = "weapon_82", upgrades = {46, 4, 42, 20, 35}},
+		unit_123 = {name = "Unit 123", hp = 789, armor = 26, speed = 1.0, cost = {gold = 154, wood = 9}, tags = {"ground", "melee"}, weapon = "weapon_29", upgrades = {25, 37, 31, 27, 2}},
+		unit_124 = {name = "Unit 124", hp = 358, armor = 20, speed = 6.5, cost = {gold = 159, wood = 3}, tags = {"melee", "boss"}, weapon = "weapon_116", upgrades = {36, 8, 43, 35, 33, 23}},
+		unit_125 = {name = "Unit 125", hp = 326, armor = 12, speed = 2.25, cost = {gold = 289, wood = 9}, tags = {"magic", "air", "ranged", "ground"}, weapon = "weapon_26", upgrades = {25, 44, 37}},
+		unit_126 = {name = "Unit 126", hp = 463, armor = 10, speed = 8.5, cost = {gold = 87, wood = 10}, tags = {"boss", "magic"}, weapon = "weapon_30", upgrades = {42, 47, 31, 26}},
+		unit_127 = {name = "Unit 127", hp = 372, armor = 6, speed = 8.0, cost = {gold = 252, wood = 3}, tags = {"melee", "swarm", "air", "armored"}, weapon = "weapon_82", upgrades = {28, 16}},
+		unit_128 = {name = "Unit 128", hp = 422, armor = 12, speed = 1.0, cost = {gold = 20, wood = 74}, tags = {"ground", "melee", "magic", "boss"}, weapon = "weapon_87", upgrades = {46, 21, 11, 2}},
+		unit_129 = {name = "Unit 129", hp = 297, armor = 15, speed = 6.25, cost = {gold = 52, wood = 81}, tags = {"boss", "melee", "magic"}, weapon = "weapon_9", upgrades = {35, 9, 10}},
+		unit_130 = {name = "Unit 130", hp = 121, armor = 29, speed = 7.0, cost = {gold = 177, wood = 71}, tags = {"air", "ranged"}, weapon = "weapon_36", upgrades = {40, 50, 45, 24, 36}},
+		unit_131 = {name = "Unit 131", hp = 334, armor = 30, speed = 3.25, cost = {gold = 15, wood = 52}, tags = {"ranged", "swarm", "air"}, weapon = "weapon_69", upgrades = {29, 34}},
+		unit_132 = {name = "Unit 132", hp = 50, armor = 21, speed = 2.25, cost = {gold = 163, wood = 22}, tags = {"swarm", "ranged", "boss"}, weapon = "weapon_7", upgrades = {39, 37}},
+		unit_133 = {name = "Unit 133", hp = 618, armor = 23, speed = 7.25, cost = {gold = 93, wood = 0}, tags = {"melee", "armored", "boss"}, weapon = "weapon_92", upgrades = {26, 49, 42, 39, 22, 44}},
+		unit_134 = {name = "Unit 134", hp = 99, armor = 3, speed = 2.0, cost = {gold = 220, wood = 47}, tags = {"magic", "ground", "swarm", "armored"}, weapon = "weapon_81", upgrades = {30, 6, 22, 23}},
+		unit_135 = {name = "Unit 135", hp = 382, armor = 9, speed = 8.0, cost = {gold = 64, wood = 78}, tags = {"ranged"}, weapon = "weapon_52", upgrades = {19, 47, 2, 29, 20}},
+		unit_136 = {name = "Unit 136", hp = 603, armor = 0, speed = 4.5, cost = {gold = 218, wood = 30}, tags = {"ground"}, weapon = "weapon_87", upgrades = {23, 30}},
+		unit_137 = {name = "Unit 137", hp = 518, armor = 5, speed = 6.0, cost = {gold = 298, wood = 23}, tags = {"melee", "magic", "armored", "ground"}, weapon = "weapon_75", upgrades = {37, 1, 27}},
+		unit_138 = {name = "Unit 138", hp = 209, armor = 17, speed = 4.0, cost = {gold = 31, wood = 27}, tags = {"melee", "swarm", "armored"}, weapon = "weapon_67", upgrades = {14, 33, 29, 7, 24, 45}},
+		unit_139 = {name = "Unit 139", hp = 883, armor = 19, speed = 6.5, cost = {gold = 276, wood = 7}, tags = {"armored", "magic"}, weapon = "weapon_102", upgrades = {34, 10, 4, 11, 4, 23}},
+		unit_140 = {name = "Unit 140", hp = 512, armor = 28, speed = 3.75, cost = {gold = 296, wood = 51}, tags = {"swarm", "ranged"}, weapon = "weapon_22", upgrades = {34, 7, 35}},
+		unit_141 = {name = "Unit 141", hp = 351, armor = 2, speed = 5.0, cost = {gold = 277, wood = 79}, tags = {"swarm"}, weapon = "weapon_52", upgrades = {7, 43, 48}},
+		unit_142 = {name = "Unit 142", hp = 163, armor = 22, speed = 4.5, cost = {gold = 96, wood = 62}, tags = {"ground"}, weapon = "weapon_14", upgrades = {50, 41, 33, 14}},
+		unit_143 = {name = "Unit 143", hp = 354, armor = 8, speed = 1.75, cost = {gold = 245, wood = 9}, tags = {"melee", "boss"}, weapon = "weapon_70", upgrades = {27, 2}},
+		unit_144 = {name = "Unit 144", hp = 782, armor = 8, speed = 2.75, cost = {gold = 43, wood = 54}, tags = {"ranged"}, weapon = "weapon_92", upgrades = {10, 4, 6, 36, 50}},
+		unit_145 = {name = "Unit 145", hp = 339, armor = 9, speed = 4.5, cost = {gold = 34, wood = 26}, tags = {"air", "melee", "ground", "magic"}, weapon = "weapon_23", upgrades = {26, 24}},
+		unit_146 = {name = "Unit 146", hp = 699, armor = 1, speed = 3.0, cost = {gold = 276, wood = 59}, tags = {"ground", "ranged", "air", "boss"}, weapon = "weapon_34", upgrades = {40, 28, 28, 3, 39, 30}},
+		unit_147 = {name = "Unit 147", hp = 890, armor = 16, speed = 2.0, cost = {gold = 122, wood = 40}, tags = {"ground"}, weapon = "weapon_3", upgrades = {2, 30, 16}},
+		unit_148 = {name = "Unit 148", hp = 800, armor = 26, speed = 7.0, cost = {gold = 197, wood = 30}, tags = {"swarm", "ground", "boss", "ranged"}, weapon = "weapon_3", upgrades = {23, 47, 37, 33, 34}},
+		unit_149 = {name = "Unit 149", hp = 245, armor = 5, speed = 4.25, cost = {gold = 162, wood = 82}, tags = {"ranged", "armored"}, weapon = "weapon_18", upgrades = {39, 47, 12}},
+		unit_150 = {name = "Unit 150", hp = 507, armor = 14, speed = 2.5, cost = {gold = 268, wood = 73}, tags = {"magic", "armored"}, weapon = "weapon_81", upgrades = {8, 18, 19, 29}},
+		unit_151 = {name = "Unit 151", hp = 49, armor = 27, speed = 7.25, cost = {gold = 80, wood = 72}, tags = {"magic", "boss"}, weapon = "weapon_96", upgrades = {3, 47, 7, 28}},
+		unit_152 = {name = "Unit 152", hp = 576, armor = 5, speed = 2.75, cost = {gold = 297, wood = 81}, tags = {"armored"}, weapon = "weapon_67", upgrades = {9, 29}},
+		unit_153 = {name = "Unit 153", hp = 277, armor = 12, speed = 8.0, cost = {gold = 138, wood = 77}, tags = {"swarm"}, weapon = "weapon_34", upgrades = {28, 7}},
+		unit_154 = {name = "Unit 154", hp = 483, armor = 23, speed = 1.75, cost = {gold = 84, wood = 9}, tags = {"air", "boss"}, weapon = "weapon_11", upgrades = {16, 35, 48, 10, 46}},
+		unit_155 = {name = "Unit 155", hp = 169, armor = 0, speed = 5.25, cost = {gold = 43, wood = 5}, tags = {"ground", "ranged", "melee"}, weapon = "weapon_71", upgrades = {24, 19, 20, 46, 28}},
+		unit_156 = {name = "Unit 156", hp = 835, armor = 17, speed = 5.75, cost = {gold = 74, wood = 74}, tags = {"ground", "air", "boss"}, weapon = "weapon_89", upgrades = {29, 21, 12}},
+		unit_157 = {name = "Unit 157", hp = 178, armor = 20, speed = 6.5, cost = {gold = 29, wood = 29}, tags = {"air", "armored", "ground"}, weapon = "weapon_46", upgrades = {16, 11, 24, 45, 3}},
+		unit_158 = {name = "Unit 158", hp = 471, armor = 8, speed = 9.0, cost = {gold = 30, wood = 42}, tags = {"melee", "ground"}, weapon = "weapon_29", upgrades = {31, 30}},
+		unit_159 = {name = "Unit 159", hp = 844, armor = 7, speed = 8.0, cost = {gold = 158, wood = 22}, tags = {"melee", "armored"}, weapon = "weapon_7", upgrades = {4, 44, 50, 26, 48, 48}},
+		unit_160 = {name = "Unit 160", hp = 309, armor = 24, speed = 2.75, cost = {gold = 154, wood = 45}, tags = {"boss", "magic", "armored", "melee"}, weapon = "weapon_17", upgrades = {36, 29, 23, 38}},
+		unit_161 = {name = "Unit 161", hp = 763, armor = 7, speed = 3.75, cost = {gold = 250, wood = 70}, tags = {"swarm", "ground", "air"}, weapon = "weapon_56", upgrades = {48, 25, 50}},
+		unit_162 = {name = "Unit 162", hp = 656, armor = 21, speed = 2.0, cost = {gold = 274, wood = 11}, tags = {"ranged", "air"}, weapon = "weapon_60", upgrades = {34, 44, 46, 22}},
+		unit_163 = {name = "Unit 163", hp = 616, armor = 28, speed = 8.75, cost = {gold = 244, wood = 20}, tags = {"magic", "ground", "armored"}, weapon = "weapon_48", upgrades = {27, 24, 5, 18, 45}},
+		unit_164 = {name = "Unit 164", hp = 293, armor = 11, speed = 4.75, cost = {gold = 41, wood = 57}, tags = {"armored"}, weapon = "weapon_81", upgrades = {9, 46, 21, 30}},
+		unit_165 = {name = "Unit 165", hp = 585, armor = 15, speed = 4.5, cost = {gold = 211, wood = 31}, tags = {"swarm", "boss", "ground", "air"}, weapon = "weapon_55", upgrades = {30, 13, 26, 18}},
+		unit_166 = {name = "Unit 166", hp = 348, armor = 18, speed = 7.5, cost = {gold = 40, wood = 40}, tags = {"armored", "magic", "boss"}, weapon = "weapon_61", upgrades = {16, 35, 16, 50}},
+		unit_167 = {name = "Unit 167", hp = 374, armor = 30, speed = 7.75, cost = {gold = 287, wood = 13}, tags = {"armored", "magic", "ground"}, weapon = "weapon_47", upgrades = {47, 10, 11, 10}},
+		unit_168 = {name = "Unit 168", hp = 180, armor = 7, speed = 6.25, cost = {gold = 270, wood = 55}, tags = {"melee"}, weapon = "weapon_38", upgrades = {5, 42}},
+		unit_169 = {name = "Unit 169", hp = 492, armor = 24, speed = 6.25, cost = {gold = 164, wood = 23}, tags = {"armored"}, weapon = "weapon_65", upgrades = {25, 50}},
+		unit_170 = {name = "Unit 170", hp = 69, armor = 3, speed = 7.75, cost = {gold = 166, wood = 20}, tags = {"air", "swarm", "boss", "melee"}, weapon = "weapon_51", upgrades = {28, 39, 4, 40, 16}},
+		unit_171 = {name = "Unit 171", hp = 51, armor = 15, speed = 7.75, cost = {gold = 14, wood = 34}, tags = {"air", "magic", "boss", "melee"}, weapon = "weapon_105", upgrades = {41, 37, 24, 6, 21, 31}},
+		unit_172 = {name = "Unit 172", hp = 183, armor = 23, speed = 8.75, cost = {gold = 192, wood = 78}, tags = {"armored", "ground", "swarm"}, weapon = "weapon_4", upgrades = {43, 38, 34}},
+		unit_173 = {name = "Unit 173", hp = 639, armor = 21, speed = 7.25, cost = {gold = 297, wood = 34}, tags = {"armored", "swarm"}, weapon = "weapon_79", upgrades = {38, 13, 6}},
+		unit_174 = {name = "Unit 174", hp = 742, armor = 28, speed = 3.0, cost = {gold = 67, wood = 60}, tags = {"armored"}, weapon = "weapon_66", upgrades = {36, 1, 45, 1, 9, 7}},
+		unit_175 = {name = "Unit 175", hp = 669, armor = 14, speed = 3.5, cost = {gold = 178, wood = 4}, tags = {"armored", "ranged", "magic", "swarm"}, weapon = "weapon_66", upgrades = {19, 22}},
+		unit_176 = {name = "Unit 176", hp = 533, armor = 19, speed = 1.75, cost = {gold = 206, wood = 89}, tags = {"air"}, weapon = "weapon_9", upgrades = {37, 45, 45, 4, 19}},
+		unit_177 = {name = "Unit 177", hp = 579, armor = 10, speed = 2.75, cost = {gold = 173, wood = 89}, tags = {"melee"}, weapon = "weapon_105", upgrades = {38, 48, 28}},
+		unit_178 = {name = "Unit 178", hp = 328, armor = 4, speed = 6.5, cost = {gold = 247, wood = 77}, tags = {"boss", "ranged", "swarm", "magic"}, weapon = "weapon_7", upgrades = {43, 44, 28, 35}},
+		unit_179 = {name = "Unit 179", hp = 622, armor = 19, speed = 7.25, cost = {gold = 95, wood = 28}, tags = {"ranged", "ground"}, weapon = "weapon_106", upgrades = {39, 6, 26, 19, 23}},
+		unit_180 = {name = "Unit 180", hp = 492, armor = 9, speed = 2.0, cost = {gold = 47, wood = 8}, tags = {"armored"}, weapon = "weapon_76", upgrades = {36, 4, 3, 44, 41, 13}},
+		unit_181 = {name = "Unit 181", hp = 877, armor = 21, speed = 1.75, cost = {gold = 124, wood = 42}, tags = {"ground", "air", "melee"}, weapon = "weapon_86", upgrades = {18, 22, 36, 6, 41, 43}},
+		unit_182 = {name = "Unit 182", hp = 396, armor = 20, speed = 2.25, cost = {gold = 215, wood = 69}, tags = {"swarm", "ranged", "melee", "air"}, weapon = "weapon_8", upgrades = {15, 38, 13, 32}},
+		unit_183 = {name = "Unit 183", hp = 545, armor = 12, speed = 4.25, cost = {gold = 34, wood = 87}, tags = {"melee"}, weapon = "weapon_107", upgrades = {4, 33, 3}},
+		unit_184 = {name = "Unit 184", hp = 451, armor = 20, speed = 4.5, cost = {gold = 198, wood = 65}, tags = {"melee", "boss"}, weapon = "weapon_34", upgrades = {34, 32, 14}},
+		unit_185 = {name = "Unit 185", hp = 331, armor = 2, speed = 7.75, cost = {gold = 22, wood = 34}, tags = {"ranged", "ground"}, weapon = "weapon_23", upgrades = {27, 1, 13, 12}},
+		unit_186 = {name = "Unit 186", hp = 744, armor = 17, speed = 7.0, cost = {gold = 199, wood = 87}, tags = {"swarm"}, weapon = "weapon_115", upgrades = {24, 41, 12, 50, 6, 10}},
+		unit_187 = {name = "Unit 187", hp = 763, armor = 9, speed = 6.0, cost = {gold = 103, wood = 79}, tags = {"ground"}, weapon = "weapon_13", upgrades = {8, 15, 39}},
+		unit_188 = {name = "Unit 188", hp = 216, armor = 4, speed = 7.5, cost = {gold = 200, wood = 10}, tags = {"melee", "ranged", "armored", "swarm"}, weapon = "weapon_66", upgrades = {46, 3, 18, 8, 31}},
+		unit_189 = {name = "Unit 189", hp = 356, armor = 12, speed = 4.75, cost = {gold = 27, wood = 88}, tags = {"magic", "swarm"}, weapon = "weapon_38", upgrades = {15, 10}},
+		unit_190 = {name = "Unit 190", hp = 815, armor = 30, speed = 4.5, cost = {gold = 89, wood = 29}, tags = {"ranged", "magic"}, weapon = "weapon_51", upgrades = {25, 41, 8}},
+		unit_191 = {name = "Unit 191", hp = 479, armor = 26, speed = 10.0, cost = {gold = 68, wood = 41}, tags = {"ranged", "swarm", "air"}, weapon = "weapon_66", upgrades = {21, 14, 1, 37, 35}},
+		unit_192 = {name = "Unit 192", hp = 667, armor = 9, speed = 6.5, cost = {gold = 177, wood = 16}, tags = {"magic"}, weapon = "weapon_97", upgrades = {5, 15, 44, 32}},
+		unit_193 = {name = "Unit 193", hp = 675, armor = 1, speed = 3.25, cost = {gold = 27, wood = 88}, tags = {"ground"}, weapon = "weapon_62", upgrades = {12, 38, 26}},
+		unit_194 = {name = "Unit 194", hp = 94, armor = 28, speed = 5.5, cost = {gold = 213, wood = 5}, tags = {"swarm", "armored", "boss"}, weapon = "weapon_2", upgrades = {16, 16, 28, 2, 39}},
+		unit_195 = {name = "Unit 195", hp = 874, armor = 11, speed = 4.25, cost = {gold = 41, wood = 29}, tags = {"boss", "melee", "ground", "swarm"}, weapon = "weapon_105", upgrades = {40, 9, 3, 9}},
+		unit_196 = {name = "Unit 196", hp = 153, armor = 23, speed = 6.5, cost = {gold = 86, wood = 73}, tags = {"air", "ranged"}, weapon = "weapon_118", upgrades = {38, 43, 20, 9, 31, 38}},
+		unit_197 = {name = "Unit 197", hp = 195, armor = 10, speed = 6.25, cost = {gold = 10, wood = 14}, tags = {"air", "ranged", "boss"}, weapon = "weapon_79", upgrades = {1, 39, 49, 33, 24}},
+		unit_198 = {name = "Unit 198", hp = 299, armor = 18, speed = 8.75, cost = {gold = 39, wood = 69}, tags = {"air", "armored"}, weapon = "weapon_71", upgrades = {7, 18, 12, 13, 30, 31}},
+		unit_199 = {name = "Unit 199", hp = 260, armor = 12, speed = 8.0, cost = {gold = 121, wood = 9}, tags = {"ranged", "boss", "armored"}, weapon = "weapon_59", upgrades = {45, 11, 23, 15, 44}},
+		unit_200 = {name = "Unit 200", hp = 182, armor = 28, speed = 5.0, cost = {gold = 225, wood = 25}, tags = {"boss"}, weapon = "weapon_80", upgrades = {4, 22, 26, 45, 8}},
+		unit_201 = {name = "Unit 201", hp = 182, armor = 24, speed = 8.25, cost = {gold = 40, wood = 88}, tags = {"air", "swarm", "boss", "ground"}, weapon = "weapon_21", upgrades = {10, 35, 44}},
+		unit_202 = {name = "Unit 202", hp = 231, armor = 13, speed = 6.75, cost = {gold = 27, wood = 48}, tags = {"ranged"}, weapon = "weapon_67", upgrades = {39, 19, 28, 24, 31}},
+		unit_203 = {name = "Unit 203", hp = 557, armor = 6, speed = 1.0, cost = {gold = 76, wood = 45}, tags = {"magic", "melee"}, weapon = "weapon_71", upgrades = {35, 33}},
+		unit_204 = {name = "Unit 204", hp = 262, armor = 24, speed = 2.25, cost = {gold = 195, wood = 38}, tags = {"swarm", "air", "melee"}, weapon = "weapon_102", upgrades = {47, 8, 14}},
+		unit_205 = {name = "Unit 205", hp = 356, armor = 23, speed = 8.25, cost = {gold = 203, wood = 75}, tags = {"armored"}, weapon = "weapon_20", upgrades = {22, 46, 47}},
+		unit_206 = {name = "Unit 206", hp = 78, armor = 14, speed = 1.75, cost = {gold = 218, wood = 32}, tags = {"boss", "armored", "swarm", "melee"}, weapon = "weapon_11", upgrades = {4, 48, 15, 38, 12}},
+		unit_207 = {name = "Unit 207", hp = 141, armor = 0, speed = 5.5, cost = {gold = 151, wood = 41}, tags = {"armored", "magic", "ranged"}, weapon = "weapon_52", upgrades = {18, 40, 41, 45, 6}},
+		unit_208 = {name = "Unit 208", hp = 519, armor = 5, speed = 5.5, cost = {gold = 18, wood = 4}, tags = {"ranged"}, weapon = "weapon_23", upgrades = {50, 24, 7}},
+		unit_209 = {name = "Unit 209", hp = 509, armor = 22, speed = 9.75, cost = {gold = 272, wood = 74}, tags = {"ranged", "melee", "armored", "magic"}, weapon = "weapon_65", upgrades = {28, 12, 31, 48, 27}},
+		unit_210 = {name = "Unit 210", hp = 493, armor = 6, speed = 6.75, cost = {gold = 273, wood = 50}, tags = {"melee", "boss"}, weapon = "weapon_80", upgrades = {30, 9, 8, 26, 41, 42}},
+		unit_211 = {name = "Unit 211", hp = 166, armor = 18, speed = 9.5, cost = {gold = 82, wood = 42}, tags = {"boss", "swarm", "ground"}, weapon = "weapon_77", upgrades = {15, 50, 29, 42}},
+		unit_212 = {name = "Unit 212", hp = 882, armor = 15, speed = 6.0, cost = {gold = 238, wood = 42}, tags = {"swarm", "ranged"}, weapon = "weapon_101", upgrades = {19, 47, 38, 47, 25}},
+		unit_213 = {name = "Unit 213", hp = 783, armor = 2, speed = 7.5, cost = {gold = 164, wood = 5}, tags = {"ground", "ranged", "boss", "air"}, weapon = "weapon_32", upgrades = {50, 45, 44, 11, 10}},
+		unit_214 = {name = "Unit 214", hp = 572, armor = 2, speed = 4.25, cost = {gold = 288, wood = 86}, tags = {"air", "armored", "swarm", "ground"}, weapon = "weapon_37", upgrades = {9, 42, 2, 29, 42}},
+		unit_215 = {name = "Unit 215", hp = 378, armor = 28, speed = 4.0, cost = {gold = 294, wood = 68}, tags = {"armored", "ground", "boss", "magic"}, weapon = "weapon_46", upgrades = {8, 32}},
+		unit_216 = {name = "Unit 216", hp = 710, armor = 16, speed = 3.0, cost = {gold = 159, wood = 40}, tags = {"boss", "ground"}, weapon = "weapon_72", upgrades = {15, 30, 29, 4}},
+		unit_217 = {name = "Unit 217", hp = 811, armor = 22, speed = 10.0, cost = {gold = 96, wood = 13}, tags = {"magic", "swarm", "melee", "ranged"}, weapon = "weapon_83", upgrades = {9, 26, 27, 31}},
+		unit_218 = {name = "Unit 218", hp = 765, armor = 1, speed = 1.75, cost = {gold = 134, wood = 21}, tags = {"ground", "melee", "magic"}, weapon = "weapon_11", upgrades = {33, 16, 12}},
+		unit_219 = {name = "Unit 219", hp = 781, armor = 5, speed = 7.5, cost = {gold = 172, wood = 55}, tags = {"swarm", "air"}, weapon = "weapon_50", upgrades = {32, 16, 19, 29}},
+		unit_220 = {name = "Unit 220", hp = 648, armor = 30, speed = 8.0, cost = {gold = 296, wood = 3}, tags = {"ground", "swarm", "air"}, weapon = "weapon_0", upgrades = {19, 36, 34}},
+		unit_221 = {name = "Unit 221", hp = 155, armor = 23, speed = 6.5, cost = {gold = 263, wood = 0}, tags = {"ground", "air", "swarm"}, weapon = "weapon_5", upgrades = {47, 43}},
+		unit_222 = {name = "Unit 222", hp = 665, armor = 21, speed = 8.75, cost = {gold = 191, wood = 25}, tags = {"magic", "ranged", "ground"}, weapon = "weapon_87", upgrades = {8, 50, 32, 22, 36}},
+		unit_223 = {name = "Unit 223", hp = 496, armor = 2, speed = 10.0, cost = {gold = 256, wood = 60}, tags = {"melee", "armored", "swarm", "ranged"}, weapon = "weapon_56", upgrades = {21, 26, 40, 7, 20}},
+		unit_224 = {name = "Unit 224", hp = 263, armor = 18, speed = 3.25, cost = {gold = 150, wood = 79}, tags = {"swarm"}, weapon = "weapon_87", upgrades = {9, 8}},
+		unit_225 = {name = "Unit 225", hp = 778, armor = 11, speed = 6.5, cost = {gold = 6, wood = 4}, tags = {"armored", "magic", "boss", "ground"}, weapon = "weapon_14", upgrades = {22, 36, 31}},
+		unit_226 = {name = "Unit 226", hp = 666, armor = 13, speed = 1.0, cost = {gold = 283, wood = 34}, tags = {"ground", "magic", "armored"}, weapon = "weapon_17", upgrades = {27, 28}},
+		unit_227 = {name = "Unit 227", hp = 470, armor = 1, speed = 1.75, cost = {gold = 269, wood = 6}, tags = {"ranged", "armored", "boss"}, weapon = "weapon_63", upgrades = {22, 29, 1, 42}},
+		unit_228 = {name = "Unit 228", hp = 633, armor = 30, speed = 9.25, cost = {gold = 234, wood = 22}, tags = {"melee", "magic", "ground", "swarm"}, weapon = "weapon_94", upgrades = {24, 26, 5, 9, 21}},
+		unit_229 = {name = "Unit 229", hp = 829, armor = 0, speed = 3.25, cost = {gold = 200, wood = 12}, tags = {"boss", "swarm", "air"}, weapon = "weapon_51", upgrades = {12, 5}},
+		unit_230 = {name = "Unit 230", hp = 855, armor = 17, speed = 9.5, cost = {gold = 229, wood = 36}, tags = {"melee", "ground", "armored", "swarm"}, weapon = "weapon_97", upgrades = {40, 37, 38}},
+		unit_231 = {name = "Unit 231", hp = 770, armor = 27, speed = 9.25, cost = {gold = 30, wood = 35}, tags = {"air"}, weapon = "weapon_20", upgrades = {27, 33, 6, 44, 21}},
+		unit_232 = {name = "Unit 232", hp = 479, armor = 20, speed = 5.75, cost = {gold = 145, wood = 76}, tags = {"melee", "swarm", "magic", "armored"}, weapon = "weapon_45", upgrades = {8, 46, 14}},
+		unit_233 = {name = "Unit 233", hp = 190, armor = 24, speed = 8.25, cost = {gold = 95, wood = 45}, tags = {"ranged", "melee", "armored", "air"}, weapon = "weapon_67", upgrades = {27, 45, 26, 26}},
+		unit_234 = {name = "Unit 234", hp = 713, armor = 2, speed = 5.0, cost = {gold = 278, wood = 62}, tags = {"swarm"}, weapon = "weapon_90", upgrades = {46, 41, 45}},
+		unit_235 = {name = "Unit 235", hp = 547, armor = 25, speed = 6.75, cost = {gold = 19, wood = 38}, tags = {"ground", "melee", "armored", "magic"}, weapon = "weapon_91", upgrades = {14, 36, 19, 50, 26}},
+		unit_236 = {name = "Unit 236", hp = 749, armor = 12, speed = 4.75, cost = {gold = 10, wood = 2}, tags = {"ranged", "air", "swarm", "melee"}, weapon = "weapon_119", upgrades = {26, 15, 11}},
+		unit_237 = {name = "Unit 237", hp = 356, armor = 19, speed = 8.75, cost = {gold = 45, wood = 69}, tags = {"swarm"}, weapon = "weapon_102", upgrades = {50, 23, 35}},
+		unit_238 = {name = "Unit 238", hp = 338, armor = 23, speed = 5.0, cost = {gold = 256, wood = 5}, tags = {"ground", "boss"}, weapon = "weapon_33", upgrades = {25, 12, 9, 46}},
+		unit_239 = {name = "Unit 239", hp = 777, armor = 28, speed = 2.0, cost = {gold = 152, wood = 61}, tags = {"melee", "air", "armored", "boss"}, weapon = "weapon_27", upgrades = {46, 15, 11, 30, 21}},
+		unit_240 = {name = "Unit 240", hp = 247, armor = 18, speed = 9.75, cost = {gold = 249, wood = 8}, tags = {"magic"}, weapon = "weapon_98", upgrades = {18, 1, 40, 48, 6, 29}},
+		unit_241 = {name = "Unit 241", hp = 749, armor = 0, speed = 9.5, cost = {gold = 136, wood = 90}, tags = {"magic", "air", "melee"}, weapon = "weapon_28", upgrades = {8, 8, 13, 43, 15, 1}},
+		unit_242 = {name = "Unit 242", hp = 888, armor = 7, speed = 7.75, cost = {gold = 20, wood = 52}, tags = {"swarm"}, weapon = "weapon_11", upgrades = {33, 17, 21, 36}},
+		unit_243 = {name = "Unit 243", hp = 496, armor = 11, speed = 4.5, cost = {gold = 41, wood = 72}, tags = {"ranged"}, weapon = "weapon_16", upgrades = {42, 13}},
+		unit_244 = {name = "Unit 244", hp = 857, armor = 9, speed = 9.75, cost = {gold = 128, wood = 25}, tags = {"melee", "air", "swarm"}, weapon = "weapon_2", upgrades = {33, 38}},
+		unit_245 = {name = "Unit 245", hp = 206, armor = 0, speed = 9.75, cost = {gold = 234, wood = 52}, tags = {"melee", "armored", "ranged"}, weapon = "weapon_35", upgrades = {23, 12, 13, 7}},
+		unit_246 = {name = "Unit 246", hp = 699, armor = 30, speed = 6.5, cost = {gold = 8, wood = 31}, tags = {"melee", "armored"}, weapon = "weapon_7", upgrades = {38, 24, 2, 31}},
+		unit_247 = {name = "Unit 247", hp = 839, armor = 10, speed = 4.25, cost = {gold = 103, wood = 13}, tags = {"swarm", "ranged", "air"}, weapon = "weapon_58", upgrades = {12, 7}},
+		unit_248 = {name = "Unit 248", hp = 542, armor = 24, speed = 2.0, cost = {gold = 38, wood = 20}, tags = {"armored", "ground", "magic"}, weapon = "weapon_3", upgrades = {33, 42, 41, 39}},
+		unit_249 = {name = "Unit 249", hp = 555, armor = 4, speed = 1.25, cost = {gold = 233, wood = 13}, tags = {"air", "ground", "boss"}, weapon = "weapon_87", upgrades = {27, 45, 21}},
+		unit_250 = {name = "Unit 250", hp = 781, armor = 6, speed = 10.0, cost = {gold = 285, wood = 71}, tags = {"magic", "air", "ground", "melee"}, weapon = "weapon_110", upgrades = {27, 23, 49, 48}},
+		unit_251 = {name = "Unit 251", hp = 565, armor = 17, speed = 1.0, cost = {gold = 81, wood = 39}, tags = {"boss", "swarm"}, weapon = "weapon_86", upgrades = {5, 18}},
+		unit_252 = {name = "Unit 252", hp = 287, armor = 30, speed = 9.0, cost = {gold = 215, wood = 65}, tags = {"armored", "magic"}, weapon = "weapon_56", upgrades = {15, 15, 26, 41}},
+		unit_253 = {name = "Unit 253", hp = 891, armor = 16, speed = 9.75, cost = {gold = 84, wood = 48}, tags = {"melee", "ranged"}, weapon = "weapon_1", upgrades = {36, 38}},
+		unit_254 = {name = "Unit 254", hp = 203, armor = 0, speed = 8.5, cost = {gold = 109, wood = 87}, tags = {"armored"}, weapon = "weapon_13", upgrades = {41, 34, 48, 2, 9}},
+		unit_255 = {name = "Unit 255", hp = 665, armor = 9, speed = 6.75, cost = {gold = 142, wood = 86}, tags = {"armored", "boss"}, weapon = "weapon_115", upgrades = {42, 23, 47, 13, 41, 1}},
+		unit_256 = {name = "Unit 256", hp = 380, armor = 7, speed = 2.75, cost = {gold = 101, wood = 62}, tags = {"swarm", "melee", "ground", "boss"}, weapon = "weapon_91", upgrades = {45, 45, 14, 26}},
+		unit_257 = {name = "Unit 257", hp = 765, armor = 16, speed = 5.75, cost = {gold = 60, wood = 61}, tags = {"boss", "magic", "air", "ranged"}, weapon = "weapon_90", upgrades = {49, 13, 12, 31, 34}},
+		unit_258 = {name = "Unit 258", hp = 689, armor = 8, speed = 3.0, cost = {gold = 285, wood = 41}, tags = {"boss", "ranged"}, weapon = "weapon_56", upgrades = {37, 5, 4, 49, 17, 25}},
+		unit_259 = {name = "Unit 259", hp = 559, armor = 13, speed = 10.0, cost = {gold = 26, wood = 40}, tags = {"boss"}, weapon = "weapon_4", upgrades = {7, 35, 29}},
+		unit_260 = {name = "Unit 260", hp = 813, armor = 1, speed = 6.5, cost = {gold = 139, wood = 59}, tags = {"magic"}, weapon = "weapon_99", upgrades = {33, 50, 47, 42}},
+		unit_261 = {name = "Unit 261", hp = 516, armor = 16, speed = 7.75, cost = {gold = 216, wood = 19}, tags = {"ranged", "boss"}, weapon = "weapon_62", upgrades = {8, 30, 30, 35, 48, 31}},
+		unit_262 = {name = "Unit 262", hp = 567, armor = 13, speed = 4.5, cost = {gold = 189, wood = 54}, tags = {"armored", "ranged", "ground"}, weapon = "weapon_74", upgrades = {21, 2, 33, 42}},
+		unit_263 = {name = "Unit 263", hp = 402, armor = 6, speed = 1.75, cost = {gold = 245, wood = 8}, tags = {"magic", "melee", "ranged"}, weapon = "weapon_110", upgrades = {11, 41}},
+		unit_264 = {name = "Unit 264", hp = 823, armor = 25, speed = 5.75, cost = {gold = 242, wood = 16}, tags = {"melee"}, weapon = "weapon_29", upgrades = {22, 40, 4}},
+		unit_265 = {name = "Unit 265", hp = 615, armor = 24, speed = 1.75, cost = {gold = 95, wood = 20}, tags = {"air"}, weapon = "weapon_87", upgrades = {49, 50, 16}},
+		unit_266 = {name = "Unit 266", hp = 314, armor = 8, speed = 4.75, cost = {gold = 245, wood = 23}, tags = {"ranged"}, weapon = "weapon_104", upgrades = {9, 12, 31}},
+		unit_267 = {name = "Unit 267", hp = 899, armor = 11, speed = 3.25, cost = {gold = 34, wood = 20}, tags = {"boss", "melee"}, weapon = "weapon_71", upgrades = {31, 8}},
+		unit_268 = {name = "Unit 268", hp = 272, armor = 27, speed = 2.5, cost = {gold = 48, wood = 36}, tags = {"armored", "magic", "ground"}, weapon = "weapon_19", upgrades = {13, 48}},
+		unit_269 = {name = "Unit 269", hp = 895, armor = 27, speed = 6.25, cost = {gold = 81, wood = 36}, tags = {"armored", "magic", "ground"}, weapon = "weapon_92", upgrades = {48, 48, 42, 11, 9}},
+		unit_270 = {name = "Unit 270", hp = 183, armor = 20, speed = 6.0, cost = {gold = 215, wood = 64}, tags = {"air", "melee", "swarm", "ranged"}, weapon = "weapon_28", upgrades = {30, 21, 9, 10}},
+		unit_271 = {name = "Unit 271", hp = 267, armor = 27, speed = 1.75, cost = {gold = 145, wood = 24}, tags = {"boss", "swarm", "ground"}, weapon = "weapon_106", upgrades = {11, 36, 49}},
+		unit_272 = {name = "Unit 272", hp = 869, armor = 24, speed = 7.25, cost = {gold = 140, wood = 18}, tags = {"armored", "ground"}, weapon = "weapon_115", upgrades = {38, 1, 5, 33, 26}},
+		unit_273 = {name = "Unit 273", hp = 230, armor = 9, speed = 2.75, cost = {gold = 108, wood = 10}, tags = {"melee", "ground", "swarm"}, weapon = "weapon_87", upgrades = {22, 25, 14}},
+		unit_274 = {name = "Unit 274", hp = 895, armor = 30, speed = 9.0, cost = {gold = 122, wood = 50}, tags = {"boss", "melee", "swarm", "air"}, weapon = "weapon_104", upgrades = {36, 8, 26, 21, 44}},
+		unit_275 = {name = "Unit 275", hp = 356, armor = 15, speed = 1.25, cost = {gold = 229, wood = 81}, tags = {"swarm"}, weapon = "weapon_82", upgrades = {23, 17}},
+		unit_276 = {name = "Unit 276", hp = 512, armor = 30, speed = 1.0, cost = {gold = 253, wood = 64}, tags = {"swarm", "melee"}, weapon = "weapon_69", upgrades = {24, 36, 45, 23, 20}},
+		unit_277 = {name = "Unit 277", hp = 290, armor = 20, speed = 4.25, cost = {gold = 288, wood = 18}, tags = {"melee"}, weapon = "weapon_2", upgrades = {50, 1, 36}},
+		unit_278 = {name = "Unit 278", hp = 773, armor = 29, speed = 6.75, cost = {gold = 85, wood = 26}, tags = {"ground"}, weapon = "weapon_113", upgrades = {49, 28, 10}},
+		unit_279 = {name = "Unit 279", hp = 255, armor = 30, speed = 1.75, cost = {gold = 206, wood = 26}, tags = {"boss", "armored", "ground", "ranged"}, weapon = "weapon_71", upgrades = {37, 27}},
+		unit_280 = {name = "Unit 280", hp = 156, armor = 30, speed = 6.75, cost = {gold = 14, wood = 11}, tags = {"magic"}, weapon = "weapon_100", upgrades = {50, 31, 44}},
+		unit_281 = {name = "Unit 281", hp = 635, armor = 15, speed = 3.5, cost = {gold = 213, wood = 0}, tags = {"air"}, weapon = "weapon_23", upgrades = {30, 50, 38}},
+		unit_282 = {name = "Unit 282", hp = 531, armor = 0, speed = 7.75, cost = {gold = 198, wood = 6}, tags = {"boss", "ranged"}, weapon = "weapon_74", upgrades = {20, 43}},
+		unit_283 = {name = "Unit 283", hp = 753, armor = 10, speed = 1.75, cost = {gold = 293, wood = 14}, tags = {"swarm", "air"}, weapon = "weapon_34", upgrades = {37, 45, 24}},
+		unit_284 = {name = "Unit 284", hp = 263, armor = 8, speed = 1.0, cost = {gold = 15, wood = 25}, tags = {"boss"}, weapon = "weapon_92", upgrades = {42, 3, 41}},
+		unit_285 = {name = "Unit 285", hp = 716, armor = 19, speed = 10.0, cost = {gold = 34, wood = 80}, tags = {"melee"}, weapon = "weapon_16", upgrades = {35, 15, 10}},
+		unit_286 = {name = "Unit 286", hp = 196, armor = 25, speed = 9.75, cost = {gold = 95, wood = 50}, tags = {"ranged"}, weapon = "weapon_33", upgrades = {38, 44, 2}},
+		unit_287 = {name = "Unit 287", hp = 797, armor = 3, speed = 10.0, cost = {gold = 251, wood = 71}, tags = {"magic", "air", "ranged", "swarm"}, weapon = "weapon_19", upgrades = {17, 49, 28, 22, 17, 11}},
+		unit_288 = {name = "Unit 288", hp = 43, armor = 5, speed = 6.5, cost = {gold = 21, wood = 51}, tags = {"armored", "melee", "boss"}, weapon = "weapon_89", upgrades = {6, 18, 43, 5, 30}},
+		unit_289 = {name = "Unit 289", hp = 647, armor = 0, speed = 2.25, cost = {gold = 295, wood = 31}, tags = {"ground", "magic", "boss"}, weapon = "weapon_100", upgrades = {40, 48, 22, 9, 23}},
+		unit_290 = {name = "Unit 290", hp = 570, armor = 28, speed = 1.25, cost = {gold = 167, wood = 0}, tags = {"swarm", "boss", "melee", "armored"}, weapon = "weapon_112", upgrades = {7, 23, 26, 12}},
+		unit_291 = {name = "Unit 291", hp = 575, armor = 13, speed = 1.0, cost = {gold = 273, wood = 11}, tags = {"ground", "melee", "swarm", "magic"}, weapon = "weapon_61", upgrades = {34, 17, 1, 46, 4}},
+		unit_292 = {name = "Unit 292", hp = 303, armor = 16, speed = 1.25, cost = {gold = 79, wood = 23}, tags = {"armored", "air", "boss"}, weapon = "weapon_102", upgrades = {34, 29, 48, 19, 35}},
+		unit_293 = {name = "Unit 293", hp = 370, armor = 4, speed = 9.0, cost = {gold = 200, wood = 82}, tags = {"magic", "ground"}, weapon = "weapon_6", upgrades = {46, 23, 9, 37}},
+		unit_294 = {name = "Unit 294", hp = 684, armor = 28, speed = 8.5, cost = {gold = 209, wood = 64}, tags = {"boss"}, weapon = "weapon_88", upgrades = {36, 28, 13}},
+		unit_295 = {name = "Unit 295", hp = 368, armor = 15, speed = 8.25, cost = {gold = 194, wood = 22}, tags = {"ranged", "magic", "melee", "swarm"}, weapon = "weapon_37", upgrades = {2, 40, 35, 25, 29}},
+		unit_296 = {name = "Unit 296", hp = 224, armor = 26, speed = 6.75, cost = {gold = 109, wood = 11}, tags = {"ranged", "ground", "armored"}, weapon = "weapon_96", upgrades = {24, 43, 17, 33, 17, 15}},
+		unit_297 = {name = "Unit 297", hp = 782, armor = 7, speed = 1.25, cost = {gold = 160, wood = 84}, tags = {"air", "ranged"}, weapon = "weapon_88", upgrades = {15, 42, 23}},
+		unit_298 = {name = "Unit 298", hp = 476, armor = 21, speed = 5.75, cost = {gold = 102, wood = 35}, tags = {"swarm", "air", "melee", "ground"}, weapon = "weapon_52", upgrades = {45, 49, 5, 42, 22, 3}},
+		unit_299 = {name = "Unit 299", hp = 848, armor = 29, speed = 3.75, cost = {gold = 146, wood = 45}, tags = {"ranged"}, weapon = "weapon_99", upgrades = {38, 18, 12, 8, 31, 40}},
+		unit_300 = {name = "Unit 300", hp = 402, armor = 9, speed = 4.25, cost = {gold = 31, wood = 50}, tags = {"air", "ranged"}, weapon = "weapon_110", upgrades = {45, 32}},
+		unit_301 = {name = "Unit 301", hp = 114, armor = 2, speed = 8.75, cost = {gold = 61, wood = 15}, tags = {"ground"}, weapon = "weapon_106", upgrades = {32, 4, 25, 44}},
+		unit_302 = {name = "Unit 302", hp = 288, armor = 28, speed = 5.25, cost = {gold = 33, wood = 12}, tags = {"boss", "armored", "swarm", "magic"}, weapon = "weapon_21", upgrades = {14, 30, 39, 19, 46}},
+		unit_303 = {name = "Unit 303", hp = 459, armor = 6, speed = 2.0, cost = {gold = 200, wood = 28}, tags = {"air", "melee", "armored"}, weapon = "weapon_114", upgrades = {24, 20, 48, 2}},
+		unit_304 = {name = "Unit 304", hp = 877, armor = 25, speed = 2.75, cost = {gold = 87, wood = 64}, tags = {"air"}, weapon = "weapon_81", upgrades = {14, 30}},
+		unit_305 = {name = "Unit 305", hp = 234, armor = 7, speed = 6.25, cost = {gold = 178, wood = 56}, tags = {"armored", "air"}, weapon = "weapon_101", upgrades = {47, 17, 3, 20, 48, 16}},
+		unit_306 = {name = "Unit 306", hp = 168, armor = 7, speed = 1.25, cost = {gold = 221, wood = 23}, tags = {"magic", "ranged"}, weapon = "weapon_45", upgrades = {8, 48, 30, 38, 10}},
+		unit_307 = {name = "Unit 307", hp = 660, armor = 0, speed = 9.0, cost = {gold = 235, wood = 74}, tags = {"boss"}, weapon = "weapon_77", upgrades = {22, 6, 33}},
+		unit_308 = {name = "Unit 308", hp = 98, armor = 4, speed = 5.5, cost = {gold = 55, wood = 44}, tags = {"swarm"}, weapon = "weapon_23", upgrades = {27, 36}},
+		unit_309 = {name = "Unit 309", hp = 798, armor = 1, speed = 2.75, cost = {gold = 115, wood = 50}, tags = {"magic", "ranged", "melee", "armored"}, weapon = "weapon_16", upgrades = {41, 28, 2, 40}},
+		unit_310 = {name = "Unit 310", hp = 312, armor = 26, speed = 7.0, cost = {gold = 250, wood = 0}, tags = {"boss", "air", "ranged"}, weapon = "weapon_28", upgrades = {36, 4, 10, 26, 46}},
+		unit_311 = {name = "Unit 311", hp = 483, armor = 2, speed = 2.75, cost = {gold = 247, wood = 77}, tags = {"magic", "armored", "ground", "boss"}, weapon = "weapon_92", upgrades = {34, 26, 4, 23, 22, 23}},
+		unit_312 = {name = "Unit 312", hp = 731, armor = 11, speed = 6.75, cost = {gold = 175, wood = 1}, tags = {"armored", "boss", "melee", "ranged"}, weapon = "weapon_24", upgrades = {20, 49, 40, 49, 15}},
+		unit_313 = {name = "Unit 313", hp = 422, armor = 21, speed = 2.75, cost = {gold = 94, wood = 68}, tags = {"magic", "swarm"}, weapon = "weapon_71", upgrades = {29, 9, 28, 6, 19}},
+		unit_314 = {name = "Unit 314", hp = 562, armor = 27, speed = 7.0, cost = {gold = 239, wood = 30}, tags = {"air"}, weapon = "weapon_105", upgrades = {16, 24, 28, 10, 33, 18}},
+		unit_315 = {name = "Unit 315", hp = 878, armor = 5, speed = 2.75, cost = {gold = 30, wood = 31}, tags = {"swarm"}, weapon = "weapon_11", upgrades = {50, 40}},
+		unit_316 = {name = "Unit 316", hp = 166, armor = 4, speed = 5.0, cost = {gold = 36, wood = 74}, tags = {"swarm", "armored"}, weapon = "weapon_90", upgrades = {41, 1}},
+		unit_317 = {name = "Unit 317", hp = 620, armor = 5, speed = 8.25, cost = {gold = 271, wood = 19}, tags = {"air", "ranged"}, weapon = "weapon_1", upgrades = {34, 38, 17}},
+		unit_318 = {name = "Unit 318", hp = 376, armor = 11, speed = 6.75, cost = {gold = 268, wood = 82}, tags = {"boss", "ground"}, weapon = "weapon_0", upgrades = {12, 8}},
+		unit_319 = {name = "Unit 319", hp = 319, armor = 12, speed = 7.5, cost = {gold = 300, wood = 20}, tags = {"armored", "boss", "ground"}, weapon = "weapon_16", upgrades = {38, 14}},
+		unit_320 = {name = "Unit 320", hp = 637, armor = 9, speed = 9.0, cost = {gold = 196, wood = 81}, tags = {"swarm", "ground"}, weapon = "weapon_29", upgrades = {5, 48, 11, 36}},
+		unit_321 = {name = "Unit 321", hp = 637, armor = 18, speed = 5.0, cost = {gold = 25, wood = 29}, tags = {"armored", "swarm", "ranged"}, weapon = "weapon_39", upgrades = {32, 5, 45, 9, 3}},
+		unit_322 = {name = "Unit 322", hp = 140, armor = 5, speed = 3.75, cost = {gold = 209, wood = 21}, tags = {"air", "boss", "ranged"}, weapon = "weapon_72", upgrades = {18, 35, 44}},
+		unit_323 = {name = "Unit 323", hp = 873, armor = 23, speed = 7.0, cost = {gold = 88, wood = 50}, tags = {"armored", "ranged", "magic"}, weapon = "weapon_76", upgrades = {42, 2, 16, 29, 45, 41}},
+		unit_324 = {name = "Unit 324", hp = 85, armor = 1, speed = 8.0, cost = {gold = 205, wood = 89}, tags = {"swarm", "ranged", "magic", "melee"}, weapon = "weapon_86", upgrades = {21, 4, 25}},
+		unit_325 = {name = "Unit 325", hp = 855, armor = 14, speed = 9.25, cost = {gold = 39, wood = 5}, tags = {"melee", "boss", "ground"}, weapon = "weapon_117", upgrades = {31, 17, 29, 49, 12}},
+		unit_326 = {name = "Unit 326", hp = 857, armor = 26, speed = 5.25, cost = {gold = 118, wood = 75}, tags = {"swarm"}, weapon = "weapon_88", upgrades = {22, 33, 43, 13, 31, 6}},
+		unit_327 = {name = "Unit 327", hp = 291, armor = 11, speed = 2.5, cost = {gold = 183, wood = 61}, tags = {"armored"}, weapon = "weapon_40", upgrades = {1, 4, 6, 27}},
+		unit_328 = {name = "Unit 328", hp = 670, armor = 6, speed = 9.75, cost = {gold = 51, wood = 46}, tags = {"ground", "swarm", "armored", "magic"}, weapon = "weapon_77", upgrades = {15, 36, 14, 26, 20, 41}},
+		unit_329 = {name = "Unit 329", hp = 495, armor = 11, speed = 3.25, cost = {gold = 30, wood = 60}, tags = {"armored"}, weapon = "weapon_80", upgrades = {32, 10, 2, 8}},
+		unit_330 = {name = "Unit 330", hp = 400, armor = 26, speed = 2.0, cost = {gold = 190, wood = 51}, tags = {"ground"}, weapon = "weapon_84", upgrades = {35, 50, 15}},
+		unit_331 = {name = "Unit 331", hp = 528, armor = 19, speed = 6.0, cost = {gold = 77, wood = 77}, tags = {"armored"}, weapon = "weapon_38", upgrades = {27, 3, 50, 5, 1, 30}},
+		unit_332 = {name = "Unit 332", hp = 444, armor = 30, speed = 5.75, cost = {gold = 20, wood = 82}, tags = {"boss"}, weapon = "weapon_14", upgrades = {45, 27, 34}},
+		unit_333 = {name = "Unit 333", hp = 217, armor = 3, speed = 9.5, cost = {gold = 216, wood = 90}, tags = {"boss", "ground", "air"}, weapon = "weapon_73", upgrades = {24, 9, 28, 44}},
+		unit_334 = {name = "Unit 334", hp = 594, armor = 12, speed = 8.0, cost = {gold = 135, wood = 90}, tags = {"swarm"}, weapon = "weapon_113", upgrades = {24, 33}},
+		unit_335 = {name = "Unit 335", hp = 842, armor = 20, speed = 4.75, cost = {gold = 206, wood = 34}, tags = {"melee", "ground"}, weapon = "weapon_10", upgrades = {50, 8, 18, 25, 27}},
+		unit_336 = {name = "Unit 336", hp = 520, armor = 25, speed = 7.75, cost = {gold = 119, wood = 71}, tags = {"armored"}, weapon = "weapon_44", upgrades = {3, 16}},
+		unit_337 = {name = "Unit 337", hp = 797, armor = 26, speed = 6.25, cost = {gold = 79, wood = 8}, tags = {"ground", "armored", "melee"}, weapon = "weapon_26", upgrades = {41, 7, 2, 36, 12, 48}},
+		unit_338 = {name = "Unit 338", hp = 240, armor = 8, speed = 6.5, cost = {gold = 273, wood = 67}, tags = {"ranged", "boss", "swarm", "armored"}, weapon = "weapon_34", upgrades = {6, 8}},
+		unit_339 = {name = "Unit 339", hp = 471, armor = 1, speed = 7.0, cost = {gold = 251, wood = 28}, tags = {"air"}, weapon = "weapon_35", upgrades = {8, 37, 45}},
+		unit_340 = {name = "Unit 340", hp = 254, armor = 20, speed = 8.75, cost = {gold = 85, wood = 2}, tags = {"air", "melee", "ground"}, weapon = "weapon_32", upgrades = {23, 30, 2, 44}},
+		unit_341 = {name = "Unit 341", hp = 111, armor = 27, speed = 3.0, cost = {gold = 61, wood = 29}, tags = {"armored", "magic"}, weapon = "weapon_27", upgrades = {36, 17, 39, 35, 10, 12}},
+		unit_342 = {name = "Unit 342", hp = 87, armor = 29, speed = 4.75, cost = {gold = 215, wood = 23}, tags = {"melee", "swarm", "boss"}, weapon = "weapon_95", upgrades = {46, 24}},
+		unit_343 = {name = "Unit 343", hp = 226, armor = 6, speed = 9.75, cost = {gold = 57, wood = 74}, tags = {"ranged", "swarm"}, weapon = "weapon_7", upgrades = {17, 30, 32, 20, 15, 39}},
+		unit_344 = {name = "Unit 344", hp = 606, armor = 2, speed = 5.5, cost = {gold = 177, wood = 61}, tags = {"swarm", "boss"}, weapon = "weapon_11", upgrades = {14, 45, 34, 31, 6, 7}},
+		unit_345 = {name = "Unit 345", hp = 114, armor = 13, speed = 9.75, cost = {gold = 133, wood = 59}, tags = {"boss"}, weapon = "weapon_16", upgrades = {36, 37, 10, 39}},
+		unit_346 = {name = "Unit 346", hp = 162, armor = 14, speed = 7.75, cost = {gold = 110, wood = 63}, tags = {"air", "armored", "ground", "boss"}, weapon = "weapon_12", upgrades = {1, 26, 32}},
+		unit_347 = {name = "Unit 347", hp = 658, armor = 7, speed = 4.75, cost = {gold = 61, wood = 79}, tags = {"ground", "boss", "swarm"}, weapon = "weapon_71", upgrades = {37, 33}},
+		unit_348 = {name = "Unit 348", hp = 890, armor = 12, speed = 7.5, cost = {gold = 154, wood = 24}, tags = {"ground"}, weapon = "weapon_48", upgrades = {49, 30, 36}},
+		unit_349 = {name = "Unit 349", hp = 786, armor = 24, speed = 6.25, cost = {gold = 59, wood = 51}, tags = {"swarm", "ground", "boss", "magic"}, weapon = "weapon_117", upgrades = {26, 32, 13, 33}},
+		unit_350 = {name = "Unit 350", hp = 513, armor = 0, speed = 3.75, cost = {gold = 59, wood = 15}, tags = {"melee"}, weapon = "weapon_49", upgrades = {9, 31, 2, 14}},
+		unit_351 = {name = "Unit 351", hp = 305, armor = 29, speed = 1.5, cost = {gold = 238, wood = 90}, tags = {"magic", "air", "boss"}, weapon = "weapon_44", upgrades = {42, 25, 22}},
+		unit_352 = {name = "Unit 352", hp = 140, armor = 3, speed = 5.75, cost = {gold = 181, wood = 17}, tags = {"magic"}, weapon = "weapon_59", upgrades = {34, 26, 38, 27}},
+		unit_353 = {name = "Unit 353", hp = 197, armor = 23, speed = 1.0, cost = {gold = 207, wood = 45}, tags = {"armored", "ground"}, weapon = "weapon_32", upgrades = {24, 5, 49, 10, 31, 3}},
+		unit_354 = {name = "Unit 354", hp = 451, armor = 22, speed = 8.5, cost = {gold = 127, wood = 17}, tags = {"melee", "magic", "swarm", "ranged"}, weapon = "weapon_83", upgrades = {46, 33}},
+		unit_355 = {name = "Unit 355", hp = 71, armor = 25, speed = 2.0, cost = {gold = 205, wood = 54}, tags = {"air", "ground"}, weapon = "weapon_34", upgrades = {23, 7}},
+		unit_356 = {name = "Unit 356", hp = 692, armor = 18, speed = 2.5, cost = {gold = 217, wood = 41}, tags = {"magic", "ground"}, weapon = "weapon_111", upgrades = {41, 21, 45, 48, 3, 26}},
+		unit_357 = {name = "Unit 357", hp = 560, armor = 13, speed = 8.5, cost = {gold = 106, wood = 21}, tags = {"air", "ranged", "magic"}, weapon = "weapon_30", upgrades = {27, 22, 50, 16, 27}},
+		unit_358 = {name = "Unit 358", hp = 270, armor = 20, speed = 5.0, cost = {gold = 166, wood = 23}, tags = {"ranged", "melee"}, weapon = "weapon_17", upgrades = {10, 36}},
+		unit_359 = {name = "Unit 359", hp = 260, armor = 27, speed = 4.0, cost = {gold = 124, wood = 14}, tags = {"ranged"}, weapon = "weapon_46", upgrades = {2, 8, 25, 48, 32}},
+		unit_360 = {name = "Unit 360", hp = 711, armor = 0, speed = 9.5, cost = {gold = 250, wood = 43}, tags = {"ground", "ranged", "magic", "melee"}, weapon = "weapon_92", upgrades = {23, 39, 35, 32}},
+		unit_361 = {name = "Unit 361", hp = 60, armor = 9, speed = 8.5, cost = {gold = 228, wood = 2}, tags = {"ranged", "air", "melee"}, weapon = "weapon_51", upgrades = {5, 11, 12, 35, 13}},
+		unit_362 = {name = "Unit 362", hp = 866, armor = 2, speed = 3.0, cost = {gold = 31, wood = 86}, tags = {"melee", "magic", "ground"}, weapon = "weapon_81", upgrades = {12, 30, 5}},
+		unit_363 = {name = "Unit 363", hp = 110, armor = 29, speed = 6.0, cost = {gold = 255, wood = 79}, tags = {"ground", "armored", "ranged", "swarm"}, weapon = "weapon_43", upgrades = {18, 45, 31, 18}},
+		unit_364 = {name = "Unit 364", hp = 225, armor = 10, speed = 2.0, cost = {gold = 19, wood = 23}, tags = {"boss", "magic", "ground", "air"}, weapon = "weapon_107", upgrades = {33, 10, 10}},
+		unit_365 = {name = "Unit 365", hp = 735, armor = 23, speed = 7.5, cost = {gold = 82, wood = 18}, tags = {"ground"}, weapon = "weapon_84", upgrades = {41, 41, 41, 23, 35, 49}},
+		unit_366 = {name = "Unit 366", hp = 517, armor = 15, speed = 9.0, cost = {gold = 170, wood = 13}, tags = {"boss"}, weapon = "weapon_33", upgrades = {48, 29, 5, 15}},
+		unit_367 = {name = "Unit 367", hp = 510, armor = 8, speed = 1.0, cost = {gold = 244, wood = 30}, tags = {"air", "boss", "melee"}, weapon = "weapon_9", upgrades = {46, 6, 25, 18, 15, 35}},
+		unit_368 = {name = "Unit 368", hp = 78, armor = 5, speed = 4.75, cost = {gold = 177, wood = 84}, tags = {"magic", "air", "swarm"}, weapon = "weapon_68", upgrades = {45, 44, 28, 10, 21}},
+		unit_369 = {name = "Unit 369", hp = 744, armor = 24, speed = 9.5, cost = {gold = 283, wood = 57}, tags = {"ground", "armored", "swarm"}, weapon = "weapon_103", upgrades = {17, 31, 6, 27, 31}},
+		unit_370 = {name = "Unit 370", hp = 134, armor = 1, speed = 9.75, cost = {gold = 116, wood = 54}, tags = {"air"}, weapon = "weapon_101", upgrades = {50, 39, 43, 6}},
+		unit_371 = {name = "Unit 371", hp = 815, armor = 17, speed = 5.5, cost = {gold = 51, wood = 29}, tags = {"swarm", "melee"}, weapon = "weapon_96", upgrades = {9, 47}},
+		unit_372 = {name = "Unit 372", hp = 342, armor = 26, speed = 6.0, cost = {gold = 77, wood = 43}, tags = {"armored", "air", "magic"}, weapon = "weapon_91", upgrades = {38, 32, 21, 38, 43, 50}},
+		unit_373 = {name = "Unit 373", hp = 75, armor = 7, speed = 3.0, cost = {gold = 120, wood = 70}, tags = {"ranged"}, weapon = "weapon_30", upgrades = {9, 34, 40, 43}},
+		unit_374 = {name = "Unit 374", hp = 848, armor = 20, speed = 10.0, cost = {gold = 109, wood = 86}, tags = {"air", "boss", "ranged"}, weapon = "weapon_116", upgrades = {40, 39, 20, 20}},
+		unit_375 = {name = "Unit 375", hp = 396, armor = 7, speed = 1.0, cost = {gold = 14, wood = 42}, tags = {"ranged", "boss"}, weapon = "weapon_87", upgrades = {25, 38, 5, 19, 17, 37}},
+		unit_376 = {name = "Unit 376", hp = 862, armor = 8, speed = 9.5, cost = {gold = 164, wood = 62}, tags = {"boss", "air", "magic"}, weapon = "weapon_109", upgrades = {14, 8}},
+		unit_377 = {name = "Unit 377", hp = 719, armor = 2, speed = 6.75, cost = {gold = 29, wood = 61}, tags = {"boss"}, weapon = "weapon_39", upgrades = {41, 49, 43, 25, 36, 7}},
+		unit_378 = {name = "Unit 378", hp = 129, armor = 19, speed = 1.0, cost = {gold = 41, wood = 87}, tags = {"magic", "ground", "melee", "ranged"}, weapon = "weapon_103", upgrades = {45, 5, 44}},
+		unit_379 = {name = "Unit 379", hp = 648, armor = 29, speed = 5.5, cost = {gold = 84, wood = 68}, tags = {"armored"}, weapon = "weapon_74", upgrades = {40, 35, 25, 17}},
+		unit_380 = {name = "Unit 380", hp = 409, armor = 30, speed = 9.0, cost = {gold = 128, wood = 42}, tags = {"magic", "armored"}, weapon = "weapon_102", upgrades = {40, 39}},
+		unit_381 = {name = "Unit 381", hp = 657, armor = 15, speed = 1.25, cost = {gold = 230, wood = 36}, tags = {"ground", "magic", "melee"}, weapon = "weapon_90", upgrades = {2, 18}},
+		unit_382 = {name = "Unit 382", hp = 120, armor = 25, speed = 6.25, cost = {gold = 125, wood = 89}, tags = {"magic"}, weapon = "weapon_43", upgrades = {3, 36, 19}},
+		unit_383 = {name = "Unit 383", hp = 547, armor = 8, speed = 5.75, cost = {gold = 63, wood = 87}, tags = {"magic"}, weapon = "weapon_72", upgrades = {40, 1, 33, 12, 3, 10}},
+		unit_384 = {name = "Unit 384", hp = 780, armor = 5, speed = 5.5, cost = {gold = 71, wood = 83}, tags = {"magic", "melee", "boss", "ground"}, weapon = "weapon_63", upgrades = {23, 3, 35, 7, 43, 9}},
+		unit_385 = {name = "Unit 385", hp = 400, armor = 3, speed = 8.5, cost = {gold = 298, wood = 20}, tags = {"magic", "armored", "air", "swarm"}, weapon = "weapon_60", upgrades = {18, 24, 47, 14}},
+		unit_386 = {name = "Unit 386", hp = 450, armor = 18, speed = 8.5, cost = {gold = 296, wood = 34}, tags = {"ranged", "armored"}, weapon = "weapon_92", upgrades = {30, 8, 10, 17, 5, 8}},
+		unit_387 = {name = "Unit 387", hp = 585, armor = 5, speed = 2.0, cost = {gold = 88, wood = 37}, tags = {"ranged", "swarm", "armored", "boss"}, weapon = "weapon_119", upgrades = {38, 5}},
+		unit_388 = {name = "Unit 388", hp = 531, armor = 1, speed = 5.0, cost = {gold = 48, wood = 56}, tags = {"swarm"}, weapon = "weapon_85", upgrades = {38, 35, 15, 49}},
+		unit_389 = {name = "Unit 389", hp = 779, armor = 21, speed = 6.75, cost = {gold = 106, wood = 86}, tags = {"boss", "air", "ranged", "melee"}, weapon = "weapon_53", upgrades = {49, 20, 37, 32}},
+		unit_390 = {name = "Unit 390", hp = 510, armor = 23, speed = 5.75, cost = {gold = 161, wood = 18}, tags = {"armored", "ranged", "air"}, weapon = "weapon_66", upgrades = {48, 6, 6, 31}},
+		unit_391 = {name = "Unit 391", hp = 174, armor = 7, speed = 7.75, cost = {gold = 184, wood = 65}, tags = {"melee"}, weapon = "weapon_72", upgrades = {17, 1, 31, 46, 15}},
+		unit_392 = {name = "Unit 392", hp = 545, armor = 0, speed = 8.75, cost = {gold = 56, wood = 28}, tags = {"boss", "melee"}, weapon = "weapon_85", upgrades = {25, 24, 1, 22}},
+		unit_393 = {name = "Unit 393", hp = 650, armor = 19, speed = 5.25, cost = {gold = 297, wood = 73}, tags = {"air"}, weapon = "weapon_19", upgrades = {28, 48}},
+		unit_394 = {name = "Unit 394", hp = 565, armor = 23, speed = 4.25, cost = {gold = 5, wood = 74}, tags = {"swarm", "armored", "magic", "air"}, weapon = "weapon_3", upgrades = {28, 43, 19, 49}},
+		unit_395 = {name = "Unit 395", hp = 318, armor = 1, speed = 9.5, cost = {gold = 149, wood = 23}, tags = {"magic", "armored"}, weapon = "weapon_55", upgrades = {36, 16}},
+		unit_396 = {name = "Unit 396", hp = 422, armor = 20, speed = 1.0, cost = {gold = 48, wood = 15}, tags = {"melee", "magic", "ranged", "swarm"}, weapon = "weapon_13", upgrades = {15, 36, 18, 27, 41}},
+		unit_397 = {name = "Unit 397", hp = 555, armor = 18, speed = 8.25, cost = {gold = 21, wood = 32}, tags = {"armored", "boss", "magic", "swarm"}, weapon = "weapon_18", upgrades = {43, 6, 26, 12, 22}},
+		unit_398 = {name = "Unit 398", hp = 874, armor = 5, speed = 8.5, cost = {gold = 69, wood = 5}, tags = {"ground", "boss", "melee", "magic"}, weapon = "weapon_22", upgrades = {49, 14}},
+		unit_399 = {name = "Unit 399", hp = 774, armor = 16, speed = 9.25, cost = {gold = 71, wood = 85}, tags = {"boss", "magic"}, weapon = "weapon_74", upgrades = {1, 4}},
+	},
+	weapons = {
+		weapon_0 = {name = "Weapon 0", damage = 30, rate = 2.75, range = 1},
+		weapon_1 = {name = "Weapon 1", damage = 22, rate = 3.75, range = 11},
+		weapon_2 = {name = "Weapon 2", damage = 48, rate = 3.25, range = 12},
+		weapon_3 = {name = "Weapon 3", damage = 19, rate = 2.0, range = 1},
+		weapon_4 = {name = "Weapon 4", damage = 73, rate = 2.75, range = 4},
+		weapon_5 = {name = "Weapon 5", damage = 61, rate = 4.0, range = 9},
+		weapon_6 = {name = "Weapon 6", damage = 54, rate = 3.0, range = 7},
+		weapon_7 = {name = "Weapon 7", damage = 47, rate = 3.25, range = 2},
+		weapon_8 = {name = "Weapon 8", damage = 70, rate = 3.5, range = 5},
+		weapon_9 = {name = "Weapon 9", damage = 27, rate = 3.75, range = 1},
+		weapon_10 = {name = "Weapon 10", damage = 70, rate = 1.75, range = 1},
+		weapon_11 = {name = "Weapon 11", damage = 65, rate = 3.75, range = 5},
+		weapon_12 = {name = "Weapon 12", damage = 8, rate = 1.75, range = 12},
+		weapon_13 = {name = "Weapon 13", damage = 30, rate = 2.25, range = 7},
+		weapon_14 = {name = "Weapon 14", damage = 25, rate = 1.75, range = 9},
+		weapon_15 = {name = "Weapon 15", damage = 12, rate = 2.0, range = 9},
+		weapon_16 = {name = "Weapon 16", damage = 25, rate = 1.0, range = 9},
+		weapon_17 = {name = "Weapon 17", damage = 48, rate = 3.75, range = 10},
+		weapon_18 = {name = "Weapon 18", damage = 65, rate = 4.0, range = 8},
+		weapon_19 = {name = "Weapon 19", damage = 46, rate = 3.5, range = 6},
+		weapon_20 = {name = "Weapon 20", damage = 9, rate = 1.75, range = 7},
+		weapon_21 = {name = "Weapon 21", damage = 59, rate = 3.25, range = 10},
+		weapon_22 = {name = "Weapon 22", damage = 71, rate = 3.5, range = 4},
+		weapon_23 = {name = "Weapon 23", damage = 65, rate = 3.75, range = 8},
+		weapon_24 = {name = "Weapon 24", damage = 20, rate = 0.5, range = 1},
+		weapon_25 = {name = "Weapon 25", damage = 14, rate = 0.75, range = 5},
+		weapon_26 = {name = "Weapon 26", damage = 51, rate = 3.5, range = 7},
+		weapon_27 = {name = "Weapon 27", damage = 23, rate = 4.0, range = 5},
+		weapon_28 = {name = "Weapon 28", damage = 19, rate = 4.0, range = 6},
+		weapon_29 = {name = "Weapon 29", damage = 73, rate = 3.25, range = 9},
+		weapon_30 = {name = "Weapon 30", damage = 57, rate = 2.5, range = 8},
+		weapon_31 = {name = "Weapon 31", damage = 71, rate = 1.5, range = 10},
+		weapon_32 = {name = "Weapon 32", damage = 12, rate = 1.0, range = 8},
+		weapon_33 = {name = "Weapon 33", damage = 51, rate = 4.0, range = 4},
+		weapon_34 = {name = "Weapon 34", damage = 42, rate = 2.5, range = 2},
+		weapon_35 = {name = "Weapon 35", damage = 41, rate = 2.75, range = 5},
+		weapon_36 = {name = "Weapon 36", damage = 79, rate = 4.0, range = 3},
+		weapon_37 = {name = "Weapon 37", damage = 37, rate = 1.75, range = 6},
+		weapon_38 = {name = "Weapon 38", damage = 45, rate = 3.0, range = 8},
+		weapon_39 = {name = "Weapon 39", damage = 26, rate = 1.0, range = 5},
+		weapon_40 = {name = "Weapon 40", damage = 9, rate = 4.0, range = 8},
+		weapon_41 = {name = "Weapon 41", damage = 62, rate = 2.25, range = 9},
+		weapon_42 = {name = "Weapon 42", damage = 71, rate = 2.5, range = 12},
+		weapon_43 = {name = "Weapon 43", damage = 49, rate = 2.75, range = 11},
+		weapon_44 = {name = "Weapon 44", damage = 68, rate = 3.25, range = 1},
+		weapon_45 = {name = "Weapon 45", damage = 23, rate = 0.75, range = 5},
+		weapon_46 = {name = "Weapon 46", damage = 6, rate = 0.5, range = 11},
+		weapon_47 = {name = "Weapon 47", damage = 27, rate = 0.75, range = 11},
+		weapon_48 = {name = "Weapon 48", damage = 38, rate = 2.25, range = 10},
+		weapon_49 = {name = "Weapon 49", damage = 72, rate = 2.75, range = 3},
+		weapon_50 = {name = "Weapon 50", damage = 17, rate = 1.0, range = 6},
+		weapon_51 = {name = "Weapon 51", damage = 6, rate = 0.5, range = 5},
+		weapon_52 = {name = "Weapon 52", damage = 13, rate = 1.25, range = 4},
+		weapon_53 = {name = "Weapon 53", damage = 24, rate = 2.5, range = 7},
+		weapon_54 = {name = "Weapon 54", damage = 6, rate = 1.25, range = 10},
+		weapon_55 = {name = "Weapon 55", damage = 27, rate = 2.5, range = 10},
+		weapon_56 = {name = "Weapon 56", damage = 8, rate = 2.5, range = 5},
+		weapon_57 = {name = "Weapon 57", damage = 24, rate = 3.0, range = 7},
+		weapon_58 = {name = "Weapon 58", damage = 50, rate = 2.75, range = 1},
+		weapon_59 = {name = "Weapon 59", damage = 7, rate = 1.0, range = 11},
+		weapon_60 = {name = "Weapon 60", damage = 13, rate = 3.5, range = 6},
+		weapon_61 = {name = "Weapon 61", damage = 53, rate = 1.25, range = 11},
+		weapon_62 = {name = "Weapon 62", damage = 45, rate = 1.75, range = 10},
+		weapon_63 = {name = "Weapon 63", damage = 61, rate = 1.75, range = 7},
+		weapon_64 = {name = "Weapon 64", damage = 63, rate = 1.5, range = 8},
+		weapon_65 = {name = "Weapon 65", damage = 53, rate = 3.0, range = 10},
+		weapon_66 = {name = "Weapon 66", damage = 39, rate = 1.0, range = 2},
+		weapon_67 = {name = "Weapon 67", damage = 79, rate = 3.5, range = 6},
+		weapon_68 = {name = "Weapon 68", damage = 16, rate = 1.25, range = 6},
+		weapon_69 = {name = "Weapon 69", damage = 77, rate = 4.0, range = 12},
+		weapon_70 = {name = "Weapon 70", damage = 43, rate = 3.75, range = 9},
+		weapon_71 = {name = "Weapon 71", damage = 32, rate = 1.25, range = 6},
+		weapon_72 = {name = "Weapon 72", damage = 37, rate = 3.25, range = 1},
+		weapon_73 = {name = "Weapon 73", damage = 79, rate = 2.5, range = 1},
+		weapon_74 = {name = "Weapon 74", damage = 9, rate = 2.5, range = 9},
+		weapon_75 = {name = "Weapon 75", damage = 37, rate = 4.0, range = 1},
+		weapon_76 = {name = "Weapon 76", damage = 23, rate = 2.0, range = 6},
+		weapon_77 = {name = "Weapon 77", damage = 26, rate = 3.0, range = 4},
+		weapon_78 = {name = "Weapon 78", damage = 57, rate = 3.0, range = 8},
+		weapon_79 = {name = "Weapon 79", damage = 36, rate = 1.75, range = 7},
+		weapon_80 = {name = "Weapon 80", damage = 19, rate = 2.25, range = 10},
+		weapon_81 = {name = "Weapon 81", damage = 5, rate = 1.0, range = 3},
+		weapon_82 = {name = "Weapon 82", damage = 64, rate = 2.0, range = 10},
+		weapon_83 = {name = "Weapon 83", damage = 15, rate = 2.75, range = 2},
+		weapon_84 = {name = "Weapon 84", damage = 27, rate = 3.75, range = 8},
+		weapon_85 = {name = "Weapon 85", damage = 5, rate = 3.5, range = 12},
+		weapon_86 = {name = "Weapon 86", damage = 68, rate = 2.5, range = 8},
+		weapon_87 = {name = "Weapon 87", damage = 79, rate = 2.0, range = 11},
+		weapon_88 = {name = "Weapon 88", damage = 66, rate = 3.0, range = 11},
+		weapon_89 = {name = "Weapon 89", damage = 12, rate = 1.25, range = 10},
+		weapon_90 = {name = "Weapon 90", damage = 68, rate = 0.5, range = 3},
+		weapon_91 = {name = "Weapon 91", damage = 40, rate = 0.75, range = 10},
+		weapon_92 = {name = "Weapon 92", damage = 78, rate = 3.25, range = 9},
+		weapon_93 = {name = "Weapon 93", damage = 10, rate = 1.0, range = 8},
+		weapon_94 = {name = "Weapon 94", damage = 77, rate = 2.25, range = 4},
+		weapon_95 = {name = "Weapon 95", damage = 10, rate = 3.75, range = 7},
+		weapon_96 = {name = "Weapon 96", damage = 80, rate = 2.0, range = 5},
+		weapon_97 = {name = "Weapon 97", damage = 16, rate = 1.5, range = 11},
+		weapon_98 = {name = "Weapon 98", damage = 51, rate = 4.0, range = 8},
+		weapon_99 = {name = "Weapon 99", damage = 45, rate = 1.75, range = 10},
+		weapon_100 = {name = "Weapon 100", damage = 70, rate = 4.0, range = 7},
+		weapon_101 = {name = "Weapon 101", damage = 43, rate = 3.25, range = 4},
+		weapon_102 = {name = "Weapon 102", damage = 55, rate = 3.25, range = 5},
+		weapon_103 = {name = "Weapon 103", damage = 42, rate = 2.5, range = 4},
+		weapon_104 = {name = "Weapon 104", damage = 19, rate = 3.75, range = 2},
+		weapon_105 = {name = "Weapon 105", damage = 72, rate = 1.25, range = 6},
+		weapon_106 = {name = "Weapon 106", damage = 23, rate = 1.0, range = 5},
+		weapon_107 = {name = "Weapon 107", damage = 63, rate = 4.0, range = 9},
+		weapon_108 = {name = "Weapon 108", damage = 28, rate = 3.0, range = 10},
+		weapon_109 = {name = "Weapon 109", damage = 65, rate = 0.5, range = 9},
+		weapon_110 = {name = "Weapon 110", damage = 7, rate = 0.75, range = 3},
+		weapon_111 = {name = "Weapon 111", damage = 11, rate = 1.75, range = 3},
+		weapon_112 = {name = "Weapon 112", damage = 11, rate = 1.5, range = 6},
+		weapon_113 = {name = "Weapon 113", damage = 25, rate = 3.0, range = 2},
+		weapon_114 = {name = "Weapon 114", damage = 43, rate = 3.75, range = 8},
+		weapon_115 = {name = "Weapon 115", damage = 63, rate = 1.75, range = 9},
+		weapon_116 = {name = "Weapon 116", damage = 41, rate = 0.75, range = 6},
+		weapon_117 = {name = "Weapon 117", damage = 9, rate = 2.0, range = 2},
+		weapon_118 = {name = "Weapon 118", damage = 21, rate = 2.25, range = 10},
+		weapon_119 = {name = "Weapon 119", damage = 65, rate = 3.75, range = 4},
+	},
+	levels = {
+		{title = "Level 0", gold = 454, waves = {{unit = "unit_63", count = 12, delay = 2}, {unit = "unit_320", count = 9, delay = 3}, {unit = "unit_263", count = 18, delay = 9}, {unit = "unit_186", count = 3, delay = 0}, {unit = "unit_25", count = 17, delay = 1}, {unit = "unit_114", count = 8, delay = 2}, {unit = "unit_108", count = 3, delay = 0}}},
+		{title = "Level 1", gold = 512, waves = {{unit = "unit_110", count = 9, delay = 1}, {unit = "unit_172", count = 14, delay = 5}, {unit = "unit_66", count = 15, delay = 7}, {unit = "unit_89", count = 10, delay = 5}}},
+		{title = "Level 2", gold = 874, waves = {{unit = "unit_201", count = 18, delay = 9}, {unit = "unit_207", count = 8, delay = 4}, {unit = "unit_319", count = 6, delay = 1}, {unit = "unit_285", count = 15, delay = 2}, {unit = "unit_171", count = 2, delay = 3}, {unit = "unit_59", count = 20, delay = 4}, {unit = "unit_40", count = 4, delay = 0}}},
+		{title = "Level 3", gold = 345, waves = {{unit = "unit_269", count = 2, delay = 3}, {unit = "unit_187", count = 13, delay = 2}, {unit = "unit_89", count = 17, delay = 2}, {unit = "unit_111", count = 12, delay = 0}, {unit = "unit_307", count = 7, delay = 7}, {unit = "unit_362", count = 19, delay = 0}}},
+		{title = "Level 4", gold = 465, waves = {{unit = "unit_222", count = 6, delay = 3}, {unit = "unit_299", count = 2, delay = 7}, {unit = "unit_257", count = 5, delay = 6}, {unit = "unit_218", count = 6, delay = 1}}},
+		{title = "Level 5", gold = 466, waves = {{unit = "unit_365", count = 7, delay = 4}, {unit = "unit_74", count = 10, delay = 0}, {unit = "unit_104", count = 3, delay = 6}, {unit = "unit_172", count = 18, delay = 7}, {unit = "unit_93", count = 9, delay = 3}, {unit = "unit_287", count = 4, delay = 9}, {unit = "unit_255", count = 18, delay = 3}, {unit = "unit_209", count = 14, delay = 5}}},
+		{title = "Level 6", gold = 316, waves = {{unit = "unit_231", count = 18, delay = 1}, {unit = "unit_212", count = 6, delay = 7}, {unit = "unit_329", count = 5, delay = 5}, {unit = "unit_95", count = 17, delay = 4}, {unit = "unit_202", count = 7, delay = 0}, {unit = "unit_32", count = 2, delay = 8}, {unit = "unit_200", count = 18, delay = 0}, {unit = "unit_345", count = 17, delay = 1}}},
+		{title = "Level 7", gold = 661, waves = {{unit = "unit_377", count = 16, delay = 4}, {unit = "unit_231", count = 10, delay = 5}, {unit = "unit_104", count = 10, delay = 0}}},
+		{title = "Level 8", gold = 636, waves = {{unit = "unit_33", count = 3, delay = 2}, {unit = "unit_222", count = 17, delay = 2}, {unit = "unit_308", count = 10, delay = 5}, {unit = "unit_322", count = 16, delay = 9}, {unit = "unit_226", count = 10, delay = 7}, {unit = "unit_332", count = 10, delay = 9}, {unit = "unit_291", count = 2, delay = 2}}},
+		{title = "Level 9", gold = 742, waves = {{unit = "unit_279", count = 13, delay = 9}, {unit = "unit_65", count = 2, delay = 5}, {unit = "unit_283", count = 13, delay = 2}, {unit = "unit_216", count = 8, delay = 8}}},
+		{title = "Level 10", gold = 722, waves = {{unit = "unit_267", count = 8, delay = 9}, {unit = "unit_220", count = 1, delay = 8}, {unit = "unit_343", count = 9, delay = 2}, {unit = "unit_388", count = 15, delay = 9}, {unit = "unit_26", count = 13, delay = 6}, {unit = "unit_156", count = 18, delay = 1}}},
+		{title = "Level 11", gold = 265, waves = {{unit = "unit_255", count = 6, delay = 0}, {unit = "unit_257", count = 14, delay = 4}, {unit = "unit_61", count = 1, delay = 8}, {unit = "unit_292", count = 1, delay = 5}, {unit = "unit_385", count = 9, delay = 5}}},
+		{title = "Level 12", gold = 166, waves = {{unit = "unit_22", count = 16, delay = 8}, {unit = "unit_221", count = 2, delay = 4}, {unit = "unit_305", count = 16, delay = 8}}},
+		{title = "Level 13", gold = 119, waves = {{unit = "unit_350", count = 7, delay = 2}, {unit = "unit_71", count = 14, delay = 8}, {unit = "unit_312", count = 17, delay = 2}}},
+		{title = "Level 14", gold = 758, waves = {{unit = "unit_271", count = 10, delay = 6}, {unit = "unit_249", count = 7, delay = 1}, {unit = "unit_48", count = 20, delay = 1}, {unit = "unit_96", count = 7, delay = 0}, {unit = "unit_259", count = 13, delay = 5}, {unit = "unit_189", count = 7, delay = 9}}},
+		{title = "Level 15", gold = 425, waves = {{unit = "unit_32", count = 19, delay = 5}, {unit = "unit_169", count = 19, delay = 5}, {unit = "unit_118", count = 15, delay = 1}, {unit = "unit_351", count = 7, delay = 5}, {unit = "unit_342", count = 16, delay = 5}, {unit = "unit_186", count = 13, delay = 5}, {unit = "unit_109", count = 9, delay = 9}}},
+		{title = "Level 16", gold = 265, waves = {{unit = "unit_366", count = 4, delay = 1}, {unit = "unit_217", count = 7, delay = 5}, {unit = "unit_317", count = 13, delay = 4}, {unit = "unit_33", count = 1, delay = 3}}},
+		{title = "Level 17", gold = 727, waves = {{unit = "unit_2", count = 17, delay = 7}, {unit = "unit_108", count = 15, delay = 7}, {unit = "unit_157", count = 3, delay = 4}, {unit = "unit_322", count = 1, delay = 8}, {unit = "unit_268", count = 19, delay = 5}}},
+		{title = "Level 18", gold = 602, waves = {{unit = "unit_97", count = 12, delay = 7}, {unit = "unit_189", count = 20, delay = 6}, {unit = "unit_134", count = 14, delay = 3}, {unit = "unit_176", count = 2, delay = 7}, {unit = "unit_97", count = 12, delay = 6}, {unit = "unit_179", count = 1, delay = 6}}},
+		{title = "Level 19", gold = 701, waves = {{unit = "unit_56", count = 12, delay = 4}, {unit = "unit_396", count = 6, delay = 9}, {unit = "unit_335", count = 6, delay = 3}, {unit = "unit_395", count = 6, delay = 6}, {unit = "unit_47", count = 9, delay = 6}}},
+		{title = "Level 20", gold = 665, waves = {{unit = "unit_64", count = 5, delay = 5}, {unit = "unit_160", count = 13, delay = 0}, {unit = "unit_186", count = 13, delay = 3}, {unit = "unit_123", count = 19, delay = 5}}},
+		{title = "Level 21", gold = 422, waves = {{unit = "unit_313", count = 6, delay = 0}, {unit = "unit_81", count = 20, delay = 6}, {unit = "unit_180", count = 8, delay = 6}}},
+		{title = "Level 22", gold = 738, waves = {{unit = "unit_198", count = 4, delay = 1}, {unit = "unit_331", count = 18, delay = 5}, {unit = "unit_371", count = 1, delay = 4}, {unit = "unit_143", count = 13, delay = 7}, {unit = "unit_378", count = 5, delay = 2}, {unit = "unit_48", count = 8, delay = 2}}},
+		{title = "Level 23", gold = 890, waves = {{unit = "unit_238", count = 12, delay = 3}, {unit = "unit_108", count = 17, delay = 3}, {unit = "unit_172", count = 15, delay = 4}, {unit = "unit_230", count = 17, delay = 3}, {unit = "unit_15", count = 13, delay = 0}}},
+		{title = "Level 24", gold = 594, waves = {{unit = "unit_239", count = 5, delay = 4}, {unit = "unit_209", count = 7, delay = 6}, {unit = "unit_358", count = 20, delay = 4}, {unit = "unit_395", count = 1, delay = 8}}},
+		{title = "Level 25", gold = 138, waves = {{unit = "unit_232", count = 6, delay = 6}, {unit = "unit_96", count = 18, delay = 4}, {unit = "unit_305", count = 8, delay = 4}}},
+		{title = "Level 26", gold = 852, waves = {{unit = "unit_381", count = 13, delay = 6}, {unit = "unit_385", count = 10, delay = 8}, {unit = "unit_292", count = 17, delay = 4}, {unit = "unit_78", count = 13, delay = 0}, {unit = "unit_15", count = 6, delay = 8}, {unit = "unit_114", count = 14, delay = 0}, {unit = "unit_173", count = 7, delay = 2}}},
+		{title = "Level 27", gold = 390, waves = {{unit = "unit_223", count = 1, delay = 7}, {unit = "unit_285", count = 11, delay = 7}, {unit = "unit_296", count = 5, delay = 6}, {unit = "unit_162", count = 4, delay = 3}, {unit = "unit_309", count = 12, delay = 5}, {unit = "unit_192", count = 2, delay = 4}, {unit = "unit_303", count = 7, delay = 0}}},
+		{title = "Level 28", gold = 490, waves = {{unit = "unit_150", count = 10, delay = 6}, {unit = "unit_317", count = 5, delay = 0}, {unit = "unit_94", count = 17, delay = 7}}},
+		{title = "Level 29", gold = 734, waves = {{unit = "unit_57", count = 3, delay = 0}, {unit = "unit_248", count = 13, delay = 6}, {unit = "unit_254", count = 10, delay = 2}, {unit = "unit_228", count = 17, delay = 5}, {unit = "unit_193", count = 9, delay = 4}}},
+		{title = "Level 30", gold = 614, waves = {{unit = "unit_33", count = 1, delay = 9}, {unit = "unit_361", count = 7, delay = 1}, {unit = "unit_214", count = 2, delay = 4}, {unit = "unit_128", count = 15, delay = 4}}},
+		{title = "Level 31", gold = 175, waves = {{unit = "unit_273", count = 11, delay = 7}, {unit = "unit_221", count = 3, delay = 9}, {unit = "unit_178", count = 3, delay = 2}}},
+		{title = "Level 32", gold = 207, waves = {{unit = "unit_336", count = 3, delay = 2}, {unit = "unit_47", count = 7, delay = 6}, {unit = "unit_310", count = 18, delay = 5}, {unit = "unit_317", count = 7, delay = 8}, {unit = "unit_280", count = 10, delay = 1}, {unit = "unit_261", count = 11, delay = 5}, {unit = "unit_24", count = 5, delay = 2}}},
+		{title = "Level 33", gold = 632, waves = {{unit = "unit_342", count = 5, delay = 4}, {unit = "unit_305", count = 6, delay = 1}, {unit = "unit_101", count = 9, delay = 2}, {unit = "unit_309", count = 8, delay = 1}, {unit = "unit_157", count = 19, delay = 0}, {unit = "unit_132", count = 6, delay = 8}}},
+		{title = "Level 34", gold = 666, waves = {{unit = "unit_382", count = 13, delay = 9}, {unit = "unit_161", count = 10, delay = 9}, {unit = "unit_207", count = 14, delay = 0}, {unit = "unit_129", count = 15, delay = 3}, {unit = "unit_109", count = 4, delay = 5}}},
+		{title = "Level 35", gold = 263, waves = {{unit = "unit_387", count = 4, delay = 2}, {unit = "unit_385", count = 10, delay = 8}, {unit = "unit_37", count = 17, delay = 7}, {unit = "unit_238", count = 1, delay = 5}, {unit = "unit_189", count = 3, delay = 8}, {unit = "unit_227", count = 14, delay = 4}, {unit = "unit_24", count = 13, delay = 2}}},
+		{title = "Level 36", gold = 812, waves = {{unit = "unit_32", count = 16, delay = 0}, {unit = "unit_346", count = 7, delay = 8}, {unit = "unit_60", count = 11, delay = 3}, {unit = "unit_143", count = 13, delay = 1}, {unit = "unit_84", count = 20, delay = 0}, {unit = "unit_142", count = 20, delay = 6}, {unit = "unit_268", count = 10, delay = 7}, {unit = "unit_249", count = 15, delay = 0}}},
+		{title = "Level 37", gold = 283, waves = {{unit = "unit_316", count = 2, delay = 1}, {unit = "unit_156", count = 15, delay = 1}, {unit = "unit_337", count = 4, delay = 1}, {unit = "unit_181", count = 10, delay = 1}, {unit = "unit_239", count = 17, delay = 0}, {unit = "unit_29", count = 7, delay = 7}, {unit = "unit_163", count = 3, delay = 0}}},
+		{title = "Level 38", gold = 301, waves = {{unit = "unit_280", count = 20, delay = 0}, {unit = "unit_389", count = 8, delay = 5}, {unit = "unit_297", count = 18, delay = 0}, {unit = "unit_78", count = 4, delay = 2}}},
+		{title = "Level 39", gold = 601, waves = {{unit = "unit_59", count = 5, delay = 7}, {unit = "unit_232", count = 16, delay = 7}, {unit = "unit_227", count = 17, delay = 2}, {unit = "unit_143", count = 8, delay = 6}, {unit = "unit_247", count = 7, delay = 7}}},
+		{title = "Level 40", gold = 747, waves = {{unit = "unit_82", count = 18, delay = 0}, {unit = "unit_110", count = 6, delay = 1}, {unit = "unit_70", count = 11, delay = 7}, {unit = "unit_105", count = 17, delay = 5}, {unit = "unit_80", count = 18, delay = 1}, {unit = "unit_268", count = 9, delay = 1}, {unit = "unit_200", count = 9, delay = 0}, {unit = "unit_248", count = 8, delay = 0}}},
+		{title = "Level 41", gold = 674, waves = {{unit = "unit_175", count = 8, delay = 2}, {unit = "unit_235", count = 15, delay = 4}, {unit = "unit_176", count = 2, delay = 1}}},
+		{title = "Level 42", gold = 249, waves = {{unit = "unit_95", count = 2, delay = 7}, {unit = "unit_145", count = 18, delay = 7}, {unit = "unit_103", count = 12, delay = 8}}},
+		{title = "Level 43", gold = 129, waves = {{unit = "unit_53", count = 1, delay = 1}, {unit = "unit_11", count = 4, delay = 6}, {unit = "unit_89", count = 18, delay = 4}, {unit = "unit_103", count = 10, delay = 0}, {unit = "unit_7", count = 3, delay = 5}}},
+		{title = "Level 44", gold = 769, waves = {{unit = "unit_256", count = 9, delay = 3}, {unit = "unit_181", count = 20, delay = 9}, {unit = "unit_197", count = 1, delay = 0}, {unit = "unit_117", count = 19, delay = 6}, {unit = "unit_233", count = 2, delay = 6}, {unit = "unit_124", count = 16, delay = 6}, {unit = "unit_115", count = 16, delay = 0}}},
+		{title = "Level 45", gold = 729, waves = {{unit = "unit_260", count = 13, delay = 7}, {unit = "unit_299", count = 2, delay = 9}, {unit = "unit_346", count = 2, delay = 0}, {unit = "unit_79", count = 1, delay = 9}, {unit = "unit_70", count = 1, delay = 2}, {unit = "unit_151", count = 4, delay = 4}, {unit = "unit_264", count = 8, delay = 7}, {unit = "unit_334", count = 15, delay = 2}}},
+		{title = "Level 46", gold = 893, waves = {{unit = "unit_215", count = 19, delay = 9}, {unit = "unit_281", count = 5, delay = 9}, {unit = "unit_338", count = 14, delay = 0}, {unit = "unit_71", count = 19, delay = 7}, {unit = "unit_145", count = 10, delay = 2}, {unit = "unit_23", count = 9, delay = 9}, {unit = "unit_135", count = 4, delay = 3}, {unit = "unit_279", count = 8, delay = 1}}},
+		{title = "Level 47", gold = 321, waves = {{unit = "unit_15", count = 11, delay = 4}, {unit = "unit_279", count = 17, delay = 3}, {unit = "unit_271", count = 18, delay = 1}}},
+		{title = "Level 48", gold = 566, waves = {{unit = "unit_134", count = 10, delay = 0}, {unit = "unit_362", count = 4, delay = 0}, {unit = "unit_353", count = 13, delay = 0}, {unit = "unit_377", count = 13, delay = 4}, {unit = "unit_381", count = 2, delay = 7}, {unit = "unit_169", count = 16, delay = 7}}},
+		{title = "Level 49", gold = 782, waves = {{unit = "unit_202", count = 11, delay = 7}, {unit = "unit_116", count = 8, delay = 2}, {unit = "unit_44", count = 20, delay = 3}, {unit = "unit_232", count = 11, delay = 8}, {unit = "unit_83", count = 5, delay = 0}}},
+		{title = "Level 50", gold = 880, waves = {{unit = "unit_80", count = 8, delay = 6}, {unit = "unit_325", count = 2, delay = 7}, {unit = "unit_340", count = 7, delay = 9}, {unit = "unit_360", count = 15, delay = 5}}},
+		{title = "Level 51", gold = 416, waves = {{unit = "unit_156", count = 3, delay = 8}, {unit = "unit_319", count = 17, delay = 4}, {unit = "unit_209", count = 18, delay = 0}, {unit = "unit_258", count = 17, delay = 5}}},
+		{title = "Level 52", gold = 406, waves = {{unit = "unit_366", count = 4, delay = 8}, {unit = "unit_320", count = 19, delay = 8}, {unit = "unit_321", count = 9, delay = 0}}},
+		{title = "Level 53", gold = 427, waves = {{unit = "unit_107", count = 3, delay = 8}, {unit = "unit_236", count = 15, delay = 4}, {unit = "unit_177", count = 6, delay = 1}, {unit = "unit_137", count = 1, delay = 7}}},
+		{title = "Level 54", gold = 553, waves = {{unit = "unit_250", count = 13, delay = 7}, {unit = "unit_87", count = 13, delay = 0}, {unit = "unit_203", count = 3, delay = 8}, {unit = "unit_237", count = 4, delay = 3}, {unit = "unit_389", count = 8, delay = 4}}},
+		{title = "Level 55", gold = 872, waves = {{unit = "unit_243", count = 19, delay = 3}, {unit = "unit_306", count = 14, delay = 0}, {unit = "unit_250", count = 12, delay = 5}, {unit = "unit_225", count = 12, delay = 3}}},
+		{title = "Level 56", gold = 196, waves = {{unit = "unit_198", count = 7, delay = 3}, {unit = "unit_172", count = 3, delay = 9}, {unit = "unit_278", count = 12, delay = 8}, {unit = "unit_337", count = 4, delay = 3}, {unit = "unit_135", count = 10, delay = 0}, {unit = "unit_330", count = 1, delay = 5}, {unit = "unit_121", count = 1, delay = 9}}},
+		{title = "Level 57", gold = 835, waves = {{unit = "unit_224", count = 19, delay = 9}, {unit = "unit_4", count = 3, delay = 3}, {unit = "unit_314", count = 16, delay = 3}, {unit = "unit_231", count = 12, delay = 1}, {unit = "unit_186", count = 14, delay = 5}, {unit = "unit_13", count = 13, delay = 8}}},
+		{title = "Level 58", gold = 308, waves = {{unit = "unit_71", count = 15, delay = 2}, {unit = "unit_351", count = 13, delay = 3}, {unit = "unit_115", count = 12, delay = 3}, {unit = "unit_369", count = 2, delay = 3}, {unit = "unit_340", count = 17, delay = 6}}},
+		{title = "Level 59", gold = 504, waves = {{unit = "unit_129", count = 3, delay = 8}, {unit = "unit_317", count = 12, delay = 6}, {unit = "unit_56", count = 18, delay = 1}, {unit = "unit_308", count = 14, delay = 6}, {unit = "unit_312", count = 2, delay = 8}, {unit = "unit_206", count = 8, delay = 1}, {unit = "unit_65", count = 2, delay = 0}, {unit = "unit_383", count = 13, delay = 8}}},
+		{title = "Level 60", gold = 338, waves = {{unit = "unit_144", count = 10, delay = 6}, {unit = "unit_260", count = 11, delay = 9}, {unit = "unit_379", count = 3, delay = 9}, {unit = "unit_156", count = 1, delay = 5}}},
+		{title = "Level 61", gold = 469, waves = {{unit = "unit_395", count = 16, delay = 5}, {unit = "unit_40", count = 19, delay = 9}, {unit = "unit_199", count = 12, delay = 9}, {unit = "unit_205", count = 12, delay = 4}, {unit = "unit_306", count = 9, delay = 9}, {unit = "unit_96", count = 3, delay = 9}, {unit = "unit_108", count = 19, delay = 2}, {unit = "unit_281", count = 4, delay = 8}}},
+		{title = "Level 62", gold = 215, waves = {{unit = "unit_108", count = 1, delay = 2}, {unit = "unit_64", count = 3, delay = 9}, {unit = "unit_32", count = 7, delay = 1}, {unit = "unit_158", count = 17, delay = 8}, {unit = "unit_153", count = 10, delay = 3}, {unit = "unit_98", count = 4, delay = 7}}},
+		{title = "Level 63", gold = 574, waves = {{unit = "unit_108", count = 15, delay = 4}, {unit = "unit_125", count = 5, delay = 2}, {unit = "unit_174", count = 9, delay = 2}, {unit = "unit_174", count = 4, delay = 7}, {unit = "unit_311", count = 2, delay = 1}, {unit = "unit_290", count = 5, delay = 1}, {unit = "unit_6", count = 3, delay = 2}, {unit = "unit_358", count = 5, delay = 3}}},
+		{title = "Level 64", gold = 852, waves = {{unit = "unit_111", count = 3, delay = 4}, {unit = "unit_197", count = 5, delay = 0}, {unit = "unit_158", count = 6, delay = 9}}},
+		{title = "Level 65", gold = 831, waves = {{unit = "unit_78", count = 1, delay = 7}, {unit = "unit_359", count = 11, delay = 4}, {unit = "unit_87", count = 20, delay = 0}, {unit = "unit_272", count = 18, delay = 9}, {unit = "unit_161", count = 7, delay = 2}, {unit = "unit_255", count = 20, delay = 7}}},
+		{title = "Level 66", gold = 551, waves = {{unit = "unit_82", count = 17, delay = 0}, {unit = "unit_374", count = 14, delay = 0}, {unit = "unit_275", count = 18, delay = 5}, {unit = "unit_288", count = 13, delay = 3}, {unit = "unit_42", count = 10, delay = 5}, {unit = "unit_24", count = 2, delay = 9}}},
+		{title = "Level 67", gold = 808, waves = {{unit = "unit_30", count = 15, delay = 5}, {unit = "unit_363", count = 14, delay = 2}, {unit = "unit_112", count = 16, delay = 1}, {unit = "unit_43", count = 14, delay = 6}, {unit = "unit_354", count = 11, delay = 0}, {unit = "unit_285", count = 6, delay = 4}, {unit = "unit_16", count = 17, delay = 4}, {unit = "unit_384", count = 15, delay = 2}}},
+		{title = "Level 68", gold = 125, waves = {{unit = "unit_3", count = 17, delay = 2}, {unit = "unit_128", count = 4, delay = 4}, {unit = "unit_56", count = 12, delay = 3}}},
+		{title = "Level 69", gold = 310, waves = {{unit = "unit_85", count = 7, delay = 6}, {unit = "unit_176", count = 10, delay = 2}, {unit = "unit_248", count = 20, delay = 4}, {unit = "unit_87", count = 5, delay = 2}, {unit = "unit_187", count = 19, delay = 8}, {unit = "unit_336", count = 18, delay = 3}}},
+		{title = "Level 70", gold = 190, waves = {{unit = "unit_326", count = 7, delay = 8}, {unit = "unit_1", count = 9, delay = 1}, {unit = "unit_78", count = 11, delay = 6}, {unit = "unit_362", count = 1, delay = 3}}},
+		{title = "Level 71", gold = 299, waves = {{unit = "unit_246", count = 5, delay = 6}, {unit = "unit_260", count = 17, delay = 2}, {unit = "unit_377", count = 16, delay = 2}, {unit = "unit_328", count = 7, delay = 9}, {unit = "unit_102", count = 17, delay = 2}, {unit = "unit_323", count = 11, delay = 2}, {unit = "unit_70", count = 4, delay = 1}}},
+		{title = "Level 72", gold = 704, waves = {{unit = "unit_358", count = 7, delay = 8}, {unit = "unit_104", count = 18, delay = 3}, {unit = "unit_260", count = 14, delay = 3}}},
+		{title = "Level 73", gold = 680, waves = {{unit = "unit_30", count = 19, delay = 5}, {unit = "unit_142", count = 18, delay = 2}, {unit = "unit_226", count = 8, delay = 1}, {unit = "unit_9", count = 6, delay = 3}, {unit = "unit_238", count = 4, delay = 3}, {unit = "unit_70", count = 2, delay = 3}}},
+		{title = "Level 74", gold = 687, waves = {{unit = "unit_303", count = 5, delay = 2}, {unit = "unit_252", count = 20, delay = 0}, {unit = "unit_167", count = 1, delay = 7}, {unit = "unit_222", count = 9, delay = 8}, {unit = "unit_176", count = 7, delay = 5}}},
+		{title = "Level 75", gold = 516, waves = {{unit = "unit_143", count = 17, delay = 4}, {unit = "unit_267", count = 19, delay = 1}, {unit = "unit_31", count = 15, delay = 3}, {unit = "unit_112", count = 17, delay = 3}, {unit = "unit_81", count = 16, delay = 4}, {unit = "unit_346", count = 5, delay = 7}, {unit = "unit_193", count = 1, delay = 6}, {unit = "unit_96", count = 12, delay = 5}}},
+		{title = "Level 76", gold = 626, waves = {{unit = "unit_68", count = 3, delay = 5}, {unit = "unit_216", count = 15, delay = 3}, {unit = "unit_179", count = 2, delay = 6}, {unit = "unit_363", count = 12, delay = 2}}},
+		{title = "Level 77", gold = 834, waves = {{unit = "unit_333", count = 19, delay = 6}, {unit = "unit_396", count = 9, delay = 3}, {unit = "unit_247", count = 13, delay = 3}, {unit = "unit_211", count = 17, delay = 6}, {unit = "unit_345", count = 12, delay = 6}, {unit = "unit_218", count = 19, delay = 9}}},
+		{title = "Level 78", gold = 204, waves = {{unit = "unit_156", count = 6, delay = 9}, {unit = "unit_341", count = 11, delay = 5}, {unit = "unit_61", count = 4, delay = 6}, {unit = "unit_9", count = 8, delay = 0}, {unit = "unit_217", count = 6, delay = 4}, {unit = "unit_292", count = 18, delay = 5}, {unit = "unit_127", count = 16, delay = 5}}},
+		{title = "Level 79", gold = 537, waves = {{unit = "unit_194", count = 20, delay = 6}, {unit = "unit_287", count = 16, delay = 4}, {unit = "unit_365", count = 20, delay = 9}, {unit = "unit_9", count = 4, delay = 0}}}
+	},
+	texts = {
+		text_0 = "below a a below falls old the falls",
+		text_1 = "old below gate old dawn at the falls",
+		text_2 = "at below dawn waits the",
+		text_3 = "at falls below below",
+		text_4 = "waits falls below below falls",
+		text_5 = "at gate at dawn at dawn falls falls",
+		text_6 = "old a falls gate waits below",
+		text_7 = "the gate old waits dawn dawn waits",
+		text_8 = "below dawn below old a",
+		text_9 = "waits dawn falls the at king king gate",
+		text_10 = "old dawn below",
+		text_11 = "gate waits below a",
+		text_12 = "king the falls",
+		text_13 = "below falls at falls dawn the",
+		text_14 = "gate falls dawn dawn falls dawn king",
+		text_15 = "old king the a falls waits",
+		text_16 = "falls gate a at the waits a",
+		text_17 = "waits below at waits a king",
+		text_18 = "old at waits",
+		text_19 = "a falls king",
+		text_20 = "at falls waits at below below",
+		text_21 = "the below the waits the",
+		text_22 = "the the below a",
+		text_23 = "a at old at waits a",
+		text_24 = "below king at",
+		text_25 = "dawn old old the a",
+		text_26 = "dawn old the waits a falls",
+		text_27 = "dawn dawn falls a gate falls falls dawn",
+		text_28 = "below waits dawn",
+		text_29 = "the waits falls dawn old king old the",
+		text_30 = "at below a waits king",
+		text_31 = "below waits falls falls waits",
+		text_32 = "at old falls old below falls",
+		text_33 = "waits falls at dawn falls king",
+		text_34 = "the dawn the at dawn at",
+		text_35 = "gate at a dawn the dawn the king",
+		text_36 = "below old falls gate at a old the",
+		text_37 = "falls gate waits",
+		text_38 = "dawn king waits",
+		text_39 = "waits falls falls at old falls old falls",
+		text_40 = "at a gate gate dawn below old",
+		text_41 = "the at at waits",
+		text_42 = "below dawn dawn falls gate falls king",
+		text_43 = "old waits the gate",
+		text_44 = "waits a king king old dawn below",
+		text_45 = "a a old the at falls king",
+		text_46 = "a at old old below a",
+		text_47 = "at king falls below dawn",
+		text_48 = "at dawn king waits below king below king",
+		text_49 = "a below waits gate",
+		text_50 = "the below king a waits waits a falls",
+		text_51 = "falls falls waits falls the",
+		text_52 = "falls waits waits",
+		text_53 = "king gate old the",
+		text_54 = "waits a waits at old below",
+		text_55 = "old king old old waits at a",
+		text_56 = "falls at waits",
+		text_57 = "below falls below gate king",
+		text_58 = "gate gate falls below",
+		text_59 = "at at falls king a the gate below",
+		text_60 = "a falls below gate king waits",
+		text_61 = "dawn falls at old below a gate king",
+		text_62 = "at old dawn the",
+		text_63 = "a at falls old old the dawn",
+		text_64 = "old waits gate falls king",
+		text_65 = "gate falls the below old",
+		text_66 = "falls at falls dawn",
+		text_67 = "below at below waits waits",
+		text_68 = "below falls old at below king king below",
+		text_69 = "dawn old dawn dawn",
+		text_70 = "gate gate falls below a below",
+		text_71 = "below a king at below king king",
+		text_72 = "dawn waits below waits below below at",
+		text_73 = "dawn falls dawn old below waits at falls",
+		text_74 = "old gate old below king below falls",
+		text_75 = "falls king below dawn old gate",
+		text_76 = "the falls dawn waits",
+		text_77 = "at at below a king",
+		text_78 = "waits falls the dawn",
+		text_79 = "dawn falls dawn below below",
+		text_80 = "a below falls at waits",
+		text_81 = "dawn falls at dawn falls at below below",
+		text_82 = "waits king a king",
+		text_83 = "king at king falls",
+		text_84 = "gate at dawn falls old old",
+		text_85 = "waits the a waits the below old",
+		text_86 = "old dawn old below dawn at waits",
+		text_87 = "below king the gate the a king",
+		text_88 = "gate dawn dawn waits dawn",
+		text_89 = "waits at dawn king the",
+		text_90 = "at at dawn below the king",
+		text_91 = "falls a dawn a",
+		text_92 = "dawn falls dawn a gate old falls",
+		text_93 = "at dawn dawn below waits",
+		text_94 = "a gate old a old falls",
+		text_95 = "gate waits gate falls old the",
+		text_96 = "waits dawn below the old the the",
+		text_97 = "falls below a",
+		text_98 = "below dawn falls at gate a",
+		text_99 = "below below gate waits a dawn gate falls",
+		text_100 = "the at dawn king king gate",
+		text_101 = "below at gate waits king waits gate",
+		text_102 = "falls below the old below at waits old",
+		text_103 = "old below old old",
+		text_104 = "old falls below old at",
+		text_105 = "a at gate old",
+		text_106 = "old dawn gate waits gate",
+		text_107 = "king falls below king gate a old",
+		text_108 = "at below dawn waits dawn",
+		text_109 = "a at gate at falls king",
+		text_110 = "king old below",
+		text_111 = "a falls below old king dawn a",
+		text_112 = "a king a a at below",
+		text_113 = "the the falls waits",
+		text_114 = "old below falls at below below the",
+		text_115 = "falls gate falls waits old at below at",
+		text_116 = "king below old gate",
+		text_117 = "a a waits dawn falls",
+		text_118 = "old king old",
+		text_119 = "falls falls old below",
+		text_120 = "old below dawn king gate old",
+		text_121 = "the old at falls a king falls",
+		text_122 = "the at waits waits falls king",
+		text_123 = "the below a below a dawn",
+		text_124 = "at king king king at gate old",
+		text_125 = "at old king at",
+		text_126 = "dawn waits gate",
+		text_127 = "waits a the waits",
+		text_128 = "at king a waits gate falls at the",
+		text_129 = "below waits waits the at old below",
+		text_130 = "the old below",
+		text_131 = "falls waits below dawn falls the the gate",
+		text_132 = "king gate a dawn waits gate at at",
+		text_133 = "below the old old falls",
+		text_134 = "king a dawn at below",
+		text_135 = "below king king king below the",
+		text_136 = "gate at king falls king",
+		text_137 = "old at the",
+		text_138 = "waits a gate at a dawn falls",
+		text_139 = "old below falls old",
+		text_140 = "dawn waits falls waits king",
+		text_141 = "falls gate waits old the",
+		text_142 = "falls below king below old waits",
+		text_143 = "king old waits dawn king below",
+		text_144 = "waits dawn gate dawn gate dawn below at",
+		text_145 = "a king waits waits",
+		text_146 = "a gate old old",
+		text_147 = "at king dawn below below",
+		text_148 = "falls at dawn king falls a",
+		text_149 = "king below waits king old",
+		text_150 = "a falls below gate below a",
+		text_151 = "the waits old the king",
+		text_152 = "below king waits a king",
+		text_153 = "king waits below king the king gate gate",
+		text_154 = "dawn below falls at a a dawn old",
+		text_155 = "old below king",
+		text_156 = "old falls below falls falls",
+		text_157 = "falls falls dawn king gate the",
+		text_158 = "a dawn falls waits",
+		text_159 = "old falls dawn waits below",
+		text_160 = "the below gate below the",
+		text_161 = "the waits dawn below dawn gate a",
+		text_162 = "a falls below",
+		text_163 = "below old a falls",
+		text_164 = "falls falls a dawn waits a gate old",
+		text_165 = "the falls below a",
+		text_166 = "the old at",
+		text_167 = "gate old a old below a king old",
+		text_168 = "falls gate old the at old a",
+		text_169 = "gate below at the king a waits",
+		text_170 = "below the old",
+		text_171 = "old king below",
+		text_172 = "falls a falls waits at dawn",
+		text_173 = "falls at waits gate at",
+		text_174 = "below a a dawn below waits",
+		text_175 = "old waits below king old at below",
+		text_176 = "at waits king a",
+		text_177 = "old gate waits below dawn",
+		text_178 = "old king the dawn king king gate",
+		text_179 = "falls at the",
+		text_180 = "king at king waits gate falls old",
+		text_181 = "king old king king below king gate dawn",
+		text_182 = "a dawn gate the old dawn gate",
+		text_183 = "the the dawn at falls",
+		text_184 = "waits below waits",
+		text_185 = "old falls at at at the below at",
+		text_186 = "old old at falls below",
+		text_187 = "falls old waits below below gate the",
+		text_188 = "at old below gate old king falls",
+		text_189 = "king at gate",
+		text_190 = "below dawn below at falls gate waits",
+		text_191 = "king waits waits",
+		text_192 = "king king waits the falls",
+		text_193 = "a the the falls",
+		text_194 = "at king the king falls",
+		text_195 = "a gate the the a a",
+		text_196 = "the falls at king dawn the waits the",
+		text_197 = "dawn a a below old",
+		text_198 = "dawn the old falls",
+		text_199 = "the at dawn falls old a",
+		text_200 = "waits gate a below below dawn",
+		text_201 = "gate at a gate falls old",
+		text_202 = "waits a falls",
+		text_203 = "falls falls gate",
+		text_204 = "the dawn waits",
+		text_205 = "a below gate",
+		text_206 = "king dawn dawn",
+		text_207 = "at falls waits the",
+		text_208 = "a king king dawn",
+		text_209 = "gate the king at below king old",
+		text_210 = "a below a at below old below at",
+		text_211 = "king falls a dawn",
+		text_212 = "a old below gate",
+		text_213 = "a dawn at gate dawn falls king",
+		text_214 = "king at dawn",
+		text_215 = "a falls at below falls king the",
+		text_216 = "old waits king falls waits",
+		text_217 = "king gate waits at old king old",
+		text_218 = "falls below waits below gate falls below",
+		text_219 = "at the falls",
+		text_220 = "the below falls dawn waits gate falls a",
+		text_221 = "old falls gate gate old king dawn",
+		text_222 = "the below falls at old falls at",
+		text_223 = "a a falls the the waits king the",
+		text_224 = "below falls falls the king a gate king",
+		text_225 = "king waits the waits dawn below dawn",
+		text_226 = "dawn the falls below waits",
+		text_227 = "old falls king gate",
+		text_228 = "at at gate a dawn",
+		text_229 = "falls falls waits king gate below",
+		text_230 = "gate the the dawn old dawn",
+		text_231 = "old gate at",
+		text_232 = "a old dawn waits at the a",
+		text_233 = "a dawn dawn old dawn",
+		text_234 = "the below a a gate at",
+		text_235 = "at gate the",
+		text_236 = "gate king at falls",
+		text_237 = "the falls falls",
+		text_238 = "at waits at below the gate",
+		text_239 = "gate waits old waits a dawn",
+		text_240 = "gate the a a a the",
+		text_241 = "a waits a",
+		text_242 = "falls gate gate",
+		text_243 = "at old gate gate below a a the",
+		text_244 = "a gate king a below old the",
+		text_245 = "dawn gate waits below falls",
+		text_246 = "dawn at falls below",
+		text_247 = "gate king at waits king falls waits",
+		text_248 = "a a the",
+		text_249 = "at dawn below waits",
+		text_250 = "falls dawn dawn at gate the",
+		text_251 = "dawn old below at below",
+		text_252 = "dawn dawn king below at at king",
+		text_253 = "falls old king",
+		text_254 = "old a at",
+		text_255 = "dawn a a dawn king the the old",
+		text_256 = "gate falls the gate at king a",
+		text_257 = "old old gate a dawn",
+		text_258 = "old old waits",
+		text_259 = "king old the the",
+		text_260 = "old falls below king the gate",
+		text_261 = "falls dawn falls dawn waits dawn a",
+		text_262 = "old below below falls waits old",
+		text_263 = "at gate the the a dawn",
+		text_264 = "a dawn king the dawn waits a",
+		text_265 = "a at below falls the falls",
+		text_266 = "gate dawn gate king at",
+		text_267 = "waits waits dawn below at the waits",
+		text_268 = "the below falls below dawn the dawn old",
+		text_269 = "falls below at dawn at",
+		text_270 = "falls dawn gate old a the dawn",
+		text_271 = "a old dawn",
+		text_272 = "below king below king dawn",
+		text_273 = "waits below waits falls gate waits",
+		text_274 = "dawn at gate",
+		text_275 = "at old gate old at at at waits",
+		text_276 = "gate old dawn the old at gate the",
+		text_277 = "gate gate gate the below at a",
+		text_278 = "gate at falls below",
+		text_279 = "old dawn at falls at",
+		text_280 = "the old below king king",
+		text_281 = "old old at",
+		text_282 = "a king waits at old dawn the",
+		text_283 = "a dawn dawn the gate gate at",
+		text_284 = "below the falls",
+		text_285 = "old old gate the at a gate",
+		text_286 = "at the old a waits waits a",
+		text_287 = "old dawn dawn the",
+		text_288 = "dawn dawn falls gate at waits",
+		text_289 = "gate the waits falls the at dawn gate",
+		text_290 = "gate a dawn waits king below old",
+		text_291 = "dawn falls the below",
+		text_292 = "falls old below the the",
+		text_293 = "below gate gate at gate gate",
+		text_294 = "waits king at dawn old",
+		text_295 = "at gate dawn",
+		text_296 = "gate old the a king waits king king",
+		text_297 = "falls below king below at waits gate",
+		text_298 = "king the below waits falls the king king",
+		text_299 = "king a gate at old",
+		text_300 = "below a gate falls below",
+		text_301 = "king dawn waits waits",
+		text_302 = "the below at old gate at",
+		text_303 = "a falls king",
+		text_304 = "the king at at dawn below falls a",
+		text_305 = "below waits gate below",
+		text_306 = "dawn the old falls gate falls",
+		text_307 = "the old king at king",
+		text_308 = "old gate old at",
+		text_309 = "king dawn waits gate",
+		text_310 = "dawn king old the",
+		text_311 = "falls below below at",
+		text_312 = "dawn at the waits dawn waits old",
+		text_313 = "king waits waits a old",
+		text_314 = "gate gate dawn",
+		text_315 = "a a below king the dawn falls",
+		text_316 = "a below the gate a the below old",
+		text_317 = "king at old",
+		text_318 = "the dawn dawn",
+		text_319 = "gate at king dawn waits falls gate",
+		text_320 = "gate the old gate dawn below",
+		text_321 = "waits dawn king at gate a",
+		text_322 = "below at falls king at falls below dawn",
+		text_323 = "the gate the falls",
+		text_324 = "king dawn below waits",
+		text_325 = "gate a old old waits old",
+		text_326 = "falls at waits",
+		text_327 = "below below waits the old waits",
+		text_328 = "at the old waits dawn waits",
+		text_329 = "gate dawn king below at waits gate",
+		text_330 = "below king below at waits at below waits",
+		text_331 = "below old a old king below the a",
+		text_332 = "at below king",
+		text_333 = "waits waits at old",
+		text_334 = "old gate old",
+		text_335 = "king old dawn below the the at",
+		text_336 = "at waits gate a",
+		text_337 = "at king gate dawn at dawn at waits",
+		text_338 = "gate waits old falls",
+		text_339 = "dawn a king falls below",
+		text_340 = "a dawn falls old",
+		text_341 = "at old a gate king",
+		text_342 = "old king below waits king",
+		text_343 = "old a the falls king dawn",
+		text_344 = "king dawn gate old at below the",
+		text_345 = "below king a below",
+		text_346 = "below at at waits at gate the",
+		text_347 = "a gate king dawn",
+		text_348 = "dawn at waits dawn gate gate",
+		text_349 = "gate dawn gate",
+		text_350 = "at gate below a a king",
+		text_351 = "old a below",
+		text_352 = "waits old old",
+		text_353 = "below a waits below falls at",
+		text_354 = "waits the old falls king old old",
+		text_355 = "a gate the below",
+		text_356 = "gate king at",
+		text_357 = "falls below king gate gate waits the",
+		text_358 = "gate dawn falls below the",
+		text_359 = "below falls dawn falls below falls falls",
+		text_360 = "waits a waits a below falls dawn old",
+		text_361 = "falls old dawn old below the gate",
+		text_362 = "gate at gate a old below king",
+		text_363 = "waits waits at falls falls falls dawn waits",
+		text_364 = "falls gate the old",
+		text_365 = "dawn gate at king",
+		text_366 = "at falls below dawn gate",
+		text_367 = "at old old old below king falls at",
+		text_368 = "at a waits gate",
+		text_369 = "below dawn gate king gate at",
+		text_370 = "falls waits dawn the a dawn the below",
+		text_371 = "the the falls falls waits",
+		text_372 = "dawn falls gate falls gate the",
+		text_373 = "gate old dawn",
+		text_374 = "old below dawn dawn",
+		text_375 = "dawn a old dawn a waits",
+		text_376 = "old below the",
+		text_377 = "king falls king old at a",
+		text_378 = "dawn waits dawn the at gate",
+		text_379 = "the at at king the the",
+		text_380 = "dawn falls waits a at",
+		text_381 = "dawn dawn king at gate the at",
+		text_382 = "waits falls old gate",
+		text_383 = "old gate a dawn falls old falls at",
+		text_384 = "dawn falls old a a dawn dawn",
+		text_385 = "waits old the falls",
+		text_386 = "waits gate the gate gate old",
+		text_387 = "falls gate a the old a dawn below",
+		text_388 = "old waits a waits the",
+		text_389 = "dawn the at old dawn below at king",
+		text_390 = "at dawn below gate dawn",
+		text_391 = "below dawn the old falls below",
+		text_392 = "falls below the dawn below",
+		text_393 = "dawn falls king a dawn at king",
+		text_394 = "king below a at dawn",
+		text_395 = "a the at a waits at old",
+		text_396 = "falls waits dawn falls falls gate waits dawn",
+		text_397 = "at below dawn the a old",
+		text_398 = "falls king gate a",
+		text_399 = "below at king old gate waits falls",
+	},
+	curve = {502, 673, 620, 865, 115, 722, 519, 781, 31, 697, 116, 871, 855, 257, 56, 756, 817, 569, 813, 754, 931, 719, 677, 786, 650, 242, 260, 251, 119, 111, 574, 38, 566, 38, 651, 575, 224, 334, 106, 41, 550, 887, 720, 72, 223, 296, 35, 567, 853, 100, 276, 169, 652, 550, 992, 407, 256, 924, 151, 527, 495, 613, 582, 571, 326, 388, 49, 165, 66, 952, 334, 279, 695, 185, 934, 893, 134, 293, 25, 103, 880, 617, 110, 892, 806, 953, 843, 771, 698, 443, 873, 402, 70, 60, 386, 358, 515, 256, 75, 988, 761, 74, 511, 383, 665, 524, 507, 830, 589, 29, 729, 478, 673, 283, 565, 311, 105, 768, 931, 96, 628, 102, 201, 945, 988, 281, 689, 833, 621, 840, 232, 629, 54, 159, 480, 385, 471, 832, 988, 97, 965, 199, 737, 337, 608, 660, 289, 494, 151, 570, 840, 841, 480, 131, 844, 82, 253, 580, 568, 912, 96, 123, 336, 374, 267, 913, 295, 686, 799, 895, 175, 418, 991, 884, 791, 606, 483, 186, 678, 37, 984, 867, 933, 118, 829, 609, 178, 493, 243, 227, 164, 656, 360, 536, 255, 318, 803, 642, 899, 324, 936, 386, 537, 673, 604, 338, 386, 519, 43, 200, 603, 505, 61, 329, 343, 704, 24, 159, 265, 473, 577, 52, 921, 177, 511, 291, 390, 147, 439, 971, 564, 233, 750, 132, 823, 69, 875, 26, 441, 560, 325, 3, 632, 901, 378, 880, 95, 292, 63, 590, 536, 393, 213, 259, 472, 535, 316, 690, 720, 487, 771, 234, 996, 317, 635, 262, 940, 819, 650, 902, 55, 18, 648, 951, 441, 815, 615, 542, 9, 589, 947, 303, 885, 353, 12, 202, 395, 444, 726, 324, 892, 674, 645, 639, 591, 158, 118, 455, 792, 743, 931, 726, 175, 451, 797, 503, 285, 700, 492, 220, 142, 483, 698, 186, 294, 11, 48, 890, 145, 589, 365, 872, 529, 124, 741, 358, 682, 532, 673, 407, 995, 936, 422, 371, 626, 356, 259, 684, 73, 459, 903, 311, 849, 796, 302, 12, 374, 352, 157, 493, 837, 480, 452, 98, 56, 359, 300, 724, 602, 675, 157, 364, 575, 487, 632, 503, 938, 860, 552, 114, 804, 955, 305, 253, 760, 636, 795, 373, 257, 169, 684, 502, 301, 829, 174, 959, 295, 390, 852, 395, 271, 929, 77, 580, 451, 77, 290, 288, 39, 330, 460, 498, 236, 424, 712, 839, 831, 37, 104, 608, 429, 833, 932, 796, 853, 618, 782, 399, 488, 35, 476, 20, 845, 816, 987, 574, 163, 679, 468, 21, 338, 234, 763, 852, 168, 59, 237, 837, 942, 239, 922, 486, 593, 222, 487, 481, 306, 287, 320, 749, 485, 629, 963, 729, 795, 294, 859, 579, 927, 902, 474, 157, 811, 915, 268, 230, 957, 731, 156, 396, 82, 754, 289, 270, 989, 418, 558, 937, 737, 960, 397, 500, 268, 136, 362, 386, 614, 169, 513, 199, 408, 27, 355, 935, 138, 804, 854, 754, 405, 5, 90, 779, 340, 303, 126, 500, 179, 910, 667, 17, 244, 47, 889, 779, 789, 538, 671, 638, 184, 244, 872, 142, 356, 547, 484, 327, 680, 53, 54, 288, 787, 340, 496, 226, 400, 218, 848, 208, 114, 398, 273, 359, 977, 914, 350, 445, 220, 802, 44, 697, 844, 234, 209, 67, 217, 935, 850, 213, 863, 137, 189, 679, 469, 910, 822, 618, 109, 992, 678, 800, 423, 928, 739, 795, 169, 705, 730, 735, 999, 836, 356, 18, 543, 32, 953, 448, 561, 383, 958, 342, 323, 158, 90, 741, 112, 451, 6, 865, 356, 642, 447, 482, 795, 567, 8, 823, 713, 112, 258, 563, 471, 312, 292, 942, 365, 114, 31, 754, 604, 523, 210, 680, 376, 262, 164, 216, 792, 872, 814, 801, 170, 462, 591, 695, 74, 683, 433, 760, 482, 820, 130, 133, 344, 233, 966, 292, 533, 546, 95, 621, 104, 823, 586, 329, 865, 491, 22, 330, 84, 829, 556, 447, 783, 492, 798, 628, 408, 287, 189, 138, 841, 614, 683, 106, 394, 210, 312, 443, 160, 530, 899, 683, 45, 473, 628, 413, 995, 161, 783, 648, 899, 494, 16, 297, 237, 599, 525, 560, 543, 617, 914, 830, 470, 648, 263, 160, 463, 301, 628, 543, 683, 289, 672, 887, 21, 81, 137, 722, 333, 702, 498, 523, 903, 542, 902, 646, 244, 177, 621, 512, 222, 323, 573, 572, 679, 264, 157, 979, 334, 756, 31, 129, 777, 734, 974, 993, 38, 715, 895, 687, 886, 151, 167, 733, 948, 395, 481, 253, 671, 297, 32, 16, 849, 476, 534, 788, 400, 879, 577, 535, 198, 938, 8, 90, 903, 575, 565, 477, 374, 173, 190, 476, 132, 759, 607, 620, 203, 87, 8, 971, 782, 373, 997, 638, 73, 626, 539, 115, 102, 400},
+	settings = {
+		setting_0 = 88,
+		setting_1 = 73,
+		setting_2 = 48,
+		setting_3 = 15,
+		setting_4 = 86,
+		setting_5 = 46,
+		setting_6 = 51,
+		setting_7 = 89,
+		setting_8 = 11,
+		setting_9 = 67,
+		setting_10 = 13,
+		setting_11 = 36,
+		setting_12 = 6,
+		setting_13 = 97,
+		setting_14 = 85,
+		setting_15 = 2,
+		setting_16 = 5,
+		setting_17 = 63,
+		setting_18 = 39,
+		setting_19 = 93,
+		setting_20 = 53,
+		setting_21 = 30,
+		setting_22 = 6,
+		setting_23 = 80,
+		setting_24 = 9,
+		setting_25 = 40,
+		setting_26 = 30,
+		setting_27 = 62,
+		setting_28 = 43,
+		setting_29 = 26,
+		setting_30 = 80,
+		setting_31 = 86,
+		setting_32 = 4,
+		setting_33 = 12,
+		setting_34 = 7,
+		setting_35 = 74,
+		setting_36 = 47,
+		setting_37 = 96,
+		setting_38 = 83,
+		setting_39 = 7,
+		setting_40 = 30,
+		setting_41 = 0,
+		setting_42 = 74,
+		setting_43 = 76,
+		setting_44 = 41,
+		setting_45 = 46,
+		setting_46 = 13,
+		setting_47 = 37,
+		setting_48 = 43,
+		setting_49 = 74,
+		setting_50 = 18,
+		setting_51 = 94,
+		setting_52 = 9,
+		setting_53 = 82,
+		setting_54 = 87,
+		setting_55 = 50,
+		setting_56 = 3,
+		setting_57 = 81,
+		setting_58 = 72,
+		setting_59 = 6,
+	}
+}
+end
+
+local function fights(cfg, keys, rounds)
+	local units, weapons, total = cfg.units, cfg.weapons, 0
+	for i = 1, rounds do
+		local a = units[keys[i % #keys + 1]]
+		local b = units[keys[i * 7 % #keys + 1]]
+		local w = weapons[a.weapon]
+		local hit = w.damage - b.armor
+		if hit < 1 then hit = 1 end
+		local left = b.hp - hit * w.rate
+		if left > 0 and w.range > 3 then total = total + left end
+		total = (total + a.cost.gold * 2 + a.upgrades[1]) % 1000003
+	end
+	return total
+end
+
+local function walk(cfg, rounds)
+	local gold, tags, waves, letters = 0, 0, 0, 0
+	for r = 1, rounds do
+		for key, u in pairs(cfg.units) do
+			gold = gold + u.cost.gold + u.cost.wood
+			for _, tag in ipairs(u.tags) do if tag == "boss" then tags = tags + 1 end end
+			for _, x in ipairs(u.upgrades) do gold = gold + x end
+		end
+		for _, level in ipairs(cfg.levels) do
+			for _, wave in ipairs(level.waves) do waves = waves + wave.count * cfg.units[wave.unit].hp end
+		end
+		for _, text in pairs(cfg.texts) do letters = letters + #text end
+		for _, x in ipairs(cfg.curve) do gold = gold + x end
+	end
+	return gold .. " " .. tags .. " " .. waves .. " " .. letters
+end
+
+local function change(cfg, keys, rounds)
+	local stats = {}
+	for i = 1, rounds do
+		local key = keys[i % #keys + 1]
+		local u = cfg.units[key]
+		u.hp = u.hp + 3
+		u.cost.gold = u.cost.gold + 1
+		u.upgrades[1] = u.upgrades[1] + 1
+		cfg.settings["setting_" .. i % 60] = i
+		stats[u.weapon] = (stats[u.weapon] or 0) + 1
+	end
+	local sum = 0
+	for _, u in pairs(cfg.units) do sum = sum + u.hp + u.cost.gold + u.upgrades[1] end
+	for _, x in pairs(cfg.settings) do sum = sum + x end
+	for _, x in pairs(stats) do sum = sum + x * x end
+	return sum
+end
+
+local function many_180(units, rounds)
+	local a0 = units.unit_0.hp
+	local a1 = units.unit_1.hp
+	local a2 = units.unit_2.hp
+	local a3 = units.unit_3.hp
+	local a4 = units.unit_4.hp
+	local a5 = units.unit_5.hp
+	local a6 = units.unit_6.hp
+	local a7 = units.unit_7.hp
+	local a8 = units.unit_8.hp
+	local a9 = units.unit_9.hp
+	local a10 = units.unit_10.hp
+	local a11 = units.unit_11.hp
+	local a12 = units.unit_12.hp
+	local a13 = units.unit_13.hp
+	local a14 = units.unit_14.hp
+	local a15 = units.unit_15.hp
+	local a16 = units.unit_16.hp
+	local a17 = units.unit_17.hp
+	local a18 = units.unit_18.hp
+	local a19 = units.unit_19.hp
+	local a20 = units.unit_20.hp
+	local a21 = units.unit_21.hp
+	local a22 = units.unit_22.hp
+	local a23 = units.unit_23.hp
+	local a24 = units.unit_24.hp
+	local a25 = units.unit_25.hp
+	local a26 = units.unit_26.hp
+	local a27 = units.unit_27.hp
+	local a28 = units.unit_28.hp
+	local a29 = units.unit_29.hp
+	local a30 = units.unit_30.hp
+	local a31 = units.unit_31.hp
+	local a32 = units.unit_32.hp
+	local a33 = units.unit_33.hp
+	local a34 = units.unit_34.hp
+	local a35 = units.unit_35.hp
+	local a36 = units.unit_36.hp
+	local a37 = units.unit_37.hp
+	local a38 = units.unit_38.hp
+	local a39 = units.unit_39.hp
+	local a40 = units.unit_40.hp
+	local a41 = units.unit_41.hp
+	local a42 = units.unit_42.hp
+	local a43 = units.unit_43.hp
+	local a44 = units.unit_44.hp
+	local a45 = units.unit_45.hp
+	local a46 = units.unit_46.hp
+	local a47 = units.unit_47.hp
+	local a48 = units.unit_48.hp
+	local a49 = units.unit_49.hp
+	local a50 = units.unit_50.hp
+	local a51 = units.unit_51.hp
+	local a52 = units.unit_52.hp
+	local a53 = units.unit_53.hp
+	local a54 = units.unit_54.hp
+	local a55 = units.unit_55.hp
+	local a56 = units.unit_56.hp
+	local a57 = units.unit_57.hp
+	local a58 = units.unit_58.hp
+	local a59 = units.unit_59.hp
+	local a60 = units.unit_60.hp
+	local a61 = units.unit_61.hp
+	local a62 = units.unit_62.hp
+	local a63 = units.unit_63.hp
+	local a64 = units.unit_64.hp
+	local a65 = units.unit_65.hp
+	local a66 = units.unit_66.hp
+	local a67 = units.unit_67.hp
+	local a68 = units.unit_68.hp
+	local a69 = units.unit_69.hp
+	local a70 = units.unit_70.hp
+	local a71 = units.unit_71.hp
+	local a72 = units.unit_72.hp
+	local a73 = units.unit_73.hp
+	local a74 = units.unit_74.hp
+	local a75 = units.unit_75.hp
+	local a76 = units.unit_76.hp
+	local a77 = units.unit_77.hp
+	local a78 = units.unit_78.hp
+	local a79 = units.unit_79.hp
+	local a80 = units.unit_80.hp
+	local a81 = units.unit_81.hp
+	local a82 = units.unit_82.hp
+	local a83 = units.unit_83.hp
+	local a84 = units.unit_84.hp
+	local a85 = units.unit_85.hp
+	local a86 = units.unit_86.hp
+	local a87 = units.unit_87.hp
+	local a88 = units.unit_88.hp
+	local a89 = units.unit_89.hp
+	local a90 = units.unit_90.hp
+	local a91 = units.unit_91.hp
+	local a92 = units.unit_92.hp
+	local a93 = units.unit_93.hp
+	local a94 = units.unit_94.hp
+	local a95 = units.unit_95.hp
+	local a96 = units.unit_96.hp
+	local a97 = units.unit_97.hp
+	local a98 = units.unit_98.hp
+	local a99 = units.unit_99.hp
+	local a100 = units.unit_100.hp
+	local a101 = units.unit_101.hp
+	local a102 = units.unit_102.hp
+	local a103 = units.unit_103.hp
+	local a104 = units.unit_104.hp
+	local a105 = units.unit_105.hp
+	local a106 = units.unit_106.hp
+	local a107 = units.unit_107.hp
+	local a108 = units.unit_108.hp
+	local a109 = units.unit_109.hp
+	local a110 = units.unit_110.hp
+	local a111 = units.unit_111.hp
+	local a112 = units.unit_112.hp
+	local a113 = units.unit_113.hp
+	local a114 = units.unit_114.hp
+	local a115 = units.unit_115.hp
+	local a116 = units.unit_116.hp
+	local a117 = units.unit_117.hp
+	local a118 = units.unit_118.hp
+	local a119 = units.unit_119.hp
+	local a120 = units.unit_120.hp
+	local a121 = units.unit_121.hp
+	local a122 = units.unit_122.hp
+	local a123 = units.unit_123.hp
+	local a124 = units.unit_124.hp
+	local a125 = units.unit_125.hp
+	local a126 = units.unit_126.hp
+	local a127 = units.unit_127.hp
+	local a128 = units.unit_128.hp
+	local a129 = units.unit_129.hp
+	local a130 = units.unit_130.hp
+	local a131 = units.unit_131.hp
+	local a132 = units.unit_132.hp
+	local a133 = units.unit_133.hp
+	local a134 = units.unit_134.hp
+	local a135 = units.unit_135.hp
+	local a136 = units.unit_136.hp
+	local a137 = units.unit_137.hp
+	local a138 = units.unit_138.hp
+	local a139 = units.unit_139.hp
+	local a140 = units.unit_140.hp
+	local a141 = units.unit_141.hp
+	local a142 = units.unit_142.hp
+	local a143 = units.unit_143.hp
+	local a144 = units.unit_144.hp
+	local a145 = units.unit_145.hp
+	local a146 = units.unit_146.hp
+	local a147 = units.unit_147.hp
+	local a148 = units.unit_148.hp
+	local a149 = units.unit_149.hp
+	local a150 = units.unit_150.hp
+	local a151 = units.unit_151.hp
+	local a152 = units.unit_152.hp
+	local a153 = units.unit_153.hp
+	local a154 = units.unit_154.hp
+	local a155 = units.unit_155.hp
+	local a156 = units.unit_156.hp
+	local a157 = units.unit_157.hp
+	local a158 = units.unit_158.hp
+	local a159 = units.unit_159.hp
+	local a160 = units.unit_160.hp
+	local a161 = units.unit_161.hp
+	local a162 = units.unit_162.hp
+	local a163 = units.unit_163.hp
+	local a164 = units.unit_164.hp
+	local a165 = units.unit_165.hp
+	local a166 = units.unit_166.hp
+	local a167 = units.unit_167.hp
+	local a168 = units.unit_168.hp
+	local a169 = units.unit_169.hp
+	local a170 = units.unit_170.hp
+	local a171 = units.unit_171.hp
+	local a172 = units.unit_172.hp
+	local a173 = units.unit_173.hp
+	local a174 = units.unit_174.hp
+	local a175 = units.unit_175.hp
+	local a176 = units.unit_176.hp
+	local a177 = units.unit_177.hp
+	local a178 = units.unit_178.hp
+	local a179 = units.unit_179.hp
+	local sum = 0
+	for i = 1, rounds do
+		a0 = (a0 + a5 + i) % 10007
+		a9 = (a9 + a14 + i) % 10007
+		a18 = (a18 + a23 + i) % 10007
+		a27 = (a27 + a32 + i) % 10007
+		a36 = (a36 + a41 + i) % 10007
+		a45 = (a45 + a50 + i) % 10007
+		a54 = (a54 + a59 + i) % 10007
+		a63 = (a63 + a68 + i) % 10007
+		a72 = (a72 + a77 + i) % 10007
+		a81 = (a81 + a86 + i) % 10007
+		a90 = (a90 + a95 + i) % 10007
+		a99 = (a99 + a104 + i) % 10007
+		a108 = (a108 + a113 + i) % 10007
+		a117 = (a117 + a122 + i) % 10007
+		a126 = (a126 + a131 + i) % 10007
+		a135 = (a135 + a140 + i) % 10007
+		a144 = (a144 + a149 + i) % 10007
+		a153 = (a153 + a158 + i) % 10007
+		a162 = (a162 + a167 + i) % 10007
+		a171 = (a171 + a176 + i) % 10007
+		sum = (sum + a0 + a0) % 1000003
+	end
+	sum = sum + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19
+	sum = sum + a20 + a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29 + a30 + a31 + a32 + a33 + a34 + a35 + a36 + a37 + a38 + a39
+	sum = sum + a40 + a41 + a42 + a43 + a44 + a45 + a46 + a47 + a48 + a49 + a50 + a51 + a52 + a53 + a54 + a55 + a56 + a57 + a58 + a59
+	sum = sum + a60 + a61 + a62 + a63 + a64 + a65 + a66 + a67 + a68 + a69 + a70 + a71 + a72 + a73 + a74 + a75 + a76 + a77 + a78 + a79
+	sum = sum + a80 + a81 + a82 + a83 + a84 + a85 + a86 + a87 + a88 + a89 + a90 + a91 + a92 + a93 + a94 + a95 + a96 + a97 + a98 + a99
+	sum = sum + a100 + a101 + a102 + a103 + a104 + a105 + a106 + a107 + a108 + a109 + a110 + a111 + a112 + a113 + a114 + a115 + a116 + a117 + a118 + a119
+	sum = sum + a120 + a121 + a122 + a123 + a124 + a125 + a126 + a127 + a128 + a129 + a130 + a131 + a132 + a133 + a134 + a135 + a136 + a137 + a138 + a139
+	sum = sum + a140 + a141 + a142 + a143 + a144 + a145 + a146 + a147 + a148 + a149 + a150 + a151 + a152 + a153 + a154 + a155 + a156 + a157 + a158 + a159
+	sum = sum + a160 + a161 + a162 + a163 + a164 + a165 + a166 + a167 + a168 + a169 + a170 + a171 + a172 + a173 + a174 + a175 + a176 + a177 + a178 + a179
+	return sum
+end
+
+local function many_600(units, rounds)   -- Lua compiles at most 200 local variables, so these are a table's fields
+	local v = {}
+	v.a0 = units.unit_0.hp
+	v.a1 = units.unit_1.hp
+	v.a2 = units.unit_2.hp
+	v.a3 = units.unit_3.hp
+	v.a4 = units.unit_4.hp
+	v.a5 = units.unit_5.hp
+	v.a6 = units.unit_6.hp
+	v.a7 = units.unit_7.hp
+	v.a8 = units.unit_8.hp
+	v.a9 = units.unit_9.hp
+	v.a10 = units.unit_10.hp
+	v.a11 = units.unit_11.hp
+	v.a12 = units.unit_12.hp
+	v.a13 = units.unit_13.hp
+	v.a14 = units.unit_14.hp
+	v.a15 = units.unit_15.hp
+	v.a16 = units.unit_16.hp
+	v.a17 = units.unit_17.hp
+	v.a18 = units.unit_18.hp
+	v.a19 = units.unit_19.hp
+	v.a20 = units.unit_20.hp
+	v.a21 = units.unit_21.hp
+	v.a22 = units.unit_22.hp
+	v.a23 = units.unit_23.hp
+	v.a24 = units.unit_24.hp
+	v.a25 = units.unit_25.hp
+	v.a26 = units.unit_26.hp
+	v.a27 = units.unit_27.hp
+	v.a28 = units.unit_28.hp
+	v.a29 = units.unit_29.hp
+	v.a30 = units.unit_30.hp
+	v.a31 = units.unit_31.hp
+	v.a32 = units.unit_32.hp
+	v.a33 = units.unit_33.hp
+	v.a34 = units.unit_34.hp
+	v.a35 = units.unit_35.hp
+	v.a36 = units.unit_36.hp
+	v.a37 = units.unit_37.hp
+	v.a38 = units.unit_38.hp
+	v.a39 = units.unit_39.hp
+	v.a40 = units.unit_40.hp
+	v.a41 = units.unit_41.hp
+	v.a42 = units.unit_42.hp
+	v.a43 = units.unit_43.hp
+	v.a44 = units.unit_44.hp
+	v.a45 = units.unit_45.hp
+	v.a46 = units.unit_46.hp
+	v.a47 = units.unit_47.hp
+	v.a48 = units.unit_48.hp
+	v.a49 = units.unit_49.hp
+	v.a50 = units.unit_50.hp
+	v.a51 = units.unit_51.hp
+	v.a52 = units.unit_52.hp
+	v.a53 = units.unit_53.hp
+	v.a54 = units.unit_54.hp
+	v.a55 = units.unit_55.hp
+	v.a56 = units.unit_56.hp
+	v.a57 = units.unit_57.hp
+	v.a58 = units.unit_58.hp
+	v.a59 = units.unit_59.hp
+	v.a60 = units.unit_60.hp
+	v.a61 = units.unit_61.hp
+	v.a62 = units.unit_62.hp
+	v.a63 = units.unit_63.hp
+	v.a64 = units.unit_64.hp
+	v.a65 = units.unit_65.hp
+	v.a66 = units.unit_66.hp
+	v.a67 = units.unit_67.hp
+	v.a68 = units.unit_68.hp
+	v.a69 = units.unit_69.hp
+	v.a70 = units.unit_70.hp
+	v.a71 = units.unit_71.hp
+	v.a72 = units.unit_72.hp
+	v.a73 = units.unit_73.hp
+	v.a74 = units.unit_74.hp
+	v.a75 = units.unit_75.hp
+	v.a76 = units.unit_76.hp
+	v.a77 = units.unit_77.hp
+	v.a78 = units.unit_78.hp
+	v.a79 = units.unit_79.hp
+	v.a80 = units.unit_80.hp
+	v.a81 = units.unit_81.hp
+	v.a82 = units.unit_82.hp
+	v.a83 = units.unit_83.hp
+	v.a84 = units.unit_84.hp
+	v.a85 = units.unit_85.hp
+	v.a86 = units.unit_86.hp
+	v.a87 = units.unit_87.hp
+	v.a88 = units.unit_88.hp
+	v.a89 = units.unit_89.hp
+	v.a90 = units.unit_90.hp
+	v.a91 = units.unit_91.hp
+	v.a92 = units.unit_92.hp
+	v.a93 = units.unit_93.hp
+	v.a94 = units.unit_94.hp
+	v.a95 = units.unit_95.hp
+	v.a96 = units.unit_96.hp
+	v.a97 = units.unit_97.hp
+	v.a98 = units.unit_98.hp
+	v.a99 = units.unit_99.hp
+	v.a100 = units.unit_100.hp
+	v.a101 = units.unit_101.hp
+	v.a102 = units.unit_102.hp
+	v.a103 = units.unit_103.hp
+	v.a104 = units.unit_104.hp
+	v.a105 = units.unit_105.hp
+	v.a106 = units.unit_106.hp
+	v.a107 = units.unit_107.hp
+	v.a108 = units.unit_108.hp
+	v.a109 = units.unit_109.hp
+	v.a110 = units.unit_110.hp
+	v.a111 = units.unit_111.hp
+	v.a112 = units.unit_112.hp
+	v.a113 = units.unit_113.hp
+	v.a114 = units.unit_114.hp
+	v.a115 = units.unit_115.hp
+	v.a116 = units.unit_116.hp
+	v.a117 = units.unit_117.hp
+	v.a118 = units.unit_118.hp
+	v.a119 = units.unit_119.hp
+	v.a120 = units.unit_120.hp
+	v.a121 = units.unit_121.hp
+	v.a122 = units.unit_122.hp
+	v.a123 = units.unit_123.hp
+	v.a124 = units.unit_124.hp
+	v.a125 = units.unit_125.hp
+	v.a126 = units.unit_126.hp
+	v.a127 = units.unit_127.hp
+	v.a128 = units.unit_128.hp
+	v.a129 = units.unit_129.hp
+	v.a130 = units.unit_130.hp
+	v.a131 = units.unit_131.hp
+	v.a132 = units.unit_132.hp
+	v.a133 = units.unit_133.hp
+	v.a134 = units.unit_134.hp
+	v.a135 = units.unit_135.hp
+	v.a136 = units.unit_136.hp
+	v.a137 = units.unit_137.hp
+	v.a138 = units.unit_138.hp
+	v.a139 = units.unit_139.hp
+	v.a140 = units.unit_140.hp
+	v.a141 = units.unit_141.hp
+	v.a142 = units.unit_142.hp
+	v.a143 = units.unit_143.hp
+	v.a144 = units.unit_144.hp
+	v.a145 = units.unit_145.hp
+	v.a146 = units.unit_146.hp
+	v.a147 = units.unit_147.hp
+	v.a148 = units.unit_148.hp
+	v.a149 = units.unit_149.hp
+	v.a150 = units.unit_150.hp
+	v.a151 = units.unit_151.hp
+	v.a152 = units.unit_152.hp
+	v.a153 = units.unit_153.hp
+	v.a154 = units.unit_154.hp
+	v.a155 = units.unit_155.hp
+	v.a156 = units.unit_156.hp
+	v.a157 = units.unit_157.hp
+	v.a158 = units.unit_158.hp
+	v.a159 = units.unit_159.hp
+	v.a160 = units.unit_160.hp
+	v.a161 = units.unit_161.hp
+	v.a162 = units.unit_162.hp
+	v.a163 = units.unit_163.hp
+	v.a164 = units.unit_164.hp
+	v.a165 = units.unit_165.hp
+	v.a166 = units.unit_166.hp
+	v.a167 = units.unit_167.hp
+	v.a168 = units.unit_168.hp
+	v.a169 = units.unit_169.hp
+	v.a170 = units.unit_170.hp
+	v.a171 = units.unit_171.hp
+	v.a172 = units.unit_172.hp
+	v.a173 = units.unit_173.hp
+	v.a174 = units.unit_174.hp
+	v.a175 = units.unit_175.hp
+	v.a176 = units.unit_176.hp
+	v.a177 = units.unit_177.hp
+	v.a178 = units.unit_178.hp
+	v.a179 = units.unit_179.hp
+	v.a180 = units.unit_180.hp
+	v.a181 = units.unit_181.hp
+	v.a182 = units.unit_182.hp
+	v.a183 = units.unit_183.hp
+	v.a184 = units.unit_184.hp
+	v.a185 = units.unit_185.hp
+	v.a186 = units.unit_186.hp
+	v.a187 = units.unit_187.hp
+	v.a188 = units.unit_188.hp
+	v.a189 = units.unit_189.hp
+	v.a190 = units.unit_190.hp
+	v.a191 = units.unit_191.hp
+	v.a192 = units.unit_192.hp
+	v.a193 = units.unit_193.hp
+	v.a194 = units.unit_194.hp
+	v.a195 = units.unit_195.hp
+	v.a196 = units.unit_196.hp
+	v.a197 = units.unit_197.hp
+	v.a198 = units.unit_198.hp
+	v.a199 = units.unit_199.hp
+	v.a200 = units.unit_200.hp
+	v.a201 = units.unit_201.hp
+	v.a202 = units.unit_202.hp
+	v.a203 = units.unit_203.hp
+	v.a204 = units.unit_204.hp
+	v.a205 = units.unit_205.hp
+	v.a206 = units.unit_206.hp
+	v.a207 = units.unit_207.hp
+	v.a208 = units.unit_208.hp
+	v.a209 = units.unit_209.hp
+	v.a210 = units.unit_210.hp
+	v.a211 = units.unit_211.hp
+	v.a212 = units.unit_212.hp
+	v.a213 = units.unit_213.hp
+	v.a214 = units.unit_214.hp
+	v.a215 = units.unit_215.hp
+	v.a216 = units.unit_216.hp
+	v.a217 = units.unit_217.hp
+	v.a218 = units.unit_218.hp
+	v.a219 = units.unit_219.hp
+	v.a220 = units.unit_220.hp
+	v.a221 = units.unit_221.hp
+	v.a222 = units.unit_222.hp
+	v.a223 = units.unit_223.hp
+	v.a224 = units.unit_224.hp
+	v.a225 = units.unit_225.hp
+	v.a226 = units.unit_226.hp
+	v.a227 = units.unit_227.hp
+	v.a228 = units.unit_228.hp
+	v.a229 = units.unit_229.hp
+	v.a230 = units.unit_230.hp
+	v.a231 = units.unit_231.hp
+	v.a232 = units.unit_232.hp
+	v.a233 = units.unit_233.hp
+	v.a234 = units.unit_234.hp
+	v.a235 = units.unit_235.hp
+	v.a236 = units.unit_236.hp
+	v.a237 = units.unit_237.hp
+	v.a238 = units.unit_238.hp
+	v.a239 = units.unit_239.hp
+	v.a240 = units.unit_240.hp
+	v.a241 = units.unit_241.hp
+	v.a242 = units.unit_242.hp
+	v.a243 = units.unit_243.hp
+	v.a244 = units.unit_244.hp
+	v.a245 = units.unit_245.hp
+	v.a246 = units.unit_246.hp
+	v.a247 = units.unit_247.hp
+	v.a248 = units.unit_248.hp
+	v.a249 = units.unit_249.hp
+	v.a250 = units.unit_250.hp
+	v.a251 = units.unit_251.hp
+	v.a252 = units.unit_252.hp
+	v.a253 = units.unit_253.hp
+	v.a254 = units.unit_254.hp
+	v.a255 = units.unit_255.hp
+	v.a256 = units.unit_256.hp
+	v.a257 = units.unit_257.hp
+	v.a258 = units.unit_258.hp
+	v.a259 = units.unit_259.hp
+	v.a260 = units.unit_260.hp
+	v.a261 = units.unit_261.hp
+	v.a262 = units.unit_262.hp
+	v.a263 = units.unit_263.hp
+	v.a264 = units.unit_264.hp
+	v.a265 = units.unit_265.hp
+	v.a266 = units.unit_266.hp
+	v.a267 = units.unit_267.hp
+	v.a268 = units.unit_268.hp
+	v.a269 = units.unit_269.hp
+	v.a270 = units.unit_270.hp
+	v.a271 = units.unit_271.hp
+	v.a272 = units.unit_272.hp
+	v.a273 = units.unit_273.hp
+	v.a274 = units.unit_274.hp
+	v.a275 = units.unit_275.hp
+	v.a276 = units.unit_276.hp
+	v.a277 = units.unit_277.hp
+	v.a278 = units.unit_278.hp
+	v.a279 = units.unit_279.hp
+	v.a280 = units.unit_280.hp
+	v.a281 = units.unit_281.hp
+	v.a282 = units.unit_282.hp
+	v.a283 = units.unit_283.hp
+	v.a284 = units.unit_284.hp
+	v.a285 = units.unit_285.hp
+	v.a286 = units.unit_286.hp
+	v.a287 = units.unit_287.hp
+	v.a288 = units.unit_288.hp
+	v.a289 = units.unit_289.hp
+	v.a290 = units.unit_290.hp
+	v.a291 = units.unit_291.hp
+	v.a292 = units.unit_292.hp
+	v.a293 = units.unit_293.hp
+	v.a294 = units.unit_294.hp
+	v.a295 = units.unit_295.hp
+	v.a296 = units.unit_296.hp
+	v.a297 = units.unit_297.hp
+	v.a298 = units.unit_298.hp
+	v.a299 = units.unit_299.hp
+	v.a300 = units.unit_300.hp
+	v.a301 = units.unit_301.hp
+	v.a302 = units.unit_302.hp
+	v.a303 = units.unit_303.hp
+	v.a304 = units.unit_304.hp
+	v.a305 = units.unit_305.hp
+	v.a306 = units.unit_306.hp
+	v.a307 = units.unit_307.hp
+	v.a308 = units.unit_308.hp
+	v.a309 = units.unit_309.hp
+	v.a310 = units.unit_310.hp
+	v.a311 = units.unit_311.hp
+	v.a312 = units.unit_312.hp
+	v.a313 = units.unit_313.hp
+	v.a314 = units.unit_314.hp
+	v.a315 = units.unit_315.hp
+	v.a316 = units.unit_316.hp
+	v.a317 = units.unit_317.hp
+	v.a318 = units.unit_318.hp
+	v.a319 = units.unit_319.hp
+	v.a320 = units.unit_320.hp
+	v.a321 = units.unit_321.hp
+	v.a322 = units.unit_322.hp
+	v.a323 = units.unit_323.hp
+	v.a324 = units.unit_324.hp
+	v.a325 = units.unit_325.hp
+	v.a326 = units.unit_326.hp
+	v.a327 = units.unit_327.hp
+	v.a328 = units.unit_328.hp
+	v.a329 = units.unit_329.hp
+	v.a330 = units.unit_330.hp
+	v.a331 = units.unit_331.hp
+	v.a332 = units.unit_332.hp
+	v.a333 = units.unit_333.hp
+	v.a334 = units.unit_334.hp
+	v.a335 = units.unit_335.hp
+	v.a336 = units.unit_336.hp
+	v.a337 = units.unit_337.hp
+	v.a338 = units.unit_338.hp
+	v.a339 = units.unit_339.hp
+	v.a340 = units.unit_340.hp
+	v.a341 = units.unit_341.hp
+	v.a342 = units.unit_342.hp
+	v.a343 = units.unit_343.hp
+	v.a344 = units.unit_344.hp
+	v.a345 = units.unit_345.hp
+	v.a346 = units.unit_346.hp
+	v.a347 = units.unit_347.hp
+	v.a348 = units.unit_348.hp
+	v.a349 = units.unit_349.hp
+	v.a350 = units.unit_350.hp
+	v.a351 = units.unit_351.hp
+	v.a352 = units.unit_352.hp
+	v.a353 = units.unit_353.hp
+	v.a354 = units.unit_354.hp
+	v.a355 = units.unit_355.hp
+	v.a356 = units.unit_356.hp
+	v.a357 = units.unit_357.hp
+	v.a358 = units.unit_358.hp
+	v.a359 = units.unit_359.hp
+	v.a360 = units.unit_360.hp
+	v.a361 = units.unit_361.hp
+	v.a362 = units.unit_362.hp
+	v.a363 = units.unit_363.hp
+	v.a364 = units.unit_364.hp
+	v.a365 = units.unit_365.hp
+	v.a366 = units.unit_366.hp
+	v.a367 = units.unit_367.hp
+	v.a368 = units.unit_368.hp
+	v.a369 = units.unit_369.hp
+	v.a370 = units.unit_370.hp
+	v.a371 = units.unit_371.hp
+	v.a372 = units.unit_372.hp
+	v.a373 = units.unit_373.hp
+	v.a374 = units.unit_374.hp
+	v.a375 = units.unit_375.hp
+	v.a376 = units.unit_376.hp
+	v.a377 = units.unit_377.hp
+	v.a378 = units.unit_378.hp
+	v.a379 = units.unit_379.hp
+	v.a380 = units.unit_380.hp
+	v.a381 = units.unit_381.hp
+	v.a382 = units.unit_382.hp
+	v.a383 = units.unit_383.hp
+	v.a384 = units.unit_384.hp
+	v.a385 = units.unit_385.hp
+	v.a386 = units.unit_386.hp
+	v.a387 = units.unit_387.hp
+	v.a388 = units.unit_388.hp
+	v.a389 = units.unit_389.hp
+	v.a390 = units.unit_390.hp
+	v.a391 = units.unit_391.hp
+	v.a392 = units.unit_392.hp
+	v.a393 = units.unit_393.hp
+	v.a394 = units.unit_394.hp
+	v.a395 = units.unit_395.hp
+	v.a396 = units.unit_396.hp
+	v.a397 = units.unit_397.hp
+	v.a398 = units.unit_398.hp
+	v.a399 = units.unit_399.hp
+	v.a400 = units.unit_0.hp
+	v.a401 = units.unit_1.hp
+	v.a402 = units.unit_2.hp
+	v.a403 = units.unit_3.hp
+	v.a404 = units.unit_4.hp
+	v.a405 = units.unit_5.hp
+	v.a406 = units.unit_6.hp
+	v.a407 = units.unit_7.hp
+	v.a408 = units.unit_8.hp
+	v.a409 = units.unit_9.hp
+	v.a410 = units.unit_10.hp
+	v.a411 = units.unit_11.hp
+	v.a412 = units.unit_12.hp
+	v.a413 = units.unit_13.hp
+	v.a414 = units.unit_14.hp
+	v.a415 = units.unit_15.hp
+	v.a416 = units.unit_16.hp
+	v.a417 = units.unit_17.hp
+	v.a418 = units.unit_18.hp
+	v.a419 = units.unit_19.hp
+	v.a420 = units.unit_20.hp
+	v.a421 = units.unit_21.hp
+	v.a422 = units.unit_22.hp
+	v.a423 = units.unit_23.hp
+	v.a424 = units.unit_24.hp
+	v.a425 = units.unit_25.hp
+	v.a426 = units.unit_26.hp
+	v.a427 = units.unit_27.hp
+	v.a428 = units.unit_28.hp
+	v.a429 = units.unit_29.hp
+	v.a430 = units.unit_30.hp
+	v.a431 = units.unit_31.hp
+	v.a432 = units.unit_32.hp
+	v.a433 = units.unit_33.hp
+	v.a434 = units.unit_34.hp
+	v.a435 = units.unit_35.hp
+	v.a436 = units.unit_36.hp
+	v.a437 = units.unit_37.hp
+	v.a438 = units.unit_38.hp
+	v.a439 = units.unit_39.hp
+	v.a440 = units.unit_40.hp
+	v.a441 = units.unit_41.hp
+	v.a442 = units.unit_42.hp
+	v.a443 = units.unit_43.hp
+	v.a444 = units.unit_44.hp
+	v.a445 = units.unit_45.hp
+	v.a446 = units.unit_46.hp
+	v.a447 = units.unit_47.hp
+	v.a448 = units.unit_48.hp
+	v.a449 = units.unit_49.hp
+	v.a450 = units.unit_50.hp
+	v.a451 = units.unit_51.hp
+	v.a452 = units.unit_52.hp
+	v.a453 = units.unit_53.hp
+	v.a454 = units.unit_54.hp
+	v.a455 = units.unit_55.hp
+	v.a456 = units.unit_56.hp
+	v.a457 = units.unit_57.hp
+	v.a458 = units.unit_58.hp
+	v.a459 = units.unit_59.hp
+	v.a460 = units.unit_60.hp
+	v.a461 = units.unit_61.hp
+	v.a462 = units.unit_62.hp
+	v.a463 = units.unit_63.hp
+	v.a464 = units.unit_64.hp
+	v.a465 = units.unit_65.hp
+	v.a466 = units.unit_66.hp
+	v.a467 = units.unit_67.hp
+	v.a468 = units.unit_68.hp
+	v.a469 = units.unit_69.hp
+	v.a470 = units.unit_70.hp
+	v.a471 = units.unit_71.hp
+	v.a472 = units.unit_72.hp
+	v.a473 = units.unit_73.hp
+	v.a474 = units.unit_74.hp
+	v.a475 = units.unit_75.hp
+	v.a476 = units.unit_76.hp
+	v.a477 = units.unit_77.hp
+	v.a478 = units.unit_78.hp
+	v.a479 = units.unit_79.hp
+	v.a480 = units.unit_80.hp
+	v.a481 = units.unit_81.hp
+	v.a482 = units.unit_82.hp
+	v.a483 = units.unit_83.hp
+	v.a484 = units.unit_84.hp
+	v.a485 = units.unit_85.hp
+	v.a486 = units.unit_86.hp
+	v.a487 = units.unit_87.hp
+	v.a488 = units.unit_88.hp
+	v.a489 = units.unit_89.hp
+	v.a490 = units.unit_90.hp
+	v.a491 = units.unit_91.hp
+	v.a492 = units.unit_92.hp
+	v.a493 = units.unit_93.hp
+	v.a494 = units.unit_94.hp
+	v.a495 = units.unit_95.hp
+	v.a496 = units.unit_96.hp
+	v.a497 = units.unit_97.hp
+	v.a498 = units.unit_98.hp
+	v.a499 = units.unit_99.hp
+	v.a500 = units.unit_100.hp
+	v.a501 = units.unit_101.hp
+	v.a502 = units.unit_102.hp
+	v.a503 = units.unit_103.hp
+	v.a504 = units.unit_104.hp
+	v.a505 = units.unit_105.hp
+	v.a506 = units.unit_106.hp
+	v.a507 = units.unit_107.hp
+	v.a508 = units.unit_108.hp
+	v.a509 = units.unit_109.hp
+	v.a510 = units.unit_110.hp
+	v.a511 = units.unit_111.hp
+	v.a512 = units.unit_112.hp
+	v.a513 = units.unit_113.hp
+	v.a514 = units.unit_114.hp
+	v.a515 = units.unit_115.hp
+	v.a516 = units.unit_116.hp
+	v.a517 = units.unit_117.hp
+	v.a518 = units.unit_118.hp
+	v.a519 = units.unit_119.hp
+	v.a520 = units.unit_120.hp
+	v.a521 = units.unit_121.hp
+	v.a522 = units.unit_122.hp
+	v.a523 = units.unit_123.hp
+	v.a524 = units.unit_124.hp
+	v.a525 = units.unit_125.hp
+	v.a526 = units.unit_126.hp
+	v.a527 = units.unit_127.hp
+	v.a528 = units.unit_128.hp
+	v.a529 = units.unit_129.hp
+	v.a530 = units.unit_130.hp
+	v.a531 = units.unit_131.hp
+	v.a532 = units.unit_132.hp
+	v.a533 = units.unit_133.hp
+	v.a534 = units.unit_134.hp
+	v.a535 = units.unit_135.hp
+	v.a536 = units.unit_136.hp
+	v.a537 = units.unit_137.hp
+	v.a538 = units.unit_138.hp
+	v.a539 = units.unit_139.hp
+	v.a540 = units.unit_140.hp
+	v.a541 = units.unit_141.hp
+	v.a542 = units.unit_142.hp
+	v.a543 = units.unit_143.hp
+	v.a544 = units.unit_144.hp
+	v.a545 = units.unit_145.hp
+	v.a546 = units.unit_146.hp
+	v.a547 = units.unit_147.hp
+	v.a548 = units.unit_148.hp
+	v.a549 = units.unit_149.hp
+	v.a550 = units.unit_150.hp
+	v.a551 = units.unit_151.hp
+	v.a552 = units.unit_152.hp
+	v.a553 = units.unit_153.hp
+	v.a554 = units.unit_154.hp
+	v.a555 = units.unit_155.hp
+	v.a556 = units.unit_156.hp
+	v.a557 = units.unit_157.hp
+	v.a558 = units.unit_158.hp
+	v.a559 = units.unit_159.hp
+	v.a560 = units.unit_160.hp
+	v.a561 = units.unit_161.hp
+	v.a562 = units.unit_162.hp
+	v.a563 = units.unit_163.hp
+	v.a564 = units.unit_164.hp
+	v.a565 = units.unit_165.hp
+	v.a566 = units.unit_166.hp
+	v.a567 = units.unit_167.hp
+	v.a568 = units.unit_168.hp
+	v.a569 = units.unit_169.hp
+	v.a570 = units.unit_170.hp
+	v.a571 = units.unit_171.hp
+	v.a572 = units.unit_172.hp
+	v.a573 = units.unit_173.hp
+	v.a574 = units.unit_174.hp
+	v.a575 = units.unit_175.hp
+	v.a576 = units.unit_176.hp
+	v.a577 = units.unit_177.hp
+	v.a578 = units.unit_178.hp
+	v.a579 = units.unit_179.hp
+	v.a580 = units.unit_180.hp
+	v.a581 = units.unit_181.hp
+	v.a582 = units.unit_182.hp
+	v.a583 = units.unit_183.hp
+	v.a584 = units.unit_184.hp
+	v.a585 = units.unit_185.hp
+	v.a586 = units.unit_186.hp
+	v.a587 = units.unit_187.hp
+	v.a588 = units.unit_188.hp
+	v.a589 = units.unit_189.hp
+	v.a590 = units.unit_190.hp
+	v.a591 = units.unit_191.hp
+	v.a592 = units.unit_192.hp
+	v.a593 = units.unit_193.hp
+	v.a594 = units.unit_194.hp
+	v.a595 = units.unit_195.hp
+	v.a596 = units.unit_196.hp
+	v.a597 = units.unit_197.hp
+	v.a598 = units.unit_198.hp
+	v.a599 = units.unit_199.hp
+	local sum = 0
+	for i = 1, rounds do
+		v.a0 = (v.a0 + v.a5 + i) % 10007
+		v.a9 = (v.a9 + v.a14 + i) % 10007
+		v.a18 = (v.a18 + v.a23 + i) % 10007
+		v.a27 = (v.a27 + v.a32 + i) % 10007
+		v.a36 = (v.a36 + v.a41 + i) % 10007
+		v.a45 = (v.a45 + v.a50 + i) % 10007
+		v.a54 = (v.a54 + v.a59 + i) % 10007
+		v.a63 = (v.a63 + v.a68 + i) % 10007
+		v.a72 = (v.a72 + v.a77 + i) % 10007
+		v.a81 = (v.a81 + v.a86 + i) % 10007
+		v.a90 = (v.a90 + v.a95 + i) % 10007
+		v.a99 = (v.a99 + v.a104 + i) % 10007
+		v.a108 = (v.a108 + v.a113 + i) % 10007
+		v.a117 = (v.a117 + v.a122 + i) % 10007
+		v.a126 = (v.a126 + v.a131 + i) % 10007
+		v.a135 = (v.a135 + v.a140 + i) % 10007
+		v.a144 = (v.a144 + v.a149 + i) % 10007
+		v.a153 = (v.a153 + v.a158 + i) % 10007
+		v.a162 = (v.a162 + v.a167 + i) % 10007
+		v.a171 = (v.a171 + v.a176 + i) % 10007
+		v.a180 = (v.a180 + v.a185 + i) % 10007
+		v.a189 = (v.a189 + v.a194 + i) % 10007
+		v.a198 = (v.a198 + v.a203 + i) % 10007
+		v.a207 = (v.a207 + v.a212 + i) % 10007
+		v.a216 = (v.a216 + v.a221 + i) % 10007
+		v.a225 = (v.a225 + v.a230 + i) % 10007
+		v.a234 = (v.a234 + v.a239 + i) % 10007
+		v.a243 = (v.a243 + v.a248 + i) % 10007
+		v.a252 = (v.a252 + v.a257 + i) % 10007
+		v.a261 = (v.a261 + v.a266 + i) % 10007
+		v.a270 = (v.a270 + v.a275 + i) % 10007
+		v.a279 = (v.a279 + v.a284 + i) % 10007
+		v.a288 = (v.a288 + v.a293 + i) % 10007
+		v.a297 = (v.a297 + v.a302 + i) % 10007
+		v.a306 = (v.a306 + v.a311 + i) % 10007
+		v.a315 = (v.a315 + v.a320 + i) % 10007
+		v.a324 = (v.a324 + v.a329 + i) % 10007
+		v.a333 = (v.a333 + v.a338 + i) % 10007
+		v.a342 = (v.a342 + v.a347 + i) % 10007
+		v.a351 = (v.a351 + v.a356 + i) % 10007
+		v.a360 = (v.a360 + v.a365 + i) % 10007
+		v.a369 = (v.a369 + v.a374 + i) % 10007
+		v.a378 = (v.a378 + v.a383 + i) % 10007
+		v.a387 = (v.a387 + v.a392 + i) % 10007
+		v.a396 = (v.a396 + v.a401 + i) % 10007
+		v.a405 = (v.a405 + v.a410 + i) % 10007
+		v.a414 = (v.a414 + v.a419 + i) % 10007
+		v.a423 = (v.a423 + v.a428 + i) % 10007
+		v.a432 = (v.a432 + v.a437 + i) % 10007
+		v.a441 = (v.a441 + v.a446 + i) % 10007
+		v.a450 = (v.a450 + v.a455 + i) % 10007
+		v.a459 = (v.a459 + v.a464 + i) % 10007
+		v.a468 = (v.a468 + v.a473 + i) % 10007
+		v.a477 = (v.a477 + v.a482 + i) % 10007
+		v.a486 = (v.a486 + v.a491 + i) % 10007
+		v.a495 = (v.a495 + v.a500 + i) % 10007
+		v.a504 = (v.a504 + v.a509 + i) % 10007
+		v.a513 = (v.a513 + v.a518 + i) % 10007
+		v.a522 = (v.a522 + v.a527 + i) % 10007
+		v.a531 = (v.a531 + v.a536 + i) % 10007
+		v.a540 = (v.a540 + v.a545 + i) % 10007
+		v.a549 = (v.a549 + v.a554 + i) % 10007
+		v.a558 = (v.a558 + v.a563 + i) % 10007
+		v.a567 = (v.a567 + v.a572 + i) % 10007
+		v.a576 = (v.a576 + v.a581 + i) % 10007
+		v.a585 = (v.a585 + v.a590 + i) % 10007
+		v.a594 = (v.a594 + v.a599 + i) % 10007
+		sum = (sum + v.a0 + v.a594) % 1000003
+	end
+	sum = sum + v.a0 + v.a1 + v.a2 + v.a3 + v.a4 + v.a5 + v.a6 + v.a7 + v.a8 + v.a9 + v.a10 + v.a11 + v.a12 + v.a13 + v.a14 + v.a15 + v.a16 + v.a17 + v.a18 + v.a19
+	sum = sum + v.a20 + v.a21 + v.a22 + v.a23 + v.a24 + v.a25 + v.a26 + v.a27 + v.a28 + v.a29 + v.a30 + v.a31 + v.a32 + v.a33 + v.a34 + v.a35 + v.a36 + v.a37 + v.a38 + v.a39
+	sum = sum + v.a40 + v.a41 + v.a42 + v.a43 + v.a44 + v.a45 + v.a46 + v.a47 + v.a48 + v.a49 + v.a50 + v.a51 + v.a52 + v.a53 + v.a54 + v.a55 + v.a56 + v.a57 + v.a58 + v.a59
+	sum = sum + v.a60 + v.a61 + v.a62 + v.a63 + v.a64 + v.a65 + v.a66 + v.a67 + v.a68 + v.a69 + v.a70 + v.a71 + v.a72 + v.a73 + v.a74 + v.a75 + v.a76 + v.a77 + v.a78 + v.a79
+	sum = sum + v.a80 + v.a81 + v.a82 + v.a83 + v.a84 + v.a85 + v.a86 + v.a87 + v.a88 + v.a89 + v.a90 + v.a91 + v.a92 + v.a93 + v.a94 + v.a95 + v.a96 + v.a97 + v.a98 + v.a99
+	sum = sum + v.a100 + v.a101 + v.a102 + v.a103 + v.a104 + v.a105 + v.a106 + v.a107 + v.a108 + v.a109 + v.a110 + v.a111 + v.a112 + v.a113 + v.a114 + v.a115 + v.a116 + v.a117 + v.a118 + v.a119
+	sum = sum + v.a120 + v.a121 + v.a122 + v.a123 + v.a124 + v.a125 + v.a126 + v.a127 + v.a128 + v.a129 + v.a130 + v.a131 + v.a132 + v.a133 + v.a134 + v.a135 + v.a136 + v.a137 + v.a138 + v.a139
+	sum = sum + v.a140 + v.a141 + v.a142 + v.a143 + v.a144 + v.a145 + v.a146 + v.a147 + v.a148 + v.a149 + v.a150 + v.a151 + v.a152 + v.a153 + v.a154 + v.a155 + v.a156 + v.a157 + v.a158 + v.a159
+	sum = sum + v.a160 + v.a161 + v.a162 + v.a163 + v.a164 + v.a165 + v.a166 + v.a167 + v.a168 + v.a169 + v.a170 + v.a171 + v.a172 + v.a173 + v.a174 + v.a175 + v.a176 + v.a177 + v.a178 + v.a179
+	sum = sum + v.a180 + v.a181 + v.a182 + v.a183 + v.a184 + v.a185 + v.a186 + v.a187 + v.a188 + v.a189 + v.a190 + v.a191 + v.a192 + v.a193 + v.a194 + v.a195 + v.a196 + v.a197 + v.a198 + v.a199
+	sum = sum + v.a200 + v.a201 + v.a202 + v.a203 + v.a204 + v.a205 + v.a206 + v.a207 + v.a208 + v.a209 + v.a210 + v.a211 + v.a212 + v.a213 + v.a214 + v.a215 + v.a216 + v.a217 + v.a218 + v.a219
+	sum = sum + v.a220 + v.a221 + v.a222 + v.a223 + v.a224 + v.a225 + v.a226 + v.a227 + v.a228 + v.a229 + v.a230 + v.a231 + v.a232 + v.a233 + v.a234 + v.a235 + v.a236 + v.a237 + v.a238 + v.a239
+	sum = sum + v.a240 + v.a241 + v.a242 + v.a243 + v.a244 + v.a245 + v.a246 + v.a247 + v.a248 + v.a249 + v.a250 + v.a251 + v.a252 + v.a253 + v.a254 + v.a255 + v.a256 + v.a257 + v.a258 + v.a259
+	sum = sum + v.a260 + v.a261 + v.a262 + v.a263 + v.a264 + v.a265 + v.a266 + v.a267 + v.a268 + v.a269 + v.a270 + v.a271 + v.a272 + v.a273 + v.a274 + v.a275 + v.a276 + v.a277 + v.a278 + v.a279
+	sum = sum + v.a280 + v.a281 + v.a282 + v.a283 + v.a284 + v.a285 + v.a286 + v.a287 + v.a288 + v.a289 + v.a290 + v.a291 + v.a292 + v.a293 + v.a294 + v.a295 + v.a296 + v.a297 + v.a298 + v.a299
+	sum = sum + v.a300 + v.a301 + v.a302 + v.a303 + v.a304 + v.a305 + v.a306 + v.a307 + v.a308 + v.a309 + v.a310 + v.a311 + v.a312 + v.a313 + v.a314 + v.a315 + v.a316 + v.a317 + v.a318 + v.a319
+	sum = sum + v.a320 + v.a321 + v.a322 + v.a323 + v.a324 + v.a325 + v.a326 + v.a327 + v.a328 + v.a329 + v.a330 + v.a331 + v.a332 + v.a333 + v.a334 + v.a335 + v.a336 + v.a337 + v.a338 + v.a339
+	sum = sum + v.a340 + v.a341 + v.a342 + v.a343 + v.a344 + v.a345 + v.a346 + v.a347 + v.a348 + v.a349 + v.a350 + v.a351 + v.a352 + v.a353 + v.a354 + v.a355 + v.a356 + v.a357 + v.a358 + v.a359
+	sum = sum + v.a360 + v.a361 + v.a362 + v.a363 + v.a364 + v.a365 + v.a366 + v.a367 + v.a368 + v.a369 + v.a370 + v.a371 + v.a372 + v.a373 + v.a374 + v.a375 + v.a376 + v.a377 + v.a378 + v.a379
+	sum = sum + v.a380 + v.a381 + v.a382 + v.a383 + v.a384 + v.a385 + v.a386 + v.a387 + v.a388 + v.a389 + v.a390 + v.a391 + v.a392 + v.a393 + v.a394 + v.a395 + v.a396 + v.a397 + v.a398 + v.a399
+	sum = sum + v.a400 + v.a401 + v.a402 + v.a403 + v.a404 + v.a405 + v.a406 + v.a407 + v.a408 + v.a409 + v.a410 + v.a411 + v.a412 + v.a413 + v.a414 + v.a415 + v.a416 + v.a417 + v.a418 + v.a419
+	sum = sum + v.a420 + v.a421 + v.a422 + v.a423 + v.a424 + v.a425 + v.a426 + v.a427 + v.a428 + v.a429 + v.a430 + v.a431 + v.a432 + v.a433 + v.a434 + v.a435 + v.a436 + v.a437 + v.a438 + v.a439
+	sum = sum + v.a440 + v.a441 + v.a442 + v.a443 + v.a444 + v.a445 + v.a446 + v.a447 + v.a448 + v.a449 + v.a450 + v.a451 + v.a452 + v.a453 + v.a454 + v.a455 + v.a456 + v.a457 + v.a458 + v.a459
+	sum = sum + v.a460 + v.a461 + v.a462 + v.a463 + v.a464 + v.a465 + v.a466 + v.a467 + v.a468 + v.a469 + v.a470 + v.a471 + v.a472 + v.a473 + v.a474 + v.a475 + v.a476 + v.a477 + v.a478 + v.a479
+	sum = sum + v.a480 + v.a481 + v.a482 + v.a483 + v.a484 + v.a485 + v.a486 + v.a487 + v.a488 + v.a489 + v.a490 + v.a491 + v.a492 + v.a493 + v.a494 + v.a495 + v.a496 + v.a497 + v.a498 + v.a499
+	sum = sum + v.a500 + v.a501 + v.a502 + v.a503 + v.a504 + v.a505 + v.a506 + v.a507 + v.a508 + v.a509 + v.a510 + v.a511 + v.a512 + v.a513 + v.a514 + v.a515 + v.a516 + v.a517 + v.a518 + v.a519
+	sum = sum + v.a520 + v.a521 + v.a522 + v.a523 + v.a524 + v.a525 + v.a526 + v.a527 + v.a528 + v.a529 + v.a530 + v.a531 + v.a532 + v.a533 + v.a534 + v.a535 + v.a536 + v.a537 + v.a538 + v.a539
+	sum = sum + v.a540 + v.a541 + v.a542 + v.a543 + v.a544 + v.a545 + v.a546 + v.a547 + v.a548 + v.a549 + v.a550 + v.a551 + v.a552 + v.a553 + v.a554 + v.a555 + v.a556 + v.a557 + v.a558 + v.a559
+	sum = sum + v.a560 + v.a561 + v.a562 + v.a563 + v.a564 + v.a565 + v.a566 + v.a567 + v.a568 + v.a569 + v.a570 + v.a571 + v.a572 + v.a573 + v.a574 + v.a575 + v.a576 + v.a577 + v.a578 + v.a579
+	sum = sum + v.a580 + v.a581 + v.a582 + v.a583 + v.a584 + v.a585 + v.a586 + v.a587 + v.a588 + v.a589 + v.a590 + v.a591 + v.a592 + v.a593 + v.a594 + v.a595 + v.a596 + v.a597 + v.a598 + v.a599
+	return sum
+end
+
+local function timed(name, body)
+	local from = os.clock()
+	local answer = body()
+	print(name .. " " .. answer)
+	print(string.format("# %s %.4f", name, os.clock() - from))
+end
+local cfg = build()
+local keys = {}
+for i = 0, 400 - 1 do keys[#keys + 1] = "unit_" .. i end
+timed("build", function() local n = 0; for i = 1, 300 do n = n + #build().curve end; return n end)
+timed("fights", function() return math.floor(fights(cfg, keys, 2000000)) end)
+timed("walk", function() return walk(cfg, 2000) end)
+timed("change", function() return change(cfg, keys, 2000000) end)
+timed("many_180", function() return many_180(cfg.units, 3000000) end)
+timed("many_600", function() return many_600(cfg.units, 300000) end)

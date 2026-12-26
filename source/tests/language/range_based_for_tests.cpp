@@ -34,8 +34,8 @@ public:
         test("map_key_const_check", [this]() {
             auto engine = make_engine();
             stdlib::register_all(engine);
-            // `kv.first = ...` is a strict load error (Map Tests :: map_key_read_only_static_battery);
-            // this pins the runtime backstop: the store lands on the pair's copy, never the key
+            // `kv.first = ...` is a strict load error (Map Tests :: map_key_read_only_static_battery); a warn region
+            // reports it as a warning and the store raises when it runs, leaving the keys (Const Map Keys)
             
             auto result = engine->execute(R"([[warn_mode]];
                 auto test_map = {"key1": 100, "key2": 200};
@@ -44,17 +44,19 @@ public:
                     original_keys += kv.first + " ";
                 }
                 
-                // Modifying kv.first should not affect the actual map keys
-                for (auto& kv : test_map) {
-                    kv.first = "modified";
-                }
+                string refused = "";
+                try {
+                    for (auto& kv : test_map) {
+                        kv.first = "modified";
+                    }
+                } catch (e) { refused = e; }
                 
                 auto after_keys = "";
                 for (auto kv : test_map) {
                     after_keys += kv.first + " ";
                 }
                 
-                original_keys == after_keys
+                original_keys == after_keys && refused == "Cannot mutate 'kv.first': map keys are read-only"
             )");
             
             check_eq(result.as<bool>(), true);
@@ -166,6 +168,34 @@ public:
             check_eq(std::string("337"), result.as<std::string>());
         });
 
+        // T x over a map is T x = entry; as over an array: the entry is a pair, and a type that takes none refuses it
+        test("a_declared_loop_variable_over_a_map_takes_the_entry_as_its_declaration_would", [this]() {
+            const std::string named = "class Named { public: string first = \"\"; Named() {} Named(auto entry) { first = entry.first; } } map<string, int> m = {\"a\": 1, \"b\": 2}; string s = \"\"; ";
+            const auto over_a_var = [](const std::string& variable, const std::string& entries) {
+                return "int each(var m) { int n = 0; for (" + variable + " : m) { ++n; } return n; } to_string(each(" + entries + "))";
+            };
+            const std::pair<std::string, const char*> cases[] = {
+                {named + "for (Named v : m) { v.first += \"!\"; s += v.first; } s + to_json(m)", "a!b!{\"a\":1,\"b\":2}"},
+                {named + "for (const Named& v : m) { s += v.first; } s", "ab"},
+                {named + "for (auto v : m) { Named n = v; n.first += \"!\"; s += n.first; } s", "a!b!"},
+                {named + "for (pair v : m) { v.second = 7; s += v.first + to_string(v.second); } s + to_json(m)", "a7b7{\"a\":1,\"b\":2}"},
+                {named + "for (pair& v : m) { v.second = 7; } to_json(m)", "{\"a\":7,\"b\":7}"},
+                {named + "for (int v : m) { s += \"x\"; } s", "Cannot initialize 'v' (declared int) with pair"},   // as int v = entry: a host class may convert, so the load leaves it to the run
+                {named + "for (int& v : m) { s += \"x\"; } s", "cannot bind 'pair' to 'v' declared 'int&'"},
+                {over_a_var("int v", "{\"a\": 1}"), "Cannot initialize 'v' (declared int) with pair"},
+                {over_a_var("int& v", "{\"a\": 1}"), "Cannot initialize 'v' (declared int) with pair"},
+                {over_a_var("const int& v", "{\"a\": 1}"), "Cannot initialize 'v' (declared int) with pair"},
+                {over_a_var("int v", "{}"), "0"},
+            };
+            check_each(cases, [&](const auto& c) {
+                auto engine = make_engine();
+                stdlib::register_all(engine);
+                std::string got;
+                try { got = engine->execute(c.first).template as<std::string>(); } catch (const std::exception& e) { got = e.what(); }
+                check_true(got.find(c.second) != std::string::npos, got);
+            });
+        });
+
         // A map's entries are the library's pair whatever the name `pair` means where the loop runs
         test("map_entries_ignore_a_script_pair", [this]() {
             auto engine = make_engine();
@@ -235,8 +265,8 @@ public:
         });
 
         // A container the checker cannot see that is no map at run time: an object element's halves are its members first and
-        // second (a coroutine yielding pairs binds them); any other element raises the binding's own text, which names what the
-        // user wrote; an empty container binds nothing; a yield inside the loop resumes it
+        // second (a coroutine yielding pairs binds them), an array element's its elements 0 and 1; any other element raises the
+        // binding's own text, which names what the user wrote; an empty container binds nothing; a yield inside the loop resumes it
         test("structured_binding_over_a_non_map", [this]() {
             auto engine = make_engine();
             stdlib::register_all(engine);
@@ -245,8 +275,12 @@ public:
                 string out = "";
                 for (auto [k, v] : pairs()) { out += to_string(k) + to_string(v) + " "; }
                 var arr = [[1, 2]];
-                try { for (auto [k, v] : arr) { out += "unreached"; } } catch (e) { out += e + " | "; }
-                try { for (auto& [key, value] : arr) { out += "unreached"; } } catch (e) { out += e + " | "; }
+                for (auto [k, v] : arr) { out += to_string(k) + to_string(v) + " "; }
+                for (auto& [key, value] : arr) { value = 5; }
+                out += to_json(arr) + " ";
+                var nums = [1, 2];
+                try { for (auto [k, v] : nums) { out += "unreached"; } } catch (e) { out += e + " | "; }
+                try { for (auto& [key, value] : nums) { out += "unreached"; } } catch (e) { out += e + " | "; }
                 coroutine nulls() { yield null; }
                 try { for (auto [a, b] : nulls()) { out += "unreached"; } } catch (e) { out += e + " | "; }
                 var text = "ab";
@@ -262,8 +296,8 @@ public:
                 for (auto s : walk(m)) { out += s + " "; }
                 out + to_json(m)
             )");
-            const std::string tail = ": a structured binding takes a map entry or a value with first and second | ";
-            check_eq("12 34 Cannot bind array to [k, v]" + tail + "Cannot bind array to [key, value]" + tail + "Cannot bind null to [a, b]" + tail +
+            const std::string tail = ": a structured binding takes a map entry, an array or a value with first and second | ";
+            check_eq("12 34 12 [[1,5]] Cannot bind int to [k, v]" + tail + "Cannot bind int to [key, value]" + tail + "Cannot bind null to [a, b]" + tail +
                      "Cannot bind char to [x, y]" + tail + "a=1 b=2 a b a101 b102 {\"a\":1,\"b\":2}", result.as<std::string>());
         });
 
@@ -325,7 +359,7 @@ public:
                 for (var f : tf) { top += to_string(f()); }
                 string sk = "";
                 var smap = {"long string key one": 1};
-                for (auto [k, v] : smap) { k += "!"; sk = k; }
+                for (auto [k, v] : smap) { auto c = k; c += "!"; sk = c; }
                 r + "\n" + log + "\n" + top + " " + to_json(g) + "\n" + sk + " " + to_json(smap)
             )");
             check_eq(std::string("a[1,2,9] b[3,9] {\"a\":[1,2],\"b\":[3]} | {\"a\":[1,2,8],\"b\":[3,8]} | 3,3,a,2,2,b, | 43 {\"a\":[1,2,8,0],\"b\":[3,8,0]} | "
@@ -334,6 +368,48 @@ public:
                                  "p1q23p6q {\"p\":3,\"q\":6}\n"
                                  "long string key one! {\"long string key one\":1}"),
                      result.as<std::string>());
+        });
+
+        test("copies_whose_constructor_runs_loops_leave_the_walk_where_it_was", [this]() {
+            const std::string bag = R"(
+                class Bag {
+                    array<int> items = [];
+                    Bag() {}
+                    Bag(array<int> all) { items = all; }
+                    Bag(const Bag& o) { for (int x : o.items) { for (int once : [1]) { items.push(x * once); } } }
+                };
+                array<Bag> list = [Bag(), Bag(), Bag()];
+                list[0].items = [1, 2]; list[1].items = [3]; list[2].items = [4, 5];
+                var loose = [Bag([1, 2]), Bag([3])];
+                map<string, Bag> named;
+                named["one"] = Bag(); named["two"] = Bag(); named["six"] = Bag();
+                named["one"].items = [1]; named["two"].items = [2, 2]; named["six"].items = [6];
+                var loose_named = {"a": Bag([7]), "b": Bag([8, 9])};
+                string all(const Bag& b) { string out = ""; for (int x : b.items) { out += to_string(x); } return out + " "; }
+                string by_auto() { string out = ""; for (auto b : list) { out += all(b); } return out; }
+                string by_type() { string out = ""; for (Bag b : list) { out += all(b); } return out; }
+                string by_var() { string out = ""; for (var b : loose) { out += all(b); } return out; }
+                string through(const array<Bag>& bags) { string out = ""; for (auto b : bags) { out += all(b); } return out; }
+                string pairs() { string out = ""; for (auto p : named) { out += p.first + all(p.second); } return out; }
+                string halves() { string out = ""; for (auto [k, b] : named) { out += k + all(b); } return out; }
+                string pairs_through(const map<string, Bag>& bags) { string out = ""; for (auto p : bags) { out += p.first + all(p.second); } return out; }
+            )";
+            const std::pair<const char*, const char*> cases[] = {
+                {"by_auto()", "12 3 45 "},
+                {"by_type()", "12 3 45 "},
+                {"by_var()", "12 3 "},
+                {"through(list)", "12 3 45 "},
+                {"through(loose)", "12 3 "},
+                {"pairs()", "one1 six6 two22 "},
+                {"halves()", "one1 six6 two22 "},
+                {"pairs_through(named)", "one1 six6 two22 "},
+                {"pairs_through(loose_named)", "a7 b89 "},
+            };
+            check_each(cases, [&](const auto& c) {   // an engine of its own each: its first loop, so the constructor's are the first pushed over it
+                auto engine = make_engine();
+                stdlib::register_all(engine);
+                check_eq(engine->execute(bag + c.first).template as<std::string>(), std::string(c.second));
+            });
         });
     }
 };

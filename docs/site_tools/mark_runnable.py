@@ -25,7 +25,8 @@ def mark(block):
         return ""
     if block["support"]:
         return ' data-file="%s"' % block["name"]
-    if block["kind"] != "cb-jai" or "data-host" in block["attrs"] or HOST_LABEL_RE.search(block["label"]):
+    # the engine in the page has no web server, so spider:: is not there
+    if block["kind"] != "cb-jai" or "data-host" in block["attrs"] or HOST_LABEL_RE.search(block["label"]) or "spider::" in block["code"]:
         return ""
     return ' data-run="%s"' % (block["name"] or "main.jai")
 

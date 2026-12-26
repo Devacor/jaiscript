@@ -14,6 +14,8 @@
 # no gate whose stamp for the tree being checked (HEAD's; under --plan, the range's tip) matches its gate, configuration and
 # toolchain; it prints the run it trusts instead. Before it builds, a --landing run waits while someone holds the timing
 # lock. LAND_NO_STAMPS=1 trusts no stamp.
+# TARGETED_SKIP="<check> ..." takes the named checks out of the run and prints them on one line: they are not run, not stamped
+# and not trusted, so they stay owed to the release's full gate.
 #
 # Two tiers. The VM tier runs for every change to code a program runs (the library, the VM, the interpreter, a kernel, the
 # build): the suites on the VM and on the VM reference (--backend=vm, --backend=vm-reference), the VM against
@@ -28,7 +30,7 @@
 #   - the parser, the lexer, the checker or the builtin methods: source/implementation/parser.cpp, lexer.cpp,
 #     type_checker.cpp, builtin_methods.cpp
 #   - Gator Quest's or JaiDOOM's script (the runner runs them on both backends) or the fuzzer
-# The VM's optimized lanes elsewhere (vm_inline.cpp, region_ir.*, the coverage and listing tools) take the VM tier only.
+# The VM's optimized lanes elsewhere (region_ir.*, the coverage and listing tools) take the VM tier only.
 # No change takes the android gate; gates.sh android runs by hand.
 # A library change also takes the wasm gate: the WebAssembly build is the one 32-bit libc++ target the gates run, so it catches
 # layout assumptions the 64-bit builds hide (a field placed in tail padding, a tag in a 4-aligned pointer's low bits).
@@ -87,7 +89,7 @@ vm_tier() {
 	local game
 	pick suites "$1"
 	pick fuzz-vm-reference "$1"
-	for game in gloom demoreel crawler gatorquest; do pick "$game" "$1"; done
+	for game in gloom old-reel crawler gatorquest; do pick "$game" "$1"; done
 }
 
 classify() {
@@ -98,8 +100,8 @@ classify() {
 		return
 	fi
 	case "$p" in
-		include/jaiscript/* | tools/ci/host_warnings.cpp | tools/ci/must_not_compile.cpp | docs/site_tools/check_sample_includes.py | source/tests/integration/doc_samples_tests.cpp | docs/site/embedding/01-embedding-quickstart.html | docs/site/embedding/02-dynamic-binder.html | docs/site/embedding/21-visual-studio.html)
-			pick headers "the public headers compile alone and warning-free, and the whole-program samples show their includes ($p)" ;;
+		include/jaiscript/* | source/implementation/* | source/interpreter/* | tools/ci/host_warnings.cpp | tools/ci/must_not_compile.cpp | docs/site_tools/check_sample_includes.py | source/tests/integration/doc_samples_tests.cpp | docs/site/embedding/01-embedding-quickstart.html | docs/site/embedding/02-dynamic-binder.html | docs/site/embedding/21-visual-studio.html)
+			pick headers "the library compiles with GCC, the public headers compile alone and warning-free, and the whole-program samples show their includes ($p)" ;;
 	esac
 	case "$p" in
 		docs/site/install.*) pick ci-scripts "the installers ($p)" ;;
@@ -121,7 +123,7 @@ classify() {
 		tools/jai_spider/*) pick spider "the web host ($p)" ;;
 		tools/jaiscript_web/*) pick wasm "the WebAssembly engine ($p)"; pick site "the Play pages load it ($p)" ;;
 		examples/gloom/*) pick gloom "the GLOOM example ($p)" ;;
-		examples/demoreel/*) pick demoreel "the demoreel ($p)" ;;
+		examples/old_reel/*) pick old-reel "the old reel ($p)" ;;
 		examples/crawler/*) pick crawler "the crawler ($p)"; interp_tier "an example's script runs on both backends ($p)" ;;
 		examples/gatorquest/*) pick gatorquest "Gator Quest ($p)"; pick lsp "the language server checks Gator Quest ($p)"; interp_tier "an example's script runs on both backends ($p)" ;;
 		examples/embed_quickstart/*) pick embed-quickstart "the embedding quickstart ($p)" ;;
@@ -176,7 +178,7 @@ if [ -z "$CHECKS" ]; then
 	exit 0
 fi
 RUNS_CODE=0
-for check in $CHECKS; do case "$check" in suites | fuzz* | gloom | demoreel | crawler | gatorquest | timedemo) RUNS_CODE=1 ;; esac; done
+for check in $CHECKS; do case "$check" in suites | fuzz* | gloom | old-reel | crawler | gatorquest | timedemo) RUNS_CODE=1 ;; esac; done
 if [ "$RUNS_CODE" = 0 ]; then
 	:
 elif [ "$INTERP" = 1 ]; then
@@ -187,6 +189,16 @@ fi
 for check in $CHECKS; do
 	echo "chose: $check, because $(printf '%s\n' "$REASONS" | grep "^$check|" | head -n 3 | cut -d'|' -f2- | paste -sd ';' - | sed 's/;/; /g')"
 done
+SKIPPED=""
+kept=""
+for check in $CHECKS; do
+	case " ${TARGETED_SKIP:-} " in *" $check "*) SKIPPED="$SKIPPED $check" ;; *) kept="$kept $check" ;; esac
+done
+CHECKS="$kept"
+if [ -n "$SKIPPED" ]; then
+	echo "SKIPPED by TARGETED_SKIP (left to the release's full gate):$SKIPPED"
+	[ -n "$CHECKS" ] || { echo "TARGETED GREEN (every chosen check skipped)"; exit 0; }
+fi
 SUITE_BUILD=debug
 [ "$LANDING" = 1 ] && SUITE_BUILD=release
 [ "$RUNS_CODE" = 1 ] && echo "suites on: $SUITE_BACKENDS ($SUITE_BUILD build); hashes on: $HASH_BACKENDS"
@@ -220,7 +232,7 @@ if [ "$LANDING" = 1 ]; then
 	case " $CHECKS " in *" suites "*) echo "runs:$CHECKS (suites on $SUITE_BACKENDS)" ;; *) echo "runs:${CHECKS:- nothing}" ;; esac
 	if [ -z "$CHECKS" ]; then
 		[ "$PLAN" = 1 ] && exit 0
-		echo "TARGETED GREEN (every check trusted:$TRUSTED)"
+		echo "TARGETED GREEN (every check trusted:$TRUSTED)${SKIPPED:+ (skipped:$SKIPPED)}"
 		exit 0
 	fi
 fi
@@ -240,7 +252,7 @@ if [ "$BUILD" = 1 ]; then
 			suites) if [ "$SUITE_BUILD" = debug ]; then debug_targets="$debug_targets jaiscript_tests"; else release_targets="$release_targets jaiscript_tests"; fi ;;
 			fuzz | fuzz-vm-reference | fuzz-order) release_targets="$release_targets jaiscript_fuzz" ;;
 			gloom) release_targets="$release_targets jai_gloom jaiscript_runner" ;;
-			demoreel) release_targets="$release_targets jai_demoreel jaiscript_runner" ;;
+			old-reel) release_targets="$release_targets jai_old_reel jaiscript_runner" ;;
 			crawler) release_targets="$release_targets jai_crawler jaiscript_runner" ;;
 			gatorquest | timedemo) release_targets="$release_targets jaiscript_runner" ;;
 			site) release_targets="$release_targets jaiscript_runner jaiscript_tests" ;;
@@ -302,4 +314,4 @@ if [ -n "$suites_pid" ]; then
 fi
 for check in "${TIMING_GATES[@]+"${TIMING_GATES[@]}"}"; do jai_gates release "$check" || FAILED="$FAILED $check"; done
 
-if [ -z "$FAILED" ]; then echo "TARGETED GREEN:$CHECKS${TRUSTED:+ (trusted:$TRUSTED)}"; else echo "TARGETED RED:$FAILED"; exit 1; fi
+if [ -z "$FAILED" ]; then echo "TARGETED GREEN:$CHECKS${TRUSTED:+ (trusted:$TRUSTED)}${SKIPPED:+ (skipped:$SKIPPED)}"; else echo "TARGETED RED:$FAILED"; exit 1; fi

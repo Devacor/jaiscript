@@ -470,6 +470,27 @@ public:
 	static void load_receivers(Archive& a_archive, const std::shared_ptr<signal_state>& a_self);
 	static void arm_loaded(void* a_state, const std::string& a_id, const detail::loaded_receiver& a_loaded);
 
+	// Reverts a named script connection on sandbox rollback (instantiated only by signal_binding/signal_view).
+	static void undo_sandbox_connect(const std::shared_ptr<void>& a_state, const std::string& a_id,
+	                                 const std::weak_ptr<void>& a_added, const std::shared_ptr<void>& a_replaced) noexcept {
+		if (!a_state) { return; }
+		auto& state = *static_cast<signal_state*>(a_state.get());
+		auto lock = state.lock_state();
+		if (auto recv = std::static_pointer_cast<receiver<T>>(a_added.lock())) {
+			state.detach(recv);
+		}
+		if (auto prev = std::static_pointer_cast<receiver<T>>(a_replaced); prev && !state.retired_) {
+			state.owned_connections_[a_id] = prev;
+			if (!state.owns(*prev)) {
+				state.attach(std::move(prev), false);
+			}
+		}
+	}
+
+	static const script_value* extract_sandbox_script_callback(const std::shared_ptr<void>& a_recv, bool& out_is_source) noexcept;
+	static void reconnect_sandbox_script_callback(const std::shared_ptr<void>& a_state, const std::string& a_id,
+	                                              const script_value& a_fn, bool a_is_source) noexcept;
+
 private:
 	std::lock_guard<mutex_type> lock_state() const {
 		return std::lock_guard<mutex_type>(mutex_);

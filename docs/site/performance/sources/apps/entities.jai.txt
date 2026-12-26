@@ -1,0 +1,134 @@
+// Entity update loop: a game frame over thousands of objects of three kinds (wanderers, chasers that steer toward the
+// player, turrets that fire on a cooldown), damage near the player, the dead removed and replacements spawned.
+const int START_ENTITIES = 4000;
+const int FRAMES = 75;
+const int WORLD = 1 << 16;
+const int MAX_SPEED = 96;
+const int HURT_RADIUS = 2048;
+const int FIRE_RADIUS = 12000;
+const int WANDERER = 0;
+const int CHASER = 1;
+const int TURRET = 2;
+
+class Rng {
+	int state = 0;
+
+	Rng(int seed) {
+		state = seed;
+	}
+
+	int next() {
+		state = (state * 1103515245 + 12345) & 0x7FFFFFFF;
+		return state >> 16;
+	}
+}
+
+int clamp_speed(int value) {
+	return math::max(-MAX_SPEED, math::min(MAX_SPEED, value));
+}
+
+int sign(int value) {
+	return value > 0 ? 1 : value < 0 ? -1 : 0;
+}
+
+class Entity {
+	int kind = 0;
+	int x = 0;
+	int y = 0;
+	int vx = 0;
+	int vy = 0;
+	int hp = 0;
+	int cooldown = 0;
+
+	Entity(Rng& rng) {
+		kind = rng.next() % 3;
+		x = rng.next() % WORLD;
+		y = rng.next() % WORLD;
+		vx = rng.next() % (2 * MAX_SPEED + 1) - MAX_SPEED;
+		vy = rng.next() % (2 * MAX_SPEED + 1) - MAX_SPEED;
+		hp = 20 + rng.next() % 40;
+	}
+
+	void bounce() {
+		if (x < 0 || x >= WORLD) {
+			vx = -vx;
+			x = math::max(0, math::min(WORLD - 1, x));
+		}
+		if (y < 0 || y >= WORLD) {
+			vy = -vy;
+			y = math::max(0, math::min(WORLD - 1, y));
+		}
+	}
+
+	int update(Rng& rng, int frame, int player_x, int player_y) {
+		int shots = 0;
+		int dx = player_x - x;
+		int dy = player_y - y;
+		int distance_squared = dx * dx + dy * dy;
+		switch (kind) {
+			case WANDERER:
+				if ((frame + hp) % 16 == 0) {
+					vx = clamp_speed(vx + rng.next() % 33 - 16);
+					vy = clamp_speed(vy + rng.next() % 33 - 16);
+				}
+				x += vx;
+				y += vy;
+				bounce();
+				break;
+			case CHASER:
+				vx = clamp_speed(vx + 4 * sign(dx));
+				vy = clamp_speed(vy + 4 * sign(dy));
+				x += vx;
+				y += vy;
+				bounce();
+				break;
+			case TURRET:
+				if (cooldown > 0) {
+					--cooldown;
+				} else if (distance_squared < FIRE_RADIUS * FIRE_RADIUS) {
+					shots = 1;
+					cooldown = 30;
+				}
+				break;
+		}
+		if (distance_squared < HURT_RADIUS * HURT_RADIUS) {
+			hp -= 3;
+		} else if (frame % 10 == 0) {
+			--hp;
+		}
+		return shots;
+	}
+}
+
+time::stopwatch clock;
+clock.start();
+Rng rng = Rng(20261126);
+array<Entity> entities;
+for (int i = 0; i < START_ENTITIES; ++i) {
+	entities.push(Entity(rng));
+}
+int shots = 0;
+int deaths = 0;
+for (int frame = 0; frame < FRAMES; ++frame) {
+	int player_x = (frame * 431) % WORLD;
+	int player_y = WORLD / 2 + (frame * 977) % (WORLD / 2);
+	for (Entity& e : entities) {
+		shots += e.update(rng, frame, player_x, player_y);
+	}
+	int dead = entities.remove_if(e => e.hp <= 0);
+	deaths += dead;
+	for (int i = 0; i < dead + dead / 2; ++i) {
+		entities.push(Entity(rng));
+	}
+}
+int result = entities.size();
+result = (result * 31 + shots) & 0xFFFFFFFF;
+result = (result * 31 + deaths) & 0xFFFFFFFF;
+for (Entity& e : entities) {
+	result = (result * 31 + e.x) & 0xFFFFFFFF;
+	result = (result * 31 + e.y) & 0xFFFFFFFF;
+	result = (result * 31 + e.hp) & 0xFFFFFFFF;
+}
+float elapsed = clock.elapsed() * 1000.0;
+print("result {}", result);
+print("time_ms {:.3f}", elapsed);

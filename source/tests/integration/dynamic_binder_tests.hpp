@@ -684,7 +684,9 @@ public:
                 string s = "";
                 for (int i = 0; i < 3; ++i) {
                     s += to_string(p.first) + to_json(p.second) + ",";
-                    p.first = p.first + (i == 2 ? "1" : 1);   // a string member joins text, an int one adds
+                    var more = 1;
+                    if (i == 2) { more = "1"; }
+                    p.first = p.first + more;   // a string member joins text, an int one adds
                     p.second.push(i);
                     var copy = p.second;
                     copy.push(99);
@@ -1074,16 +1076,48 @@ public:
             }
         });
 
-        // A layer re-derives only into a class whose C++ base the object is: a plain base's object never becomes a derived base's
+        // A layer re-derives only down its own class: a class over another C++ class is refused
         test("a_layer_does_not_re_derive_past_its_objects_cpp_class", [this]() {
             auto keep = std::make_shared<std::vector<std::shared_ptr<LaneSchemaOwner>>>();
             auto eng = layer_engine(keep);
             eng->execute("class Ext : LaneSchemaOwner { int tag() { return 1; } } class ShadowExt : LaneSchemaShadow { int tag() { return 2; } } var e = held(); extend(e, Ext);");
             std::string message;
             try { eng->execute("extend(e, ShadowExt);"); } catch (const std::exception& error) { message = error.what(); }
-            check_eq(std::string("extend: 'ShadowExt' derives the C++ class 'LaneSchemaShadow', which is not the object's C++ class 'LaneSchemaOwner' or one of its bases"), message);
+            check_eq(std::string("extend: 'ShadowExt' does not derive 'Ext'"), message);
             check_eq((script_int)1, eng->execute("e.tag();").as_int(), "the layer keeps its class");
             check_eq((script_int)3, eng->execute("e.d0();").as_int(), "and its object");
+        });
+
+        // An object that has a script class goes only down it: that class again, or one deriving it; a sibling, a base or a host class is refused
+        test("an_extended_object_goes_only_down_its_script_classes", [this]() {
+            auto keep = std::make_shared<std::vector<std::shared_ptr<LaneSchemaOwner>>>();
+            auto eng = layer_engine(keep);
+            eng->execute(R"(
+                class Ext : LaneSchemaOwner { int a = 1; int tag() { return 1; } }
+                class Mid : Ext { int b = 2; }
+                class Leaf : Mid { int c = 3; int tag() override { return 3; } }
+                class Side : LaneSchemaOwner { int s = 9; int tag() { return 9; } }
+                var e = held();
+                extend(e, Ext);
+                e.a = 7;
+                extend(e, Leaf);
+                extend(e, Leaf);
+                function row() -> string { return to_string(e.a) + " " + to_string(e.b) + " " + to_string(e.c) + " " + to_string(e.tag()) + " " + reflect::type_name(e); }
+            )");
+            check_eq(std::string("7 2 3 3 Leaf"), eng->execute("row();").as_string(), "a downcast past a class keeps the fields and takes the new ones");
+            auto refused = [&](const std::string& code) {
+                std::string message;
+                try { eng->execute(code); } catch (const std::exception& error) { message = error.what(); }
+                return message;
+            };
+            check_eq(std::string("extend: 'Side' does not derive 'Leaf'"), refused("extend(e, Side);"), "a sibling");
+            check_eq(std::string("extend: 'Ext' does not derive 'Leaf'"), refused("extend(e, Ext);"), "a base");
+            const std::string host_class = refused("extend(e, LaneSchemaOwner);");
+            check_true(host_class.rfind("extend: ", 0) == 0 && host_class.find("script class") != std::string::npos, "a host-bound class: " + host_class);
+            check_eq(std::string("7 2 3 3 Leaf"), eng->execute("row();").as_string(), "a refusal leaves the object as it was");
+            eng->execute("class Pt { int x = 1; } class Pt2 : Pt { int y = 2; } class Pt3 : Pt { int z = 3; } var p = Pt2(); p.x = 5;");
+            check_eq(std::string("extend: 'Pt3' does not derive 'Pt2'"), refused("extend(p, Pt3);"), "a script instance's sibling");
+            check_eq((script_int)5, eng->execute("p.x;").as_int());
         });
 
         // A plain wrapper of an object that gained a layer through another handle re-points to the layer for methods too
@@ -2827,8 +2861,8 @@ public:
             check_true(dropped.format().find("the result of 'MethodTally.checked' is discarded") != std::string::npos, dropped.format());
             check_true(dropped.format().find("MethodTally.total") == std::string::npos, dropped.format());
             const auto tally = detail::engine_access::get_class_definition(*eng, "MethodTally");
-            check_true(tally->serial_method(detail::engine_access::symbolize(*eng, "reset")) != nullptr);
-            check_true(tally->serial_method(detail::engine_access::symbolize(*eng, "add")) == nullptr);
+            check_true(tally->refused_method(detail::engine_access::symbolize(*eng, "reset")) != nullptr);
+            check_true(tally->refused_method(detail::engine_access::symbolize(*eng, "add")) == nullptr);
             check_eq((int64_t)11, eng->execute("t.stored();").as_int());
             eng->disable(jai::permissions::filesystem);
             check_eq(std::string("Insufficient permission: filesystem."), failure_of([&] { eng->execute("t.stored();"); }));
@@ -3128,6 +3162,7 @@ public:
             auto first = std::make_unique<dynamic_binder<binder_hangar>>(*eng, "Hangar");
             auto second = std::make_unique<dynamic_binder<binder_plane>>(*eng, "Plane");
             first->property("bays", &binder_hangar::bays);
+            first->engine_clone_function([](const binder_hangar& a_hangar, engine&) { return std::make_shared<binder_hangar>(a_hangar); });
             eng.reset();
             second.reset();
             first.reset();

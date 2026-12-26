@@ -820,11 +820,11 @@ public:
 		});
 
 		test("a_this_capture_in_a_method_reads_the_instance", [this]() {
-			// the auto field and auto constructor parameter take the argument's type; a void method's own return still yields its value
+			// a var field and an auto constructor parameter take the argument's value (an auto field takes no type from an auto parameter); a void method's own return still yields its value
 			const std::pair<const char*, int> rows[] = {
 				{R"(
 					class TestClass {
-						auto value;
+						var value;
 						TestClass(auto v) { value = v; }
 						auto test_lambda() {
 							auto lambda = [this]() { return value * 2; };
@@ -837,7 +837,7 @@ public:
 				)", 84},
 				{R"(
 					class TestClass {
-						auto value;
+						var value;
 						TestClass(auto v) { value = v; }
 						void call_lambda() {
 							auto lambda = [this]() { return value; };
@@ -850,7 +850,7 @@ public:
 				)", 42},
 				{R"(
 					class TestClass {
-						auto value;
+						var value;
 						TestClass(auto v) { value = v; }
 						void method_void() {
 							auto lambda = [this]() { print(`lambda: value = ${value}`); };
@@ -869,11 +869,57 @@ public:
 			});
 			// a global the method already called resolves again from inside the lambda, beside the field it reads
 			const std::pair<const char*, const char*> printed[] = {
-				{"class TestClass { auto value; TestClass(auto v) { value = v; } "
+				{"class TestClass { var value; TestClass(auto v) { value = v; } "
 				 "void call_lambda() { print(\"start\"); auto lambda = [this]() { print(`value = ${value}`); return value; }; print(lambda()); } } "
 				 "TestClass(42).call_lambda();", "start\nvalue = 42\n42"},
 			};
 			check_outputs(printed);
+		});
+
+		// `auto` locks to the type the checker sees (the guide's type ladder), never to the subclass the value happens to be: what an element, an
+		// entry or a field is declared, however the value got there
+		test("auto_from_a_base_class_slot_locks_to_the_declared_class", []() {
+			const std::string classes = "class P { int n = 1; } class D : P { int d = 4; } ";
+			check_outputs(std::vector<std::pair<std::string, std::string>>{
+				{R"(array<P> ps = [D()]; auto x = ps[0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(array<P> ps = [D()]; { auto x = ps[0]; x = P(); print(x); })", "P{n: 1}"},
+				{R"(void f(array<P> ps) { auto x = ps.back(); x = P(); print(x); } f([D()]);)", "P{n: 1}"},
+				{R"(array<P> ps = [D()]; auto x = ps.pop(); x = P(); print(x);)", "P{n: 1}"},
+				{R"(array<P> ps; ps.push(D()); auto x = ps[0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(array<P> ps; ps.insert(0, D()); auto x = ps[0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(array<P> ps; ps.resize(1, D()); auto x = ps[0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(array<P> ps = [D()]; for (auto x : ps) { x = P(); print(x); })", "P{n: 1}"},
+				{R"(array<P> ps = [D()]; auto [x] = ps; x = P(); print(x);)", "P{n: 1}"},
+				{R"(void f(auto x) { x = P(); print(x); } array<P> ps = [D()]; f(ps[0]);)", "P{n: 1}"},
+				{R"(array<array<P>> ps = [[D()]]; auto x = ps[0][0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(var v = [D()]; array<P> ps = v; auto x = ps[0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(array<P> ps = [make_shared<D>()]; auto x = ps[0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(array<P> own = [D()]; auto ps = from_json<array<P>>(to_json(own)); auto x = ps[0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(array<P> own = [D()]; auto ps = from_binary<array<P>>(to_binary(own)); auto x = ps[0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(map<string, P> m = {"a": D()}; auto x = m["a"]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(map<string, P> m; m["a"] = D(); auto x = m["a"]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(map<string, P> m = {"a": D()}; for (auto [k, x] : m) { x = P(); print(x); })", "P{n: 1}"},
+				{R"(map<string, array<P>> m = {"a": [D()]}; auto x = m["a"][0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(class H { P p; } H h{D()}; auto x = h.p; x = P(); print(x);)", "P{n: 1}"},
+				{R"(class H { P p = D(); } H h; auto x = h.p; x = P(); print(x);)", "P{n: 1}"},
+				{R"(class H { P p; H() : p(D()) {} } H h; auto x = h.p; x = P(); print(x);)", "P{n: 1}"},
+				{R"(P p = D(); auto qs = [p]; qs.push(P()); auto x = qs[0]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(P p = D(); auto m = {"k": p}; m["l"] = P(); auto x = m["k"]; x = P(); print(x);)", "P{n: 1}"},
+				{R"(array<shared_ptr<P>> ps = [make_shared<D>()]; auto x = ps[0]; x = make_shared<P>(); print(x);)", "P{n: 1}"},
+				{R"(void f() { array<shared_ptr<P>> ps = [new D()]; auto x = ps[0]; x = make_shared<P>(); print(x); } f();)", "P{n: 1}"},
+				{R"(array<shared_ptr<P>> ps; ps.push(make_shared<D>()); auto x = ps[0]; x = make_shared<P>(); print(x);)", "P{n: 1}"},
+				{R"(map<string, shared_ptr<P>> m = {"a": make_shared<D>()}; auto x = m["a"]; x = make_shared<P>(); print(x);)", "P{n: 1}"},
+				{R"(shared_ptr<D> none = null; array<shared_ptr<P>> ps = [none]; auto x = ps[0]; x = make_shared<P>(); print(x);)", "P{n: 1}"},
+				{R"(shared_ptr<P> p = make_shared<D>(); auto qs = [p]; qs.push(make_shared<P>()); auto x = qs[0]; x = make_shared<P>(); print(x);)", "P{n: 1}"},
+				{R"(shared_ptr<D> d = make_shared<D>(); array<weak_ptr<P>> ws; ws.push(d); auto x = ws[0]; shared_ptr<P> b = make_shared<P>(); x = b; print(x.lock());)", "P{n: 1}"},
+			}, classes, true);
+			// the object goes on naming its own class, and a container another type shares keeps its elements' own declared class
+			check_outputs(std::vector<std::pair<std::string, std::string>>{
+				{R"JAI(array<P> ps = [D()]; auto x = ps[0]; print(x, reflect::type_of(x), to_json(ps), dynamic_cast<D>(ps[0]) != null);)JAI", "D{n: 1, d: 4}D[{\"$type\":\"D\",\"$val\":{\"n\":1,\"d\":4}}]true"},
+				{R"JAI(array<P> ps = [D()]; auto x = ps[0]; var v = x; D d = v; print(d); try { throw ps[0]; } catch (D e) { print("D", e.d); })JAI", "D{n: 1, d: 4}\nD4"},
+				{R"JAI(array<shared_ptr<D>> hs = [make_shared<D>()]; void f(const array<shared_ptr<P>>& a) { print(a.size()); } f(hs); auto x = hs[0]; var o = make_shared<P>(); try { x = o; } catch (e) { print(e); })JAI", "1\nCannot assign P to 'x' (declared shared_ptr<D>)"},
+				{R"JAI(map<string, D> m = {"a": D()}; void f(const map<string, P>& a) { print(a.size()); } f(m); auto x = m["a"]; var o = P(); try { x = o; } catch (e) { print(e); })JAI", "1\nCannot assign P to 'x' (declared D)"},
+			}, classes, true);
 		});
 	}
 };

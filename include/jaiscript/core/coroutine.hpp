@@ -2,6 +2,7 @@
 
 #include <jaiscript/core/value.hpp>
 #include <jaiscript/core/checked_result.hpp>
+#include <jaiscript/detail/namespace_member.hpp>
 #include <memory>
 #include <string>
 #include <vector>
@@ -13,14 +14,36 @@ class environment;
 class interpreter;
 class function_decl;
 class execution_backend;
+namespace detail { struct execution_limits; }
+namespace sandbox_detail { struct sandbox_frame; }
 
 // Backend-owned continuation state. Each backend stores its own representation
 // (interpreter: saved environment + AST continuation stack; VM: frames + ip).
 struct coroutine_backend_state {
     virtual ~coroutine_backend_state() = default;
+    // Lets go of the next value the suspended frame holds, in the order its destructor does; false: it holds none
+    virtual bool release_next() noexcept = 0;
 };
 
-class coroutine_handle : public std::enable_shared_from_this<coroutine_handle> {
+// What a coroutine keeps alive: it dies a value at a time, so that the release machine can take a chain of coroutines
+struct coroutine_contents {
+    explicit coroutine_contents(engine* eng);
+    coroutine_contents(coroutine_contents&&) noexcept = default;
+    ~coroutine_contents() { while (release_next()) {} }
+    // Lets go of the next: the suspended frame's values, then the receiver, the closure's scope, the arguments; false: none is left
+    bool release_next() noexcept;
+
+    script_value yield_value_;
+    script_value result_;
+    std::shared_ptr<function_decl> function_;
+    std::vector<script_value> initial_args_;
+    size_t released_args_ = 0;
+    std::shared_ptr<environment> closure_env_;
+    script_value receiver_;
+    std::unique_ptr<coroutine_backend_state> backend_state_;
+};
+
+class coroutine_handle : public std::enable_shared_from_this<coroutine_handle>, private coroutine_contents {
 public:
     enum class status { created, running, suspended, completed, failed };
 
@@ -48,14 +71,16 @@ public:
     // A later step of one host next(n): the backend keeps the entry's deadline instead of arming its own
     bool continues_host_entry() const { return continues_host_entry_; }
 
-    // Internal — called by the backend when creating from a coroutine function declaration
+    // Internal — called by the backend when creating from a coroutine function declaration. a_called false: the arguments are those of the coroutine
+    // a copied object holds, and one of a class that refuses the copy stays shared with it
     void set_function(std::shared_ptr<function_decl> func,
-                      std::vector<script_value> args,
-                      std::shared_ptr<environment> closure_env);
+                      const std::vector<script_value>& args,
+                      std::shared_ptr<environment> closure_env, bool a_called = true);
+    void settle_auto_arguments(const execution_backend& backend, const std::vector<script_value>& passed);   // the call's: the first resume binds far from it
 
     // Internal — yield support
     void do_yield(script_value value);
-    const script_value& last_value() const { return yield_value_; }
+    script_value take_yielded() noexcept { return std::move(yield_value_); }   // whoever took the step owns it: a copy kept here would outlive that
 
     std::shared_ptr<function_decl> get_function() const { return function_; }
     const std::vector<script_value>& get_args() const { return initial_args_; }
@@ -63,6 +88,8 @@ public:
     std::vector<script_value>& binding_args() { return initial_args_; }
     void release_args() noexcept { std::vector<script_value>().swap(initial_args_); }
     std::shared_ptr<environment> get_closure_env() const { return closure_env_; }
+    // Where the function is declared: the scope around the members a class's code sees, else the closure's own
+    const environment* declaring_scope() const noexcept;
 
     // Method coroutines pin their receiver here: the handle keeps the instance alive
     // across suspension (the closure env also carries 'this' for body resolution).
@@ -92,10 +119,32 @@ public:
     void set_backend_state(std::unique_ptr<coroutine_backend_state> state) {
         backend_state_ = std::move(state);
     }
+    // engine::memory_cap: a started coroutine's state counts while the handle lives (detail::k_coroutine_state_charge), charged once at
+    // its first start, given back when the handle dies or its engine retires it
+    void charge_state(detail::execution_limits& a_limits) noexcept;
 
 private:
     friend class interpreter;
     friend class engine;
+    friend struct sandbox_detail::sandbox_frame;
+
+    const script_value& raw_result() const noexcept { return result_; }
+    void set_sandbox_origin(std::shared_ptr<function_decl> func,
+                            std::shared_ptr<environment> closure_env,
+                            script_value receiver) noexcept {
+        function_ = std::move(func);
+        closure_env_ = std::move(closure_env);
+        receiver_ = std::move(receiver);
+    }
+    void set_sandbox_fields(status s, script_value res_val, std::vector<script_value> init_args,
+                            uint32_t y_site, const void* y_node) noexcept {
+        status_ = s;
+        result_ = std::move(res_val);
+        initial_args_ = std::move(init_args);
+        yield_site_ = y_site;
+        yield_node_ = y_node;
+        if (s == status::created) { give_back_state_charge(); }
+    }
 
     // The engine's teardown: everything the coroutine holds dies while the engine still runs destructors, and the handle names
     // no engine afterwards; a resume is refused with "Value outlived its engine."
@@ -112,16 +161,9 @@ private:
     bool continues_host_entry_ = false;
     uint32_t yield_site_ = UINT32_MAX;
     const void* yield_node_ = nullptr;
-    script_value yield_value_;
-    script_value result_;
-
-    std::shared_ptr<function_decl> function_;
-    std::vector<script_value> initial_args_;
-    std::shared_ptr<environment> closure_env_;
-    script_value receiver_;
-
-    std::unique_ptr<coroutine_backend_state> backend_state_;
     std::unique_ptr<uncopied_state> uncopied_;
+    size_t memory_charged_ = 0;
+    void give_back_state_charge() noexcept;
 };
 
 namespace detail {
@@ -129,14 +171,23 @@ namespace detail {
 std::string coroutine_type_name(const script_value& value);
 // that name interned, for an error text's argument (out of line: the member paths that raise with it stay small)
 uint64_t coroutine_type_symbol(const script_value& value, engine* eng);
+// A scope that declared a function, held by one reference whatever shares the result: environment::end_declaring_scope counts a
+// handle once. Any other scope as it is
+std::shared_ptr<environment> coroutine_scope_hold(std::shared_ptr<environment> scope);
 }
 
-// The value a coroutine declaration defines: a call mints a handle over the declaration and the scope it was declared in
+// The value a coroutine declaration defines: a call mints a handle over the declaration and the scope it was declared in; a
+// namespace's coroutine (home) takes a call of a count its parameters refuse as the namespace's other functions do. One declared in a
+// class's code (detail::class_code) holds the object that code ran on, or a static method's class, and its calls run as that code
 struct coroutine_mint {
     engine* eng = nullptr;
     uint64_t type_id = 0;
     std::shared_ptr<function_decl> declaration;
     std::shared_ptr<environment> closure;
+    detail::namespace_member home;
+    std::weak_ptr<environment> ended_scope;   // in a cell of the block that declared it, once that block has ended: the scope its calls run in, not held
+    script_value object{std::monostate{}, static_cast<engine*>(nullptr)};
+    std::shared_ptr<class_definition> code_class;
     checked_result<script_value> operator()(const std::vector<script_value>& a_args) const;
 };
 

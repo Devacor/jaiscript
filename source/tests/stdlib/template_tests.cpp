@@ -194,9 +194,9 @@ public:
 
 		test("untrusted_template_refuses_a_free_function_call", [=, this]() {
 			const std::string m = scoped_error(data, "${leak()}");
-			check(m.find("an untrusted template calls only built-in methods and the string::, array:: and map:: functions: 'leak(...)' is not allowed") != std::string::npos, m);
+			check(m.find("an untrusted template calls only built-in methods and the string::, array::, map::, web::attr and web::classes functions: 'leak(...)' is not allowed") != std::string::npos, m);
 			const std::string other = scoped_error(data, "${web::html_escape(args[\"name\"])}");
-			check(other.find("an untrusted template calls only built-in methods and the string::, array:: and map:: functions: 'html_escape(...)' is not allowed") != std::string::npos, "another namespace's function: " + other);
+			check(other.find("an untrusted template calls only built-in methods and the string::, array::, map::, web::attr and web::classes functions: 'html_escape(...)' is not allowed") != std::string::npos, "another namespace's function: " + other);
 			const std::string script_ns = scoped_error("namespace leaks { int f() { return 1; } } " + data, "${leaks::f()}");
 			check(script_ns.find("'f(...)' is not allowed") != std::string::npos, "a script namespace's function: " + script_ns);
 		});

@@ -76,6 +76,30 @@ void* lane_object_pointer(const script_value& value, const std::type_info& targe
 	return pointer ? pointer.value() : nullptr;
 }
 
+const script_value* lane_referent(const script_value& reference) noexcept {
+	const auto* const holder = reference.get_reference_holder();
+	if (!holder || holder->property || holder->argument_source) { return nullptr; }
+	try { return &reference.deref(); } catch (...) { return nullptr; }
+}
+
+void* movable_argument_object(const script_value& value, const std::type_info& target) {
+	if (value.raw_storage_index() != script_value::TYPEID_OBJECT || value.is_shared_ptr_type() || !result_object_is_sole(value)) { return nullptr; }
+	if (value.unchecked_object_handle()->unchecked_instance()->destructor_armed()) { return nullptr; }   // its destructor would read the moved base
+	return lane_object_pointer(value, target);
+}
+
+void refuse_argument_copy(const script_value& value) {
+	const auto* holder = value.deref().peek_object_holder();
+	const script_value* native = holder && holder->is_instance() ? holder->unchecked_instance()->native() : nullptr;
+	const auto* named = native && native->is_object() ? native->peek_object_holder() : holder;
+	refuse_cpp_object_copy(named ? named->type_name() : std::string_view("object"));
+}
+
+void refuse_cpp_object_copy(std::string_view type_name) {
+	const std::string name(type_name);
+	throw runtime_error("Cannot copy C++ object of type '" + name + "': the type is not copy-constructible. Hold it by reference (auto&/var&) or share it (shared_ptr<" + name + ">).");
+}
+
 bool lane_object_handle(const script_value& value, const std::type_info& target, std::shared_ptr<void>& out) {
 	if (value.raw_storage_index() == script_value::TYPEID_NULL) {
 		out.reset();
@@ -89,13 +113,27 @@ bool lane_object_handle(const script_value& value, const std::type_info& target,
 	return true;
 }
 
+// The receiver's object, else the pin a non-owning link of a chain carries. A script class's instance keeps its C++ object, which an assignment
+// may replace, beside it
+static object_ref receiver_pin(const script_value::object_holder& receiver) {
+	if (!receiver.holds_object()) { return receiver.keep_alive(); }
+	const class_instance* instance = receiver.is_instance() ? receiver.unchecked_instance() : nullptr;
+	const class_definition* def = instance ? instance->get_class_definition() : nullptr;
+	const auto* object = def && def->is_script_class() && instance->native() ? instance->native()->peek_object_holder() : nullptr;
+	if (!object || !object->holds_object()) { return receiver.held(); }
+	return object_ref(std::shared_ptr<void>(std::make_shared<std::pair<object_ref, object_ref>>(receiver.held(), object->held())));
+}
+
+object_ref receiver_pin(const script_value& receiver) {
+	const auto holder = receiver.is_object() ? receiver.get_object_holder() : nullptr;
+	return holder ? receiver_pin(*holder) : object_ref();
+}
+
 void anchor_to_receiver(script_value& result, const script_value& receiver) {
 	if (!result.is_non_owning_object() || !receiver.is_object()) { return; }
 	auto result_holder = result.get_object_holder();
 	auto receiver_holder = receiver.get_object_holder();
-	if (result_holder && receiver_holder) {
-		result_holder->set_keep_alive(receiver_holder->holds_object() ? receiver_holder->held() : receiver_holder->keep_alive());
-	}
+	if (result_holder && receiver_holder) { result_holder->set_keep_alive(receiver_pin(*receiver_holder)); }
 }
 
 checked_result<std::shared_ptr<void>> checked_native_object(engine* eng, const script_value::object_holder& holder,

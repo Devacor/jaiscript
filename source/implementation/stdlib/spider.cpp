@@ -70,6 +70,10 @@ namespace spider_detail {
 		std::string url;
 
 		response_record() = default;
+		explicit response_record(script_int a_status, std::string a_body = {}) :
+			status(a_status),
+			body(std::move(a_body)) {
+		}
 		response_record(const response_record& a_other) :
 			status(a_other.status),
 			headers(a_other.headers.is_map() ? a_other.headers.clone() : a_other.headers),
@@ -452,7 +456,7 @@ namespace spider_detail {
 			++redirects_followed;
 		}
 
-		if (!detail::builtin_memory_charge(a_engine, reply.body.size())) [[unlikely]] { return detail::builtin_memory_cap(a_engine); }
+		if (!detail::builtin_memory_admits(a_engine, reply.body.size())) [[unlikely]] { return detail::builtin_memory_cap(a_engine); }
 		auto response = std::make_shared<response_record>();
 		response->status = reply.status;
 		response->url = request.url;
@@ -482,12 +486,15 @@ namespace spider_detail {
 } // namespace spider_detail
 
 	void register_spider(engine& eng_ref) {
+		detail::engine_access::library_names own_names(eng_ref);
 		using namespace spider_detail;
 		using svt = script_value_type;
 		engine* eng = &eng_ref;
 
 		dynamic_binder<response_record>(eng_ref, "spider::response")
 			.constructor<>()
+			.constructor<script_int>()
+			.constructor<script_int, std::string>()
 			.property("status", &response_record::status)
 			.property("headers", [eng](response_record& a_self) -> script_value { return a_self.header_map(eng); },
 				[eng](response_record& a_self, const script_value& a_value) {
@@ -518,7 +525,7 @@ namespace spider_detail {
 				script_value result = load_archive_value(eng, reader.read_value(), true);
 				session.complete();
 				return result;
-			})
+			}, jai::serial)   // an archive load, as from_json: the engine's one load rule and session
 			.method("header", [eng](response_record& a_self, const std::string& a_name) { return a_self.header(eng, a_name); })
 			.method("header", [eng](response_record& a_self, const std::string& a_name, const std::string& a_value) -> response_record& {
 				if (!is_token(a_name) || a_value.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
@@ -543,14 +550,38 @@ namespace spider_detail {
 				expired.as_map()[script_value(std::string("max_age"), eng)] = script_value(script_int{0}, eng);
 				a_self.add_cookie(eng, cookie_line(eng, a_name, "", expired));
 			})
+			.engine_clone_function([](const response_record& src, engine& target) -> std::shared_ptr<response_record> {
+				auto out = std::make_shared<response_record>();
+				out->status = src.status;
+				out->body = src.body;
+				out->url = src.url;
+				if (src.headers.is_map()) {
+					for (const auto& [k, v] : src.headers.as_map()) {
+						if (const std::string* kn = k.text_bytes()) {
+							if (const std::string* vn = v.deref().text_bytes()) {
+								out->set_header(&target, *kn, *vn);
+							}
+						}
+					}
+				}
+				if (src.cookies.is_array()) {
+					src.cookies.unchecked_array_node()->for_each(&target, [&](const script_value& line) {
+						if (const std::string* s = line.deref().text_bytes()) { out->add_cookie(&target, *s); }
+					});
+				}
+				return out;
+			})
 			.build();
+		detail::engine_access::library_class(eng_ref, "spider::response");
 
-		detail::engine_access::serial_namespace(eng_ref, "spider");
-		auto& ns = detail::engine_access::script_namespaces(eng_ref)[detail::engine_access::symbolize(eng_ref, "spider")];
+		// the network calls share the engine's one connection pool and its permission state; a response is a value
+		for (const char* name : {"spider::catch", "spider::get", "spider::post", "spider::sling"}) { detail::engine_access::serial_function(eng_ref, name); }
+		const uint64_t space_id = detail::engine_access::symbolize(eng_ref, "spider");
+		auto& ns = detail::engine_access::script_namespaces(eng_ref)[space_id];
 		if (!ns) { ns = std::make_shared<script_namespace_data>(); }
 		auto def = [&](const char* a_name, uint8_t a_min, uint8_t a_max, std::vector<svt> a_params, script_function a_call, bool a_network) {
 			const uint64_t id = detail::engine_access::symbolize(eng_ref, a_name);
-			ns->variables[id] = script_value::make_function(a_network ? detail::engine_access::guard_function(eng_ref, std::move(a_call), permissions::network) : std::move(a_call), &eng_ref);
+			detail::engine_access::set_namespace_entry(eng_ref, space_id, id, script_value::make_function(a_network ? detail::engine_access::guard_function(eng_ref, std::move(a_call), permissions::network) : std::move(a_call), &eng_ref));
 			host_entry_signature signature;
 			signature.min_args = a_min;
 			signature.max_args = a_max;
@@ -560,21 +591,6 @@ namespace spider_detail {
 			ns->signatures[id] = std::move(signature);
 		};
 		auto arity_refusal = [](const char* a_text) { return function_result(make_error_code(runtime_error_code::argument_count_mismatch), a_text); };   // static texts: the result holds a view
-
-		def("response", 0, 2, {svt::jai_int_type, svt::jai_string_type}, [eng, arity_refusal](const std::vector<script_value>& a_args) -> function_result {
-			if (a_args.size() > 2) { return arity_refusal("spider::response expects 0 to 2 arguments (status, body)"); }
-			auto response = std::make_shared<response_record>();
-			if (!a_args.empty()) {
-				if (!a_args[0].deref().is_int()) { return raise(eng, runtime_error_code::type_mismatch, "spider::response: the status is an int"); }
-				response->status = a_args[0].deref().as_int();
-			}
-			if (a_args.size() == 2) {
-				if (!a_args[1].deref().is_text()) { return raise(eng, runtime_error_code::type_mismatch, "spider::response: the body is a string"); }
-				response->body = a_args[1].deref().unchecked_text();
-			}
-			response->header_map(eng);
-			return detail::engine_access::make_value_object(*eng, response);
-		}, false);
 
 		auto fetcher = [eng, arity_refusal](const char* a_name, const char* a_arity_text) {
 			return [eng, arity_refusal, a_name, a_arity_text](const std::vector<script_value>& a_args) -> function_result {

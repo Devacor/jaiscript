@@ -13,6 +13,8 @@
 #include "parameter_storage.hpp"
 #include "runtime_errors.hpp"
 #include <jaiscript/detail/numeric_conversion.hpp>
+#include <jaiscript/detail/host_enum.hpp>
+#include <bit>
 #include <functional>
 #include <optional>
 #include <set>
@@ -20,6 +22,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <tuple>
+#include <utility>
 
 // Forward declarations to avoid circular dependencies
 namespace jai {
@@ -29,6 +32,8 @@ namespace jai {
     // Implementation in engine_impl.hpp
     template<typename T>
     script_value convert_custom_type_with_registry(const T& t, engine* eng);
+    template<typename T>
+    script_value convert_custom_type_taking(T&& t, engine* eng);
 
     // Helper function to convert C++ reference to script_value
     // For registered types, creates non-owning reference via make_cpp_bound
@@ -52,6 +57,11 @@ namespace jai {
         const uint64_t id = eng ? detail::engine_access_of<E>::park_error_text(*eng, text) : 0;
         return error_propagator{make_error_code(runtime_error_code::cpp_exception),
                                 id || !eng ? std::string_view("{0}") : host_exception_slotless_text, id, 0};
+    }
+    namespace detail {
+        // A host callable's C++ exception as its call's outcome: a script throw it carries back into this engine unwinds again
+        // and the call yields null; any other is host_exception_error of its text
+        checked_result<script_value> host_call_exception(engine* eng, const std::exception& e);
     }
 
     // Wraps a script FUNCTION value as a std::function<Sig> so script lambdas can be
@@ -93,7 +103,7 @@ class engine;
                     using value_type = typename T::mapped_type;
                     return conversions::convert_script_map_to_stdmap<key_type, value_type>(v, eng);
                 } else if constexpr (std::is_enum_v<T>) {
-                    return static_cast<T>(v.as<script_int>());
+                    return static_cast<T>(host_enum_argument(v, eng, typeid(T)));
                 } else if constexpr (std::is_class_v<T> && !std::is_same_v<T, std::string>) {
                     if (v.is_object()) {
                         // a borrowed object has no owner to share: copy it without the shared attempt's throw
@@ -143,7 +153,7 @@ class engine;
                     if (!eng) {
                         throw runtime_error("Engine reference required for script_value creation");
                     }
-                    return script_value(static_cast<script_int>(t), eng);
+                    return host_enum_value(static_cast<int64_t>(t), eng, typeid(T));
                 } else if constexpr (std::is_integral_v<T> || std::is_floating_point_v<T> ||
                                      std::is_same_v<T, bool> || std::is_same_v<T, std::string>) {
                     // For basic types, use the script_value constructor with engine
@@ -159,6 +169,17 @@ class engine;
                         "Register a custom converter or use a supported type.");
                     throw runtime_error("Unsupported type for script_value conversion");
                 }
+            }
+
+            // a by-value result the call gives up: a class object moves into the script's
+            static script_value to(T&& t, engine* eng)
+                requires (std::is_class_v<T> && !std::is_const_v<T> && !std::is_same_v<T, std::string> && !std::is_same_v<T, script_map> &&
+                          !is_specialization_v<T, std::vector> && !is_script_map_like_v<T> && std::is_move_constructible_v<T>)
+            {
+                if (!eng) {
+                    throw runtime_error("Engine reference required for custom type conversion");
+                }
+                return convert_custom_type_taking<T>(std::move(t), eng);
             }
         };
         
@@ -195,7 +216,7 @@ class engine;
             static int from(const script_value& v, engine* eng) {
                 auto result = checked_from(v, eng);
                 if (!result) [[unlikely]] {
-                    throw_numeric_error(result.message(), result.symbol_id(), result.symbol_id2());
+                    throw_checked_error(eng, result.message(), result.symbol_id(), result.symbol_id2());
                 }
                 return result.value();
             }
@@ -219,7 +240,7 @@ class engine;
             static float from(const script_value& v, engine* eng) {
                 auto result = checked_from(v, eng);
                 if (!result) [[unlikely]] {
-                    throw_numeric_error(result.message(), result.symbol_id(), result.symbol_id2());
+                    throw_checked_error(eng, result.message(), result.symbol_id(), result.symbol_id2());
                 }
                 return result.value();
             }
@@ -243,7 +264,7 @@ class engine;
             static double from(const script_value& v, engine* eng) {
                 auto result = checked_from(v, eng);
                 if (!result) [[unlikely]] {
-                    throw_numeric_error(result.message(), result.symbol_id(), result.symbol_id2());
+                    throw_checked_error(eng, result.message(), result.symbol_id(), result.symbol_id2());
                 }
                 return result.value();
             }
@@ -271,7 +292,7 @@ class engine;
             static char from(const script_value& v, engine* eng) {
                 auto result = checked_from(v, eng);
                 if (!result) [[unlikely]] {
-                    throw_numeric_error(result.message(), result.symbol_id(), result.symbol_id2());
+                    throw_checked_error(eng, result.message(), result.symbol_id(), result.symbol_id2());
                 }
                 return result.value();
             }
@@ -368,6 +389,15 @@ class engine;
                     temp = v.as<std::remove_cv_t<T>>();
                     return temp;
                 }
+                if constexpr (is_host_tuple_v<std::remove_cv_t<T>>) {
+                    auto* storage = detail::get_engine_parameter_storage(eng);
+                    if (!storage) {
+                        throw runtime_error("No parameter storage available for reference conversion");
+                    }
+                    std::remove_cv_t<T>& temp = storage->allocate<std::remove_cv_t<T>>();
+                    temp = value_converter<std::remove_cv_t<T>>::from(v, eng);
+                    return temp;
+                }
                 // Get the actual target value (dereferences if v is a reference)
                 script_value& target = const_cast<script_value&>(v).deref();
                 
@@ -407,7 +437,7 @@ class engine;
                 else if constexpr (std::is_class_v<T> &&
                              !std::is_same_v<T, std::string> &&
                              !is_specialization_v<T, std::vector> &&
-                             !is_script_map_like_v<T>) {
+                             !is_script_map_like_v<T> && !is_host_tuple_v<std::remove_cv_t<T>>) {
                     return convert_reference_with_registry<T>(t, eng);
                 }
                 // For basic types, delegate to const T& version
@@ -452,6 +482,15 @@ class engine;
                     using key_type = typename T::key_type;
                     using value_type = typename T::mapped_type;
                     temp = conversions::convert_script_map_to_stdmap<key_type, value_type>(v, eng);
+                    return temp;
+                }
+                else if constexpr (is_host_tuple_v<T>) {
+                    auto* storage = detail::get_engine_parameter_storage(eng);
+                    if (!storage) {
+                        throw runtime_error("No parameter storage available for const reference conversion");
+                    }
+                    T& temp = storage->allocate<T>();
+                    temp = value_converter<T>::from(v, eng);
                     return temp;
                 }
                 // A math value has no host object to alias: the decoded host value in parameter storage
@@ -503,7 +542,7 @@ class engine;
                 // Smart pointers route to their own specialization — the registry path
                 // would look up a class literally named "std::shared_ptr<T>" (the sim's
                 // creature-signal args hit exactly this).
-                if constexpr (is_specialization_v<T, std::shared_ptr>) {
+                if constexpr (is_specialization_v<T, std::shared_ptr> || is_host_tuple_v<T>) {
                     return value_converter<T>::to(t, eng);
                 }
                 // Check if this is a custom class type (excluding standard containers and string)
@@ -603,7 +642,7 @@ class engine;
         struct value_converter<std::map<K, V>> {
             static std::map<K, V> from(const script_value& v, engine* eng) {
                 if (!v.is_map()) {
-                    throw runtime_error("Cannot convert non-map to std::map<K,V>");
+                    throw_conversion_error(v.deref(), "map");
                 }
                 // Convert script map to std::map
                 std::map<K, V> result;
@@ -621,6 +660,45 @@ class engine;
                 return conversions::convert_stdmap_to_script_map(stdmap, eng);
             }
         };
+
+        // A std::pair or std::tuple crosses as an array<var>, each element converted as a parameter or a result of its own type
+        template<typename T>
+        struct host_tuple_converter {
+            static T from(const script_value& v, engine* eng) {
+                const script_value& actual = v.deref();
+                if (actual.raw_storage_index() != script_value::TYPEID_ARRAY) {
+                    throw_conversion_error(actual, "array");
+                }
+                const script_array& node = *actual.unchecked_array_node();
+                if (node.size() != std::tuple_size_v<T>) {
+                    throw_tuple_length_error(node.size(), std::tuple_size_v<T>);
+                }
+                return from_elements(node, eng, std::make_index_sequence<std::tuple_size_v<T>>{});
+            }
+
+            static script_value to(const T& t, engine* eng) {
+                script_value result = script_value::make_array(nullptr, eng);
+                push_elements(*result.unchecked_get_array_storage(), t, eng, std::make_index_sequence<std::tuple_size_v<T>>{});
+                return result;
+            }
+
+        private:
+            template<size_t... Is>
+            static T from_elements(const script_array& node, engine* eng, std::index_sequence<Is...>) {
+                return T{value_converter<std::tuple_element_t<Is, T>>::from(node.get(Is, eng), eng)...};
+            }
+
+            template<size_t... Is>
+            static void push_elements(script_array& node, const T& t, engine* eng, std::index_sequence<Is...>) {
+                (node.push(value_converter<std::tuple_element_t<Is, T>>::to(std::get<Is>(t), eng)), ...);
+            }
+        };
+
+        template<typename A, typename B>
+        struct value_converter<std::pair<A, B>> : host_tuple_converter<std::pair<A, B>> {};
+
+        template<typename... Ts>
+        struct value_converter<std::tuple<Ts...>> : host_tuple_converter<std::tuple<Ts...>> {};
         
         // A non-const T& host parameter whose argument reaches the callee as a private copy: the callee's final value
         // is stored back through the script lvalue the argument names. A registered class aliases its live object,
@@ -632,7 +710,7 @@ class engine;
                 using D = std::remove_cv_t<std::remove_reference_t<P>>;
                 return std::is_arithmetic_v<D> || std::is_enum_v<D> || std::is_same_v<D, std::string> ||
                        detail::is_script_value_v<D> || is_specialization_v<D, std::vector> || is_script_map_like_v<D> ||
-                       is_specialization_v<D, std::shared_ptr> || math_adapted<D>;
+                       is_host_tuple_v<D> || is_specialization_v<D, std::shared_ptr> || math_adapted<D>;
             }
         }
 
@@ -682,7 +760,8 @@ class engine;
             if constexpr (detail::is_script_value_v<T>) { return t; }
             else if constexpr (std::is_same_v<T, bool>) { return script_value(t, eng); }
             else if constexpr (std::is_same_v<T, char>) { return script_value(static_cast<script_char>(t), eng); }
-            else if constexpr (std::is_enum_v<T> || std::is_integral_v<T>) { return script_value(static_cast<script_int>(t), eng); }
+            else if constexpr (std::is_enum_v<T>) { return host_enum_value(static_cast<int64_t>(t), eng, typeid(T)); }
+            else if constexpr (std::is_integral_v<T>) { return script_value(static_cast<script_int>(t), eng); }
             else if constexpr (std::is_floating_point_v<T>) { return script_value(static_cast<script_float>(t), eng); }
             else { return value_converter<T>::to(t, eng); }
         }
@@ -733,7 +812,7 @@ class engine;
                     call();
                 } else {
                     decltype(auto) result = call();
-                    out = value_converter<R>::to(result, eng);
+                    out = value_converter<R>::to(std::forward<R>(result), eng);
                 }
             } catch (...) {
                 (void)commit_writebacks(carriers, eng);
@@ -817,7 +896,7 @@ class engine;
             } else if constexpr (std::is_class_v<D>) {
                 return !std::is_same_v<D, std::string> && !is_script_value_v<D> && !math_adapted<D> &&
                        !is_specialization_v<D, std::vector> && !is_script_map_like_v<D> && !is_specialization_v<D, std::unordered_map> &&
-                       !is_specialization_v<D, std::set> &&
+                       !is_host_tuple_v<D> && !is_specialization_v<D, std::set> &&
                        !is_specialization_v<D, std::unordered_set> && !is_specialization_v<D, std::function> &&
                        !is_specialization_v<D, std::weak_ptr> && !is_specialization_v<D, std::unique_ptr> &&
                        !is_specialization_v<D, bound_array> && !is_specialization_v<D, bound_map> &&
@@ -843,6 +922,113 @@ class engine;
             return host_lane_params<Tuple>(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
         }
 
+        // A host scalar entry (engine::host_scalar_entry) passes a parameter or a result as one payload word. The integer types are the
+        // ones whose conversion from a script int is a range test and a cast; a char type is a character, never a number
+        template<typename D>
+        inline constexpr bool host_scalar_int = std::is_same_v<D, script_int> || std::is_same_v<D, int> || std::is_same_v<D, int16_t> || std::is_same_v<D, int32_t> ||
+                                                std::is_same_v<D, int64_t> || std::is_same_v<D, uint16_t> || std::is_same_v<D, uint32_t> || std::is_same_v<D, uint64_t> ||
+                                                std::is_same_v<D, size_t>;
+        inline constexpr uint32_t host_scalar_int_widens = 8;
+        // a parameter's storage index, host_scalar_int_widens set where an int argument converts as a double does (0: no entry carries the type)
+        template<typename P>
+        consteval uint32_t host_scalar_param_kind() {
+            using D = std::remove_cvref_t<P>;
+            if (std::is_reference_v<P> && !std::is_const_v<std::remove_reference_t<P>>) { return 0; }
+            if (std::is_same_v<D, bool>) { return static_cast<uint32_t>(script_value::TYPEID_BOOL); }
+            if (std::is_same_v<D, double>) { return static_cast<uint32_t>(script_value::TYPEID_FLOAT) | host_scalar_int_widens; }
+            if (std::is_same_v<D, float>) { return static_cast<uint32_t>(script_value::TYPEID_FLOAT); }
+            if (host_scalar_int<D> || std::is_enum_v<D>) { return static_cast<uint32_t>(script_value::TYPEID_INT); }
+            if (std::is_same_v<D, std::string>) { return static_cast<uint32_t>(script_value::TYPEID_STRING); }
+            return 0;
+        }
+        // a result's storage index (TYPEID_NULL: void; 0xFF: no entry carries the type)
+        template<typename R>
+        consteval uint8_t host_scalar_result_kind() {
+            if (std::is_void_v<R>) { return static_cast<uint8_t>(script_value::TYPEID_NULL); }
+            if (std::is_reference_v<R>) { return 0xFF; }
+            using D = std::remove_cv_t<R>;
+            if (std::is_same_v<D, bool>) { return static_cast<uint8_t>(script_value::TYPEID_BOOL); }
+            if (std::is_same_v<D, double> || std::is_same_v<D, float>) { return static_cast<uint8_t>(script_value::TYPEID_FLOAT); }
+            if (host_scalar_int<D> || std::is_enum_v<D>) { return static_cast<uint8_t>(script_value::TYPEID_INT); }
+            return 0xFF;
+        }
+        template<typename Tuple, size_t... Is>
+        consteval uint32_t host_scalar_kinds(std::index_sequence<Is...>) {
+            return ((host_scalar_param_kind<std::tuple_element_t<Is, Tuple>>() << (4 * Is)) | ... | 0u);
+        }
+        template<typename Tuple>
+        consteval uint32_t host_scalar_kinds() {
+            return host_scalar_kinds<Tuple>(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+        }
+        template<typename R, typename Tuple, size_t... Is>
+        consteval bool host_scalar_signature(std::index_sequence<Is...>) {
+            return sizeof...(Is) <= 8 && host_scalar_result_kind<R>() != 0xFF && ((host_scalar_param_kind<std::tuple_element_t<Is, Tuple>>() != 0) && ...);
+        }
+        template<typename R, typename Tuple>
+        consteval bool host_scalar_signature() {
+            return host_scalar_signature<R, Tuple>(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+        }
+        // a registered enum among a signature's types, whose values carry their type, which the scalar entry's words do not
+        template<typename T>
+        bool host_enum_type_registered() {
+            using D = std::remove_cvref_t<T>;
+            if constexpr (std::is_enum_v<D>) { return find_host_enum(typeid(D)) != nullptr; }
+            else { return false; }
+        }
+        template<typename R, typename Tuple, size_t... Is>
+        bool host_enum_signature(std::index_sequence<Is...>) {
+            return host_enum_type_registered<R>() || (host_enum_type_registered<std::tuple_element_t<Is, Tuple>>() || ...);
+        }
+        template<typename R, typename Tuple>
+        bool host_enum_signature() {
+            return host_enum_signature<R, Tuple>(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+        }
+        template<typename P>
+        constexpr bool host_scalar_holds(int64_t word) {
+            using D = std::remove_cvref_t<P>;
+            if constexpr (host_scalar_int<D>) { return std::in_range<D>(word); }
+            else { return true; }
+        }
+        template<typename P>
+        decltype(auto) host_scalar_argument(int64_t word) {
+            using D = std::remove_cvref_t<P>;
+            if constexpr (std::is_same_v<D, bool>) { return word != 0; }
+            else if constexpr (std::is_floating_point_v<D>) { return static_cast<D>(std::bit_cast<script_float>(word)); }
+            else if constexpr (std::is_same_v<D, std::string>) { return static_cast<const std::string&>(*reinterpret_cast<const std::string*>(static_cast<intptr_t>(word))); }
+            else { return static_cast<D>(static_cast<script_int>(word)); }
+        }
+        template<typename R>
+        int64_t host_scalar_word(const R& result) {
+            if constexpr (std::is_same_v<R, bool>) { return result ? 1 : 0; }
+            else if constexpr (std::is_floating_point_v<R>) { return std::bit_cast<int64_t>(static_cast<script_float>(result)); }
+            else { return static_cast<int64_t>(static_cast<script_int>(result)); }
+        }
+
+        // A by-value parameter's argument: a bound object no name, slot or handle reaches (a call's result, a construction) moves in,
+        // as C++ moves a prvalue; anything else is the parameter's copy, which a type with no copy constructor refuses
+        template<typename P>
+        decltype(auto) parameter_argument(const script_value& arg, engine* eng) {
+            using D = std::remove_cvref_t<P>;
+            if constexpr (!std::is_reference_v<P> && host_object_param<const D&>() && !is_specialization_v<D, std::shared_ptr> && std::is_move_constructible_v<D>) {
+                if (void* object = movable_argument_object(arg, typeid(D))) { return D(std::move(*static_cast<D*>(object))); }
+                if constexpr (std::is_copy_constructible_v<D>) {
+                    if (void* source = lane_object_pointer(arg, typeid(D))) { return D(*static_cast<const D*>(source)); }
+                    return value_converter<D>::from(arg, eng);
+                } else {
+                    (void)const_cast<script_value&>(arg).as<D&>();   // another type's refusal is the conversion's
+                    refuse_argument_copy(arg);
+                }
+            } else {
+                return value_converter<P>::from(arg, eng);
+            }
+        }
+
+        // the call over its argument tuple: a by-value parameter takes its element (the tuple's own), a reference binds it
+        template<typename P, typename E>
+        decltype(auto) pass_argument(E& element) {
+            if constexpr (std::is_reference_v<P>) { return (element); } else { return std::move(element); }
+        }
+
         // A direct-lane argument behind a reference parameter takes the ordinary call's conversion: a bound object, a string, a
         // script_value, a script array or a script map is the script's own, borrowed in place, a bound_array or bound_map views
         // it; anything else is the converted value, a temporary the call's full expression keeps
@@ -850,7 +1036,7 @@ class engine;
         decltype(auto) lane_argument(const script_value& arg, engine* eng) {
             using D = std::remove_cvref_t<P>;
             if constexpr (!std::is_reference_v<P>) {
-                return value_converter<P>::from(arg, eng);
+                return parameter_argument<P>(arg, eng);
             } else {
                 script_value& actual = const_cast<script_value&>(arg.deref());
                 if constexpr (is_specialization_v<D, std::shared_ptr> || is_specialization_v<D, std::weak_ptr> || math_adapted<D>) {
@@ -871,7 +1057,7 @@ class engine;
                     return static_cast<const D&>(actual.as<const D&>());
                 } else if constexpr (std::is_same_v<D, char>) {
                     return value_converter<char>::from(actual, eng);
-                } else if constexpr (is_specialization_v<D, std::vector> || is_script_map_like_v<D>) {
+                } else if constexpr (is_specialization_v<D, std::vector> || is_script_map_like_v<D> || is_host_tuple_v<D>) {
                     return value_converter<D>::from(actual, eng);
                 } else {
                     return D(actual.as<P>());
@@ -902,18 +1088,14 @@ class engine;
 
                     // Check argument count
                     if (args.size() != traits::arity) {
-                        return checked_result<script_value>(
-                            make_error_code(runtime_error_code::argument_count_mismatch),
-                            traits::arity == 1 ? "Function expects {0} argument, got {1}" : "Function expects {0} arguments, got {1}",
-                            static_cast<uint64_t>(traits::arity), static_cast<uint64_t>(args.size())
-                        );
+                        return detail::bound_arity_error(eng, traits::arity, args.size());
                     }
 
                     // Call with reference support, catching any C++ exceptions
                     try {
                         return function_binder::call_with_reference_support<return_type, args_tuple>(func, args, std::make_index_sequence<traits::arity>{}, eng);
                     } catch (const std::exception& e) {
-                        return host_exception_error(eng, detail::native_exception_text(e));
+                        return detail::host_call_exception(eng, e);
                     }
                 };
             } else {
@@ -932,29 +1114,42 @@ class engine;
                 using args_tuple = typename traits::argument_types;
 
                 if (argc != traits::arity) {
-                    return checked_result<script_value>(
-                        make_error_code(runtime_error_code::argument_count_mismatch),
-                        traits::arity == 1 ? "Function expects {0} argument, got {1}" : "Function expects {0} arguments, got {1}",
-                        static_cast<uint64_t>(traits::arity), static_cast<uint64_t>(argc)
-                    );
+                    return detail::bound_arity_error(eng, traits::arity, argc);
                 }
 
                 try {
                     return function_binder::call_impl_static<return_type, args_tuple>(func, args, std::make_index_sequence<traits::arity>{}, eng);
                 } catch (const std::exception& e) {
-                    return host_exception_error(eng, detail::native_exception_text(e));
+                    return detail::host_call_exception(eng, e);
                 }
             }
             static checked_result<script_value> invoke(const void* self, const script_value* args, size_t argc) {
                 return static_cast<const by_value_call*>(self)->call(args, argc);
             }
             static const void* locate(const script_function& f) { return f.template target<by_value_call>(); }
+            // the engine's host scalar entry (detail::host_scalar_signature): an exception leaves as the function threw it
+            static bool invoke_scalar(const void* self, const int64_t* args, int64_t* result) {
+                using traits = detail::function_traits<Func>;
+                return call_scalar<typename traits::return_type, typename traits::argument_types>(static_cast<const by_value_call*>(self)->func, args, result,
+                                                                                               std::make_index_sequence<traits::arity>{});
+            }
         };
 
     private:
         Func func_;
         engine* engine_;
-        
+
+        template<typename R, typename ArgsTuple, typename F, size_t... Is>
+        static bool call_scalar(F&& func, [[maybe_unused]] const int64_t* args, [[maybe_unused]] int64_t* result, std::index_sequence<Is...>) {
+            if (!(detail::host_scalar_holds<std::tuple_element_t<Is, ArgsTuple>>(args[Is]) && ...)) { return false; }
+            if constexpr (std::is_void_v<R>) {
+                func(detail::host_scalar_argument<std::tuple_element_t<Is, ArgsTuple>>(args[Is])...);
+            } else {
+                *result = detail::host_scalar_word<std::remove_cv_t<R>>(func(detail::host_scalar_argument<std::tuple_element_t<Is, ArgsTuple>>(args[Is])...));
+            }
+            return true;
+        }
+
         template<typename R, typename ArgsTuple, typename F, size_t... Is>
         static script_value call_impl_static(F&& func, const script_value* args, std::index_sequence<Is...>, engine* eng) {
             if constexpr (std::is_void_v<R>) {
@@ -964,7 +1159,7 @@ class engine;
             } else {
                 // Non-void function - use decltype(auto) to preserve reference types
                 decltype(auto) result = call_non_void_impl_static<R, ArgsTuple>(std::forward<F>(func), args, std::index_sequence<Is...>{}, eng);
-                return detail::value_converter<R>::to(result, eng);
+                return detail::value_converter<R>::to(std::forward<R>(result), eng);
             }
         }
 
@@ -985,7 +1180,7 @@ class engine;
         static checked_result<script_value> call_with_reference_support(F&& func, const std::vector<script_value>& args, std::index_sequence<Is...>, engine* eng) {
             if constexpr (detail::tuple_writeback_mask<ArgsTuple>::value != 0) {
                 auto arg_tuple = std::make_tuple(create_argument<std::tuple_element_t<Is, ArgsTuple>, Is>(args, eng)...);
-                return detail::invoke_with_writeback<R>(arg_tuple, eng, [&]() -> decltype(auto) { return std::apply(func, arg_tuple); });
+                return detail::invoke_with_writeback<R>(arg_tuple, eng, [&]() -> decltype(auto) { return func(detail::pass_argument<std::tuple_element_t<Is, ArgsTuple>>(std::get<Is>(arg_tuple))...); });
             } else if constexpr (std::is_void_v<R>) {
                 // Void function with reference support
                 call_with_reference_support_void<ArgsTuple>(std::forward<F>(func), args, std::index_sequence<Is...>{}, eng);
@@ -993,7 +1188,7 @@ class engine;
             } else {
                 // Non-void function with reference support - use decltype(auto) to preserve reference types
                 decltype(auto) result = call_with_reference_support_non_void<R, ArgsTuple>(std::forward<F>(func), args, std::index_sequence<Is...>{}, eng);
-                return detail::value_converter<R>::to(result, eng);
+                return detail::value_converter<R>::to(std::forward<R>(result), eng);
             }
         }
 
@@ -1009,9 +1204,7 @@ class engine;
         static void call_with_bound_maps_void(F&& func, const std::vector<script_value>& args, engine* eng) {
             // Create tuple of arguments, handling bound_map types specially
             auto arg_tuple = std::make_tuple(create_argument<std::tuple_element_t<Is, ArgsTuple>, Is>(args, eng)...);
-            
-            // Call function with unpacked arguments
-            std::apply(std::forward<F>(func), arg_tuple);
+            func(detail::pass_argument<std::tuple_element_t<Is, ArgsTuple>>(std::get<Is>(arg_tuple))...);
         }
         
         template<typename R, typename ArgsTuple, typename F, size_t... Is>
@@ -1070,9 +1263,7 @@ class engine;
         static R call_with_bound_maps(F&& func, const std::vector<script_value>& args, engine* eng) {
             // Create tuple of arguments, handling bound_map types specially
             auto arg_tuple = std::make_tuple(create_argument<std::tuple_element_t<Is, ArgsTuple>, Is>(args, eng)...);
-            
-            // Call function with unpacked arguments
-            return std::apply(std::forward<F>(func), arg_tuple);
+            return func(detail::pass_argument<std::tuple_element_t<Is, ArgsTuple>>(std::get<Is>(arg_tuple))...);
         }
         
         // Create individual arguments, handling bound_array and bound_map types specially
@@ -1128,7 +1319,7 @@ class engine;
                             !is_bound_array_type<base_type>::value &&
                             !is_bound_map_type<base_type>::value &&
                             !is_specialization_v<base_type, std::vector> &&
-                            !is_script_map_like_v<base_type>) {
+                            !is_script_map_like_v<base_type> && !is_host_tuple_v<base_type>) {
 					// Reference parameters borrow the live object. Ownership is only required
 					// for shared_ptr parameters; their conversion is handled above.
 					return std::ref(const_cast<script_value&>(actual_arg).as<base_type&>());
@@ -1139,7 +1330,8 @@ class engine;
                     return std::cref(const_cast<script_value&>(actual_arg).as<const std::string&>());   // the script's own string
                 } else if constexpr (std::is_same_v<base_type, char>) {
                     return detail::value_converter<char>::from(actual_arg, eng);
-                } else if constexpr (std::is_const_v<std::remove_reference_t<T>> && (is_specialization_v<base_type, std::vector> || is_script_map_like_v<base_type>)) {
+                } else if constexpr (std::is_const_v<std::remove_reference_t<T>> &&
+                                     (is_specialization_v<base_type, std::vector> || is_script_map_like_v<base_type> || is_host_tuple_v<base_type>)) {
                     // the callee reads a converted copy, as a bound method's const container reference does
                     return detail::value_converter<base_type>::from(actual_arg, eng);
                 } else {
@@ -1147,8 +1339,7 @@ class engine;
                     return const_cast<script_value&>(actual_arg).as<T>();
                 }
             } else {
-                // For value parameters, use normal conversion which creates a copy
-                return detail::value_converter<T>::from(arg, eng);
+                return detail::parameter_argument<T>(arg, eng);
             }
         }
         
@@ -1180,7 +1371,7 @@ class engine;
                     return func(*eng, arguments);
                 } else {
                     decltype(auto) result = func(*eng, arguments);
-                    return value_converter<result_type>::to(result, eng);
+                    return value_converter<result_type>::to(std::forward<result_type>(result), eng);
                 }
             }
             static checked_result<script_value> invoke(const void* self, const script_value* args, size_t argc) {

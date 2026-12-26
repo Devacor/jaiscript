@@ -1,0 +1,78 @@
+// dasProfile's sampling model: one call calibrates, each batch under the budget regrows the
+// count (1.2x the projection, at most 100x); the batch that meets the budget is reported.
+float PROFILE_BUDGET_MS = 500.0;
+
+function profile_it(string name, function fn) -> float {
+	int n = 1;
+	float total = 0.0;
+	time::stopwatch batch;
+	while (true) {
+		batch.start();
+		for (int i = 0; i < n; ++i) { fn(); }
+		total = batch.elapsed() * 1000.0;
+		if (total >= PROFILE_BUDGET_MS || n >= 1000000000) { break; }
+		float per = math::max(total / n, 0.000001);
+		int next = cast<int>(PROFILE_BUDGET_MS / per * 1.2);
+		next = math::min(next, 100 * n);
+		next = math::max(next, n + 1);
+		n = math::min(next, 1000000000);
+	}
+	float seconds = total / 1000.0 / n;
+	print("\"{}\", {:.8f}, {}", name, seconds, n);
+	return seconds;
+}
+
+function A(var i, var j) {
+	var ij = i + j;
+	return 1.0 / (ij * (ij + 1) * 0.5 + i + 1);
+}
+
+function Av(var& x, var& y, var n) {
+	for (var i = 0; i < n; ++i) {
+		var a = 0.0;
+		for (var j = 0; j < n; ++j) { a = a + x[j] * A(i, j); }
+		y[i] = a;
+	}
+}
+
+function Atv(var& x, var& y, var n) {
+	for (var i = 0; i < n; ++i) {
+		var a = 0.0;
+		for (var j = 0; j < n; ++j) { a = a + x[j] * A(j, i); }
+		y[i] = a;
+	}
+}
+
+function AtAv(var& x, var& y, var& t, var n) {
+	Av(x, t, n);
+	Atv(t, y, n);
+}
+
+function spectral_norm() {
+	var n = 500;
+	var u = [];
+	var v = [];
+	var t = [];
+	for (var i = 0; i < n; ++i) {
+		u.push(1.0);
+		v.push(0.0);
+		t.push(0.0);
+	}
+	for (var i = 1; i <= 2; ++i) {
+		AtAv(u, v, t, n);
+		AtAv(v, u, t, n);
+	}
+	var vBv = 0.0;
+	var vv = 0.0;
+	for (var i = 0; i < n; ++i) {
+		var ui = u[i];
+		var vi = v[i];
+		vBv = vBv + ui * vi;
+		vv = vv + vi * vi;
+	}
+	return math::sqrt(vBv / vv);
+}
+
+var result = 0.0;
+profile_it("spectral norm", []() { result = spectral_norm(); });
+print("checksum {:.9f}", result);

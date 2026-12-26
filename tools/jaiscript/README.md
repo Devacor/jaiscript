@@ -54,7 +54,7 @@ jaiscript
 A persistent engine: globals, functions and classes accumulate across lines.
 
 ```
-JaiScript 0.6.0-beta - vm backend, stdlib loaded, budget off. :help for commands.
+JaiScript 0.8.0-beta - vm backend, stdlib loaded, budget off. :help for commands.
 jai> int hp = 100
 jai> hp - 58
 42
@@ -120,16 +120,20 @@ a catchable error at the import, and the program keeps its old code
 --warnings            list the static checker's warnings on stderr before a script runs
                       (errors always fail the load and print)
 --benchmark-main=N    execute the file as a warm-up, then call its repeatable main() N times
---disasm=<file>       write every chunk the VM compiles, disassembled with its regions' IR, to <file>
+--disasm=<file>       write every chunk the VM compiles, disassembled, to <file>
 --manifest=<file>     write the same chunks' semantic manifests (every field, exact constant bits)
                       to <file>
---coverage=<file>     write the VM's execution-coverage census (cells / typed / general, the
-                      reasons and their source sites) to <file> at exit (a build with
-                      JAISCRIPT_VM_COVERAGE)
---miss-every=<n>      the VM misses at every nth plain cell instruction (a build with
+--vm-layout           print the VM's compiler and backend sizes and where its run state starts, and
+                      exit (tools/ci/complexity.py's form.backend_layout)
+--coverage=<file>     write the VM's execution-coverage census (the stack loop's operations by
+                      instruction family with their source sites) to <file> at exit (a build
+                      with JAISCRIPT_VM_COVERAGE)
+--miss-every=<n>      the VM misses at every nth guarded fast row (a build with
                       JAISCRIPT_MISS_INJECTION)
 --workers=<n>         the worker count of parallel_for, parallel_transform and parallel_reduce
                       (default: the engine's own)
+--boxed-elements      arrays of class values keep each element as its own object (the inline
+                      layout's twin, to compare)
 --no-param-alias      bind every by-value parameter with a clone (the read-only elision off)
 --no-local-alias      copy every by-value local declaration (the read-only local elision off)
 --no-proofs           run without type proofs and the typed instructions they enable (the
@@ -211,6 +215,7 @@ the build found it, otherwise the `curl` executable at run time; redirects follo
 and https. `start` needs the `filesystem` and `network` permissions. A failed transfer leaves no
 partial file. JaiDoom's first run uses this to fetch and verify its own game data.
 
+A script's own server listens on every address of the machine; `listen(port, "127.0.0.1")` keeps it to this machine.
 For hosting, `net_host_name()` returns this machine's name and `net_local_addresses()` its IPv4
 addresses (loopback left out), which is what a player hosting a game tells the others to type.
 

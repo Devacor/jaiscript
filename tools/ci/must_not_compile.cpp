@@ -25,11 +25,13 @@
 // must_not_compile 21: declares exactly one jai_auto_bind, and not a template
 // must_not_compile 22: a class with no context declares static void jai_auto_bind(jai::dynamic_binder<T>&), without a context
 // must_not_compile 23: a class with a context C declares static void jai_auto_bind(jai::dynamic_binder<T>&, const C&)
-// must_not_compile 24: JAI_METHOD: an option is jai::nodiscard, jai::serial, a typed result (jai::returns<jai::type_arg>) or a permission enum
+// must_not_compile 24: JAI_METHOD: an option is jai::nodiscard, jai::serial, jai::parallel, a typed result (jai::returns<jai::type_arg>) or a permission enum
 // must_not_compile 25: a && member cannot be called on a script receiver
 // must_not_compile 26: default arguments
 // must_not_compile 27: jai::returns<Shape>: Shape is jai::type_arg, jai::array_of<jai::type_arg> or jai::shared_ptr_of<jai::type_arg>
 // must_not_compile 28: is made for script classes to derive from it, so it cannot be final
+// must_not_compile 29: a binding is jai::serial or jai::parallel, not both
+// must_not_compile 30: bind an object the host keeps with add_global_ref
 #include <jaiscript/jaiscript.hpp>
 #include <jaiscript/properties.hpp>
 #include <jaiscript/properties/property_serialization.hpp>
@@ -251,6 +253,12 @@ struct PlainMethods {
 	JAI_METHOD(int64_t, read, () const) { return 1; }
 };
 
+struct Pinned {
+	Pinned() = default;
+	Pinned(const Pinned&) = delete;
+	int value = 1;
+};
+
 struct Overloaded {
 	int text() const { return 1; }
 	int text() { return 2; }
@@ -328,6 +336,12 @@ inline std::string exercise(jai::engine& a_engine) {
 #elif JAI_MUST_NOT_COMPILE == 28
 	jai::dynamic_binder<Extensible>(a_engine, "Extensible").final().build();
 	return {};
+#elif JAI_MUST_NOT_COMPILE == 29
+	a_engine.add_function("both", [](int a_value) { return a_value; }, jai::serial, jai::parallel);
+	return {};
+#elif JAI_MUST_NOT_COMPILE == 30
+	a_engine.add_global("pinned", Pinned{});
+	return {};
 #elif JAI_MUST_NOT_COMPILE == 19
 	constexpr auto text = jai::overload<>(&Overloaded::text);
 	return std::to_string((Overloaded{}.*text)());
@@ -336,6 +350,8 @@ inline std::string exercise(jai::engine& a_engine) {
 	return {};
 #else
 	constexpr auto text = jai::const_overload<>(&Overloaded::text);
+	static Pinned pinned;
+	a_engine.add_global_ref("pinned", pinned);
 	jai::dynamic_binder<Templated<int>> binder(a_engine, "TemplatedInt");
 	static jai::registrar<SavesToAPath, void> boundOnly("SavesToAPath");
 	static jai::registrar<BuiltAtRunTime, void, jai::bases<RegisteredBase>> builtAtRunTime("BuiltAtRunTime");

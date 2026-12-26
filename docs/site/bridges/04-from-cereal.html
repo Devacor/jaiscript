@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html" class="active" aria-current="page">Bridges</a><a href="../guide/index.html">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -516,8 +516,7 @@ make the fields public); <code>JAI_PROPERTY</code> declarations need no friend.<
 <tr><td>Headers</td><td colspan="2"><code>cereal/archives/json.hpp</code> and a <code>cereal/types/</code> header per standard type</td><td><code>convenience.hpp</code> alone</td><td>plus <code>properties/macros.hpp</code></td><td><code>convenience.hpp</code> alone</td></tr>
 <tr><td>Access to private fields</td><td><code>friend class cereal::access;</code></td><td>a <code>friend</code> declaration of the free function</td><td><code>friend jai::access;</code> (left out: a compile error, as in Cereal)</td><td>none</td><td>a <code>friend</code> declaration of the free function</td></tr>
 <tr><td>Where the member list lives</td><td>functions inside the type</td><td>functions after the type</td><td>functions inside the type</td><td>the declarations themselves</td><td>functions after the type</td></tr>
-<tr><td>How a member is named</td><td><code>CEREAL_NVP(hp)</code></td><td><code>cereal::make_nvp("hp", player.hp)</code></td><td><code>JAI_NVP(hp)</code></td><td>by its declaration</td><td><code>ar("hp", player.hp)</code></td></tr>
-<tr><td>Save and load split</td><td>member <code>save</code> const and <code>load</code></td><td>free <code>save</code> and <code>load</code></td><td>member <code>save</code> const and <code>load</code></td><td>a <code>load</code> alone, calling <code>load_owned_properties(ar)</code></td><td>free <code>save</code> and <code>load</code></td></tr>
+<tr><td>Save and load split</td><td>member <code>save</code> const and <code>load</code></td><td>free <code>save</code> and <code>load</code></td><td>member <code>save</code> const and <code>load</code></td><td>a <code>load</code> alone</td><td>free <code>save</code> and <code>load</code></td></tr>
 <tr><td>The never-saved member</td><td colspan="3">a plain field the functions leave out</td><td><code>JAI_TRANSIENT_PROPERTY</code>: reflected, never saved</td><td>a plain field the functions leave out</td></tr>
 <tr><td>How the root is written</td><td colspan="2"><code>ar(player)</code> on a <code>JSONOutputArchive</code>, complete when the archive is destroyed</td><td colspan="3"><code>jai::to_json(*eng, player)</code> returns the text</td></tr>
 <tr><td>The JSON</td><td colspan="2">the record under <code>"value0"</code>, in call order; the pointer as <code>"ptr_wrapper"</code> with <code>"id"</code> and <code>"data"</code></td><td>the record at the root, in call order; the pointer as <code>"$id"</code> and <code>"$val"</code></td><td>the same, in name order</td><td>as the member functions write it</td></tr>
@@ -582,6 +581,12 @@ same object. A class with a <code>CEREAL_CLASS_VERSION</code> gate ports without
 (<a href="#versions-in-a-self-describing-format">Versions</a>).</p>
 
 <h3 id="a-polymorphic-hierarchy">A polymorphic hierarchy<a class="hlink" href="#a-polymorphic-hierarchy" aria-label="link">&#8203;</a></h3>
+<div class="tabs" id="effect-tabs">
+<div class="tab-list" role="tablist" aria-label="The polymorphic hierarchy in Cereal and in JaiScript" hidden>
+<button type="button" role="tab" id="effect-tab-cereal" aria-controls="effect-cereal" aria-selected="true">Cereal</button>
+<button type="button" role="tab" id="effect-tab-jai" aria-controls="effect-jai" aria-selected="false" tabindex="-1">JaiScript</button>
+</div>
+<div class="tab-panel" id="effect-cereal" role="tabpanel" aria-labelledby="effect-tab-cereal" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (Cereal)</span><pre><code class="lang-cpp">#include &lt;cereal/types/polymorphic.hpp&gt;
 #include &lt;cereal/types/base_class.hpp&gt;
 
@@ -602,6 +607,8 @@ struct Burn : Effect {
 
 CEREAL_REGISTER_TYPE(Burn)
 CEREAL_REGISTER_POLYMORPHIC_RELATION(Effect, Burn)</code></pre></div>
+</div>
+<div class="tab-panel" id="effect-jai" role="tabpanel" aria-labelledby="effect-tab-jai" tabindex="0">
 <div class="codeblock cb-cpp"><span class="cb-label">C++ (JaiScript)</span><pre><code class="lang-cpp">#include &lt;jaiscript/core/registrar.hpp&gt;
 
 struct Burn : Effect {
@@ -612,6 +619,8 @@ struct Burn : Effect {
 };
 
 static jai::registrar&lt;Burn, void, jai::bases&lt;Effect&gt;&gt; burnRegistrar("Burn");</code></pre></div>
+</div>
+</div>
 <p><code>Effect</code> changes only its <code>NVP</code>. The registrar, a static object, gives the class the name the archives write as <code>$type</code> and records
 the edge to <code>Effect</code>, which a load checks before it hands a <code>Burn</code> back through an
 <code>Effect</code> pointer. An element of a <code>std::vector&lt;std::shared_ptr&lt;Effect&gt;&gt;</code> is
@@ -918,7 +927,7 @@ mid-list renumbers every value after it in old files. Give enumerators explicit 
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

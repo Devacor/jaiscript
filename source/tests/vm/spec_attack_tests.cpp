@@ -1,12 +1,12 @@
-// Invariant attacks on the VM's fast paths (straight-line regions, grafts,
-// typed rows): an event the fast path assumes away happens inside it, and the result must be the
+// Invariant attacks on the VM's fast paths: an event the fast path assumes away happens inside it, and the result must be the
 // one the specification gives for the plain program. Expected values come from the spec, never from a backend. Every
-// row runs on the interpreter and the VM, proofs on and off, passes off, and with injected cell misses when the build
+// row runs on the interpreter and the VM, proofs on and off, and with injected misses when the build
 // defines JAISCRIPT_MISS_INJECTION.
 
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/debug/controller.hpp>
+#include <jaiscript/detail/engine_access.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
 #include <cstdint>
 #include <functional>
@@ -23,22 +23,21 @@ namespace attack {
 struct run_config {
 	bool vm = false;
 	bool proofs = true;
-	bool passes = true;
 	uint32_t miss = 0;
 	const char* label = "";
+	bool registers = false;   // function bodies in register form (engine_access::register_vm)
 };
 
 inline std::vector<run_config> configs() {
 	std::vector<run_config> out = {
-		{false, true, true, 0, "interp"},
-		{false, false, true, 0, "interp proofs off"},
-		{true, true, true, 0, "vm"},
-		{true, false, true, 0, "vm proofs off"},
-		{true, true, false, 0, "vm passes off"},
+		{false, true, 0, "interp"},
+		{false, false, 0, "interp proofs off"},
+		{true, true, 0, "vm"},
+		{true, false, 0, "vm proofs off"},
 	};
 	if (engine::miss_injection_available()) {
-		out.push_back({true, true, true, 1, "vm miss 1"});
-		out.push_back({true, true, true, 3, "vm miss 3"});
+		out.push_back({true, true, 1, "vm miss 1"});
+		out.push_back({true, true, 3, "vm miss 3"});
 	}
 	return out;
 }
@@ -46,9 +45,11 @@ inline std::vector<run_config> configs() {
 inline std::shared_ptr<engine> make(const run_config& c) {
 	auto e = jai::foundry::make_default_engine();
 	e->set_backend(c.vm ? backend_type::vm : backend_type::interpreter);
+	if (c.registers) { detail::engine_access::register_vm(*e, true); }
 	stdlib::register_all(*e);
+	engine* raw = e.get();
+	e->add_function("redeclare", [raw](const std::string& a_source) { raw->execute(a_source); });   // a later unit replaces a function
 	if (!c.proofs) { e->type_proofs(false); }
-	if (!c.passes) { e->ir_passes(false); }
 	if (c.miss) { e->cells_miss_every(c.miss); }
 	return e;
 }
@@ -157,7 +158,7 @@ private:
 		});
 	}
 
-	// a raise inside a block leaves the general form's post-state
+	// a raise inside a fast path leaves the general form's post-state
 	void exceptions_inside_fast_paths() {
 		test("a_raise_inside_a_closed_typed_loop_is_caught_in_the_same_function", [this]() {
 			expect("same function", R"(
@@ -218,8 +219,7 @@ private:
 		});
 	}
 
-	// fiber frames take the general form; a resumer may change what a
-	// suspended loop reads between resumes
+	// a resumer may change what a suspended loop reads between resumes
 	void coroutines_over_fast_paths() {
 		test("a_coroutine_yields_between_calls_to_an_inlinable_leaf", [this]() {
 			expect("coroutine leaf", R"(
@@ -327,11 +327,11 @@ private:
 				`${run()}`;
 			)", "1206");
 		});
-		test("a_script_function_name_rebound_by_a_callee_mid_loop", [this]() {
-			expect("rebind leaf name", R"(
+		test("a_script_function_redeclared_by_a_callee_mid_loop", [this]() {
+			expect("redeclared leaf name", R"(
 				[[warn_mode]]
 				function leaf(int a) -> int { return a * 2; }
-				function swap_it(int i) { if (i == 3) { leaf = [](int a) { return a + 1000; }; } }
+				function swap_it(int i) { if (i == 3) { redeclare("function leaf(int a) -> int { return a + 1000; }"); } }
 				function run() -> int { int s = 0; for (int i = 0; i < 6; i++) { swap_it(i); s = s + leaf(i); } return s; }
 				`${run()}`;
 			)", "3018");
@@ -478,9 +478,41 @@ private:
 		});
 	}
 
-	// docs/site/embedding/12-debugging.html: both backends debug identically (breakpoints/stepping/locals);
-	// a block takes the general back edge while a session is armed
+	// docs/site/embedding/12-debugging.html: both backends debug identically (breakpoints/stepping/locals)
 	void debugger_armed_mid_run() {
+		test("a_breakpoint_on_a_bodys_first_statement_fires_at_every_call_in_register_form", [this]() {
+			// a call's record is the next call's: the body's first word, which may stand for a later instruction, is a new frame's entry, so
+			// its statements stop again (a one-statement body, and a loop the call before returned from inside)
+			const std::string source =
+				"int total = 0;\n"
+				"function tick(int k) -> int {\n"
+				"  return k + total;\n"
+				"}\n"
+				"function walk(array<int> xs) -> int {\n"
+				"  for (int i = 0; i < xs.size(); i++) {\n"
+				"    if (xs[i] > 1) { return xs[i]; }\n"
+				"  }\n"
+				"  return 0;\n"
+				"}\n"
+				"int a = tick(1) + tick(2) + tick(3);\n"
+				"int b = walk([0, 2]) + walk([3]) + walk([0, 0, 4]);\n"
+				"a + b;\n";
+			auto stops_of = [&source](const attack::run_config& c) {
+				auto e = attack::make(c);
+				auto& dbg = e->debugger();
+				std::string lines;
+				dbg.set_on_stopped([&](const jai::debug::stop_info& s) { lines += std::to_string(s.line) + ","; dbg.resume(); });
+				dbg.set_breakpoints("<script>", {3, 6, 7});
+				dbg.set_enabled(true);
+				const auto r = e->execute(source);
+				dbg.set_enabled(false);
+				return lines + "=" + std::to_string(r.as_int());
+			};
+			const std::string want = "3,3,3,6,7,7,7,6,7,7,6,7,7,7,7,=15";
+			check_eq(want, stops_of({false, true, 0, "interp"}), "interpreter");
+			check_eq(want, stops_of({true, true, 0, "vm"}), "vm");
+			check_eq(want, stops_of({true, true, 0, "vm registers", true}), "vm, register form");
+		});
 		test("a_breakpoint_inside_a_closed_loop_fires_every_iteration", [this]() {
 			for (const auto& c : attack::configs()) {
 				auto e = attack::make(c);
@@ -506,30 +538,37 @@ private:
 		});
 		test("a_breakpoint_armed_by_a_host_callback_mid_loop_fires_before_the_loop_ends", [this]() {
 			// the session is noticed at the next debug sync point; a loop of 20000 iterations passes many of them
-			for (const auto& c : attack::configs()) {
-				auto e = attack::make(c);
-				auto& dbg = e->debugger();
-				int stops = 0; int stop_line = 0;
-				dbg.set_on_stopped([&](const jai::debug::stop_info& s) { ++stops; stop_line = s.line; dbg.set_enabled(false); });
-				jai::debug::controller* d = &dbg;
-				e->add_function("arm", [d]() { d->set_breakpoints("<script>", {5}); d->set_enabled(true); });
-				const auto r = e->execute(
-					"function run(int n) -> int {\n"
-					"  int acc = 0; int i = 0;\n"
-					"  while (i < n) {\n"
-					"    if (i == 2) { arm(); }\n"
-					"    acc = acc + (i & 7);\n"
-					"    i = i + 1;\n"
-					"  }\n"
-					"  return acc;\n"
-					"}\n"
-					"run(20000);\n");
-				dbg.set_enabled(false);
-				check_eq(int64_t(70000), r.as_int(), std::string("result [") + c.label + "]");
-				check_eq(1, stops, std::string("stops [") + c.label + "]");
-				check_eq(5, stop_line, std::string("line [") + c.label + "]");
-			}
+			for (const auto& c : attack::configs()) { a_breakpoint_armed_mid_loop(c); }
 		});
+		test("a_breakpoint_armed_by_a_host_callback_stops_a_loop_running_in_register_form", [this]() {
+			// run is in the register loop when the callback arms the session: the same sync point hands its frame to the loop that stops
+			a_breakpoint_armed_mid_loop({true, true, 0, "vm registers", true});
+			a_breakpoint_armed_mid_loop({true, false, 0, "vm registers proofs off", true});
+		});
+	}
+
+	void a_breakpoint_armed_mid_loop(const attack::run_config& c) {
+		auto e = attack::make(c);
+		auto& dbg = e->debugger();
+		int stops = 0; int stop_line = 0;
+		dbg.set_on_stopped([&](const jai::debug::stop_info& s) { ++stops; stop_line = s.line; dbg.set_enabled(false); });
+		jai::debug::controller* d = &dbg;
+		e->add_function("arm", [d]() { d->set_breakpoints("<script>", {5}); d->set_enabled(true); });
+		const auto r = e->execute(
+			"function run(int n) -> int {\n"
+			"  int acc = 0; int i = 0;\n"
+			"  while (i < n) {\n"
+			"    if (i == 2) { arm(); }\n"
+			"    acc = acc + (i & 7);\n"
+			"    i = i + 1;\n"
+			"  }\n"
+			"  return acc;\n"
+			"}\n"
+			"run(20000);\n");
+		dbg.set_enabled(false);
+		check_eq(int64_t(70000), r.as_int(), std::string("result [") + c.label + "]");
+		check_eq(1, stops, std::string("stops [") + c.label + "]");
+		check_eq(5, stop_line, std::string("line [") + c.label + "]");
 	}
 
 	void removed_element_aliases() {

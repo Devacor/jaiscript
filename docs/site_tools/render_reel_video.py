@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
-"""Render the demoreel to a video with its own soundtrack (an MP4 and a WebM).
+"""Render one of the example films to a video with its own soundtrack (an MP4 and a WebM), and a silent loop cut from it.
 
-    python docs/site_tools/render_reel_video.py [--runner=PATH] [--out=DIR] [--frames=DIR] [--seconds=N]
-                                                [--cols=120] [--rows=40] [--every=2] [--width=W] [--crf=33] [--jobs=N]
+    python docs/site_tools/render_reel_video.py [--film old_reel|jaiscript_intro] [--runner=PATH] [--out=DIR] [--frames=DIR]
+                                                [--seconds=N] [--cols=C] [--rows=R] [--every=N] [--width=W] [--jobs=N]
+                                                [--size-mb=MB | --crf=33 --webm-crf=48] [--no-webm]
+                                                [--loop=A-B,C-D,... [--loop-mb=MB]] [--poster=T] [--stills=T,T,...] [--no-film]
 
-1. The runner plays the whole reel headless (examples/demoreel/demoreel.jai's `video` mode) at a fixed 1/30 s step,
-   writing every `--every`-th frame as 24-bit terminal text, the soundtrack's cues (one MIDI file a scene) and
-   reel.txt. `--frames DIR` reuses such a dump instead of running the reel again.
+1. The runner plays the whole film headless (its `video` mode) at a fixed 1/30 s step, writing every `--every`-th frame as
+   24-bit terminal text beside its soundtrack. `--frames DIR` reuses such a dump instead of running the film again.
 2. Every frame goes through capture_examples.py's VT screen and renderer (8x16 cells, sextants drawn as geometry),
    across all cores, and the raw RGB streams into ffmpeg.
-3. The soundtrack is the reel's own score: the cue files back to back in reel order (cue i starts where scene i
-   starts and lasts as long), played by a small numpy synthesizer (each cue's drum kit, a filtered-saw bass, a
-   detuned pad and a square arpeggio pumped by the score's sidechain expression, a vibrato lead, brass stabs, an
-   orchestra hit, a reverse cymbal), with a few echo taps for room and a soft clip.
-4. ffmpeg muxes the frames with the audio into an H.264 MP4 and a VP9 WebM, at the renderer's own size (960x640 for
-   the default 120x40 cells) or scaled by nearest neighbour to --width, so the pixels stay crisp; the native size
-   keeps the full reel near 25-30 MB, a 1280 px upscale roughly doubles it.
+3. The soundtrack. examples/jaiscript_intro writes its own, song.wav. examples/old_reel writes its score, one MIDI file a
+   scene (cue i starts where scene i starts and lasts as long), and a small numpy synthesizer plays it: each cue's drum
+   kit, a filtered-saw bass, a detuned pad and a square arpeggio pumped by the score's sidechain expression, a vibrato
+   lead, brass stabs, an orchestra hit, a reverse cymbal, with a few echo taps for room and a soft clip.
+4. ffmpeg muxes the frames with the audio into an H.264 MP4 and a VP9 WebM, at the renderer's own size (8x16 pixels a
+   cell) or scaled by nearest neighbour to --width, so the pixels stay crisp. --size-mb encodes in two passes to a file
+   of that size; without it the quality is fixed (--crf, --webm-crf) and the size is what it comes to.
+5. --loop takes stretches of the film in seconds and cuts them together, silent, into <film>-loop.mp4 and .webm; its
+   first frame is <film>-poster.png, or --poster names another. --stills writes frames as <film>-<second>.png.
+
+The front page's video of JaiScript Intro (docs/site/assets/intro, which git does not track) is what this writes into --out:
+
+    python docs/site_tools/render_reel_video.py --film jaiscript_intro --no-webm --crf 26
+
+at 240x68 cells, 1920x1088 pixels. Its pictures on the site (docs/site/play/img/intro-*.jpg) are --stills
+80.6,97,128.6,193: the city, the clouds, the tree and the hole.
 
 ffmpeg must be on PATH; numpy is the only Python dependency beyond the standard library.
 """
@@ -35,11 +45,23 @@ import numpy as np
 
 HERE = pathlib.Path(__file__).resolve().parent
 PACKAGE = HERE.parent.parent
-REEL_DIR = PACKAGE / "examples" / "demoreel"
 sys.path.insert(0, str(HERE))
 import capture_examples as cap  # noqa: E402
 
 RATE = 44100
+
+
+class Film:
+    """A film of examples/: its script, how it names the frames of a dump, and the picture and pace a video takes by default."""
+
+    def __init__(self, name, frames, cols, rows, every):
+        self.name, self.frames, self.cols, self.rows, self.every = name, frames, cols, rows, every
+
+
+FILMS = {film.name: film for film in (
+    Film("old_reel", "frame_*.txt", 120, 40, 2),
+    Film("jaiscript_intro", "f_*.txt", 240, 68, 1),   # 1920x1088 pixels, one to one
+)}
 
 # ----------------------------------------------------------------------------------------------- frames ---
 
@@ -340,73 +362,153 @@ def read_meta(folder):
     return meta
 
 
+def dump_film(film, args, folder):
+    """Runs the film headless into the folder: its frames as text and its soundtrack."""
+    folder.mkdir(parents=True, exist_ok=True)
+    home = PACKAGE / "examples" / film.name
+    size = ["w", str(args.cols), "h", str(args.rows), "pix", "sext", "color", "24"]
+    runs = [["video", str(folder.resolve()), "every", str(args.every)] + size]
+    if film.name == "jaiscript_intro" and args.every != 1:
+        runs.append(["wav", str(folder.resolve() / "song.wav")])   # its video mode writes the song with every frame only
+    for run in runs:
+        cmd = [args.runner, "--no-pause", film.name + ".jai", "--"] + run
+        print("film:", " ".join(cmd), flush=True)
+        subprocess.run(cmd, cwd=home, check=True)
+
+
+class Encoder:
+    """Streams rendered frames into ffmpeg: once for a fixed quality, twice for a size."""
+
+    def __init__(self, args, cols, rows, fps):
+        self.args, self.cols, self.rows, self.fps = args, cols, rows, fps
+
+    def stream(self, cmd, paths):
+        enc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        with multiprocessing.Pool(self.args.jobs, initializer=_init_worker, initargs=(self.cols, self.rows)) as pool:
+            for k in range(0, len(paths), 120):   # a block at a time: the encoder is slower, and pictures waiting for it fill memory
+                for rgb in pool.imap(render_rgb, [str(p) for p in paths[k:k + 120]], chunksize=4):
+                    enc.stdin.write(rgb)
+                if k % 1200 == 0:
+                    print(f"  frame {k}/{len(paths)}", flush=True)
+        enc.stdin.close()
+        if enc.wait() != 0:
+            sys.exit("ffmpeg failed")
+
+    def encode(self, target, paths, wav, megabytes):
+        """The frames (and the wav, when there is one) as <target>.mp4 and <target>.webm."""
+        # tagged BT.709 and converted to match, or a player picks a matrix by the picture's size and shifts the colours
+        scale = f"scale={self.args.width}:-2:flags=neighbor:" if self.args.width else "scale="
+        picture = ["-vf", scale + "out_color_matrix=bt709:out_range=tv", "-pix_fmt", "yuv420p",
+                   "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+        source = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                  "-s", f"{self.cols * cap.CELL_W}x{self.rows * cap.CELL_H}", "-r", str(self.fps), "-i", "pipe:0"]
+        h264 = ["-c:v", "libx264", "-preset", "slow", "-bf", "4", "-refs", "5", "-deblock", "-3:-3"]   # a smoothed edge is what blurs a picture of cells
+        vp9 = ["-c:v", "libvpx-vp9", "-row-mt", "1", "-deadline", "good", "-cpu-used", "3"]
+        sound = {".mp4": ["-c:a", "aac", "-b:a", "128k"], ".webm": ["-c:a", "libopus", "-b:a", "112k"]} if wav else {}
+        formats = [(".mp4", h264, self.args.crf, ["-movflags", "+faststart"])]
+        if not self.args.no_webm:
+            formats.append((".webm", vp9 + ["-b:v", "0"], self.args.webm_crf, []))
+        audio_in = ["-i", str(wav)] if wav else []
+        audio_map = ["-map", "1:a", "-shortest"] if wav else ["-an"]
+        if not megabytes:
+            cmd = source + audio_in
+            for suffix, codec, crf, extra in formats:
+                cmd += ["-map", "0:v"] + audio_map + picture + codec + ["-crf", str(crf)] + sound.get(suffix, []) + extra
+                cmd.append(str(target) + suffix)
+            self.stream(cmd, paths)
+        else:
+            seconds = len(paths) / self.fps
+            for suffix, codec, _, extra in formats:
+                spoken = int(sound[suffix][-1][:-1]) if wav else 0
+                rate = int(megabytes * 8000 / seconds - spoken)
+                codec = [word for word in codec if word not in ("-b:v", "0")] + ["-b:v", f"{rate}k"]
+                log = ["-passlogfile", str(target) + suffix]
+                self.stream(source + picture + codec + ["-pass", "1"] + log + ["-an", "-f", "null", os.devnull], paths)
+                self.stream(source + audio_in + ["-map", "0:v"] + audio_map + picture + codec + ["-pass", "2"] + log
+                            + sound.get(suffix, []) + extra + [str(target) + suffix], paths)
+                for left in target.parent.glob(target.name + suffix + "-*.log*"):
+                    left.unlink()
+        for suffix, _, _, _ in formats:
+            path = pathlib.Path(str(target) + suffix)
+            print(f"  {path} {path.stat().st_size / 1e6:.1f} MB", flush=True)
+
+
+def write_still(path, frame_path, cols, rows):
+    text = frame_path.read_text(encoding="utf-8", errors="replace")
+    path.write_bytes(cap.png_bytes(cap.render_frame(cap.frames_of(text, cols, rows)[-1], cap.load_font(cap.FONT_PATH), set())))
+    print(f"  {path} {path.stat().st_size / 1e3:.0f} KB", flush=True)
+
+
+def stretches(text):
+    return [tuple(float(end) for end in part.split("-")) for part in text.split(",")]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--film", choices=sorted(FILMS), default="old_reel")
     ap.add_argument("--runner", default=str(PACKAGE / "build" / "bin" / ("jaiscript.exe" if os.name == "nt" else "jaiscript")))
     ap.add_argument("--out", default=str(PACKAGE / "build" / "reel_video"), help="folder for the dump, the WAV and the videos")
-    ap.add_argument("--frames", default=None, help="reuse an existing dump instead of running the reel")
+    ap.add_argument("--frames", default=None, help="reuse an existing dump instead of running the film")
     ap.add_argument("--seconds", type=float, default=None, help="render only the first N seconds")
-    ap.add_argument("--cols", type=int, default=120)
-    ap.add_argument("--rows", type=int, default=40)
-    ap.add_argument("--every", type=int, default=2, help="keep every Nth frame of the 30 fps reel")
+    ap.add_argument("--cols", type=int, default=0, help="the picture's cells (0: the film's own choice)")
+    ap.add_argument("--rows", type=int, default=0)
+    ap.add_argument("--every", type=int, default=0, help="keep every Nth frame of the 30 fps film (0: the film's own choice)")
     ap.add_argument("--width", type=int, default=0, help="scale to this width by nearest neighbour (0: the renderer's own 8x16 cells)")
-    ap.add_argument("--crf", type=int, default=33, help="the H.264 quality (lower is better and bigger)")
-    ap.add_argument("--webm-crf", type=int, default=48, help="the VP9 quality")
+    ap.add_argument("--size-mb", type=float, default=0, help="encode each video in two passes to this many megabytes")
+    ap.add_argument("--crf", type=int, default=33, help="the H.264 quality without --size-mb (lower is better and bigger)")
+    ap.add_argument("--webm-crf", type=int, default=48, help="the VP9 quality without --size-mb")
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--no-webm", action="store_true", help="skip the VP9 encode")
+    ap.add_argument("--no-film", action="store_true", help="only the loop, the poster and the stills")
+    ap.add_argument("--loop", type=stretches, default=[], help="stretches of the film, in seconds, for the silent loop")
+    ap.add_argument("--loop-mb", type=float, default=0, help="encode the loop in two passes to this many megabytes")
+    ap.add_argument("--poster", type=float, default=None, help="the second whose frame is the poster (the loop's first)")
+    ap.add_argument("--stills", type=lambda text: [float(t) for t in text.split(",")], default=[], help="seconds to write as PNG")
     args = ap.parse_args()
+    film = FILMS[args.film]
+    args.cols, args.rows, args.every = args.cols or film.cols, args.rows or film.rows, args.every or film.every
 
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     began = time.time()
-    if args.frames:
-        dump = pathlib.Path(args.frames)
+    dump = pathlib.Path(args.frames) if args.frames else out / "frames"
+    if not args.frames:
+        dump_film(film, args, dump)
+    frame_paths = sorted(dump.glob(film.frames))
+    if not frame_paths:
+        sys.exit(f"no {film.frames} in {dump}")
+    if film.name == "old_reel":
+        meta = read_meta(dump)
+        fps, cols, rows = float(meta["fps"]), int(meta["cols"]), int(meta["rows"])
     else:
-        dump = out / "frames"
-        dump.mkdir(parents=True, exist_ok=True)
-        cmd = [args.runner, "demoreel.jai", "--", "video", str(dump), "every", str(args.every), "w", str(args.cols),
-               "h", str(args.rows), "pix", "sext", "color", "24"]
-        print("reel:", " ".join(cmd), flush=True)
-        subprocess.run(cmd, cwd=REEL_DIR, check=True)
-    meta = read_meta(dump)
-    fps = float(meta["fps"])
-    cols, rows = int(meta["cols"]), int(meta["rows"])
-    frame_paths = sorted(dump.glob("frame_*.txt"))
-    if args.seconds is not None:
-        frame_paths = frame_paths[:int(args.seconds * fps)]
-    seconds = len(frame_paths) / fps
-    print(f"frames: {len(frame_paths)} at {fps} fps ({seconds:.1f} s), dump took {time.time() - began:.0f} s", flush=True)
+        fps = 30.0 / args.every
+        cols, rows = cap.plain_size(frame_paths[0].read_text(encoding="utf-8"))
+    print(f"frames: {len(frame_paths)} of {cols}x{rows} at {fps} fps ({len(frame_paths) / fps:.1f} s), "
+          f"dump took {time.time() - began:.0f} s", flush=True)
+    encoder = Encoder(args, cols, rows, fps)
 
-    t_audio = time.time()
-    wav = out / "soundtrack.wav"
-    write_wav(wav, synthesize(sorted(dump.glob("cue_*.mid")), seconds))
-    print(f"audio: {wav} in {time.time() - t_audio:.0f} s", flush=True)
+    def frame_at(t):
+        return frame_paths[min(int(t * fps + 0.5), len(frame_paths) - 1)]
 
-    width, height = cols * cap.CELL_W, rows * cap.CELL_H
-    scale = f"scale={args.width}:-2:flags=neighbor" if args.width else "null"
-    mp4 = out / "demoreel.mp4"
-    webm = out / "demoreel.webm"
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
-           "-r", str(fps), "-i", "pipe:0", "-i", str(wav),
-           "-map", "0:v", "-map", "1:a", "-vf", scale, "-c:v", "libx264", "-preset", "slow", "-tune", "animation",
-           "-crf", str(args.crf), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest", str(mp4)]
-    if not args.no_webm:
-        cmd += ["-map", "0:v", "-map", "1:a", "-vf", scale, "-c:v", "libvpx-vp9", "-crf", str(args.webm_crf), "-b:v", "0", "-row-mt", "1",
-                "-deadline", "good", "-cpu-used", "4", "-pix_fmt", "yuv420p", "-c:a", "libopus", "-b:a", "128k", "-shortest", str(webm)]
-    t_video = time.time()
-    enc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    with multiprocessing.Pool(args.jobs, initializer=_init_worker, initargs=(cols, rows)) as pool:
-        for k, rgb in enumerate(pool.imap(render_rgb, [str(p) for p in frame_paths], chunksize=4)):
-            enc.stdin.write(rgb)
-            if k % 300 == 0:
-                print(f"  frame {k}/{len(frame_paths)}", flush=True)
-    enc.stdin.close()
-    if enc.wait() != 0:
-        sys.exit("ffmpeg failed")
-    print(f"video: {time.time() - t_video:.0f} s", flush=True)
-    for f in (mp4, webm):
-        if f.exists():
-            print(f"  {f} {f.stat().st_size / 1e6:.1f} MB")
+    if args.poster is not None or args.loop:
+        write_still(out / (film.name + "-poster.png"), frame_at(args.poster if args.poster is not None else args.loop[0][0]), cols, rows)
+    for t in args.stills:
+        write_still(out / f"{film.name}-{t:g}.png", frame_at(t), cols, rows)
+    if args.loop:
+        cut = [p for a, b in args.loop for p in frame_paths[int(a * fps + 0.5):int(b * fps + 0.5)]]
+        print(f"loop: {len(cut) / fps:.1f} s", flush=True)
+        encoder.encode(out / (film.name + "-loop"), cut, None, args.loop_mb)
+    if not args.no_film:
+        if args.seconds is not None:
+            frame_paths = frame_paths[:int(args.seconds * fps)]
+        if film.name == "old_reel":
+            t_audio = time.time()
+            wav = out / "soundtrack.wav"
+            write_wav(wav, synthesize(sorted(dump.glob("cue_*.mid")), len(frame_paths) / fps))
+            print(f"audio: {wav} in {time.time() - t_audio:.0f} s", flush=True)
+        else:
+            wav = dump / "song.wav"
+        encoder.encode(out / film.name, frame_paths, wav, args.size_mb)
     print(f"total {time.time() - began:.0f} s")
 
 

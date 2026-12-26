@@ -85,12 +85,12 @@ array<float> WALLZ = [];      // depth of the solid wall that closed each column
 // narrows a column records (depth, window-so-far); a sprite clips to the
 // window AS OF ITS OWN DEPTH — nearer portals clip it, farther ones must not
 // (clipping to the final window hid platform items behind their own back
-// steps until the viewer got close). 4 slots/column; overflow tightens the
-// deepest slot, which can only ever over-occlude in 5-portal columns.
-array<int> CLIPS_N = [];      // per column: snapshots recorded
-array<float> CLIPS_D = [];    // [x*4+i] narrowing seg depth
-array<int> CLIPS_T = [];      // window top after it
-array<int> CLIPS_B = [];      // window bottom after it
+// steps until the viewer got close).
+array<int> CLIP_LAST = [];    // per column: its latest record, -1 = none
+array<int> CLIP_PREV = [];    // per record: the one before it in its column
+array<float> CLIP_DIST = [];  // the narrowing seg's depth
+array<int> CLIP_T = [];       // window top after it
+array<int> CLIP_B = [];       // window bottom after it
 int REMAIN = 0;
 
 array<int> MSEG = [];         // two-sided segs with a mid texture (grates/meshes):
@@ -377,10 +377,11 @@ function draw_seg(int sg) -> void {
 	var& cliptop = CLIPTOP;
 	var& clipbot = CLIPBOT;
 	var& done = COLDONE;
-	var& clipsn = CLIPS_N;
-	var& clipsd = CLIPS_D;
-	var& clipst = CLIPS_T;
-	var& clipsb = CLIPS_B;
+	var& cliplast = CLIP_LAST;
+	var& clipprev = CLIP_PREV;
+	var& clipdist = CLIP_DIST;
+	var& clipt = CLIP_T;
+	var& clipb = CLIP_B;
 	array<int>& pix = PIX;
 	array<int>& palcm = PALCM;
 	// seg-invariant handles: the column loop re-fetched these per drawn part
@@ -436,12 +437,9 @@ function draw_seg(int sg) -> void {
 			int w0 = yc; if (w0 < ct + 1) { w0 = ct + 1; }
 			int w1 = yf; if (w1 > cb - 1) { w1 = cb - 1; }
 			if (w0 <= w1) {
-				if (facet >= 0) {
-					int vfx = math::itrunc(((aface - VIEW_Z + yofs) - (CENTERY - w0) / sc) * 65536.0);
-					draw_tex_col(x, w0, w1, ftp, ftw, fth, ucol, vfx, dvfx, band, pix, palcm);
-				} else {
-					draw_tex_col(x, w0, w1, flat0, 64, 64, ucol, 0, dvfx, band, pix, palcm);
-				}
+				int vfx = math::itrunc(((aface - VIEW_Z + yofs) - (CENTERY - w0) / sc) * 65536.0);
+				if (facet >= 0) { draw_tex_col(x, w0, w1, ftp, ftw, fth, ucol, vfx, dvfx, band, pix, palcm); }
+				else { draw_tex_col(x, w0, w1, flat0, 64, 64, ucol, vfx, dvfx, band, pix, palcm); }
 			}
 			done[x] = 1;
 			REMAIN = REMAIN - 1;
@@ -479,18 +477,11 @@ function draw_seg(int sg) -> void {
 			if (yf + 1 < newcb) { newcb = yf + 1; }
 		}
 		if (newct != ct || newcb != cb) {
-			int cn = clipsn[x];
-			if (cn < 4) {
-				int ci = x * 4 + cn;
-				clipsd[ci] = dist;
-				clipst[ci] = newct;
-				clipsb[ci] = newcb;
-				clipsn[x] = cn + 1;
-			} else {
-				int ci2 = x * 4 + 3;
-				clipst[ci2] = newct;
-				clipsb[ci2] = newcb;
-			}
+			clipprev.push(cliplast[x]);
+			cliplast[x] = clipdist.size();
+			clipdist.push(dist);
+			clipt.push(newct);
+			clipb.push(newcb);
 		}
 		cliptop[x] = newct;
 		clipbot[x] = newcb;
@@ -562,18 +553,16 @@ function render_view(float px, float py, float ang) -> void {
 			rwz[i] = 1000000000.0;
 		}
 	}
-	if (CLIPS_N.size() != VW) {
-		CLIPS_N = []; CLIPS_D = []; CLIPS_T = []; CLIPS_B = [];
-		int total = VW * 4;
-		for (int i2 = 0; i2 < VW; ++i2) { CLIPS_N.push(0); }
-		for (int i3 = 0; i3 < total; ++i3) {
-			CLIPS_D.push(0.0);
-			CLIPS_T.push(0);
-			CLIPS_B.push(0);
-		}
+	if (CLIP_LAST.size() != VW) {
+		CLIP_LAST = [];
+		for (int i2 = 0; i2 < VW; ++i2) { CLIP_LAST.push(-1); }
 	} else {
-		for (int i4 = 0; i4 < VW; ++i4) { CLIPS_N[i4] = 0; }
+		for (int i4 = 0; i4 < VW; ++i4) { CLIP_LAST[i4] = -1; }
 	}
+	CLIP_PREV.clear();
+	CLIP_DIST.clear();
+	CLIP_T.clear();
+	CLIP_B.clear();
 	MSEG = [];
 	MSEG_D = [];
 	MASKED_DRAWN = 0;
@@ -695,10 +684,11 @@ function draw_masked(int sg) -> void {
 	var& pix = PIX;
 	var& palcm = PALCM;
 	var& wallz = WALLZ;
-	var& clipsn = CLIPS_N;
-	var& clipsd = CLIPS_D;
-	var& clipst = CLIPS_T;
-	var& clipsb = CLIPS_B;
+	var& cliplast = CLIP_LAST;
+	var& clipprev = CLIP_PREV;
+	var& clipdist = CLIP_DIST;
+	var& clipt = CLIP_T;
+	var& clipb = CLIP_B;
 	for (int x = xa; x <= xb; ++x) {
 		float t3 = (x - x1f) / spanx;
 		float invz = invz1 + (invz2 - invz1) * t3;
@@ -707,18 +697,11 @@ function draw_masked(int sg) -> void {
 		float sc = invz * FOCALY;
 		int y0 = math::itrunc(CENTERY - (opentop - VIEW_Z) * sc);
 		int y1 = math::itrunc(CENTERY - (openbot - VIEW_Z) * sc);
-		int cn = clipsn[x];
-		if (cn > 0) {
-			int cbase = x * 4;
-			int wi = -1;
-			for (int ci = 0; ci < cn; ++ci) {
-				if (clipsd[cbase + ci] >= dist - 0.01) { break; }   // own snapshot excluded
-				wi = cbase + ci;
-			}
-			if (wi >= 0) {
-				if (y0 < clipst[wi] + 1) { y0 = clipst[wi] + 1; }
-				if (y1 > clipsb[wi] - 1) { y1 = clipsb[wi] - 1; }
-			}
+		int ci = cliplast[x];
+		while (ci >= 0 && clipdist[ci] >= dist - 0.01) { ci = clipprev[ci]; }   // own snapshot excluded
+		if (ci >= 0) {
+			if (y0 < clipt[ci] + 1) { y0 = clipt[ci] + 1; }
+			if (y1 > clipb[ci] - 1) { y1 = clipb[ci] - 1; }
 		}
 		if (y0 < 0) { y0 = 0; }
 		if (y1 >= VIEWH) { y1 = VIEWH - 1; }
@@ -768,7 +751,8 @@ function draw_sprite(int m) -> void {
 
 	float xscale = FOCAL / dep;
 	float yscale = FOCALY / dep;
-	float x0f = xc - SPR_LO[lump] * xscale;
+	// from a whole pixel, so a distant sprite keeps the same columns of its picture while the view turns
+	float x0f = math::floor(xc - SPR_LO[lump] * xscale + 0.5);
 	float topz = DRAW_Z[m] + SPR_TO[lump];
 	float y0f = CENTERY - (topz - VIEW_Z) * yscale;
 	float dv = dep / FOCALY;                          // world units per screen row
@@ -790,10 +774,11 @@ function draw_sprite(int m) -> void {
 	var& pix = PIX;
 	var& palcm = PALCM;
 	var& wallz = WALLZ;
-	var& clipsn = CLIPS_N;
-	var& clipsd = CLIPS_D;
-	var& clipst = CLIPS_T;
-	var& clipsb = CLIPS_B;
+	var& cliplast = CLIP_LAST;
+	var& clipprev = CLIP_PREV;
+	var& clipdist = CLIP_DIST;
+	var& clipt = CLIP_T;
+	var& clipb = CLIP_B;
 	for (int sx = xa; sx <= xb; ++sx) {
 		if (dep >= wallz[sx]) { continue; }
 		int tc = math::itrunc((sx - x0f) / xscale);
@@ -805,18 +790,11 @@ function draw_sprite(int m) -> void {
 		int y1 = math::itrunc(y0f + h * yscale);
 		// clip to the window AS OF our depth: the tightest snapshot from a
 		// portal NEARER than us (windows only narrow, so the last one wins)
-		int cn = clipsn[sx];
-		if (cn > 0) {
-			int cbase = sx * 4;
-			int wi = -1;
-			for (int ci = 0; ci < cn; ++ci) {
-				if (clipsd[cbase + ci] >= dep) { break; }
-				wi = cbase + ci;
-			}
-			if (wi >= 0) {
-				if (y0 < clipst[wi] + 1) { y0 = clipst[wi] + 1; }
-				if (y1 > clipsb[wi] - 1) { y1 = clipsb[wi] - 1; }
-			}
+		int ci = cliplast[sx];
+		while (ci >= 0 && clipdist[ci] >= dep) { ci = clipprev[ci]; }
+		if (ci >= 0) {
+			if (y0 < clipt[ci] + 1) { y0 = clipt[ci] + 1; }
+			if (y1 > clipb[ci] - 1) { y1 = clipb[ci] - 1; }
 		}
 		if (y1 >= VIEWH) { y1 = VIEWH - 1; }
 		if (m == SPR_DBG_M && y1 > SPR_DBG_YMAX) { SPR_DBG_YMAX = y1; }

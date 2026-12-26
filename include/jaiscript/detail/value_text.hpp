@@ -38,8 +38,26 @@ namespace jai::detail {
 		return index == script_value::TYPEID_REFERENCE && plain_text_value(v.deref());
 	}
 
+	// The enum v is a value of, null for any other value: a display site's one test of an int, which shows as its digits otherwise
+	JAI_FORCEINLINE const type_info* shown_enum(const script_value& v) noexcept {
+		const type_info* tag = v.type_info_raw();
+		return v.raw_storage_index() == script_value::TYPEID_INT && tag && tag->is_enum ? tag : nullptr;
+	}
+	// The name an enum's value shows as, the first declared with its number: null for a number no name has and for an enum_flags value
+	inline const std::string* enum_shown_name(const type_info& type, const script_value& v) noexcept {
+		return type.enum_flags ? nullptr : type.enum_name_of(v.unchecked_as_int());
+	}
+	// An enum's value as it shows, appended: its name, an enum_flags value's flags' names in declaration order joined by '|' ({} for none),
+	// else its number (a number no name has, a bit no flag has). Out of line: an int's common path never reaches it
+	void append_enum_value_text(std::string& out, const type_info& type, const script_value& v);
+	std::string enum_value_text(const type_info& type, const script_value& v);   // the same as a string of its own
+	// whether append_enum_value_text writes an enum_flags value's names rather than a number
+	JAI_FORCEINLINE bool enum_flags_named(const type_info& type, const script_value& v) noexcept {
+		return type.enum_flags && (v.unchecked_as_int() & ~type.enum_mask) == 0;
+	}
+
 	// A top-level string is its bytes; inside a container a string or char is quoted and escaped as a literal; arrays and
-	// maps show their elements in their order; an instance answers through hook (its class's to_string()), else
+	// maps show their elements in their order; an enum's value is its name, bare; an instance answers through hook (its class's to_string()), else
 	// ClassName{field: value, ...} with base fields first; a handle shows its pointee, an expired weak_ptr null, an
 	// instance already on the path <cycle ClassName>. Walks on an explicit stack; past limit bytes the text ends in "..."
 	checked_result<std::string> value_text(const script_value& v, const own_text_hook& hook, size_t limit = SIZE_MAX);

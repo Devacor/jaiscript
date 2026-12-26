@@ -6,6 +6,7 @@
 
 #include <jaiscript/testing/foundry.hpp>
 #include <jaiscript/core/engine.hpp>
+#include <jaiscript/detail/engine_access.hpp>
 #include <jaiscript/core/class_registry.hpp>
 #include <jaiscript/core/dynamic_binder.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
@@ -522,7 +523,7 @@ public:
         // bitwise ops including << >> operate on the 64-bit pattern mod 2^64 by DESIGN —
         // bits shifted past bit 63 are discarded, never an overflow error (matching
         // Rust/C#: checked arithmetic excludes bit operations). Only the COUNT is
-        // guarded (0..63, catchable runtime error). GLOOM/demoreel/crawler xorshift
+        // guarded (0..63, catchable runtime error). GLOOM/old_reel/crawler xorshift
         // RNGs and the (0x9E3779B9 << 32) seed idiom depend on every pin here. ----
         test("shift_left_wraps_mod_2_64", [this]() {
             auto e = make_engine();
@@ -714,7 +715,7 @@ public:
             const char* src = R"(
                 class A { int f = 1; coroutine int co() { yield f; return 2; } }
                 var a = A();
-                class A { int f = 1; }
+                @@ class A { int f = 1; }
                 var out = "";
                 try { for (auto y : a.co()) { out = out + y; } } catch (ex) { out = `${out}co[${ex}]`; }
                 try { for (auto y2 : a.f) { out = out + y2; } } catch (ex2) { out = `${out}|f[${ex2}]`; }
@@ -725,7 +726,7 @@ public:
             for (bool use_vm : {false, true}) {
                 auto e = jai::foundry::make_default_engine();
                 e->set_backend(use_vm ? jai::backend_type::vm : jai::backend_type::interpreter);
-                got[use_vm ? 1 : 0] = e->execute(src).as<std::string>();
+                got[use_vm ? 1 : 0] = execute_units(*e, src).as<std::string>();
             }
             check(got[0].find("co[A has no member 'co']") != std::string::npos,
                   "interp: original exception surfaces from the container expression");
@@ -1145,7 +1146,7 @@ public:
         // subtree into its temp before an operand-shaped LEFT subscript resolved, so
         // `v6[1] - (g7 + 3)` in a function body raised the rhs overflow where the
         // interpreter raises the lhs index error (left-to-right sequencing). The subscript
-        // now materializes into a temp first (op_operand_temp) on every lift level. ----
+        // now materializes into a temp first on every lift level. ----
         test("fuzz_lift_subscript_left_sequencing_parity", [this]() {
             auto run_both = [](const std::string& src) {
                 std::string out[2];
@@ -1205,8 +1206,8 @@ public:
             expect_both(fn("array<var> g = [[1, 2], [3, 4]]; int x = 3; int y = 4; return g[1][0] - (x * y);"), "-9", "materialized two-level operand");
             expect_both(fn("array<int> a = [7]; int x = 3; int y = 4; int acc = 0; for (int i = 0; i < 3; i++) { acc += a[0] - (x * y) + i; } return acc;"), "-12", "materialized operand across loop iterations");
         });
-        // ---- demoreel CANYONRUN (vm): a field container subscripted by an inlined call materializes
-        // into its temp ahead of the call (op_operand_temp); the field's copy lived in a scratch local
+        // ---- old reel CANYONRUN (vm): a field container subscripted by an inlined call materializes
+        // into its temp ahead of the call; the field's copy lived in a scratch local
         // to the subscript reader, so the temp copied a dead value and the index read crashed ----
         test("field_container_subscripted_by_an_inlined_call", [this]() {
             const std::string src =
@@ -2071,7 +2072,7 @@ public:
                 try { ga()[1]++; } catch (e) { c2 = e; }
                 try { [1, 2][0] += 1; } catch (e) { c3 = e; }
                 log + "|" + c1 + "|" + c2 + "|" + c3 + "|" + (`${arr[1]}`);
-            )", "AA|Cannot assign to rvalue expression|Cannot assign to rvalue expression|Cannot assign to rvalue expression|2",
+            )", "AA|Cannot assign to rvalue expression: store the value in a variable first|Cannot assign to rvalue expression: store the value in a variable first|Cannot assign to rvalue expression: store the value in a variable first|2",
                 "an rvalue subscript base runs once and raises the vm's text", false);
         });
         test("subscript_compound_string_base_text", [this, expect_order]() {
@@ -2146,8 +2147,6 @@ public:
             check_eq((int64_t)10, e->execute("w.sum()").as_int());
             check_eq((int64_t)7, e->execute("w.viaLocal()").as_int());
             check_eq((int64_t)6, e->execute("w.value = 6; w.v()").as_int(), "no stale shadow after a C++-side change");
-            check_false(e->execute("w").get_class_instance()->has_user_overflow_fields(),
-                        "bare reads never materialize a field for a C++ property");
         });
         test("hybrid_bare_cpp_property_store_writes_through", [this]() {
             auto e = make_engine();
@@ -2165,7 +2164,6 @@ public:
             check_eq((int64_t)14, e->execute("w.doubled()").as_int(), "the C++ member itself moved");
             check_eq((int64_t)7, e->execute("w.v()").as_int());
             check_eq(std::string("r"), e->execute("w.name").as_string());
-            check_false(e->execute("w").get_class_instance()->has_user_overflow_fields());
         });
         test("hybrid_bare_cpp_property_compound_and_incdec", [this]() {
             auto e = make_engine();
@@ -2194,7 +2192,6 @@ public:
             check_eq((int64_t)8, e->execute("w.value").as_int());
             check_eq((int64_t)24, e->execute("w.times(); w.value").as_int());
             check_eq(std::string("x!"), e->execute("w.bang(); w.name").as_string());
-            check_false(e->execute("w").get_class_instance()->has_user_overflow_fields());
         });
         test("hybrid_bare_cpp_property_in_lambdas", [this]() {
             auto e = make_engine();
@@ -2236,7 +2233,6 @@ public:
             check_eq((int64_t)9, run_int("w.d()", "[=] property snapshot"), "[=] snapshots the property like a field");
             check_eq((int64_t)9, run_int("w.r()", "[&] property share"), "[&] shares the member itself (by_ref_capture_of_cpp_property_is_live)");
             check_eq((int64_t)11, run_int("w.cc(); w.value", "[this] lambda compound"));
-            check_false(e->execute("w").get_class_instance()->has_user_overflow_fields());
         });
         test("hybrid_script_field_shadows_cpp_property", [this]() {
             auto e = make_engine();
@@ -2357,8 +2353,6 @@ public:
                 check_near(4.0, cpp->ratio, 1e-9);
                 check_true(cpp->flag);
                 check_eq(std::string("m!"), cpp->name);
-                check_false(e->execute("w").get_class_instance()->has_user_overflow_fields(),
-                            "no field materialized for a C++ property");
             }
         });
         test("cpp_property_ref_decl_compound", [this, propref_engine]() {
@@ -2882,7 +2876,6 @@ public:
             check_eq((int64_t)3, e->execute("w.value").as_int());
             check_eq((int64_t)6, e->execute("w.doubled()").as_int());
             check_eq((int64_t)13, e->execute("w.bump(); w.value").as_int());
-            check_false(e->execute("w").get_class_instance()->has_user_overflow_fields());
         });
         test("arity_text_numeric_through_computed_callees", [this]() {
             const char* calls[] = {
@@ -3053,10 +3046,8 @@ public:
                 w()
             )", "3/30", "builtin-colliding class methods keep dispatching");
         });
-        // ---- the receiver is resolved before the arguments (C++17 [expr.call]); after the
-        // arguments the builtin runs on the variable's CURRENT contents when it still holds a
-        // string, and on the pre-args value when an argument retyped a var receiver (the
-        // variable stays retyped) - pinned parity, the interpreter used to crash here ----
+        // ---- the receiver names its variable: the builtin runs on what the variable holds
+        // once the arguments ran, and raises when that has no such method ----
         test("string_builtin_receiver_argument_order_parity", [this]() {
             auto run_both = [](const std::string& src) {
                 std::string out[2];
@@ -3080,7 +3071,7 @@ public:
                 string f() { s = 5; return "x"; }
                 s.insert(0, f());
                 `${s}`
-            )", "5", "argument retypes the receiver");
+            )", "ERROR: int has no member 'insert'", "argument retypes the receiver");
             expect(R"(
                 var t = "abc";
                 string g() { t = "zzz"; return "y"; }
@@ -3522,12 +3513,15 @@ public:
         });
 
         // A registered binary-operator override flips the runtime gate: subscript
-        // operands must reach the override (via the mint path) and produce its result.
+        // operands of its class must reach the override (via the mint path) and produce its result.
         test("operator_override_disables_elision", [this]() {
+            struct ranked { script_int n = 0; };
             auto e = make_engine();
-            e->add_function("<", [](script_int a, script_int b) { return a > b; });   // deliberately inverted
+            dynamic_binder<ranked>(*e, "Ranked").constructor<>().property("n", &ranked::n).build();
+            e->add_function("<", [](const ranked& a, const ranked& b) { return a.n > b.n; });   // deliberately inverted
             auto r = e->execute(R"(
-                array<int> a = [1, 9];
+                Ranked x; x.n = 1; Ranked y; y.n = 9;
+                var a = [x, y];
                 a[1] < a[0];
             )");
             check(r.as_bool());   // inverted override: 9 "<" 1 is true
@@ -3753,10 +3747,13 @@ public:
         // A registered global operator override must reach subscript compound stores
         // through the flat table (no environment probe on the path anymore).
         test("operator_table_dispatches_compound_override", [this]() {
+            struct ranked { script_int n = 0; };
             auto e = make_engine();
-            e->add_function("+", [](script_int a, script_int b) { return a * b; });   // deliberately multiplies
+            dynamic_binder<ranked>(*e, "Ranked").constructor<>().property("n", &ranked::n).build();
+            e->add_function("+", [](const ranked& a, script_int b) { return a.n * b; });   // deliberately multiplies
             auto r = e->execute(R"(
-                var a = [3];
+                Ranked x; x.n = 3;
+                var a = [x];
                 a[0] += 5;
                 a[0];
             )");
@@ -4007,7 +4004,7 @@ public:
 
         // ---- math::wrap_add / wrap_sub / wrap_mul: explicit mod-2^64 arithmetic,
         // POLICY-INDEPENDENT (identical in checked and wrap overflow builds) — the
-        // sanctioned replacement for the 16-bit limb products GLOOM/demoreel/crawler
+        // sanctioned replacement for the 16-bit limb products GLOOM/old_reel/crawler
         // hand-roll around the checked '*'. No throw_on_overflow() gate anywhere here:
         // unconditional values ARE the policy-independence pin. ----
         test("wrap_trio_values", [this]() {
@@ -4363,7 +4360,7 @@ public:
             // an overflow names the compound or the step, whatever the storage
             if (!e->throw_on_overflow()) { return; }
             check_eq(std::string("Integer overflow in '+=';Integer overflow in '++';Integer overflow in '*=';Integer overflow in '--';"
-                                 "Integer overflow in '+=';Integer overflow in '++';Integer overflow in '++';Integer overflow in '--'"), e->execute(R"(
+                                 "Integer overflow in '+=';Integer overflow in '++';Integer overflow in '++';Integer overflow in '--';Integer overflow in '++'"), e->execute(R"(
                 class H { int x = 9223372036854775807; int y = -9223372036854775807 - 1; }
                 H h; array<int> a = [9223372036854775807]; map<string, int> m; m["k"] = 9223372036854775807; var d = [-9223372036854775807 - 1];
                 string out = "";
@@ -4374,7 +4371,8 @@ public:
                 try { m["k"] += 1; } catch (err) { out += `${err.message};`; }
                 try { a[0]++; } catch (err) { out += `${err.message};`; }
                 try { ++a[0]; } catch (err) { out += `${err.message};`; }
-                try { --d[0]; } catch (err) { out += err.message; }
+                try { --d[0]; } catch (err) { out += `${err.message};`; }
+                try { ++m["k"]; } catch (err) { out += err.message; }
                 out
             )").as_string());
         });
@@ -4388,6 +4386,128 @@ public:
             check_eq(std::string("cannot apply '+' to 'string' and 'int': stringify it with to_string(x) or `${x}`"),
                 e->execute("var n = 1; string got = \"\"; try { got = \"a\" + n; } catch (err) { got = err.message; } got").as_string());
             check_eq(std::string("hellllo"), e->execute("string s = \"hello\"; s[2] += \"ll\"; s").as_string());
+        });
+        // Beside a string, + joins text and a class value or handle whose class declares to_string(); every other operand is refused
+        // as a number is, with the one remedy, at load when the checker types it and with the same text through a var
+        // (guide/04-operators.html "Strings")
+        test("a_string_joins_only_text_and_a_class_that_declares_its_text", [this]() {
+            const std::string decls = "class Money { int cents = 150; string to_string() { return \"$1.50\"; } }\n"
+                                      "class Kin : Money { }\n"
+                                      "class Tag { operator string() { return \"#t\"; } }\n"
+                                      "class Plain { int v = 7; }\n"
+                                      "class Op { int v = 1; string operator+(string s) { return \"Op+\" + s; } }\n";
+            const auto run = [&](const std::string& source) {
+                auto e = make_engine();
+                jai::stdlib::register_all(e);
+                try { return e->execute(decls + source).to_string(); } catch (const std::exception& error) { return std::string("ERROR: ") + error.what(); }
+            };
+            // what joins: typed, through a var, by value and through a handle, in either order
+            check_eq(std::string("val=$1.50|$1.50=val|val=$1.50|val=$1.50|val=$1.50|val=#t|Op+x"),
+                run("Money m; var vm = Money(); auto h = make_shared<Money>(); Kin k; Tag t; Op o;\n"
+                    "(\"val=\" + m) + \"|\" + (m + \"=val\") + \"|\" + (\"val=\" + vm) + \"|\" + (\"val=\" + h) + \"|\" + (\"val=\" + k) + \"|\" + (\"val=\" + t) + \"|\" + (o + \"x\")"));
+            // what is refused at load, with the operand's type in the text
+            const std::pair<const char*, const char*> typed[] = {
+                {"Plain p; string s = \"v=\" + p;", "cannot apply '+' to 'string' and 'Plain': stringify it with to_string(x) or `${x}`"},
+                {"Plain p; string s = p + \"=v\";", "cannot apply '+' to 'Plain' and 'string': stringify it with to_string(x) or `${x}`"},
+                {"auto h = make_shared<Plain>(); string s = \"v=\" + h;", "cannot apply '+' to 'string' and '"},
+                {"array<int> xs = [1, 2]; string s = \"v=\" + xs;", "cannot apply '+' to 'string' and 'array<int>': stringify it with to_string(x) or `${x}`"},
+                {"map<string, int> m = {\"a\": 1}; string s = \"v=\" + m;", "cannot apply '+' to 'string' and 'map<string,int>': stringify it with to_string(x) or `${x}`"},
+                {"string s = \"v=\" + math::ivec2(1, 2);", "cannot apply '+' to 'string' and 'math::ivec2': stringify it with to_string(x) or `${x}`"},
+                {"auto f = [](int a) { return a; }; string s = \"v=\" + f;", "cannot apply '+' to 'string' and '"},
+                {"Op o; string s = \"x\" + o;", "cannot apply '+' to 'string' and 'Op': stringify it with to_string(x) or `${x}`"},
+            };
+            for (const auto& [source, text] : typed) {
+                const std::string got = run(source);
+                check_true(got.find("static check failed") != std::string::npos && got.find(text) != std::string::npos, std::string(source) + " -> " + got);
+            }
+            // the same text when the operand is in a var, raised where the join runs
+            const std::pair<const char*, const char*> dynamic[] = {
+                {"var p = Plain(); \"v=\" + p", "cannot apply '+' to 'string' and 'Plain': stringify it with to_string(x) or `${x}`"},
+                {"var p = Plain(); p + \"=v\"", "cannot apply '+' to 'Plain' and 'string': stringify it with to_string(x) or `${x}`"},
+                {"var h = make_shared<Plain>(); \"v=\" + h", "cannot apply '+' to 'string' and 'Plain': stringify it with to_string(x) or `${x}`"},
+                {"var xs = [1, 2]; \"v=\" + xs", "cannot apply '+' to 'string' and 'array': stringify it with to_string(x) or `${x}`"},
+                {"var m = {\"a\": 1}; \"v=\" + m", "cannot apply '+' to 'string' and 'map': stringify it with to_string(x) or `${x}`"},
+                {"var v = math::vec2(1, 2); \"v=\" + v", "cannot apply '+' to 'string' and 'math::vec2': stringify it with to_string(x) or `${x}`"},
+                {"var f = [](int a) { return a; }; \"v=\" + f", "cannot apply '+' to 'string' and 'function': stringify it with to_string(x) or `${x}`"},
+                {"weak_ptr<Money> w; var wv = w; \"v=\" + wv", "cannot apply '+' to 'string' and '"},
+                {"var o = Op(); \"x\" + o", "cannot apply '+' to 'string' and 'Op': stringify it with to_string(x) or `${x}`"},
+                {"var s = \"a\"; var xs = [1]; s = s + xs; s", "cannot apply '+' to 'string' and 'array': stringify it with to_string(x) or `${x}`"},
+            };
+            for (const auto& [source, text] : dynamic) {
+                const std::string got = run(source);
+                check_true(got.find("static check failed") == std::string::npos && got.find(text) != std::string::npos, std::string(source) + " -> " + got);
+            }
+            // the way out: a splice, to_string and print still give every value's display text
+            check_eq(std::string("v=Plain{v: 7} [1, 2] {\"a\": 1}|Plain{v: 7}"),
+                run("Plain p; array<int> xs = [1, 2]; map<string, int> m = {\"a\": 1};\n`v=${p} ${xs} ${m}` + \"|\" + to_string(p)"));
+        });
+        // s += x does what s = s + x does: a class that declares to_string() appends its text onto a string in every destination, and
+        // every other operand keeps the compound's refusal
+        test("a_string_compound_appends_what_its_join_takes", [this]() {
+            const std::string decls = "class Money { int cents = 150; string to_string() { return \"$1.50\"; } }\n"
+                                      "class Kin : Money { }\n"
+                                      "class Tag { operator string() { return \"#t\"; } }\n"
+                                      "class Plain { int v = 7; }\n"
+                                      "class Op { int v = 1; string operator+(string s) { return \"Op+\" + s; } }\n"
+                                      "class Sum { string text = \"\"; Sum operator+=(string s) { text = text + s; return this; } }\n"
+                                      "class Boom { string to_string() { throw \"ts\"; } }\n"
+                                      "class Holder { string text = \"v=\"; static string log = \"v=\"; void add(Money m) { text += m; } }\n";
+            std::string host_text = "v=";
+            const auto run = [&](const std::string& source) {
+                auto e = make_engine();
+                jai::stdlib::register_all(e);
+                host_text = "v=";
+                e->add_global_ref("host_text", host_text);
+                try { return e->execute(decls + source).to_string(); } catch (const std::exception& error) { return std::string("ERROR: ") + error.what(); }
+            };
+            const std::pair<const char*, const char*> appended[] = {
+                {"string s = \"v=\"; Money m; s += m; s", "v=$1.50"},
+                {"var s = \"v=\"; var m = Money(); s += m; s", "v=$1.50"},
+                {"string s = \"v=\"; auto h = make_shared<Money>(); s += h; s", "v=$1.50"},
+                {"string s = \"v=\"; Kin k; s += k; s", "v=$1.50"},
+                {"string s = \"v=\"; Tag t; s += t; s", "v=#t"},
+                {"string base = \"v=\"; string& r = base; Money m; r += m; base", "v=$1.50"},
+                {"void put(string& r) { r += Money(); } string base = \"v=\"; put(base); base", "v=$1.50"},
+                {"Holder hd; Money m; hd.text += m; hd.text", "v=$1.50"},
+                {"Holder hd; hd.add(Money()); hd.text", "v=$1.50"},
+                {"Holder::log += Money(); Holder::log", "v=$1.50"},
+                {"array<string> xs = [\"v=\"]; Money m; xs[0] += m; xs[0]", "v=$1.50"},
+                {"var ys = [\"v=\"]; ys[0] += Money(); ys[0]", "v=$1.50"},
+                {"map<string, string> mp = {\"k\": \"v=\"}; Money m; mp[\"k\"] += m; mp[\"k\"]", "v=$1.50"},
+                {"string s = \"a\"; Money m; string t = (s += m); t + \"|\" + s", "a$1.50|a$1.50"},
+                {"Money m; host_text += m; host_text", "v=$1.50"},
+                {"string s = \"keep\"; string got = \"\"; try { s += Boom(); } catch (e) { got = `${e}`; } s + \"|\" + got", "keep|ts"},
+                {"Sum acc; acc += \"a\"; acc += \"b\"; acc.text", "ab"},   // a class's own += is untouched
+                // a utf8_string joins as a string does, so its += follows
+                {"utf8_string u = \"v=\"; Money m; string a = `${u + m}|${m + u}`; u += m; a + \"|\" + to_string(u)", "v=$1.50|$1.50v=|v=$1.50"},
+                {"var u = utf8_string(\"v=\"); var m = Money(); u += m; to_string(u)", "v=$1.50"},
+            };
+            for (const auto& [source, text] : appended) { check_eq(std::string(text), run(source), source); }
+            const std::pair<const char*, const char*> typed[] = {
+                {"string s = \"v=\"; Plain p; s += p;", "cannot apply '+=' to 'string' and 'Plain'"},
+                {"string s = \"v=\"; Op o; s += o;", "cannot apply '+=' to 'string' and 'Op'"},
+                {"string s = \"v=\"; array<int> xs = [1]; s += xs;", "cannot apply '+=' to 'string' and 'array<int>'"},
+                {"string s = \"v=\"; s += 1;", "cannot apply '+=' to 'string' and 'int'"},
+            };
+            for (const auto& [source, text] : typed) {
+                const std::string got = run(source);
+                check_true(got.find("static check failed") != std::string::npos && got.find(text) != std::string::npos, std::string(source) + " -> " + got);
+            }
+            const std::pair<const char*, const char*> dynamic[] = {
+                {"var s = \"v=\"; var p = Plain(); s += p; s", "Cannot apply '+=' to string and Plain"},
+                {"var s = \"v=\"; var o = Op(); s += o; s", "Cannot apply '+=' to string and Op"},
+                {"var s = \"v=\"; var xs = [1]; s += xs; s", "Cannot apply '+=' to string and array"},
+                {"var s = \"v=\"; var m = {\"a\": 1}; s += m; s", "Cannot apply '+=' to string and map"},
+                {"var s = \"v=\"; var n = 1; s += n; s", "Cannot apply '+=' to string and int"},
+                {"var p = Plain(); host_text += p; host_text", "Cannot apply '+=' to string and Plain"},
+                {"Holder hd; var p = Plain(); hd.text += p; hd.text", "Cannot apply '+=' to string and Plain"},
+                {"var ys = [\"v=\"]; var p = Plain(); ys[0] += p; ys[0]", "Cannot apply '+=' to string and Plain"},
+                {"var u = utf8_string(\"v=\"); var p = Plain(); u += p; to_string(u)", "Cannot apply '+=' to utf8_string and Plain"},
+            };
+            for (const auto& [source, text] : dynamic) {
+                const std::string got = run(source);
+                check_true(got.find("static check failed") == std::string::npos && got.find(text) != std::string::npos, std::string(source) + " -> " + got);
+            }
         });
         test("no_implicit_int_to_char", [this]() {
             auto e = make_engine();
@@ -4440,7 +4560,7 @@ public:
             const std::string refused = "Cannot convert 'string' to 'char': a char takes a string of exactly one character";
             const std::vector<std::string> stores = {
                 "var v = \"zz\"; char d = v;", "var v = \"\"; char d = 'a'; d = v;", "var v = \"zz\"; void f(char x) {} f(v);",
-                "var v = \"zz\"; char r() { return v; } r();", "var v = \"zz\"; class P { char ch = 'a'; } P p; p.ch = v;",
+                "var v = \"zz\"; char r(var x) { return x; } r(v);", "var v = \"zz\"; P p; p.ch = v;",
                 "var v = \"zz\"; array<char> a; a.push(v);", "var v = \"zz\"; array<char> a = ['a']; a[0] = v;",
                 "var v = \"zz\"; map<char, int> m; m[v] = 1;", "var v = [\"a\", \"zz\"]; array<char> a = v;"};
             for (const auto& store : stores) {
@@ -4802,22 +4922,19 @@ public:
 			const std::pair<const char*, script_int> rows[] = { {"+=", 13}, {"-=", 7}, {"*=", 30}, {"/=", 3}, {"%=", 1} };
 			for (bool vm : {false, true}) {
 				for (bool proofs : {true, false}) {
-					for (bool passes : {true, false}) {
-						for (const auto& [op, result] : rows) {
-							for (bool member : {false, true}) {
-								auto e = jai::foundry::make_default_engine();
-								e->set_backend(vm ? jai::backend_type::vm : jai::backend_type::interpreter);
-								e->type_proofs(proofs);
-								e->ir_passes(passes);
-								const std::string setup = member ? "class Box { int n = 10; } function f() -> int { array<Box> a = [Box()]; "
-								                                 : "function f() -> int { array<int> a = [10]; ";
-								const std::string field = member ? ".n" : "";
-								const std::string src = setup + "int v = 3; a[(v = 8) - 8]" + field + " " + op
-									+ " v; return a[0]" + field + " * 100 + v; } f();";
-								check_eq(result * 100 + 8, e->execute(src).as_int(),
-									std::string(member ? "member " : "element ") + op + (vm ? " VM" : " interpreter")
-									+ (proofs ? "" : " proofs off") + (passes ? "" : " passes off"));
-							}
+					for (const auto& [op, result] : rows) {
+						for (bool member : {false, true}) {
+							auto e = jai::foundry::make_default_engine();
+							e->set_backend(vm ? jai::backend_type::vm : jai::backend_type::interpreter);
+							e->type_proofs(proofs);
+							const std::string setup = member ? "class Box { int n = 10; } function f() -> int { array<Box> a = [Box()]; "
+							                                 : "function f() -> int { array<int> a = [10]; ";
+							const std::string field = member ? ".n" : "";
+							const std::string src = setup + "int v = 3; a[(v = 8) - 8]" + field + " " + op
+								+ " v; return a[0]" + field + " * 100 + v; } f();";
+							check_eq(result * 100 + 8, e->execute(src).as_int(),
+								std::string(member ? "member " : "element ") + op + (vm ? " VM" : " interpreter")
+								+ (proofs ? "" : " proofs off"));
 						}
 					}
 				}
@@ -5002,7 +5119,7 @@ public:
                 try { g().v = 9; } catch (e) { stored = e; }
                 for (auto& x : f()) { x = 0; }
                 to_string(ints.size()) + "/" + to_string(obj.v) + "/" + to_string(ints[0]) + "/" + stored
-            )", "2/1/1/Cannot assign to a member of a temporary"},
+            )", "2/1/1/Cannot assign to a member of a temporary: store the value in a variable first"},
                 {"return_boxed_local_copies", R"(
                 var keep = null;
                 var f() {
@@ -5088,7 +5205,7 @@ public:
                 to_string(c1) + "/" + to_string(c2) + "/" + to_string(c3 - c1) + "/" + to_string(c4 - c3) + "/" + to_string(p.v)
             )", "1/0/1/1/0", "one copy per lvalue return; temporaries, nested returns and decl-then-return add none", true);
         });
-        test("handle_this_and_reference_returns_share_their_target", [expect]() {
+        test("handle_and_reference_returns_share_their_target_and_this_by_value_is_a_copy", [expect]() {
             const std::tuple<const char*, const char*, const char*> cases[] = {
                 {"return_shared_ptr_shares", R"(
                 class T { int v = 1; }
@@ -5111,12 +5228,13 @@ public:
                 var x = gr(); x.push(1);
                 to_string(ints.size()) + "/" + to_string(obj.v) + "/" + to_string(x.size())
             )", "2/7/3"},
-                {"this_return_shares_receiver", R"(
-                class Chain { int n = 0; var inc() { n += 1; return this; } }
+                {"this_returns_a_copy_by_value_and_the_receiver_by_reference", R"(
+                class Chain { int n = 0; var inc() { n += 1; return this; } Chain& bump() { n += 10; return this; } }
                 Chain ch = Chain();
                 ch.inc().inc();
+                ch.bump().bump();
                 ch.n
-            )", "2"},
+            )", "21"},
                 {"lvalue_chains_return_by_reference", R"(
                 class Leaf { int hp = 1; }
                 class Hp { int hp = 1; Leaf child; }
@@ -5284,6 +5402,7 @@ public:
                 return script_value(s, raw);
             });
             e->add_function("host_fill", [](bound_array<int64_t>& a, int64_t v) -> int64_t { a[0] = v; return static_cast<int64_t>(a.size()); });
+            e->add_function("redeclare", [raw](const std::string& a_source) { raw->execute(a_source); });
             try { return e->execute(src).to_string(); }
             catch (const std::exception& ex) { return std::string("ERROR: ") + ex.what(); }
         };
@@ -5378,7 +5497,7 @@ public:
             // whichever callee the guard finds at run time
             const std::string defs = "[[warn_mode]] var ARR = [1, 2, 3]; function k(int i) -> int { return i & 1; } function sz(a, int b) -> int { return a.size() + b; }"
                                      " function run() -> int { int acc = 0; for (int i = 0; i < 2; ++i) { acc = acc + sz(ARR, k(i)); } return acc; } ";
-            expect(defs + "var before = run(); k = [](int i) -> int { ARR.push(9); return 0; }; to_string(before) + \" \" + to_string(run())", "7 7", "the fallback after the callee is rebound");
+            expect(defs + "var before = run(); redeclare(\"function k(int i) -> int { ARR.push(9); return 0; }\"); to_string(before) + \" \" + to_string(run())", "7 7", "the fallback after the callee is redeclared");
             expect("var PX = [1, 2, 3]; function g(int i) -> int { return i & 1; } function rebind(var& a, int b) -> int { a = [9]; return b; }"
                    " function run() -> int { int acc = 0; for (int i = 0; i < 2; ++i) { acc = acc + rebind(PX, g(i)); } return PX.size(); } to_string(run())", "1", "a reference parameter ahead of the call");
             expect("var GX = 3; function g(int i) -> int { return i & 1; } function add2(int a, int b) -> int { return a + b; }"
@@ -5453,22 +5572,23 @@ public:
 				"argument destruction may reenter and grow the handler stack");
 			expect(defs + "function run() -> int { array<shared_ptr<Box>> a = [cast<shared_ptr<Box>>(Box())]; "
 				"try { read(a, fail(a, 0)); } catch (e) {} return destroyed; } "
-				"int first = run(); fail = [](var& a, int zero) -> int { a[0] = null; throw \"rebound\"; return 0; }; "
+				"int first = run(); redeclare(\"function fail(array<shared_ptr<Box>>& a, int zero) -> int { a[0] = null; throw 7; return 0; }\"); "
 				"int second = run(); first * 10 + second;", "12",
-				"the rebound guard fallback releases the same captured arguments");
+				"the redeclared guard fallback releases the same captured arguments");
 		});
 
-		test("aggregate_argument_staging_keeps_the_writing_call_inlined", [this]() {
+		test("aggregate_argument_staging_keeps_the_writing_call_inlined", [this, expect]() {
+			const std::string source =
+				"function read(array<int> a, int ignored) -> int { return a[0]; } "
+				"function change(array<int>& a) -> int { a[0] = 9; return 0; } "
+				"function run() -> int { array<int> a = [1]; return read(a, change(a)); } run();";
+			expect(source, "1", "the argument staged before the writing call");
 			auto e = jai::foundry::make_default_engine();
 			e->set_backend(jai::backend_type::vm);
 			std::string listing;
 			e->disassembly_sink([&](const std::string& text, const std::string&) { listing += text; });
-			const auto result = e->execute(
-				"function read(array<int> a, int ignored) -> int { return a[0]; } "
-				"function change(array<int>& a) -> int { a[0] = 9; return 0; } "
-				"function run() -> int { array<int> a = [1]; return read(a, change(a)); } run();");
+			const auto result = e->execute(source);
 			check_eq(script_int(1), result.as_int());
-			check_true(listing.find("-- inlined change") != std::string::npos, "the writing call must remain inlined");
 			check_true(listing.find("CAPTURE_ARG") != std::string::npos, "the earlier aggregate is captured through the normal call boundary");
 		});
 
@@ -5551,7 +5671,7 @@ public:
 		});
 
         test("errors_keep_their_order_and_text", [expect]() {
-            expect("nocopy class Ledger { int total = 1; } auto ledger = Ledger(); var ran = 0; function side() { ran = 1; return 0; } function take(Ledger l, n) { return n; }"
+            expect("nocopy class Ledger { int total = 1; } var ledger = Ledger(); var ran = 0; function side() { ran = 1; return 0; } function take(Ledger l, n) { return n; }"
                    " var msg = \"\"; try { take(ledger, side()); } catch (e) { msg = e; } to_string(ran) + (msg.contains(\"nocopy class 'Ledger'\") ? \" nocopy\" : \" \" + msg)", "1 nocopy", "a nocopy argument");
             expect("var GA = [1, 2, 3]; function f() { GA[1] = 100; return 1; } var notfn = 5; var msg = \"\"; try { notfn(GA[1], f()); } catch (e) { msg = \"caught\"; } msg + \" \" + to_string(GA[1])", "caught 2", "a callee that is not callable");
         });

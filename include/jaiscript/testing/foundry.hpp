@@ -22,10 +22,28 @@ namespace jai::foundry {
 // Tests create engines through this so the whole suite can run on a chosen backend.
 std::shared_ptr<jai::engine> make_engine();
 // The execution budget every test engine runs under: the wall-clock budget is a hang rail, so a loaded machine never decides a test
-inline constexpr double k_test_budget_seconds = 120.0;
-// engine::make() with the default backend under the test budget
+#if defined(__SANITIZE_ADDRESS__)
+#define JAI_FOUNDRY_ASAN_BUILD 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define JAI_FOUNDRY_ASAN_BUILD 1
+#endif
+#endif
+// Unoptimized, miss-injection and ASAN builds run the suites several times slower, so the hang rail scales with them (it only detects hangs)
+#if defined(JAISCRIPT_MISS_INJECTION) || defined(JAI_FOUNDRY_ASAN_BUILD)
+inline constexpr double k_test_slow_build_factor = 6.0;
+#else
+inline constexpr double k_test_slow_build_factor = 1.0;
+#endif
+#if defined(NDEBUG)
+inline constexpr double k_test_unoptimized_factor = 1.0;
+#else
+inline constexpr double k_test_unoptimized_factor = 3.0;
+#endif
+inline constexpr double k_test_budget_seconds = 120.0 * k_test_slow_build_factor * k_test_unoptimized_factor;
+// engine::make() with the default backend under the test budget; its VM takes the run's --regvm-loops, so a test that sets the backend itself runs with it too
 std::shared_ptr<jai::engine> make_default_engine();
-// --backend=vm-reference: make_engine's engines run engine::vm_reference_mode (a test that asserts an optimization fired skips)
+// --backend=vm-reference: make_engine's engines have every proof and elision off (a test checks its answers there, and no count of them)
 bool vm_reference_run();
 // The test quench is running (defined in main_test_runner.cpp): a crash report names it
 void note_running_test(const char* suite_name, const char* test_name);

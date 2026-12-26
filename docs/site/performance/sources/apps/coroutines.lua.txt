@@ -1,0 +1,78 @@
+-- Coroutines: generator pipelines (a number source, a filter and a scaler chained as coroutines, each value passing
+-- through all three) and hundreds of actor behaviours that each run one step per frame.
+local ROUNDS <const> = 60
+local VALUES <const> = 4000
+local ACTORS <const> = 400
+local FRAMES <const> = 900
+
+local function numbers(seed, count)
+	return coroutine.wrap(function()
+		local state = seed
+		for _ = 1, count do
+			state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+			coroutine.yield(state >> 16)
+		end
+	end)
+end
+
+local function evens(source)
+	return coroutine.wrap(function()
+		for value in source do
+			if value % 2 == 0 then
+				coroutine.yield(value)
+			end
+		end
+	end)
+end
+
+local function scaled(source, factor)
+	return coroutine.wrap(function()
+		for value in source do
+			coroutine.yield(value * factor % 1000)
+		end
+	end)
+end
+
+local function behaviour(id)
+	return coroutine.wrap(function()
+		local x = id
+		while true do
+			for _ = 1, 3 + id % 5 do
+				x = x + 1
+				coroutine.yield(x)
+			end
+			for _ = 1, 1 + id % 3 do
+				coroutine.yield(x)
+			end
+			x = x * 3 % 1009
+			coroutine.yield(-x)
+		end
+	end)
+end
+
+local start = os.clock()
+local result = 0
+for round = 0, ROUNDS - 1 do
+	local total = 0
+	local count = 0
+	for value in scaled(evens(numbers(20261126 + round, VALUES)), 3 + round) do
+		total = total + value
+		count = count + 1
+	end
+	result = (result * 31 + total) & 0xFFFFFFFF
+	result = (result * 31 + count) & 0xFFFFFFFF
+end
+local actors = {}
+for id = 0, ACTORS - 1 do
+	actors[id + 1] = behaviour(id)
+end
+for _ = 1, FRAMES do
+	local total = 0
+	for i = 1, #actors do
+		total = total + actors[i]()
+	end
+	result = (result * 31 + (total & 0xFFFF)) & 0xFFFFFFFF
+end
+local elapsed = (os.clock() - start) * 1000.0
+print(string.format("result %d", result))
+print(string.format("time_ms %.3f", elapsed))

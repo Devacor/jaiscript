@@ -2,6 +2,8 @@
 // the pure gloom_particle_step body (pure.jai), through parallel_for when the
 // host grants workers, and the burst kit every effect spawns from.
 
+using math::ivec3;
+
 int PART_MAX = 288;
 
 // kind 0 dead | 1 spark | 2 blood | 3 gib | 4 smoke | 5 flash | 6 hexmote
@@ -131,17 +133,17 @@ public:
 			}
 			return;
 		}
-		array<array<array<int>>> ramps = [
-			[[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],                          // 0 dead (unused)
-			[[255, 240, 160], [255, 200, 90], [230, 130, 50], [140, 70, 30]],      // 1 spark
-			[[210, 40, 30], [180, 34, 26], [140, 26, 20], [95, 18, 14]],           // 2 blood
-			[[200, 60, 44], [170, 46, 34], [130, 34, 26], [90, 24, 18]],           // 3 gib
-			[[130, 126, 122], [104, 102, 100], [80, 79, 78], [56, 56, 57]],        // 4 smoke
-			[[255, 252, 220], [255, 236, 160], [255, 190, 90], [200, 120, 50]],    // 5 flash
-			[[150, 255, 170], [110, 235, 200], [90, 190, 250], [80, 120, 220]]     // 6 hexmote
+		array<array<ivec3>> ramps = [
+			[ivec3(0, 0, 0), ivec3(0, 0, 0), ivec3(0, 0, 0), ivec3(0, 0, 0)],                          // 0 dead (unused)
+			[ivec3(255, 240, 160), ivec3(255, 200, 90), ivec3(230, 130, 50), ivec3(140, 70, 30)],      // 1 spark
+			[ivec3(210, 40, 30), ivec3(180, 34, 26), ivec3(140, 26, 20), ivec3(95, 18, 14)],           // 2 blood
+			[ivec3(200, 60, 44), ivec3(170, 46, 34), ivec3(130, 34, 26), ivec3(90, 24, 18)],           // 3 gib
+			[ivec3(130, 126, 122), ivec3(104, 102, 100), ivec3(80, 79, 78), ivec3(56, 56, 57)],        // 4 smoke
+			[ivec3(255, 252, 220), ivec3(255, 236, 160), ivec3(255, 190, 90), ivec3(200, 120, 50)],    // 5 flash
+			[ivec3(150, 255, 170), ivec3(110, 235, 200), ivec3(90, 190, 250), ivec3(80, 120, 220)]     // 6 hexmote
 		];
 		for (auto& ramp : ramps) {
-			for (auto& rgb : ramp) { colors.push(rgb_idx(rgb[0], rgb[1], rgb[2])); }
+			for (auto& rgb : ramp) { colors.push(rgb_idx(rgb)); }
 		}
 	}
 

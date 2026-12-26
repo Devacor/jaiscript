@@ -2,6 +2,7 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 <url><loc>https://jaiscript.com/</loc></url>
 <url><loc>https://jaiscript.com/stability.html</loc></url>
+<url><loc>https://jaiscript.com/whats-new.html</loc></url>
 <url><loc>https://jaiscript.com/tour/index.html</loc></url>
 <url><loc>https://jaiscript.com/bridges/index.html</loc></url>
 <url><loc>https://jaiscript.com/bridges/01-from-javascript.html</loc></url>
@@ -38,6 +39,7 @@
 <url><loc>https://jaiscript.com/guide/19-templates.html</loc></url>
 <url><loc>https://jaiscript.com/guide/20-terminal-games.html</loc></url>
 <url><loc>https://jaiscript.com/guide/21-generics.html</loc></url>
+<url><loc>https://jaiscript.com/guide/22-profiling.html</loc></url>
 <url><loc>https://jaiscript.com/embedding/index.html</loc></url>
 <url><loc>https://jaiscript.com/embedding/01-embedding-quickstart.html</loc></url>
 <url><loc>https://jaiscript.com/embedding/02-dynamic-binder.html</loc></url>
@@ -60,8 +62,10 @@
 <url><loc>https://jaiscript.com/embedding/19-jai-spider.html</loc></url>
 <url><loc>https://jaiscript.com/embedding/20-foundry.html</loc></url>
 <url><loc>https://jaiscript.com/embedding/21-visual-studio.html</loc></url>
-<url><loc>https://jaiscript.com/examples/index.html</loc></url>
+<url><loc>https://jaiscript.com/embedding/22-profiler.html</loc></url>
+<url><loc>https://jaiscript.com/embedding/23-snapshot-and-clone.html</loc></url>
 <url><loc>https://jaiscript.com/play/index.html</loc></url>
+<url><loc>https://jaiscript.com/performance/index.html</loc></url>
 <url><loc>https://jaiscript.com/reference/index.html</loc></url>
 <url><loc>https://jaiscript.com/reference/rules.html</loc></url>
 <url><loc>https://jaiscript.com/reference/errors.html</loc></url>

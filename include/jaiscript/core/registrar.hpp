@@ -15,8 +15,11 @@
 #include <type_traits>
 #include <vector>
 #include <span>
+#include <initializer_list>
+#include <utility>
 
 #include <jaiscript/detail/static_type_name.hpp>
+#include <jaiscript/detail/host_enum.hpp>
 #include <jaiscript/core/binding_context.hpp>
 #include <jaiscript/core/engine_ref.hpp>
 
@@ -432,6 +435,46 @@ template<detail::bind_registrar_option... Options>
 void bind_registrar(engine_ref eng, const Options&... options) {
     registrar_registry<void>::instance().register_all(*eng, detail::fold_bind_registrar_options(options...).filter);
 }
+
+// ============================================================================
+// jai::enum_registrar - a C++ enum as a script enum
+// ============================================================================
+//
+//   static jai::enum_registrar<Dir> _dir("Dir", {{"north", Dir::north}, {"east", Dir::east}});
+//   static jai::enum_registrar<Usage> _usage("Usage", jai::enum_flags, {{"sampled", Usage::sampled}, {"copy_dst", Usage::copy_dst}});
+//
+// Its names and numbers are the host's, in the order listed; bind_registrar declares it in the engine as `enum Dir {...}` (jai::enum_flags:
+// `enum_flags`, each value one bit) would, under the context's registry like jai::registrar<T, Context>.
+
+struct enum_flags_t { explicit constexpr enum_flags_t() = default; };
+inline constexpr enum_flags_t enum_flags{};
+
+template<typename E, typename ContextSpelling = void>
+class enum_registrar {
+	static_assert(std::is_enum_v<E>, "jai::enum_registrar<E>: E is a C++ enum");
+	using Context = std::remove_cvref_t<ContextSpelling>;
+
+public:
+	using value_list = std::initializer_list<std::pair<const char*, E>>;
+
+	enum_registrar(const char* a_name, value_list a_values) { add(a_name, false, a_values); }
+	enum_registrar(const char* a_name, enum_flags_t, value_list a_values) { add(a_name, true, a_values); }
+
+private:
+	static void add(const char* a_name, bool a_flags, value_list a_values) {
+		detail::host_enum made{ a_name, {}, {}, a_flags, static_cast<uint8_t>(sizeof(E)), std::is_signed_v<std::underlying_type_t<E>> };
+		for (const auto& [name, value] : a_values) {
+			made.names.emplace_back(name);
+			made.numbers.push_back(static_cast<int64_t>(static_cast<std::underlying_type_t<E>>(value)));
+		}
+		detail::register_host_enum(typeid(E), std::move(made));
+		if constexpr (std::is_void_v<Context>) {
+			registrar_registry<void>::instance().add(typeid(E), a_name, [](engine& a_engine) { detail::declare_host_enum(a_engine, typeid(E)); });
+		} else {
+			registrar_registry<Context>::instance().add(typeid(E), a_name, [](engine& a_engine, const Context&) { detail::declare_host_enum(a_engine, typeid(E)); });
+		}
+	}
+};
 
 
 } // namespace jai

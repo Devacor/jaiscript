@@ -1,0 +1,988 @@
+// An incremental asset pipeline. A project of textures, shaders, meshes, materials and scenes lives on a virtual disk.
+// The pipeline scans the files into a dependency graph, builds what is stale on a farm of cooperative workers (a build
+// is a coroutine that yields what its steps cost) and keeps the artifacts in a cache keyed by content. A scripted artist
+// edits the project for many rounds, sometimes breaking it. A build from nothing must then match the incremental one.
+
+const int MASK31 = 0x7fffffff;
+
+class Random {
+private:
+	int state;
+public:
+	Random(int seed) : state(seed & MASK31) {}
+	int next() {
+		state = (state * 1103515245 + 12345) & MASK31;
+		return state / 65536;
+	}
+	int range(int low, int high) { return low + next() % (high - low + 1); }
+	bool chance(int percent) { return next() % 100 < percent; }
+}
+
+class Digest {
+private:
+	int state = 18652613;
+public:
+	void add(int value) { state = ((state ^ (value & MASK31)) * 16777619) & MASK31; }
+	void add_text(const string& text) {
+		for (auto letter : text) { state = ((state ^ letter) * 16777619) & MASK31; }
+	}
+	int value() { return state; }
+}
+
+class BuildError {
+	string asset;
+	string reason;
+}
+
+class SourceFile {
+	string text;
+	int revision = 1;
+}
+
+class VirtualDisk {
+private:
+	map<string, SourceFile> files;
+public:
+	void write(string path, string text) {
+		if (!files.contains(path)) { files[path] = SourceFile{text}; }
+		SourceFile& file = files[path];
+		if (file.text != text) {
+			file.text = text;
+			file.revision += 1;
+		}
+	}
+	string read(string path) {
+		if (!files.contains(path)) { throw BuildError{path, "no such file"}; }
+		return files[path].text;
+	}
+	int revision(string path) { return files.contains(path) ? files[path].revision : 0; }
+	array<string> paths() { return files.keys(); }
+}
+
+// A source file is a list of statements, one per line: a keyword and its arguments.
+class Document {
+private:
+	array<array<string>> rows;
+public:
+	Document(string text) {
+		for (auto& line : text.lines()) {
+			array<string> words = line.split();
+			if (!words.empty()) { rows.push(words); }
+		}
+	}
+	array<array<string>> statements(string keyword) {
+		array<array<string>> found;
+		for (auto& row : rows) {
+			if (row[0] == keyword) { found.push(row); }
+		}
+		return found;
+	}
+	// The words at one position of every statement with the keyword, each once.
+	array<string> column(string keyword, int position) {
+		array<string> found;
+		for (auto& row : statements(keyword)) {
+			if (!found.contains(row[position])) { found.push(row[position]); }
+		}
+		return found;
+	}
+	string word(string keyword, string fallback) {
+		for (auto& row : rows) {
+			if (row[0] == keyword) { return row[1]; }
+		}
+		return fallback;
+	}
+	int number(string keyword, int fallback) { return word(keyword, "").to_int(fallback); }
+}
+
+class Artifact {
+private:
+	string asset;
+	int content;
+	int byte_count;
+	map<string, int> facts;
+public:
+	Artifact(string name, int digest, int bytes) : asset(name), content(digest), byte_count(bytes) {}
+	string name() { return asset; }
+	int digest() { return content; }
+	int bytes() { return byte_count; }
+	void set_fact(string key, int value) { facts[key] = value; }
+	int fact(string key, int fallback) { return facts.get(key, fallback); }
+	map<string, int>& all_facts() { return facts; }
+}
+
+// What one build sees: its own source and the finished artifacts it depends on.
+class BuildTask {
+private:
+	string asset;
+	int key;
+	Document document;
+	map<string, shared_ptr<Artifact>> inputs;
+	shared_ptr<Artifact> output;
+public:
+	BuildTask(string name, int content_key, string text) : asset(name), key(content_key), document(text) {}
+	int cache_key() { return key; }
+	Document& source() { return document; }
+	void provide(shared_ptr<Artifact> artifact) { inputs[artifact.name()] = artifact; }
+	shared_ptr<Artifact> input(string name) {
+		auto artifact = inputs.get(name);
+		if (artifact == null) { throw BuildError{asset, "missing input " + name}; }
+		return artifact;
+	}
+	shared_ptr<Artifact> finish(Digest& digest, int bytes) {
+		output = new Artifact(asset, digest.value(), bytes);
+		return output;
+	}
+	shared_ptr<Artifact> result() { return output; }
+}
+
+// A rule knows one kind of asset: which other assets a source names, and how to build it. A build is a coroutine that
+// yields the cost of each step.
+class AssetRule {
+	string kind() = 0;
+	array<string> scan(Document& source) = 0;
+	coroutine int build(shared_ptr<BuildTask> task) = 0;
+}
+
+class TextureRule : AssetRule {
+private:
+	array<array<int>> paint(int size, int seed, string style) {
+		Random noise(seed);
+		array<array<int>> pixels;
+		for (int y = 0; y < size; ++y) {
+			array<int> row;
+			for (int x = 0; x < size; ++x) {
+				if (style == "noise") {
+					row.push(noise.range(0, 255));
+				} else if (style == "checker") {
+					row.push((x / 2 + y / 2) % 2 * 180 + noise.range(0, 60));
+				} else {
+					row.push((x + y) * 200 / (2 * size) + noise.range(0, 20));
+				}
+			}
+			pixels.push(row);
+		}
+		return pixels;
+	}
+	array<array<int>> shrink(array<array<int>>& source) {
+		array<array<int>> smaller;
+		for (int y = 0; y < source.size(); y += 2) {
+			array<int> row;
+			for (int x = 0; x < source.size(); x += 2) {
+				row.push((source[y][x] + source[y][x + 1] + source[y + 1][x] + source[y + 1][x + 1]) / 4);
+			}
+			smaller.push(row);
+		}
+		return smaller;
+	}
+public:
+	string kind() override { return "texture"; }
+	array<string> scan(Document& source) override { return []; }
+	coroutine int build(shared_ptr<BuildTask> task) override {
+		int size = task.source().number("size", 8);
+		auto level = paint(size, task.source().number("seed", 1), task.source().word("style", "noise"));
+		Digest digest;
+		int bytes = 0;
+		int brightest = 0;
+		while (true) {
+			for (auto& row : level) {
+				for (int pixel : row) {
+					digest.add(pixel);
+					brightest = math::max(brightest, pixel);
+				}
+			}
+			bytes += size * size;
+			yield size * size;
+			if (size == 1) { break; }
+			level = shrink(level);
+			size = size / 2;
+		}
+		auto artifact = task.finish(digest, bytes);
+		artifact.set_fact("brightest", brightest);
+		artifact.set_fact("average", level[0][0]);
+	}
+}
+
+// An include file exports its operation costs, those of the files it includes among them.
+class IncludeRule : AssetRule {
+	string kind() override { return "include"; }
+	array<string> scan(Document& source) override { return source.column("include", 1); }
+	coroutine int build(shared_ptr<BuildTask> task) override {
+		map<string, int> costs;
+		for (auto& row : task.source().statements("include")) {
+			for (auto& [name, cost] : task.input(row[1]).all_facts()) { costs[name] = costs.get(name, 0) + cost; }
+			yield 4;
+		}
+		for (auto& row : task.source().statements("op")) {
+			costs[row[1]] = costs.get(row[1], 0) + row[2].to_int(1);
+			yield 1;
+		}
+		Digest digest;
+		for (auto& [name, cost] : costs) {
+			digest.add_text(name);
+			digest.add(cost);
+		}
+		auto artifact = task.finish(digest, costs.size() * 8);
+		for (auto& [name, cost] : costs) { artifact.set_fact(name, cost); }
+	}
+}
+
+// A shader is compiled once for every combination of its features.
+class ShaderRule : AssetRule {
+private:
+	int compile_variant(int variant, array<array<string>>& features, map<string, int>& costs, Digest& digest) {
+		int instructions = 0;
+		for (int bit = 0; bit < features.size(); ++bit) {
+			if (((variant >> bit) & 1) == 0) { continue; }
+			for (int i = 2; i < features[bit].size(); ++i) {
+				instructions += costs.get(features[bit][i], 1);
+				digest.add(instructions + bit);
+			}
+		}
+		return instructions;
+	}
+public:
+	string kind() override { return "shader"; }
+	array<string> scan(Document& source) override { return source.column("include", 1); }
+	coroutine int build(shared_ptr<BuildTask> task) override {
+		map<string, int> costs;
+		for (auto& row : task.source().statements("include")) {
+			for (auto& [name, cost] : task.input(row[1]).all_facts()) { costs[name] = math::max(costs.get(name, 0), cost); }
+		}
+		auto features = task.source().statements("feature");
+		Digest digest;
+		int total = 0;
+		int worst = 0;
+		for (int variant = 0; variant < 1 << features.size(); ++variant) {
+			int instructions = compile_variant(variant, features, costs, digest);
+			total += instructions;
+			worst = math::max(worst, instructions);
+			yield 1 + instructions / 8;
+		}
+		auto artifact = task.finish(digest, total * 4);
+		artifact.set_fact("instructions", worst);
+		artifact.set_fact("variants", 1 << features.size());
+	}
+}
+
+class Point {
+	float x;
+	float y;
+	float z;
+	Point minus(Point& other) { return Point(x - other.x, y - other.y, z - other.z); }
+	Point cross(Point& other) {
+		return Point(y * other.z - z * other.y, z * other.x - x * other.z, x * other.y - y * other.x);
+	}
+	float length() { return math::sqrt(x * x + y * y + z * z); }
+}
+
+// A mesh is a height field: two triangles per cell, with the corners that fall on one place welded together.
+class MeshRule : AssetRule {
+private:
+	float triangle_area(Point& a, Point& b, Point& c) { return b.minus(a).cross(c.minus(a)).length() * 0.5; }
+public:
+	string kind() override { return "mesh"; }
+	array<string> scan(Document& source) override { return []; }
+	coroutine int build(shared_ptr<BuildTask> task) override {
+		int columns = task.source().number("columns", 6);
+		int rows = task.source().number("rows", 6);
+		float step = task.source().number("step", 100) / 100.0;
+		Random noise(task.source().number("seed", 1));
+		array<int> heights;
+		for (int i = 0; i < (columns + 1) * (rows + 1); ++i) { heights.push(noise.range(0, 90)); }
+		array<Point> vertices;
+		map<int, int> welded;
+		array<int> indices;
+		auto corner = [&](int column, int row) -> int {
+			int key = row * 1000 + column;
+			if (!welded.contains(key)) {
+				welded[key] = vertices.size();
+				vertices.push(Point(column * step, row * step, heights[row * (columns + 1) + column] / 30.0));
+			}
+			return welded[key];
+		};
+		for (int row = 0; row < rows; ++row) {
+			for (int column = 0; column < columns; ++column) {
+				int a = corner(column, row);
+				int b = corner(column + 1, row);
+				int c = corner(column, row + 1);
+				int d = corner(column + 1, row + 1);
+				for (int index : [a, b, c, b, d, c]) { indices.push(index); }
+			}
+			yield columns * 3;
+		}
+		float area = 0.0;
+		Digest digest;
+		for (int i = 0; i < indices.size(); i += 3) {
+			area += triangle_area(vertices[indices[i]], vertices[indices[i + 1]], vertices[indices[i + 2]]);
+			digest.add(indices[i] * 7 + indices[i + 1] * 3 + indices[i + 2]);
+		}
+		yield indices.size() / 3;
+		digest.add(math::ifloor(area * 1000.0));
+		auto artifact = task.finish(digest, vertices.size() * 12 + indices.size() * 2);
+		artifact.set_fact("triangles", indices.size() / 3);
+		artifact.set_fact("area", math::ifloor(area * 100.0));
+	}
+}
+
+class MaterialRule : AssetRule {
+	string kind() override { return "material"; }
+	array<string> scan(Document& source) override {
+		return array::concat(source.column("shader", 1), source.column("map", 2));
+	}
+	coroutine int build(shared_ptr<BuildTask> task) override {
+		auto shader = task.input(task.source().word("shader", "?"));
+		Digest digest;
+		digest.add(shader.digest());
+		int memory = shader.bytes();
+		int shine = 0;
+		yield 2;
+		for (auto& row : task.source().statements("map")) {
+			auto texture = task.input(row[2]);
+			digest.add_text(row[1]);
+			digest.add(texture.digest());
+			memory += texture.bytes();
+			shine += texture.fact("brightest", 0) - texture.fact("average", 0);
+			yield 2;
+		}
+		auto artifact = task.finish(digest, 64);
+		artifact.set_fact("memory", memory);
+		artifact.set_fact("cost", shader.fact("instructions", 0) * task.source().number("passes", 1));
+		artifact.set_fact("shine", shine);
+	}
+}
+
+class Batch {
+	string key;
+	int instances = 0;
+	int cost = 0;
+}
+
+// A scene groups its placements into batches of one mesh and one material and bakes a coarse map of what covers what.
+class SceneRule : AssetRule {
+private:
+	const int CELLS = 8;
+public:
+	string kind() override { return "scene"; }
+	array<string> scan(Document& source) override {
+		return array::concat(source.column("place", 1), source.column("place", 2));
+	}
+	coroutine int build(shared_ptr<BuildTask> task) override {
+		map<string, shared_ptr<Batch>> batch_of;
+		array<shared_ptr<Batch>> batches;
+		array<array<int>> coverage(CELLS, array<int>(CELLS));
+		int step = 0;
+		for (auto& row : task.source().statements("place")) {
+			auto mesh = task.input(row[1]);
+			auto material = task.input(row[2]);
+			string key = row[1] + "|" + row[2];
+			auto batch = batch_of.get(key);
+			if (batch == null) {
+				batch = new Batch{key};
+				batch_of[key] = batch;
+				batches.push(batch);
+			}
+			batch.instances += 1;
+			batch.cost += mesh.fact("triangles", 0) + material.fact("cost", 0);
+			int x = row[3].to_int(0) * CELLS / 1000;
+			int y = row[4].to_int(0) * CELLS / 1000;
+			coverage[y][x] += mesh.fact("area", 0) / 100;
+			step += 1;
+			if (step % 4 == 0) { yield 6; }
+		}
+		batches.sort([](Batch& a, Batch& b) { return a.cost != b.cost ? a.cost > b.cost : a.key < b.key; });
+		Digest digest;
+		int total = 0;
+		for (auto& batch : batches) {
+			digest.add_text(batch.key);
+			digest.add(batch.instances * 1000 + batch.cost);
+			total += batch.cost;
+		}
+		yield batches.size();
+		for (auto& row : coverage) {
+			for (int cell : row) { digest.add(cell); }
+		}
+		auto artifact = task.finish(digest, step * 20 + CELLS * CELLS);
+		artifact.set_fact("batches", batches.size());
+		artifact.set_fact("cost", total);
+	}
+}
+
+class AssetNode {
+private:
+	string path;
+	shared_ptr<AssetRule> maker;
+	array<string> needs;
+	array<string> users;
+	int revision = 0;
+	bool stale = true;
+	int pending = 0;
+	int last_cost = 1;
+	shared_ptr<Artifact> product;
+public:
+	AssetNode(string name, shared_ptr<AssetRule> rule) : path(name), maker(rule) {}
+	string name() { return path; }
+	shared_ptr<AssetRule> rule() { return maker; }
+	array<string>& inputs() { return needs; }
+	array<string>& dependents() { return users; }
+	void add_dependent(string name) { users.push(name); }
+	void remove_dependent(string name) { users.remove(users.index_of(name)); }
+	bool is_newer(int file_revision) { return file_revision != revision; }
+	void set_source(int file_revision, array<string> names) {
+		revision = file_revision;
+		needs = names;
+	}
+	bool is_stale() { return stale; }
+	void mark_stale() { stale = true; }
+	void wait_for(int count) { pending = count; }
+	bool input_ready() {
+		pending -= 1;
+		return pending == 0;
+	}
+	void complete(shared_ptr<Artifact> artifact, int cost) {
+		product = artifact;
+		stale = false;
+		if (cost > 0) { last_cost = cost; }
+	}
+	void fail() { product = null; }
+	shared_ptr<Artifact> artifact() { return product; }
+	int expected_cost() { return last_cost; }
+}
+
+class AssetGraph {
+private:
+	map<string, shared_ptr<AssetNode>> nodes;
+	map<string, shared_ptr<AssetRule>> rules;
+
+	void relink(shared_ptr<AssetNode> asset, int revision, array<string> names) {
+		for (auto& name : asset.inputs()) {
+			if (nodes.contains(name)) { nodes[name].remove_dependent(asset.name()); }
+		}
+		array<string> known;
+		for (auto& name : names) {
+			if (nodes.contains(name)) {
+				nodes[name].add_dependent(asset.name());
+				known.push(name);
+			}
+		}
+		asset.set_source(revision, known);
+	}
+	void spread_stale(shared_ptr<AssetNode> changed) {
+		array<shared_ptr<AssetNode>> open = [changed];
+		changed.mark_stale();
+		while (!open.empty()) {
+			auto asset = open.pop();
+			for (auto& name : asset.dependents()) {
+				auto user = nodes[name];
+				if (!user.is_stale()) {
+					user.mark_stale();
+					open.push(user);
+				}
+			}
+		}
+	}
+public:
+	void add_rule(string folder, shared_ptr<AssetRule> rule) { rules[folder] = rule; }
+	shared_ptr<AssetNode> find(string name) { return nodes[name]; }
+	array<string> names() { return nodes.keys(); }
+	// Brings the graph up to date with the disk and marks what the changed files reach.
+	void scan(shared_ptr<VirtualDisk> disk) {
+		array<shared_ptr<AssetNode>> changed;
+		for (auto& path : disk.paths()) {
+			if (!nodes.contains(path)) { nodes[path] = new AssetNode(path, rules[path.substr(0, 3)]); }
+			if (nodes[path].is_newer(disk.revision(path))) { changed.push(nodes[path]); }
+		}
+		for (auto& asset : changed) {
+			Document source(disk.read(asset.name()));
+			relink(asset, disk.revision(asset.name()), asset.rule().scan(source));
+		}
+		for (auto& asset : changed) { spread_stale(asset); }
+	}
+
+	// Counts what each stale asset waits for and answers those that wait for nothing.
+	array<shared_ptr<AssetNode>> begin_build() {
+		array<shared_ptr<AssetNode>> ready;
+		for (auto& [name, asset] : nodes) {
+			if (!asset.is_stale()) { continue; }
+			int waiting = 0;
+			for (auto& input : asset.inputs()) {
+				if (nodes[input].is_stale()) { waiting += 1; }
+			}
+			asset.wait_for(waiting);
+			if (waiting == 0) { ready.push(asset); }
+		}
+		return ready;
+	}
+}
+
+class CacheEntry {
+	shared_ptr<Artifact> artifact;
+	int last_use;
+}
+
+class ArtifactCache {
+private:
+	map<int, CacheEntry> entries;
+	int capacity;
+	int clock = 0;
+	int hit_count = 0;
+	int miss_count = 0;
+	int evicted = 0;
+
+	void evict_oldest() {
+		int oldest_key = -1;
+		int oldest_use = clock + 1;
+		for (auto& [key, entry] : entries) {
+			if (entry.last_use < oldest_use) {
+				oldest_use = entry.last_use;
+				oldest_key = key;
+			}
+		}
+		entries.erase(oldest_key);
+		evicted += 1;
+	}
+public:
+	ArtifactCache(int limit) : capacity(limit) {}
+	shared_ptr<Artifact> lookup(int key) {
+		clock += 1;
+		if (!entries.contains(key)) {
+			miss_count += 1;
+			return null;
+		}
+		hit_count += 1;
+		CacheEntry& entry = entries[key];
+		entry.last_use = clock;
+		return entry.artifact;
+	}
+	void store(int key, shared_ptr<Artifact> artifact) {
+		clock += 1;
+		entries[key] = CacheEntry{artifact, clock};
+		if (entries.size() > capacity) { evict_oldest(); }
+	}
+	string summary() {
+		return format("{} hits, {} misses, {} evicted, {} held", hit_count, miss_count, evicted, entries.size());
+	}
+}
+
+class BuildEvent {
+	string asset;
+	string kind;
+	int cost = 0;
+}
+
+class EventBus {
+private:
+	map<string, array<function<void(BuildEvent&)>>> listeners;
+public:
+	void subscribe(string topic, function<void(BuildEvent&)> listener) {
+		if (!listeners.contains(topic)) { listeners[topic] = []; }
+		listeners[topic].push(listener);
+	}
+	void publish(string topic, BuildEvent event) {
+		if (!listeners.contains(topic)) { return; }
+		for (auto& listener : listeners[topic]) { listener(event); }
+	}
+}
+
+class Tally {
+	int built = 0;
+	int cached = 0;
+	int failed = 0;
+	int ticks = 0;
+}
+
+class Telemetry {
+private:
+	map<string, Tally> kinds;
+	array<string> recent_errors;
+	Tally& tally(string kind) {
+		if (!kinds.contains(kind)) { kinds[kind] = Tally(); }
+		return kinds[kind];
+	}
+public:
+	void attach(EventBus& bus) {
+		bus.subscribe("built", [this](BuildEvent& event) {
+			Tally& entry = tally(event.kind);
+			entry.built += 1;
+			entry.ticks += event.cost;
+		});
+		bus.subscribe("cached", [this](BuildEvent& event) { tally(event.kind).cached += 1; });
+		bus.subscribe("failed", [this](BuildEvent& event) {
+			tally(event.kind).failed += 1;
+			recent_errors.push(event.asset);
+			if (recent_errors.size() > 3) { recent_errors.remove(0); }
+		});
+	}
+	void print_table() {
+		print("{:<10}{:>8}{:>8}{:>8}{:>10}", "kind", "built", "cached", "failed", "ticks");
+		for (auto& [kind, entry] : kinds) {
+			print("{:<10}{:>8}{:>8}{:>8}{:>10}", kind, entry.built, entry.cached, entry.failed, entry.ticks);
+		}
+		print("last failures: {}", recent_errors.join(", "));
+	}
+}
+
+// The assets that can be built now, the most expensive first (a binary heap).
+class ReadyQueue {
+private:
+	array<shared_ptr<AssetNode>> heap;
+	bool before(shared_ptr<AssetNode> a, shared_ptr<AssetNode> b) {
+		if (a.expected_cost() != b.expected_cost()) { return a.expected_cost() > b.expected_cost(); }
+		return a.name() < b.name();
+	}
+	void swap_items(int i, int j) {
+		auto held = heap[i];
+		heap[i] = heap[j];
+		heap[j] = held;
+	}
+public:
+	bool empty() { return heap.empty(); }
+	void push(shared_ptr<AssetNode> asset) {
+		heap.push(asset);
+		int i = heap.size() - 1;
+		while (i > 0) {
+			int parent = (i - 1) / 2;
+			if (!before(heap[i], heap[parent])) { break; }
+			swap_items(i, parent);
+			i = parent;
+		}
+	}
+	shared_ptr<AssetNode> pop() {
+		auto top = heap[0];
+		auto last = heap.pop();
+		if (heap.empty()) { return top; }
+		heap[0] = last;
+		int i = 0;
+		while (true) {
+			int best = i;
+			for (int child = 2 * i + 1; child <= 2 * i + 2; ++child) {
+				if (child < heap.size() && before(heap[child], heap[best])) { best = child; }
+			}
+			if (best == i) { break; }
+			swap_items(i, best);
+			i = best;
+		}
+		return top;
+	}
+}
+
+class Worker {
+private:
+	int clock = 0;
+	int busy_ticks = 0;
+	int finished = 0;
+	int job_cost = 0;
+	shared_ptr<AssetNode> job;
+	shared_ptr<BuildTask> task;
+	coroutine<int> steps;
+public:
+	bool is_idle() { return job == null; }
+	int time() { return clock; }
+	int busy() { return busy_ticks; }
+	int jobs_done() { return finished; }
+	int cost() { return job_cost; }
+	shared_ptr<AssetNode> asset() { return job; }
+	shared_ptr<BuildTask> build_task() { return task; }
+	void wait_until(int moment) { clock = math::max(clock, moment); }
+	void assign(shared_ptr<AssetNode> asset, shared_ptr<BuildTask> build) {
+		job = asset;
+		task = build;
+		job_cost = 0;
+		steps = asset.rule().build(build);
+	}
+	// Runs the job to its next yield; false once the job has ended.
+	bool step() {
+		int cost = 0;
+		if (!steps.advance(cost)) { return false; }
+		clock += cost;
+		busy_ticks += cost;
+		job_cost += cost;
+		return true;
+	}
+	void release() {
+		job = null;
+		task = null;
+		steps = null;
+		finished += 1;
+	}
+}
+
+class Pipeline {
+private:
+	shared_ptr<VirtualDisk> disk;
+	AssetGraph graph;
+	ArtifactCache cache;
+	EventBus bus;
+	ReadyQueue ready;
+	array<Worker> workers;
+	int now = 0;
+
+	int content_key(shared_ptr<AssetNode> asset, string text) {
+		Digest digest;
+		digest.add_text(asset.rule().kind());
+		digest.add_text(asset.name());
+		digest.add_text(text);
+		for (auto& name : asset.inputs()) {
+			auto artifact = graph.find(name).artifact();
+			digest.add(artifact == null ? 1 : artifact.digest());
+		}
+		return digest.value();
+	}
+	void complete(shared_ptr<AssetNode> asset, shared_ptr<Artifact> artifact, int cost) {
+		asset.complete(artifact, cost);
+		for (auto& name : asset.dependents()) {
+			auto user = graph.find(name);
+			if (user.is_stale() && user.input_ready()) { ready.push(user); }
+		}
+	}
+	// Takes the next ready asset: a cached one completes at once, any other goes to the worker.
+	void start_next(Worker& worker) {
+		auto asset = ready.pop();
+		string text = disk.read(asset.name());
+		int key = content_key(asset, text);
+		auto known = cache.lookup(key);
+		if (known != null) {
+			bus.publish("cached", BuildEvent{asset.name(), asset.rule().kind()});
+			complete(asset, known, 0);
+			return;
+		}
+		auto task = new BuildTask(asset.name(), key, text);
+		for (auto& name : asset.inputs()) {
+			auto artifact = graph.find(name).artifact();
+			if (artifact != null) { task.provide(artifact); }
+		}
+		worker.assign(asset, task);
+	}
+	void run_step(Worker& worker) {
+		auto asset = worker.asset();
+		try {
+			if (worker.step()) { return; }
+			auto artifact = worker.build_task().result();
+			cache.store(worker.build_task().cache_key(), artifact);
+			bus.publish("built", BuildEvent{asset.name(), asset.rule().kind(), worker.cost()});
+			complete(asset, artifact, worker.cost());
+		} catch (BuildError problem) {
+			asset.fail();
+			bus.publish("failed", BuildEvent{problem.asset, asset.rule().kind()});
+		}
+		now = worker.time();
+		worker.release();
+	}
+	int next_busy_worker() {
+		int best = -1;
+		for (int i = 0; i < workers.size(); ++i) {
+			if (workers[i].is_idle()) { continue; }
+			if (best < 0 || workers[i].time() < workers[best].time()) { best = i; }
+		}
+		return best;
+	}
+public:
+	Pipeline(shared_ptr<VirtualDisk> project, int worker_count, int cache_size) : disk(project), cache(cache_size) {
+		graph.add_rule("tex", new TextureRule());
+		graph.add_rule("inc", new IncludeRule());
+		graph.add_rule("shd", new ShaderRule());
+		graph.add_rule("msh", new MeshRule());
+		graph.add_rule("mat", new MaterialRule());
+		graph.add_rule("scn", new SceneRule());
+		workers.resize(worker_count);
+	}
+	EventBus& events() { return bus; }
+	// Builds everything stale and answers how many ticks the farm needed.
+	int build() {
+		int started = now;
+		graph.scan(disk);
+		for (auto& asset : graph.begin_build()) { ready.push(asset); }
+		while (true) {
+			for (auto& worker : workers) {
+				while (worker.is_idle() && !ready.empty()) {
+					worker.wait_until(now);
+					start_next(worker);
+				}
+			}
+			int index = next_busy_worker();
+			if (index < 0) { break; }
+			run_step(workers[index]);
+		}
+		for (auto& worker : workers) { now = math::max(now, worker.time()); }
+		return now - started;
+	}
+	int stale_count() {
+		int count = 0;
+		for (auto& name : graph.names()) { count += graph.find(name).is_stale() ? 1 : 0; }
+		return count;
+	}
+	map<string, int> digests() {
+		map<string, int> result;
+		for (auto& name : graph.names()) {
+			auto artifact = graph.find(name).artifact();
+			result[name] = artifact == null ? 0 : artifact.digest();
+		}
+		return result;
+	}
+	int total_fact(string kind, string fact) {
+		int total = 0;
+		for (auto& name : graph.names()) {
+			auto asset = graph.find(name);
+			if (asset.rule().kind() == kind && asset.artifact() != null) { total += asset.artifact().fact(fact, 0); }
+		}
+		return total;
+	}
+	string cache_summary() { return cache.summary(); }
+	void print_workers() {
+		for (int i = 0; i < workers.size(); ++i) {
+			float share = 100.0 * workers[i].busy() / now;
+			print("worker {}: {} jobs, busy {:.1f}%", i + 1, workers[i].jobs_done(), share);
+		}
+	}
+}
+
+// Writes the project and plays the artist who keeps changing it.
+class Artist {
+private:
+	const int TEXTURES = 36;
+	const int INCLUDES = 6;
+	const int SHADERS = 10;
+	const int MESHES = 18;
+	const int MATERIALS = 28;
+	const int SCENES = 6;
+
+	shared_ptr<VirtualDisk> disk;
+	Random random;
+	array<string> undo_paths;
+	array<string> undo_texts;
+	bool broken = false;
+
+	string numbered(string folder, int index) { return format("{}/item{:02}", folder, index); }
+	string any(string folder, int count) { return numbered(folder, random.range(1, count)); }
+
+	string texture_text() {
+		array<string> styles = ["noise", "checker", "ramp"];
+		return format("size {}\nseed {}\nstyle {}\n", 4 << random.range(0, 2), random.range(1, 9000), styles[random.range(0, 2)]);
+	}
+	string include_text(int index) {
+		string text = "";
+		if (index > 2) { text += "include " + numbered("inc", random.range(1, index - 1)) + "\n"; }
+		for (auto& name : ["mul", "add", "tex", "dot", "pow"]) {
+			if (random.chance(60)) { text += format("op {} {}\n", name, random.range(1, 9)); }
+		}
+		return text;
+	}
+	string shader_text() {
+		array<string> names = ["mul", "add", "tex", "dot", "pow"];
+		string text = "include " + any("inc", INCLUDES) + "\n";
+		for (auto& feature : ["base", "shadow", "fog", "skin", "wind"]) {
+			if (feature != "base" && random.chance(30)) { continue; }
+			text += "feature " + feature;
+			for (int i = random.range(2, 5); i > 0; --i) { text += " " + names[random.range(0, 4)]; }
+			text += "\n";
+		}
+		return text;
+	}
+	string mesh_text() {
+		return format("columns {}\nrows {}\nstep {}\nseed {}\n", random.range(3, 9), random.range(3, 9), random.range(50, 200), random.range(1, 9000));
+	}
+	string material_text() {
+		string text = "shader " + any("shd", SHADERS) + "\n";
+		for (auto& slot : ["albedo", "normal", "mask"]) {
+			if (random.chance(75)) { text += "map " + slot + " " + any("tex", TEXTURES) + "\n"; }
+		}
+		return text + format("passes {}\n", random.range(1, 3));
+	}
+	string scene_text() {
+		string text = "";
+		for (int i = random.range(30, 60); i > 0; --i) {
+			text += format("place {} {} {} {}\n", any("msh", MESHES), any("mat", MATERIALS), random.range(0, 999), random.range(0, 999));
+		}
+		return text;
+	}
+	void change(string path, string text) {
+		undo_paths.push(path);
+		undo_texts.push(disk.read(path));
+		disk.write(path, text);
+	}
+	void change_include(int index) { change(numbered("inc", index), include_text(index)); }
+public:
+	Artist(shared_ptr<VirtualDisk> project, int seed) : disk(project), random(seed) {}
+	void create_project() {
+		for (int i = 1; i <= TEXTURES; ++i) { disk.write(numbered("tex", i), texture_text()); }
+		for (int i = 1; i <= INCLUDES; ++i) { disk.write(numbered("inc", i), include_text(i)); }
+		for (int i = 1; i <= SHADERS; ++i) { disk.write(numbered("shd", i), shader_text()); }
+		for (int i = 1; i <= MESHES; ++i) { disk.write(numbered("msh", i), mesh_text()); }
+		for (int i = 1; i <= MATERIALS; ++i) { disk.write(numbered("mat", i), material_text()); }
+		for (int i = 1; i <= SCENES; ++i) { disk.write(numbered("scn", i), scene_text()); }
+	}
+	bool undo_last() {
+		if (undo_paths.empty()) { return false; }
+		string path = undo_paths.pop();
+		disk.write(path, undo_texts.pop());
+		return true;
+	}
+	// Makes one change; a change that breaks the build is taken back by the next one.
+	void edit() {
+		int dice = random.range(1, 100);
+		if (broken || dice <= 25) { undo_last(); }
+		else if (dice <= 50) { change(any("tex", TEXTURES), texture_text()); }
+		else if (dice <= 62) { change(any("msh", MESHES), mesh_text()); }
+		else if (dice <= 76) { change(any("mat", MATERIALS), material_text()); }
+		else if (dice <= 84) { change(any("shd", SHADERS), shader_text()); }
+		else if (dice <= 89) { change_include(random.range(1, INCLUDES)); }
+		else if (dice <= 95) { change(any("scn", SCENES), scene_text()); }
+		else { change(any("mat", MATERIALS), "shader shd/missing\n"); }
+		broken = !broken && dice > 95;
+	}
+}
+
+int compare_digests(map<string, int> expected, map<string, int> actual) {
+	int different = 0;
+	for (auto& [name, digest] : expected) {
+		if (actual.get(name, -1) != digest) {
+			print("MISMATCH in {}: {} against {}", name, digest, actual.get(name, -1));
+			different += 1;
+		}
+	}
+	return different;
+}
+
+void main() {
+	const int ROUNDS = 240;
+	auto disk = make_shared<VirtualDisk>();
+	Artist artist(disk, 2024);
+	artist.create_project();
+
+	Pipeline pipeline(disk, 4, 400);
+	Telemetry telemetry;
+	telemetry.attach(pipeline.events());
+
+	print("first build: {} files, {} ticks", disk.paths().size(), pipeline.build());
+	Digest checksum;
+	int broken_rounds = 0;
+	int block_ticks = 0;
+	for (int round = 1; round <= ROUNDS; ++round) {
+		for (int i = 0; i < 1 + round % 3; ++i) { artist.edit(); }
+		int ticks = pipeline.build();
+		block_ticks += ticks;
+		if (pipeline.stale_count() > 0) { broken_rounds += 1; }
+		checksum.add(ticks);
+		for (auto& [name, digest] : pipeline.digests()) { checksum.add(digest); }
+		if (round % 40 == 0) {
+			print("rounds to {:>3}: {:>6} ticks, {:>2} stale, scene cost {:>7}", round, block_ticks, pipeline.stale_count(), pipeline.total_fact("scene", "cost"));
+			block_ticks = 0;
+		}
+	}
+	while (artist.undo_last()) { }
+	print("undo of everything: {} ticks, {} stale", pipeline.build(), pipeline.stale_count());
+	print("rounds with failures: {}", broken_rounds);
+
+	telemetry.print_table();
+	print("cache: {}", pipeline.cache_summary());
+	pipeline.print_workers();
+	print("triangles {}, batches {}, material memory {}", pipeline.total_fact("mesh", "triangles"),
+		pipeline.total_fact("scene", "batches"), pipeline.total_fact("material", "memory"));
+
+	Pipeline fresh(disk, 2, 400);
+	int fresh_ticks = fresh.build();
+	int different = compare_digests(fresh.digests(), pipeline.digests());
+	print("clean rebuild on 2 workers: {} ticks, {} differences", fresh_ticks, different);
+	checksum.add(fresh_ticks + different);
+	print("checksum {}", checksum.value());
+}
+main();

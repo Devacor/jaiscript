@@ -35,18 +35,27 @@ namespace jai {
 
 	type_property_schema& type_registry::for_type(std::type_index ti) {
 		std::scoped_lock guard(mutex_);
-		return schemas_[ti];
+		return schema_of(ti);
 	}
 
 	void type_registry::add_base(std::type_index ti, std::type_index base_type) {
 		std::scoped_lock guard(mutex_);
-		schemas_[ti].add_base(base_type);
+		schema_of(ti).add_base(base_type);
+	}
+
+	type_property_schema& type_registry::schema_of(std::type_index ti) {
+		const auto [it, inserted] = schemas_.try_emplace(ti);
+		if (inserted) {
+			index_.emplace(ti, &it->second);
+			published_.let_go();
+		}
+		return it->second;
 	}
 
 	const type_property_schema* type_registry::try_get(std::type_index ti) const {
-		std::scoped_lock guard(mutex_);
-		auto it = schemas_.find(ti);
-		return it != schemas_.end() ? &it->second : nullptr;
+		const auto& index = published_.read(index_, mutex_);
+		const auto it = index.find(ti);
+		return it != index.end() ? it->second : nullptr;
 	}
 
 	std::vector<const property_meta*> type_registry::all_properties(std::type_index ti) const {

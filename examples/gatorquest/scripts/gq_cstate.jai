@@ -130,6 +130,7 @@ bool SFX_ON;
 int MUSIC_CUR;                 // the theme playing (-1 title, -2 death, else a world), -99 none
 
 // ---- networking: the host side (one net_server, clients by id)
+bool ONLINE = true;           // browser.jai clears it: a web page opens no sockets
 shared_ptr<net_server> NET_SRV;
 int NET_PORT;
 map<int, int> NET_SLOT_OF;     // client id -> player slot (after HELLO)

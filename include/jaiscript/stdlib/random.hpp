@@ -15,6 +15,7 @@
 namespace jai {
 class engine;
 class script_value;
+namespace detail { struct parallel_schedule_cursor; }
 namespace stdlib {
 
 	// random (guide 18-random.html): the generator type, a value holding one xoshiro256** stream. A copy holds the same state, so
@@ -39,8 +40,8 @@ namespace stdlib {
 		bool set_state(std::string_view a_hex);         // false for anything but 64 hex digits that are not all zero
 
 		// A parallel worker's copy of a captured random: element i draws the stream seeded from region_element_key(seed, i);
-		// the cursors name the element running (their first entry's element index)
-		void begin_region(const std::vector<script_value>* a_cursors, uint64_t a_seed) noexcept;
+		// the worker's place names the element running
+		void begin_region(const detail::parallel_schedule_cursor* a_place, uint64_t a_seed) noexcept;
 
 		template<class Archive>
 		void save(Archive& a_archive) const {
@@ -59,10 +60,10 @@ namespace stdlib {
 	private:
 		void follow_region() const;
 
-		// a region copy moves to the next element's stream when its cursor moves (logically const: a read of the state syncs)
+		// a region copy moves to the next element's stream when its worker's place moves (logically const: a read of the state syncs)
 		mutable detail::xoshiro256 core_;
 		mutable size_t region_element_ = SIZE_MAX;
-		const std::vector<script_value>* region_cursors_ = nullptr;
+		const detail::parallel_schedule_cursor* region_place_ = nullptr;
 		uint64_t region_seed_ = 0;
 	};
 
@@ -74,8 +75,8 @@ namespace stdlib {
 		bool is_random(const script_value& a_value);
 		// One draw from the random a_value holds (the region's seed), and a worker's copy that draws per element from it
 		uint64_t draw_region_seed(const script_value& a_value);
-		script_value region_copy(const script_value& a_value, engine* a_engine, const std::vector<script_value>* a_cursors, uint64_t a_seed);
-		void begin_region(const script_value& a_copy, const std::vector<script_value>* a_cursors, uint64_t a_seed);
+		script_value region_copy(const script_value& a_value, engine* a_engine, const detail::parallel_schedule_cursor* a_place, uint64_t a_seed);
+		void begin_region(const script_value& a_copy, const detail::parallel_schedule_cursor* a_place, uint64_t a_seed);
 	}
 
 } // namespace stdlib

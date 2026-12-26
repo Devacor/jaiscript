@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Math: Vectors &amp; Colors &mdash; JaiScript Guide</title>
+<title>Math: Vectors &amp; Colors — JaiScript Guide</title>
 <meta name="description" content="The math value types: vec2, vec3, vec4, ivec2, ivec3 and color, their operators and value semantics, the component-wise and geometry libraries, perceptual color mixing, and packed vector arrays.">
 <meta name="theme-color" content="#0b0d13" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="JaiScript docs">
-<meta property="og:title" content="Math: Vectors &amp; Colors &mdash; JaiScript Guide">
+<meta property="og:title" content="Math: Vectors &amp; Colors — JaiScript Guide">
 <meta property="og:description" content="The math value types: vec2, vec3, vec4, ivec2, ivec3 and color, their operators and value semantics, the component-wise and geometry libraries, perceptual color mixing, and packed vector arrays.">
 <meta property="og:image" content="https://jaiscript.com/assets/og-card.png">
 <meta property="og:image:width" content="1200">
@@ -32,8 +32,8 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript<span class="brand-sub">docs</span></a>
-<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html" class="active" aria-current="page">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../examples/index.html">Examples</a><a href="../play/index.html">Play</a><a href="../reference/index.html">Reference</a></nav>
+<a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">{*}</span>JaiScript</a><a class="whats-new-link" href="../whats-new.html">New in 0.8</a>
+<nav class="site-nav" aria-label="Sections"><a href="../tour/index.html">Tour</a><a href="../bridges/index.html">Bridges</a><a href="../guide/index.html" class="active" aria-current="page">Guide</a><a href="../embedding/index.html">Embedding</a><a href="../play/index.html">Demos</a><a href="../performance/index.html">Performance</a><a href="../reference/index.html">Reference</a></nav>
 <div class="header-tools">
 <div class="search" role="search"><input id="search-box" type="search" placeholder="Search docs&hellip;" autocomplete="off" aria-label="Search docs" aria-controls="search-results" aria-expanded="false" aria-autocomplete="list"><div id="search-results" role="listbox" aria-label="Search results" hidden></div></div>
 <a class="gh-link" href="https://github.com/Devacor/jaiscript" title="JaiScript on GitHub" aria-label="JaiScript on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg><span>GitHub</span></a>
@@ -41,7 +41,7 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 </div>
 </header>
 <div class="layout">
-<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Guide<span class="sidebar-current">Math: Vectors &amp; Colors</span></summary><ol class="chapter-list"><li><a href="../guide/01-hello.html">Hello &amp; Basics</a></li><li><a href="../guide/02-type-ladder.html">The Type Ladder: typed, auto, var</a></li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a></li><li><a href="../guide/04-operators.html">Operators &amp; Arithmetic</a></li><li><a href="../guide/05-control-flow.html">Control Flow</a></li><li><a href="../guide/06-functions.html">Functions &amp; Lambdas</a></li><li><a href="../guide/07-classes.html">Classes</a></li><li><a href="../guide/08-coroutines.html">Coroutines</a></li><li><a href="../guide/09-containers-strings.html">Containers &amp; Strings</a></li><li><a href="../guide/10-modules.html">Modules: include vs import</a></li><li><a href="../guide/11-kitchen-sink.html">Enums, Namespaces, Destructuring &amp; Friends</a></li><li><a href="../guide/12-reflection.html">Reflection: reflect::</a></li><li><a href="../guide/13-strict-checking.html">Types That Fail Early: strict checking</a></li><li><a href="../guide/14-time.html">Time: Clocks, Stopwatches &amp; Dates</a></li><li class="current"><a href="../guide/15-math.html" aria-current="page">Math: Vectors &amp; Colors</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../guide/16-parallel.html">Parallel Loops</a></li><li><a href="../guide/17-web.html">The web:: Library</a></li><li><a href="../guide/18-random.html">Random Numbers &amp; Crypto</a></li><li><a href="../guide/19-templates.html">HTML Templates</a></li><li><a href="../guide/20-terminal-games.html">A Terminal Game in One File</a></li><li><a href="../guide/21-generics.html">Generics</a></li></ol></details></aside>
+<aside class="sidebar" aria-label="Chapters"><details class="sidebar-box" open><summary class="sidebar-title">Guide<span class="sidebar-current">Math: Vectors &amp; Colors</span></summary><ol class="chapter-list"><li><a href="../guide/01-hello.html">Hello &amp; Basics</a></li><li><a href="../guide/02-type-ladder.html">The Type Ladder: typed, auto, var</a></li><li><a href="../guide/03-value-semantics.html">Value Semantics &amp; References</a></li><li><a href="../guide/04-operators.html">Operators &amp; Arithmetic</a></li><li><a href="../guide/05-control-flow.html">Control Flow</a></li><li><a href="../guide/06-functions.html">Functions &amp; Lambdas</a></li><li><a href="../guide/07-classes.html">Classes</a></li><li><a href="../guide/08-coroutines.html">Coroutines</a></li><li><a href="../guide/09-containers-strings.html">Containers &amp; Strings</a></li><li><a href="../guide/10-modules.html">Modules: include vs import</a></li><li><a href="../guide/11-kitchen-sink.html">Enums, Namespaces, Destructuring &amp; Friends</a></li><li><a href="../guide/12-reflection.html">Reflection: reflect::</a></li><li><a href="../guide/13-strict-checking.html">Types That Fail Early: strict checking</a></li><li><a href="../guide/14-time.html">Time: Clocks, Stopwatches &amp; Dates</a></li><li class="current"><a href="../guide/15-math.html" aria-current="page">Math: Vectors &amp; Colors</a><ol class="page-toc" data-page-toc></ol></li><li><a href="../guide/16-parallel.html">Parallel Loops</a></li><li><a href="../guide/17-web.html">The web:: Library</a></li><li><a href="../guide/18-random.html">Random Numbers &amp; Crypto</a></li><li><a href="../guide/19-templates.html">HTML Templates</a></li><li><a href="../guide/20-terminal-games.html">A Terminal Game in One File</a></li><li><a href="../guide/21-generics.html">Generics</a></li><li><a href="../guide/22-profiling.html">Profiling a Script</a></li></ol></details></aside>
 <script>(function(){if(!window.matchMedia||!matchMedia("(max-width: 900px)").matches)return;
 var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
 <main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="../index.html">Docs</a><span class="sep" aria-hidden="true">/</span><a href="index.html">Guide</a><span class="sep" aria-hidden="true">/</span>15</nav>
@@ -63,7 +63,8 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <p><code>math::min</code>, <code>math::max</code> and <code>math::clamp</code> return the winning operand unchanged, so with an int and a float the result&#x27;s type depends on the values:</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">var a = math::max(1, 0.5);
 var b = math::max(1, 2.5);
-print(a, " ", reflect::type_of(a), " / ", b, " ", reflect::type_of(b), " / ", reflect::type_of(math::clamp(5, 0.5, 2.5)));</code></pre></div>
+print(a, " ", reflect::type_of(a), " / ", b, " ",
+      reflect::type_of(b), " / ", reflect::type_of(math::clamp(5, 0.5, 2.5)));</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">1 int / 2.5 float / float</code></pre></div>
 <h2 id="making-vectors">Making vectors<a class="hlink" href="#making-vectors" aria-label="link">&#8203;</a></h2>
 <ul>
@@ -93,7 +94,7 @@ try { math::vec4 bad = c; } catch (e) { print(e); }</code></pre></div>
 Cannot initialize &#x27;bad&#x27; (declared math::ivec2) with math::vec2
 Cannot initialize &#x27;bad&#x27; (declared math::vec4) with math::color</code></pre></div>
 <h2 id="components">Components<a class="hlink" href="#components" aria-label="link">&#8203;</a></h2>
-<p>Components read and store by name, with compound assignment and <code>++</code>/<code>--</code>, as <code>float</code> (an ivec&#x27;s as <code>int</code>). Storage is 32-bit: a float store rounds to 32 bits (beyond that range it becomes infinity, as in C++) and reads back that value widened exactly; an int store checks the 32-bit range.</p>
+<p>Components read and store by name, with compound assignment and <code>++</code>/<code>--</code>, as <code>float</code> (an ivec&#x27;s as <code>int</code>). Storage is 32-bit: a float store rounds to 32 bits (beyond that range it becomes infinity, as in C++) and reads back that value widened exactly; an int store checks the 32-bit range. An ivec component is an <code>int</code> slot: a float into it is the load error <code>cannot assign 'float' to component 'x' of 'math::ivec2' declared 'int': cast&lt;int&gt;(x) truncates toward zero, math::ifloor(x) rounds down</code> where the checker sees both, and raises <code>Cannot store a float in a math::ivec2 component: cast&lt;int&gt;(x) truncates toward zero</code> through a <code>var</code> (a compound that yields a float, <code>q.x *= 1.5</code>, too); <code>cast&lt;int&gt;(x)</code> converts.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">math::vec3 v = math::vec3(1, 2, 3);
 v.x = 5;
 v.depth *= 2;                                 // depth is z
@@ -113,7 +114,7 @@ Cannot store a non-numeric value in a math::vec3 component</code></pre></div>
 <li><code>+ - * /</code> and their compound assignments work component by component between two vectors of the same type, and between a vector and a scalar on either side. <code>*</code> of two vectors is the component-wise product, not <code>math::dot</code>.</li>
 <li>Unary <code>-</code> negates every component; unary <code>+</code> returns a copy; <code>~</code> is refused.</li>
 <li>An ivec divides like an int (truncating), has <code>%</code>, and follows the integer overflow policy (<a href="04-operators.html">Operators</a>). Float vectors have no <code>%</code>.</li>
-<li>A vector concatenates into a string as its text, and is true when any component is nonzero.</li>
+<li>Use <code>"at " + to_string(p)</code> to join a vector to text. For a condition, compare with zero, as in <code>if (velocity != math::vec2())</code>.</li>
 <li><code>==</code> and <code>!=</code> compare every component: a vec equals an ivec holding the same values; vectors of different dimensions, or a color and a <code>vec4</code>, are never equal.</li>
 <li><code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code> and <code>&lt;=&gt;</code> order vectors lexicographically, the order <code>sort()</code> uses; across dimensions the shared components decide first, then the shorter vector is less. A color orders only against a color.</li>
 <li>Mixed kinds or dimensions in arithmetic, a float scalar with an ivec and an ivec&#x27;s zero divisor component raise the scalar operators&#x27; errors; a float vector&#x27;s zero divisor is IEEE.</li>
@@ -121,9 +122,11 @@ Cannot store a non-numeric value in a math::vec3 component</code></pre></div>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">using math::vec2, math::vec3, math::ivec2, math::color;
 
 vec3 a = vec3(1, 2, 3);
-print(a + vec3(1, 1, 1), " ", 6 / vec2(3, 6), " ", vec2(1, 2) * vec2(3, 4), " ", ivec2(7, -7) / 2, " ", ivec2(7, -7) % 4);
+print(a + vec3(1, 1, 1), " ", 6 / vec2(3, 6), " ", vec2(1, 2) * vec2(3, 4), " ",
+      ivec2(7, -7) / 2, " ", ivec2(7, -7) % 4);
 print(a == math::ivec3(1, 2, 3), " ", vec2(1, 2) == vec3(1, 2, 0), " ", color() == math::vec4(1, 1, 1, 1));
-print(vec2(1, 9) &lt; vec2(2, 0), " ", vec2(1, 2) &lt;=&gt; vec2(1, 3), " ", vec2(1, 2) &lt; vec3(1, 2, -5), " ", color(0, 0, 0) &lt; color());
+print(vec2(1, 9) &lt; vec2(2, 0), " ", vec2(1, 2) &lt;=&gt; vec2(1, 3), " ",
+      vec2(1, 2) &lt; vec3(1, 2, -5), " ", color(0, 0, 0) &lt; color());
 try { print(a + math::ivec3(1, 2, 3)); } catch (e) { print(e); }
 try { print(color() &lt; math::vec4()); } catch (e) { print(e); }</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">(2.0, 3.0, 4.0) (2.0, 1.0) (3.0, 8.0) (3, -3) (3, -3)
@@ -162,8 +165,10 @@ print(a, " ", copy, " ", ship.pos);</code></pre></div>
 
 vec2 a = vec2(0, 10);
 vec2 b = vec2(10, 20);
-print(math::mix(a, b, 0.25), " ", math::lerp(a, b, vec2(0.5, 1)), " ", math::unmix(a, b, vec2(5, 20)), " ", math::remap(vec2(5, 5), 0.0, 10.0, a, b));
-print(math::mix_in(a, b, 0.5, 2.0), " ", math::round(vec2(1.5, -2.5)), " ", math::clamp(ivec2(-5, 9), 0, 4), " ", math::clamp(ivec2(-5, 9), 0.0, 4.5));
+print(math::mix(a, b, 0.25), " ", math::lerp(a, b, vec2(0.5, 1)), " ",
+      math::unmix(a, b, vec2(5, 20)), " ", math::remap(vec2(5, 5), 0.0, 10.0, a, b));
+print(math::mix_in(a, b, 0.5, 2.0), " ", math::round(vec2(1.5, -2.5)), " ",
+      math::clamp(ivec2(-5, 9), 0, 4), " ", math::clamp(ivec2(-5, 9), 0.0, 4.5));
 try { print(math::mix(a, math::vec3(1, 1, 1), 0.5)); } catch (e) { print(e); }
 var loose = a;                                   // math::sqrt(a) itself fails the load
 try { print(math::sqrt(loose)); } catch (e) { print(e); }</code></pre></div>
@@ -172,7 +177,7 @@ try { print(math::sqrt(loose)); } catch (e) { print(e); }</code></pre></div>
 math::mix expects vectors of the same dimensions
 math::sqrt expects a numeric argument</code></pre></div>
 <h2 id="geometry">Geometry<a class="hlink" href="#geometry" aria-label="link">&#8203;</a></h2>
-<p>A method is the free function with the receiver first, but <strong>four names differ</strong>. Both spellings return a new value: there is no in-place form, so normalizing in place is <code>v = v.normalized();</code>. A color has none of the methods.</p>
+<p>A method is the free function with the receiver first, but <strong>four names differ</strong>. Both spellings return a new value: there is no in-place form, so normalizing in place is <code>v = v.normalized();</code>, and a statement <code>v.normalized();</code> that drops the result fails the load (<a href="06-functions.html#nodiscard-builtin-methods">which methods</a>). A color has none of the methods.</p>
 <div class="tablewrap"><table><thead><tr><th>Free function</th><th>Method (also returns a copy)</th></tr></thead><tbody>
 <tr><td><code>math::dot(a, b)</code>, <code>math::cross(a, b)</code>, <code>math::length(v)</code>, <code>math::length_squared(v)</code>, <code>math::angle(v)</code></td><td>the same names: <code>a.dot(b)</code>, <code>a.cross(b)</code>, <code>v.length()</code>, <code>v.length_squared()</code>, <code>v.angle()</code></td></tr>
 <tr><td><code>math::normalize(v)</code></td><td><code>v.normalized()</code></td></tr>
@@ -194,10 +199,12 @@ math::sqrt expects a numeric argument</code></pre></div>
 
 vec3 v = vec3(3, 4, 0);
 vec3 x = vec3(1, 0, 0);
-print(v.dot(x), " ", x.cross(vec3(0, 1, 0)), " ", math::cross(vec2(1, 2), vec2(3, 4)), " ", reflect::type_of(math::dot(ivec2(2, 3), ivec2(4, 5))));
+print(v.dot(x), " ", x.cross(vec3(0, 1, 0)), " ", math::cross(vec2(1, 2), vec2(3, 4)), " ",
+      reflect::type_of(math::dot(ivec2(2, 3), ivec2(4, 5))));
 print(math::normalize(v), " ", v.normalized(), " ", v);            // v is unchanged
 print(math::distance(vec2(0, 0), vec2(3, 4)), " ", vec2(0, 0).distance_to(vec2(3, 4)));
-print(math::round(math::rotate(vec2(2, 0), math::pi / 2)), " ", math::round(x.rotated(vec3(0, 0, 1), math::pi / 2)));
+print(math::round(math::rotate(vec2(2, 0), math::pi / 2)), " ",
+      math::round(x.rotated(vec3(0, 0, 1), math::pi / 2)));
 print(math::radians(90), " ", math::degrees(math::pi), " ", math::degrees(vec2(0, 2).angle()));
 print(math::round(vec2(2, 1).rotated_around(vec2(1, 1), math::radians(90))), " ", math::from_angle(0.0, 3));
 try { var w = vec2(3, 4); w.normalize(); } catch (e) { print(e); }</code></pre></div>
@@ -242,7 +249,7 @@ print(j, " ", reflect::type_of(from_json(j)), " ", from_binary(to_binary(math::c
 </main>
 </div>
 <footer class="site-footer">
-<p>JaiScript 0.6 beta &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
+<p>JaiScript 0.8 beta &middot; <a href="../whats-new.html">what&#x27;s new</a> &middot; <a href="https://github.com/Devacor/jaiscript/blob/main/LICENSE">MIT license</a> &middot; <a href="https://github.com/Devacor/jaiscript">source</a> &middot; <a href="https://github.com/Devacor/jaiscript/issues">report a docs bug</a></p>
 <p class="foot-note">every standalone script sample on this site runs on both backends, and the output shown is what they print</p>
 </footer>
 <script src="../assets/search-index.js"></script>

@@ -1,0 +1,279 @@
+-- eventsim: a discrete-event simulation of a service desk. A timer queue runs
+-- callbacks (closures over per-call locals and shared upvalues) and coroutine
+-- processes (maintenance, an auditor) that yield their next delay.
+
+local HASH_MOD <const> = 1000000007
+local SERVERS <const> = 4
+local CUSTOMERS <const> = 4000
+local SEEDS <const> = 6
+local MAX_QUEUE <const> = 12
+
+local Rng = {}
+Rng.__index = Rng
+
+function Rng.new(seed)
+  return setmetatable({ state = seed }, Rng)
+end
+
+function Rng:next()
+  self.state = (self.state * 1103515245 + 12345) % 2147483648
+  return self.state
+end
+
+function Rng:below(n)
+  return (self:next() // 65536) % n
+end
+
+------------------------------------------------------------------ scheduler
+
+local Scheduler = {}
+Scheduler.__index = Scheduler
+
+function Scheduler.new()
+  -- queue is sorted latest first, so the next event is at the end
+  return setmetatable({ queue = {}, now = 0, seq = 0, fired = 0 }, Scheduler)
+end
+
+local function later(a, b)
+  return a.time > b.time or (a.time == b.time and a.seq > b.seq)
+end
+
+function Scheduler:at(time, action)
+  local e = { time = time, seq = self.seq, action = action }
+  self.seq = self.seq + 1
+  local queue = self.queue
+  local lo, hi = 1, #queue + 1
+  while lo < hi do
+    local mid = (lo + hi) // 2
+    if later(queue[mid], e) then
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  table.insert(queue, lo, e)
+end
+
+function Scheduler:after(delay, action)
+  self:at(self.now + delay, action)
+end
+
+function Scheduler:run_next()
+  local e = table.remove(self.queue)
+  if not e then
+    return false
+  end
+  self.now = e.time
+  self.fired = self.fired + 1
+  e.action()
+  return true
+end
+
+------------------------------------------------------------------ shop
+
+local Shop = {}
+Shop.__index = Shop
+
+function Shop.new(seed)
+  local self = setmetatable({}, Shop)
+  self.sched = Scheduler.new()
+  self.rng = Rng.new(seed)
+  self.busy = {}
+  self.up = {}
+  for s = 1, SERVERS do
+    self.busy[s] = -1
+    self.up[s] = true
+  end
+  self.waiting = {}
+  self.arrived = {}
+  self.served = 0
+  self.reneged = 0
+  self.balked = 0
+  self.total_wait = 0
+  self.max_queue = 0
+  self.log_hash = 0
+  return self
+end
+
+function Shop:note(code)
+  self.log_hash = (self.log_hash * 31 + code + self.sched.now) % HASH_MOD
+end
+
+function Shop:free_server()
+  for s = 0, SERVERS - 1 do
+    if self.up[s + 1] and self.busy[s + 1] < 0 then
+      return s
+    end
+  end
+  return -1
+end
+
+function Shop:start(id, s)
+  self.busy[s + 1] = id
+  self.total_wait = self.total_wait + self.sched.now - self.arrived[id]
+  local duration = 3 + self.rng:below(10)
+  self:note(1)
+  self.sched:after(duration, function() self:finish(id, s) end)
+end
+
+function Shop:finish(id, s)
+  self.busy[s + 1] = -1
+  self.served = self.served + 1
+  self.arrived[id] = nil
+  self:note(2)
+  self:pull_next(s)
+end
+
+function Shop:pull_next(s)
+  if self.up[s + 1] and self.busy[s + 1] < 0 and #self.waiting > 0 then
+    local nxt = table.remove(self.waiting, 1)
+    self:start(nxt, s)
+  end
+end
+
+function Shop:arrive(id)
+  self.arrived[id] = self.sched.now
+  local s = self:free_server()
+  if s >= 0 then
+    self:start(id, s)
+    return
+  end
+  if #self.waiting >= MAX_QUEUE then
+    self.balked = self.balked + 1
+    self.arrived[id] = nil
+    self:note(3)
+    return
+  end
+  self.waiting[#self.waiting + 1] = id
+  if #self.waiting > self.max_queue then
+    self.max_queue = #self.waiting
+  end
+  local patience = 10 + self.rng:below(25)
+  self.sched:after(patience, function()
+    for at, waiting_id in ipairs(self.waiting) do
+      if waiting_id == id then
+        table.remove(self.waiting, at)
+        self.arrived[id] = nil
+        self.reneged = self.reneged + 1
+        self:note(4)
+        break
+      end
+    end
+  end)
+end
+
+------------------------------------------------------------------ processes
+
+-- A server runs for a while, goes down for repair, comes back, a few times over.
+local function maintenance(shop, server, cycles)
+  return coroutine.create(function()
+    for _ = 1, cycles do
+      coroutine.yield(60 + shop.rng:below(80))
+      shop.up[server + 1] = false
+      shop:note(5 + server)
+      coroutine.yield(8 + shop.rng:below(12))
+      shop.up[server + 1] = true
+      shop:note(10 + server)
+      shop:pull_next(server)
+    end
+  end)
+end
+
+-- Every period, look at how long the oldest waiting customer has waited.
+local function auditor(shop, period, audits)
+  return coroutine.create(function()
+    for _ = 1, audits do
+      coroutine.yield(period)
+      local oldest = 0
+      for _, id in ipairs(shop.waiting) do
+        local waited = shop.sched.now - shop.arrived[id]
+        if waited > oldest then
+          oldest = waited
+        end
+      end
+      shop:note(100 + oldest)
+    end
+  end)
+end
+
+-- Step a process; while it yields a delay, come back after that delay.
+local function drive(shop, proc)
+  local ok, delay = coroutine.resume(proc)
+  if not ok then
+    error(delay)
+  end
+  if coroutine.status(proc) ~= "dead" then
+    shop.sched:after(delay, function() drive(shop, proc) end)
+  end
+end
+
+local function run_sim(seed)
+  local shop = Shop.new(seed)
+  local next_id = 0
+  local samples = 0
+  local queue_area = 0
+  local busy_area = 0
+
+  local arrival
+  arrival = function()
+    next_id = next_id + 1
+    shop:arrive(next_id)
+    if next_id < CUSTOMERS then
+      shop.sched:after(1 + shop.rng:below(3), arrival)
+    end
+  end
+  shop.sched:at(0, arrival)
+
+  local sample
+  sample = function()
+    samples = samples + 1
+    queue_area = queue_area + #shop.waiting
+    for _, b in ipairs(shop.busy) do
+      if b >= 0 then
+        busy_area = busy_area + 1
+      end
+    end
+    if next_id < CUSTOMERS or #shop.waiting > 0 then
+      shop.sched:after(5, sample)
+    end
+  end
+  shop.sched:at(0, sample)
+
+  for s = 0, SERVERS - 1 do
+    drive(shop, maintenance(shop, s, 16))
+  end
+  drive(shop, auditor(shop, 37, 200))
+
+  while shop.sched:run_next() do
+  end
+
+  return {
+    served = shop.served, reneged = shop.reneged, balked = shop.balked,
+    total_wait = shop.total_wait, max_queue = shop.max_queue, fired = shop.sched.fired,
+    end_time = shop.sched.now, samples = samples, queue_area = queue_area,
+    busy_area = busy_area, log_hash = shop.log_hash,
+  }
+end
+
+print(string.format("eventsim: %d runs, %d customers, %d servers", SEEDS, CUSTOMERS, SERVERS))
+
+print("begin")
+local checksum = 0
+local total = {
+  served = 0, reneged = 0, balked = 0, total_wait = 0, max_queue = 0, fired = 0,
+  end_time = 0, samples = 0, queue_area = 0, busy_area = 0,
+}
+for run = 1, SEEDS do
+  local r = run_sim(run * 7919)
+  checksum = (checksum * 1000003 + r.log_hash) % HASH_MOD
+  for _, k in ipairs({ "served", "reneged", "balked", "total_wait", "fired", "end_time", "samples", "queue_area", "busy_area" }) do
+    total[k] = total[k] + r[k]
+  end
+  if r.max_queue > total.max_queue then
+    total.max_queue = r.max_queue
+  end
+end
+print("end")
+print(string.format("served %d reneged %d balked %d wait %d max_queue %d", total.served, total.reneged, total.balked, total.total_wait, total.max_queue))
+print(string.format("events %d time %d samples %d queue_area %d busy_area %d", total.fired, total.end_time, total.samples, total.queue_area, total.busy_area))
+print(string.format("checksum %d", checksum))

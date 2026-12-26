@@ -16,8 +16,9 @@ int find_target(int m, int r) {
 	int bestd = 999;
 	// players (and their summons) are the usual prey; scan the pool only near the mobile
 	for (int s = 0; s < CHARS.size(); ++s) {
-		if (!CHARS[s].active) { continue; }
-		int p = CHARS[s].mob;
+		const Character& c = CHARS[s];
+		if (!c.active) { continue; }
+		int p = c.mob;
 		if (!mob_alive(p) || MOB_WORLD[p] != w) { continue; }
 		int reach = (MOB_FLAGS[p] & MF_HIDDEN) != 0 ? 2 : r;
 		int d = cheb(x, y, MOB_X[p], MOB_Y[p]);
@@ -51,7 +52,7 @@ bool target_ok(int m) {
 	return cheb(MOB_X[m], MOB_Y[m], MOB_X[t], MOB_Y[t]) <= LEASH;
 }
 
-void think_later(int m, int ticks) { MOB_NEXT[m] = TICK + imax(1, ticks); }
+void think_later(int m, int ticks) { MOB_NEXT[m] = TICK + math::max(1, ticks); }
 
 // the melee core: close in, swing when adjacent and ready
 void chase_and_swing(int m, int t) {
@@ -183,7 +184,7 @@ void ai_thief(int m) {
 	if (d <= 1 && TICK >= MOB_ATK[m]) {
 		int slot = MOB_PLAYER[t];
 		if (slot >= 0 && CHARS[slot].gold > 0 && rnd(4) == 0) {
-			int grab = imin(CHARS[slot].gold, 3 + rnd(8));
+			int grab = math::min(CHARS[slot].gold, 3 + rnd(8));
 			CHARS[slot].gold = CHARS[slot].gold - grab;
 			CHARS[slot].version = CHARS[slot].version + 1;
 			MOB_AUX[m] = MOB_AUX[m] + grab;
@@ -280,10 +281,10 @@ void ai_summon(int m) {
 void ai_boss(int m) {
 	int t = engage(m, AGGRO + 3);
 	int kind = MOB_KIND[m];
-	MonDef md = MONS[kind];
+	const MonDef& md = MONS[kind];
 	int w = MOB_WORLD[m];
 	if (t < 0) {
-		if (MOB_HP[m] < MOB_HPMAX[m] && TICK % 5 == 0) { MOB_HP[m] = imin(MOB_HPMAX[m], MOB_HP[m] + MOB_HPMAX[m] / 50); }
+		if (MOB_HP[m] < MOB_HPMAX[m] && TICK % 5 == 0) { MOB_HP[m] = math::min(MOB_HPMAX[m], MOB_HP[m] + MOB_HPMAX[m] / 50); }
 		go_home_or_wander(m);
 		return;
 	}

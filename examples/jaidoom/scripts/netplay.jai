@@ -27,6 +27,7 @@ import "game.jai";
 
 var NP_PROTO = 3;             // 3: slots + roster + GO lobby (N-player star)
 var NP_MAX_PLAYERS = 16;
+string NP_LISTEN_ADDRESS = "0.0.0.0";   // every address of this machine; p9_netplay listens on 127.0.0.1
 var NP_NAME = "doomguy";
 var SESSION = null;
 
@@ -638,7 +639,7 @@ class HostSession : Session {
 		srv.on_client_connect.connect("np", [](var cid) { SESSION.on_join(cid); });
 		srv.on_client_packet.connect("np", [](var cid, var bytes) { SESSION.on_wire(cid, bytes); });
 		srv.on_client_disconnect.connect("np", [](var cid, var reason) { SESSION.on_leave(cid, "" + reason); });
-		if (!srv.listen(port)) {
+		if (!srv.listen(port, NP_LISTEN_ADDRESS)) {
 			NP_LOBBY = "failed: port taken?";
 			return false;
 		}

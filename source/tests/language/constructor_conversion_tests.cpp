@@ -943,6 +943,132 @@ public:
             check_throws([&]() { eng->execute("pay(3.5);"); });      // no implicit float->Money
             check_throws([&]() { eng->execute("Money m = 3.5;"); });
         });
+
+        test("a_constructor_converts_whatever_its_parameter_takes_at_every_typed_slot", [&]() {
+            struct source_kind { const char* name; const char* declarations; const char* parameter; const char* value; };
+            const std::string program = R"(string log = "";
+class B { PARAM f; int k = 0; B(PARAM x) { f = x; k = 1; } B(int a, int b) { k = 2; } }
+class H { B b = B(1, 2); B c = VALUE; }
+class M { M() {} M(B b, int z) { log += `${b.k}`; } void m(B b) { log += `${b.k}`; } }
+void by(B b) { log += `${b.k}`; }
+void byc(const B& b) { log += `${b.k}`; }
+B given(var v) { return v; }
+B typed(PARAM v) { return v; }
+void run() {
+    PARAM t = VALUE;
+    var v = VALUE;
+    B a = VALUE; log += `${a.k}`;
+    B b = t; log += `${b.k}`;
+    B c = v; log += `${c.k}`;
+    const B& r = VALUE; log += `${r.k}`;
+    const B& s = t; log += `${s.k}`;
+    B d(1, 2); d = VALUE; log += `${d.k}`;
+    B e(1, 2); e = v; log += `${e.k}`;
+    by(VALUE); by(t); by(v);
+    byc(VALUE); byc(t); byc(v);
+    B f = given(v); log += `${f.k}`;
+    B g = typed(t); log += `${g.k}`;
+    H h; log += `${h.c.k}`; h.b = t; log += `${h.b.k}`;
+    M m(v, 1); m.m(t);
+    B w = cast<B>(v); log += `${w.k}`;
+    var l = (B x) => x.k; log += `${l(t)}`;
+}
+run();
+log)";
+            for (const source_kind& kind : std::initializer_list<source_kind>{
+                {"an int", R"()", "int", R"(3)"},
+                {"an array", R"()", "array<int>", R"([1, 2])"},
+                {"a map", R"()", "map<string, int>", R"({"a": 1})"},
+                {"an enum", R"(enum E { p, q })", "E", R"(E::q)"},
+                {"a handle", R"(class Q { int n = 1; })", "shared_ptr<Q>", R"(make_shared<Q>())"},
+                {"a weak pointer", R"(class Q { int n = 1; } shared_ptr<Q> kept = make_shared<Q>(); weak_ptr<Q> weak() { weak_ptr<Q> w = kept; return w; })", "weak_ptr<Q>", R"(weak())"},
+                {"a math value", R"()", "math::vec2", R"(math::vec2(1.5, 2.0))"},
+                {"a utf8 string", R"(utf8_string text() { utf8_string u = "h"; return u; })", "utf8_string", R"(text())"},
+                {"a function", R"()", "function<int(int)>", R"((int x) => x + 1)"},
+                {"a class", R"(class Q { int n = 1; })", "Q", R"(Q())"},
+                {"a var", R"()", "var", R"([1])"},
+            }) {
+                std::string code = program;
+                const auto fill = [&code](std::string_view mark, std::string_view text) {
+                    for (size_t at = code.find(mark); at != std::string::npos; at = code.find(mark, at + text.size())) { code.replace(at, mark.size(), text); }
+                };
+                fill("PARAM", kind.parameter);
+                fill("VALUE", kind.value);
+                check_eq(std::string(21, '1'), make_engine()->execute(std::string(kind.declarations) + "\n" + code).as<std::string>(), kind.name);
+            }
+        });
+
+        // B(shared_ptr<Q>) adds 1000: a handle converts through it, a Q& through B(const Q&), over a handle's object as well
+        test("a_reference_to_a_handles_object_converts_as_the_object", [&]() {
+            const std::string prelude =
+                "class Q { int n = 1; Q() { } Q(int k) { n = k; } }\n"
+                "class B { int k = 0; B() { } B(shared_ptr<Q> p) { k = p.n + 1000; } B(const Q& q) { k = q.n; } }\n"
+                "shared_ptr<Q> h = make_shared<Q>(3); array<shared_ptr<Q>> hs = [h];\n"
+                "void tb(const B& b) { print(b.k); } void tbv(B b) { print(b.k); }\n"
+                "void via(Q& r) { const B& b = r; print(b.k); tb(r); tbv(r); B c = r; print(c.k); }\n";
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"Q& r = h; const B& b = r; print(b.k); tb(r); tbv(r); B c = r; print(c.k); c = r; print(c.k);", "3\n3\n3\n3\n3"},
+                {"void go() { shared_ptr<Q> l = h; Q& r = l; const B& b = r; print(b.k); tb(r); tbv(r); B c = r; print(c.k); } go();", "3\n3\n3\n3"},
+                {"via(h); via(hs[0]); via(Q(4));", "3\n3\n3\n3\n3\n3\n3\n3\n4\n4\n4\n4"},
+                {"void go() { shared_ptr<Q> l = h; via(l); } go(); go();", "3\n3\n3\n3\n3\n3\n3\n3"},
+                {"for (Q& r : hs) { const B& b = r; print(b.k); tb(r); }", "3\n3"},
+                {"for (const B& b : hs) { print(b.k); } for (B b : hs) { print(b.k); }", "1003\n1003"},
+                {"class D : B { D() { k = 7; } } array<var> as = [make_shared<D>(), h, make_shared<D>()]; void go() { for (const B& b : as) { print(b.k); } } go();", "7\n1003\n7"},
+                {"tbv(h); tbv(hs[0]); B c; c = h; print(c.k);", "1003\n1003\n1003"},
+                {"const B& b = h; print(b.k); tb(h); const B& e = hs[0]; print(e.k); tb(hs[0]); B c = h; print(c.k);", "1003\n1003\n1003\n1003\n1003"},
+                {"void go() { shared_ptr<Q> l = h; const B& b = l; print(b.k); tb(l); tb(l); Q& r = l; tb(r); tb(l); } go();", "1003\n1003\n1003\n3\n1003"},
+            }, prelude);
+        });
+
+        test("a_declaration_converts_a_handle_as_an_assignment_does", [&]() {
+            const std::string prelude =
+                "class Q { int n = 1; Q() { } Q(int k) { n = k; } Q(const Q& o) { n = o.n; print(\"copy\"); } } class DQ : Q { } class Z { }\n"
+                "class Any { var v; Any() { } Any(var x) { v = x; } } class Cr { int k = 0; Cr(const Q& q) { k = q.n; } } class Vl { int k = 0; Vl(Q q) { k = q.n; } }\n"
+                "shared_ptr<Q> h = make_shared<Q>(3); var vh = h; void ta(const Any& a) { print(a.v.n); } void tav(Any a) { print(a.v.n); }\n";
+            check_outputs(std::vector<std::pair<std::string, std::string>>{
+                {"Any a; a = h; h.n = 4; print(a.v.n); Any b(h); h.n = 5; print(b.v.n); tav(h);", "4\n5\n5"},
+                {"Any a = h; h.n = 4; print(a.v.n);", "4"},
+                {"void go() { shared_ptr<Q> l = h; Any a = l; l.n = 4; print(a.v.n); } go();", "4"},
+                {"Any a = vh; h.n = 4; print(a.v.n);", "4"},
+                {"const Any& a = h; h.n = 4; print(a.v.n); ta(h);", "4\n4"},
+                {"Any a = make_shared<Q>(5); print(a.v.n); const Any& b = make_shared<Q>(6); print(b.v.n); ta(make_shared<Q>(7));", "5\n6\n7"},
+                {"Cr a = h; print(a.k); Vl b = h; print(b.k);", "3\ncopy\n3"},
+                {"try { Z z = vh; } catch (e) { print(e); }", "Cannot initialize 'z' (declared Z) with Q"},
+                // an object, by its name or through a Q&, is copied, and a T of a handle to a T is a copy of its object
+                {"Q q = Q(7); Any a = q; q.n = 8; print(a.v.n);", "copy\ncopy\n7"},
+                {"const Q& r = h; Any a = r; h.n = 8; print(a.v.n);", "copy\ncopy\n3"},
+                {"shared_ptr<DQ> d = make_shared<DQ>(); Q a = d; print(a.n);", "copy\n1"},
+            }, prelude);
+        });
+
+        test("a_constructor_converts_only_what_its_parameter_takes_exactly", [&]() {
+            const std::string program = R"(
+                enum E { p, q } enum F { r, s }
+                class B { B(E x) {} } class V { V(math::vec2 x) {} } class M { M(map<string, int> x) {} }
+                class A { A(array<int> x) {} } class Out { Out(A x) {} } class X { explicit X(array<int> x) {} }
+                class P { array<int> f; P(array<int> x) { x.push(9); f = x; } }
+                string pick(array<int> a) { return "array"; } string pick(A b) { return "A"; }
+                string some(var a) { return "var"; } string some(A b) { return "A"; }
+                string text(string a) { return "string"; } string text(A b) { return "A"; }
+                string run() { try { BODY } catch (e) { return `${e}`; } return ""; }
+                run()
+            )";
+            check_each(std::vector<std::pair<std::string, std::string>>{
+                {"var v = F::s; B b = v;", "Cannot initialize 'b' (declared B) with F"},
+                {"var v = 1; B b = v;", "Cannot initialize 'b' (declared B) with int"},
+                {"var v = math::vec3(1.0, 2.0, 3.0); V b = v;", "Cannot initialize 'b' (declared V) with math::vec3"},
+                {"var v = [1]; M b = v;", "Cannot initialize 'b' (declared M) with array"},
+                {"var v = null; A b = v;", "Cannot initialize 'b' (declared A) with null"},
+                {"var v = [1]; Out b = v;", "Cannot initialize 'b' (declared Out) with array"},
+                {"var v = [1]; X b = v;", "Cannot convert 'array' implicitly: X(array<int>) is explicit; write X(x)"},
+                {"return pick([1]) + some([1]) + text([1]);", "arrayvarA"},
+                {"array<int> v = [1]; P k = v; var w = v; P m = w; return `${v} ${w} ${k.f} ${m.f}`;", "[1] [1] [1, 9] [1, 9]"},
+            }, [&](const auto& row) {
+                std::string code = program;
+                code.replace(code.find("BODY"), 4, row.first);
+                check_eq(row.second, make_engine()->execute(code).template as<std::string>(), row.first);
+            });
+        });
     }
 };
 
