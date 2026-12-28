@@ -8,6 +8,7 @@
 #include <jaiscript/properties/macros.hpp>
 #include <jaiscript/signals/signal_property.hpp>
 #include <jaiscript/serialization/convenience.hpp>
+#include <jaiscript/replication/fields.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
 #include <algorithm>
 #include <atomic>
@@ -179,11 +180,32 @@ public:
     JAI_DELETED_PROPERTY((float), old_field);
 };
 
+struct attribute_fields : property_owner<attribute_fields> {
+    JAI_PROPERTY((int, jai::observable | jai::replicated), hp, 10);
+    JAI_PROPERTY((int, jai::replicated), score, 0);
+    JAI_PROPERTY((int), local, 0);
+};
+
 class property_reflection_tests : public suite {
 public:
     property_reflection_tests() : suite("Property Reflection") {}
 
     void forge_tests() override {
+
+        test("attributes_are_independent", [this]() {
+            attribute_fields a;
+            static_assert(std::is_same_v<decltype(a.score), property<int>>);
+            auto schema = type_registry::instance().try_get<attribute_fields>();
+            check_not_null(schema);
+            check_true(schema->find("hp")->is_observable && schema->find("hp")->replication_route);
+            check_true(!schema->find("score")->is_observable && schema->find("score")->replication_route);
+            check_null(schema->find("local")->replication_route);
+            int calls = 0;
+            auto rx = a.hp.on_change.connect([&](const int&, const int&) { ++calls; });
+            a.hp = 8;
+            a.hp = 8;
+            check_eq(1, calls);
+        });
 
         test("erased_bridge_typed_access", [this]() {
             reflection_test_derived d;

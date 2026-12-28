@@ -295,6 +295,14 @@ bool bind_schema_host_enum(engine& a_engine, class_definition& class_def, serial
 
 } // namespace
 
+void bind_schema_saves(class_definition& class_def, const schema_property_access& access) {
+	class_def.set_declared_property_saved([access, native_type_id = class_def.get_type_id()](const script_value& object, const std::string& name) -> std::optional<bool> {
+		void* owner = access.extract(object, native_type_id);
+		const jai::property_base* declared = owner ? access.find(owner, name) : nullptr;
+		return declared ? std::optional<bool>(declared->allow_save()) : std::nullopt;
+	});
+}
+
 void bind_pending_math_properties(engine& a_engine, class_definition& class_def, serialization::class_metadata& metadata,
 	std::vector<pending_math_property>& pending) {
 	for (const pending_math_property& entry : pending) {

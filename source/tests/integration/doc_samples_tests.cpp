@@ -113,6 +113,10 @@ struct Player {
 #include <jaiscript/properties/property_manager.hpp>
 #include <jaiscript/properties/observable_property.hpp>
 // [/sample]
+// [sample signals-replication]
+#include <jaiscript/properties/macros.hpp>
+#include <jaiscript/replication/pool.hpp>
+// [/sample]
 // [sample math-marker-class]
 #include <jaiscript/properties/property_manager.hpp>
 #include <jaiscript/properties/observable_property.hpp>
@@ -355,6 +359,16 @@ public:
                     .parameter_names({"width"});      // names visible to script snippets
     }
     void open(int width) { onOpenSignal(width); }     // only the owner emits
+};
+// [/sample]
+}
+
+namespace doc_replication {
+// [sample signals-replication]
+struct Player : jai::property_owner<Player> {
+    JAI_PROPERTY((int, jai::observable | jai::replicated), hp, 100);
+    JAI_PROPERTY((std::string, jai::replicated), name);
+    JAI_PROPERTY((int), clicks, 0);                   // stays on its own side
 };
 // [/sample]
 }
@@ -1276,6 +1290,33 @@ public:
 			// [/sample]
 			describe_block.finish();
 			expect_script(page, "binder-pickup", eng);
+		});
+
+		test("signals_replication", [this]() {
+			using doc_replication::Player;
+			auto eng = make_engine();
+			cpp_sample replication_block(*this, "embedding/10-signals-properties.html", "signals-replication");
+			// [sample signals-replication]
+			jai::replication::pool<Player> world;                 // on the server
+			jai::replication::stream to_client;                   // what this client has been sent
+			auto player = world.spawn(std::make_shared<Player>());
+			player->self()->name = "Chomps";
+
+			jai::replication::pool<Player> mirror;                // on the client
+			mirror.on_spawn<Player>([](auto p) { std::cout << p->self()->name.get() << " joins\n"; });
+			mirror.on_update<Player>([](auto p) { std::cout << "hp " << p->self()->hp.get() << "\n"; });
+
+			auto first = world.prepare_full(*eng, to_client);     // everything, once
+			mirror.apply(*eng, first.bytes());                    // your own network carries the bytes
+			first.commit();                                       // sent: the next update builds on it
+
+			player->self()->hp = 75;
+			auto update = world.prepare_delta(*eng, to_client);   // the hp alone
+			mirror.apply(*eng, update.bytes());
+			update.commit();
+			std::cout << (world.prepare_delta(*eng, to_client).empty() ? "nothing new\n" : "more\n");
+			// [/sample]
+			replication_block.finish();
 		});
 
 		test("signals_door_and_observable", [this]() {

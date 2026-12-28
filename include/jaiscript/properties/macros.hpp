@@ -49,10 +49,32 @@
         return 0; \
     }()
 
-// Main property macro
+namespace jai {
+template<class T> class observable_property;
+namespace detail {
+    template<class T, property_attributes Flags = property_attributes::none>
+    struct property_spec {
+        static_assert((static_cast<unsigned>(Flags) & ~3u) == 0, "Unsupported property attributes");
+        static constexpr bool observes = (Flags | observable) == Flags;
+        using storage = std::conditional_t<observes, observable_property<T>, property<T>>;
+        template<class Owner>
+        static int declare(const char* name) {
+            property_meta field{name, typeid(T), true, observes, false, math_bridge_of<T>()};
+            if constexpr ((Flags | replicated) == Flags) {
+                replication::detail::require_fields<Owner>();
+                field.replication_route = replication::detail::owned_field<T, observes>();
+            }
+            type_registry::instance().for_type<Owner>().add(std::move(field));
+            return 0;
+        }
+    };
+}
+}
+
 #define JAI_PROPERTY(type, name, ...) \
-    JAI_SCHEMA_REGISTER(JAI_REMOVE_PARENS(type), name, false, true); \
-    jai::property<JAI_REMOVE_PARENS(type)> name{ property_mgr, #name, ##__VA_ARGS__ }
+    inline static const int _jai_schema_reg_##name = \
+        jai::detail::property_spec<JAI_REMOVE_PARENS(type)>::template declare<_jai_owner_type>(#name); \
+    typename jai::detail::property_spec<JAI_REMOVE_PARENS(type)>::storage name{ property_mgr, #name, ##__VA_ARGS__ }
 
 // Optional curated name pin for the shared naming ladder (script auto-registration,
 // jai::registrar auto-name, serialization $type — one name everywhere). The owner tag
@@ -86,22 +108,9 @@
 
 // Named property - different serialization name vs variable name
 #define JAI_NAMED_PROPERTY(type, prop_name, var_name, ...) \
-    inline static const int _jai_schema_reg_##var_name = []{ \
-        using OwnerT = _jai_owner_type; \
-        using ValueT = JAI_REMOVE_PARENS(type); \
-        jai::type_registry::instance().for_type<OwnerT>().add( \
-            jai::property_meta{ \
-                prop_name, \
-                std::type_index(typeid(ValueT)), \
-                true, \
-                false, \
-                false, \
-                jai::math_bridge_of<ValueT>() \
-            } \
-        ); \
-        return 0; \
-    }(); \
-    jai::property<JAI_REMOVE_PARENS(type)> var_name{ property_mgr, prop_name, ##__VA_ARGS__ }
+    inline static const int _jai_schema_reg_##var_name = \
+        jai::detail::property_spec<JAI_REMOVE_PARENS(type)>::template declare<_jai_owner_type>(prop_name); \
+    typename jai::detail::property_spec<JAI_REMOVE_PARENS(type)>::storage var_name{ property_mgr, prop_name, ##__VA_ARGS__ }
 
 // ============================================================================
 // Non-Macro Alternative (for reference)
@@ -141,5 +150,4 @@
 //   };
 
 #define JAI_OBSERVABLE_PROPERTY(type, name, ...) \
-    JAI_SCHEMA_REGISTER(JAI_REMOVE_PARENS(type), name, true, true); \
-    jai::observable_property<JAI_REMOVE_PARENS(type)> name{ property_mgr, #name, ##__VA_ARGS__ }
+    JAI_PROPERTY((JAI_REMOVE_PARENS(type), jai::observable), name, ##__VA_ARGS__)

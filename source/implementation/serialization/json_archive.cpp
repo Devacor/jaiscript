@@ -1077,7 +1077,9 @@ bool json_archive_reader::materialize_math(const JNode& node, engine* eng, scrip
     for (uint32_t m = 0; m < val.u.agg.count; ++m) {
         const JNode& k = nodes_[val.u.agg.first + 2 * m];
         const JNode& c = nodes_[val.u.agg.first + 2 * m + 1];
-        const int comp = detail::math::component_of(kind, text_of(k));
+        const std::string_view key = text_of(k);
+        const bool channel = !key.empty() && detail::math::channel_letter(key[0]);
+        const int comp = channel && !detail::math::is_color(kind) ? -1 : detail::math::component_of(kind, key);   // a vector's keys are x y z w
         float tagged = 0;
         const bool is_tagged = comp >= 0 && tagged_float(c, tagged);
         if (comp < 0 || seen[comp] || (c.tag != JTag::Int && c.tag != JTag::UInt && c.tag != JTag::Double && !is_tagged)) {

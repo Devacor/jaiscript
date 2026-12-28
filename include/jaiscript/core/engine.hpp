@@ -1962,6 +1962,7 @@ namespace jai {
             uint64_t id;
             uint64_t setter_id;
             script_value key;
+            mutable bool drop_told = false;   // the load in progress has warned of a saved value this field cannot take
         };
         const std::vector<load_field>& load_field_order(const class_definition& cls);
         // Queues self.post_load(version) for the outermost load, or runs it now when no load is in progress
@@ -1975,6 +1976,7 @@ namespace jai {
         // look). At a reach, the storage's cell when the declaration binds its slot to it without running (static_local_cell:
         // whenever the static holds a value), else null; once the declaration ran, the slot's value becomes the storage's
         void note_static_local_use() noexcept;
+        size_t numbered_texts() const noexcept;   // the files and texts the engine keeps a number for
         void note_static_local_site(variable_decl& decl, const std::string& place);
         const script_value* static_local_cell(const variable_decl& decl);
         const script_value* static_local_bound(const variable_decl& decl);

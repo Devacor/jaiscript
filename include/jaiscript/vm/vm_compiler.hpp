@@ -720,6 +720,17 @@ namespace jai::vm {
         void mark_value_local_kills(chunk& result);
     };
 
+    // The storage a scalar field of this type holds its value in; TYPEID_NULL for any other type
+    inline size_t scalar_storage_of(script_value_type type) noexcept {
+        switch (type) {
+            case script_value_type::jai_int_type: return script_value::TYPEID_INT;
+            case script_value_type::jai_float_type: return script_value::TYPEID_FLOAT;
+            case script_value_type::jai_bool_type: return script_value::TYPEID_BOOL;
+            case script_value_type::jai_char_type: return script_value::TYPEID_CHAR;
+            default: return script_value::TYPEID_NULL;
+        }
+    }
+
 } // namespace jai::vm
 
 #endif // __JAISCRIPT_VM_VM_COMPILER_HPP__

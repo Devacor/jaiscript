@@ -48,13 +48,13 @@
 // Version information
 #define JAISCRIPT_VERSION_MAJOR 0
 #define JAISCRIPT_VERSION_MINOR 8
-#define JAISCRIPT_VERSION_PATCH 0
+#define JAISCRIPT_VERSION_PATCH 1
 
 namespace jai {
     
     // Version string
     inline const std::string& version() {
-        static const std::string version_string = "0.8.0-beta";
+        static const std::string version_string = "0.8.1-beta";
         return version_string;
     }
     

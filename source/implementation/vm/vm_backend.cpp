@@ -713,10 +713,12 @@ JAI_NOINLINE void vm_backend::refresh_call_slow() noexcept {
 
 void vm_backend::arm_execution_deadline() {
 	refresh_call_slow();
+	const uint64_t inside = detail::host_ticks_inside(execution_budget_);
 	const auto now = std::chrono::steady_clock::now();   // one read serves the deadline, the engine's clock sample and the profiler's entry
 	if (profile_) [[unlikely]] { profile_entry(now.time_since_epoch().count()); }   // a host's short calls add up to a poll
 	budget_active_ = execution_budget_.count() > 0;
 	if (budget_active_) {
+		inside_until_ = inside;
 		execution_deadline_ = now + execution_budget_;
 	}
 	if (engine_ && !engine_->parallel_region_active()) { engine_->execution_limits().note_clock_sample(now); }
@@ -757,7 +759,8 @@ bool vm_backend::budget_spent_now() {
 }
 
 bool vm_backend::budget_overrun_at_return() {
-	return detail::budget_overrun_at_return(*limits_, budget_active_ && (!debug_hook_ || !debug_evaluations_.empty()), execution_deadline_);
+	return detail::budget_overrun_at_return(*limits_, budget_active_ && (!debug_hook_ || !debug_evaluations_.empty()), execution_deadline_,
+	                                        inside_until_ && detail::host_clock_ticks() < inside_until_);
 }
 
 void vm_backend::sync_debug_hook() {
@@ -1051,6 +1054,7 @@ void vm_backend::end_debug_evaluation() {
 	budget_active_ = saved.budget_active;
 	execution_budget_ = saved.budget;
 	execution_deadline_ = saved.deadline;
+	inside_until_ = 0;
 }
 
 JAI_NOINLINE bool vm_backend::execution_limit_exhausted_slow() {
@@ -1347,6 +1351,7 @@ struct vm_backend::vm_run_state : backend_run_state {
 	coroutine_handle* active_coroutine = nullptr;
 	bool yielding = false;
 	std::chrono::steady_clock::time_point execution_deadline{};
+	uint64_t inside_until = 0;
 	uint32_t budget_tick = 0;
 	bool budget_active = false;
 	int current_call_depth = 0;
@@ -1409,6 +1414,7 @@ void vm_backend::swap_run_state(backend_run_state& a_state) noexcept {
 	swap(active_coroutine_, s.active_coroutine);
 	swap(yielding_, s.yielding);
 	swap(execution_deadline_, s.execution_deadline);
+	swap(inside_until_, s.inside_until);
 	swap(budget_tick_, s.budget_tick);
 	swap(budget_active_, s.budget_active);
 	swap(places_, s.places);
@@ -8724,14 +8730,14 @@ op_status vm_backend::exec_probe_member(frame& f, const vm_instruction& ins) {
 	// member_access_value's precedence, lookup only (KEEP the texts BYTE-PARALLEL with it)
 	if (detail::math::is_kind(objectValue.raw_storage_index())) {
 		const script_value_type kind = objectValue.unchecked_vec_kind();
-		const int component = detail::math::component_of(kind, member->member);
-		if (component < 0) {
+		script_value part = make_null();
+		if (!detail::math::read_member(objectValue, member->member, part, engine_)) {
 			if (const detail::math_fn method = detail::vec_method_fn(kind, member->member); method != detail::math_fn::none) {
 				return {};
 			}
-			return raise_(make_error_code(runtime_error_code::member_not_found), detail::math::no_member_text(kind), member_id);
+			return raise_(make_error_code(runtime_error_code::member_not_found), detail::math::no_member_text(kind, member->member), member_id);
 		}
-		return callable(detail::math::component_value(objectValue, static_cast<size_t>(component), engine_));
+		return callable(std::move(part));
 	}
 	if (objectValue.is_string()) {
 		const bool known = f.code->builtin_indexed
@@ -12067,18 +12073,16 @@ op_status vm_backend::member_access_value(frame& f, const script_value& raw_obje
 		}
 	}
 
-	// A vector's component (KEEP BYTE-PARALLEL with interpreter::member_read_on)
+	// A vector's component, or the letters of several (KEEP BYTE-PARALLEL with interpreter::member_read_on)
 	if (detail::math::is_kind(objectValue.raw_storage_index())) {
 		const script_value_type kind = objectValue.unchecked_vec_kind();
-		const int component = detail::math::component_of(kind, expr->member);
-		if (component < 0) {
+		if (!detail::math::read_member(objectValue, expr->member, out, engine_)) {
 			if (const detail::math_fn method = detail::vec_method_fn(kind, expr->member); method != detail::math_fn::none) {
 				out = detail::vec_bound_method(method, objectValue, engine_);
 				return {};
 			}
-			return raise_(make_error_code(runtime_error_code::member_not_found), detail::math::no_member_text(kind), expr->member_id);
+			return raise_(make_error_code(runtime_error_code::member_not_found), detail::math::no_member_text(kind, expr->member), expr->member_id);
 		}
-		out = detail::math::component_value(objectValue, static_cast<size_t>(component), engine_);
 		return {};
 	}
 
@@ -12863,12 +12867,9 @@ JAI_FORCEINLINE bool vm_backend::unary_in_place(script_value& v, uint32_t op) co
 
 JAI_NOINLINE bool vm_backend::unary_in_place_out_of_line(script_value& v, uint32_t op) const noexcept { return unary_in_place(v, op); }
 
-// member_access_value's vector row: a component's value lands in `out`; a method and an unknown name stay the ladder's
+// member_access_value's vector row: what the name reads lands in `out`; a method and an unknown name stay the ladder's
 JAI_NOINLINE const script_value* vm_backend::vec_component(const script_value& v, const member_expr* expr, script_value& out) {
-	const int component = detail::math::component_of(v.unchecked_vec_kind(), expr->member);
-	if (component < 0) { return nullptr; }
-	out = detail::math::component_value(v, static_cast<size_t>(component), engine_);
-	return &out;
+	return detail::math::read_member(v, expr->member, out, engine_) ? &out : nullptr;
 }
 
 // A member read's field, borrowed where it lives: the site's member_ic row (its class and method epoch), the raw cell as the ladder
@@ -12963,18 +12964,6 @@ JAI_FORCEINLINE op_status vm_backend::exec_get_member_at(frame& f, const vm_inst
 	return {};
 }
 JAI_NOINLINE op_status vm_backend::exec_get_member_at_out_of_line(frame& f, const vm_instruction& ins, size_t ip) { return exec_get_member_at(f, ins, ip); }
-
-namespace {
-	size_t scalar_storage_of(script_value_type a_type) noexcept {
-		switch (a_type) {
-		case script_value_type::jai_int_type: return script_value::TYPEID_INT;
-		case script_value_type::jai_float_type: return script_value::TYPEID_FLOAT;
-		case script_value_type::jai_bool_type: return script_value::TYPEID_BOOL;
-		case script_value_type::jai_char_type: return script_value::TYPEID_CHAR;
-		default: return script_value::TYPEID_NULL;
-		}
-	}
-}
 
 JAI_NOINLINE void vm_backend::value_local_slot_survives(frame& f, uint32_t slot, script_value& a_slot, bool inlined) {
 	script_value dying = std::move(a_slot);   // a release may reenter: the slot is null first
@@ -22030,8 +22019,19 @@ checked_result<script_value> vm_backend::execute_callable_from(const script_call
 	std::optional<unwind_park> park;
 	if (is_unwinding_ || limits_->cleanup_depth != 0) [[unlikely]] { park.emplace(this); }   // a destructor body on the cleanup allowance too
 	switch (payload.kind) {
-		case script_callable::kind_type::function:
+		case script_callable::kind_type::function: {
+			// a call no script site and no builtin's own list stands behind is C++'s
+			if (args.size() <= chunk::plan_table::k_parameters && owned_args_ != &args && !(pending_site_ctx_.site && detail::same_arguments(pending_site_ctx_.arguments, args))) {
+				script_value* at[chunk::plan_table::k_parameters];
+				for (size_t i = 0; i < args.size(); ++i) { at[i] = const_cast<script_value*>(&args[i]); }
+				switch (enter_from_host(*payload.fn, {at, args.size()})) {
+					case host_entry::entered: return run_entered();
+					case host_entry::refused: return pending_error_;
+					case host_entry::general: break;
+				}
+			}
 			return call_script_function(*payload.fn, args);
+		}
 		case script_callable::kind_type::overload_set: {
 			if (!payload.overloads()) {
 				return checked_result<script_value>(make_error_code(runtime_error_code::internal_error), "Overload set payload without members");
@@ -22197,6 +22197,7 @@ static void plan_parameter_table(const std::vector<parameter>& ps, const chunk& 
 		const parameter& p = ps[i];
 		if (p.slot_index != i) { return; }
 		table.var_rows |= uint32_t{p.declared_var()} << i;
+		table.follows_argument |= p.follows_argument;
 		if (p.is_reference) {
 			table.kind[i] = chunk::plan_table::k_place;
 			table.tag[i] = p.type.get();
@@ -25139,14 +25140,34 @@ JAI_NOINLINE op_status vm_backend::run_stack_callback(frame& caller, const scrip
 
 // a T& parameter's argument at its position, pushed: over the builtin's variable or the array's element the place a call's bind makes over the
 // caller's local or element, else the reference the builtin made; admitted as a plain frame's. False leaves the call to the general bind
-bool vm_backend::bind_callback_reference(const parameter& p, const chunk& body, const callback_arguments& args, size_t i, size_t position) {
+bool vm_backend::bind_callback_reference(const script_defined_function& function, const chunk& body, const callback_arguments& args, size_t i, size_t position) {
+	const parameter& p = function.parameters()[i];
 	script_value& given = *args.values[i];
 	const chunk::plan_table& table = body.entry_plan.table;
 	place_answer how = place_answer::stands;
 	if (!((args.references >> i) & 1u)) {
-		const auto* const holder = given.is_reference() && !given.holds_place() ? given.get_reference_holder() : nullptr;
-		if (!holder || holder->argument_source) { return false; }
-		stack_.push_back(given);
+		if (given.is_reference()) {
+			const auto* const holder = given.holds_place() ? nullptr : given.get_reference_holder();
+			if (!holder || holder->argument_source) { return false; }
+			stack_.push_back(given);
+		} else if (given.raw_storage_index() == script_value::TYPEID_OBJECT) {   // an object C++ passes: a class's T& is the object itself, kept as long as the parameter is
+			if (!class_referent(referent_of(p.type.get()))) { return false; }
+			script_value object = given;
+			if (given.is_shared_ptr_type()) {
+				const type_info_ptr of = given.type_info_raw()->element_type();
+				if (!of) { return false; }
+				object.set_type_info(of);
+			}
+			if (!detail::reference_binding_admits(p.type.get(), object, engine_)) { return false; }
+			stack_.push_back(std::move(object));
+			return true;
+		} else {   // a value no variable holds: the reference's own temporary, where the parameter takes one (as bind_parameters gives it)
+			if (!(detail::is_string_reference_temporary(p, given) ||
+			      detail::ref_parameter_takes_temporary(*engine_, function.parameters(), function.name != "<lambda>" ? function.body.get() : nullptr, i, !parallel_worker_))) {
+				return false;
+			}
+			stack_.push_back(detail::make_reference_argument_temporary(p, given, engine_));
+		}
 	} else if (!p.is_reference) {
 		return false;
 	} else if (args.element && args.element->position == i) {

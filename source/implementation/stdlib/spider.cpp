@@ -6,6 +6,7 @@
 #include <jaiscript/core/script_namespace.hpp>
 #include <jaiscript/detail/builtin_methods.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
+#include <jaiscript/detail/rollback_rules.hpp>
 #include <jaiscript/detail/web_kernels.hpp>
 #include <jaiscript/serialization/json_archive.hpp>
 #include <jaiscript/jaiscript.hpp>
@@ -127,6 +128,33 @@ namespace spider_detail {
 			fields[script_value(a_name, a_engine)] = script_value(a_value, a_engine);
 		}
 	};
+
+	// What a rollback puts back in a response: its status and texts as copies, its headers and cookies in place, as script values
+	struct response_texts {
+		script_int status;
+		std::string body;
+		std::string url;
+	};
+	std::shared_ptr<void> response_text_copy(const void* a_object) {
+		const auto* from = static_cast<const response_record*>(a_object);
+		return std::make_shared<response_texts>(response_texts {from->status, from->body, from->url});
+	}
+	void response_text_restore(void* a_object, void* a_copied) {
+		auto* to = static_cast<response_record*>(a_object);
+		auto* texts = static_cast<response_texts*>(a_copied);
+		to->status = texts->status;
+		to->body = std::move(texts->body);
+		to->url = std::move(texts->url);
+	}
+	script_value* response_cell(void* a_object, size_t a_index) {
+		auto* response = static_cast<response_record*>(a_object);
+		return a_index == 0 ? &response->headers : a_index == 1 ? &response->cookies : nullptr;
+	}
+	size_t response_text_bytes(const void* a_object) {
+		const auto* from = static_cast<const response_record*>(a_object);
+		return sizeof(response_texts) + from->body.size() + from->url.size();
+	}
+	constexpr class_definition::rollback_rule k_response_rollback {&response_text_copy, &response_text_restore, &response_cell, &response_text_bytes};
 
 	JAI_NOINLINE function_result raise(engine* a_engine, runtime_error_code a_code, const std::string& a_text) {
 		return function_result(make_error_code(a_code), "{0}", detail::engine_access::park_error_text(*a_engine, a_text));
@@ -573,6 +601,7 @@ namespace spider_detail {
 			})
 			.build();
 		detail::engine_access::library_class(eng_ref, "spider::response");
+		detail::set_rollback_rule(eng_ref, "spider::response", k_response_rollback);
 
 		// the network calls share the engine's one connection pool and its permission state; a response is a value
 		for (const char* name : {"spider::catch", "spider::get", "spider::post", "spider::sling"}) { detail::engine_access::serial_function(eng_ref, name); }

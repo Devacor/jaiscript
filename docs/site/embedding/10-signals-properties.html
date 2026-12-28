@@ -212,6 +212,93 @@ silent after disconnect: true</code></pre></div>
 <li><strong><code>connect_source(id, lambda)</code></strong> takes a lambda written <code>[captures](parameters) { body }</code> whose captures are values (<code>[n]</code>, <code>[n = 2]</code>); a reference capture, <code>[=]</code>, <code>[&amp;]</code>, an arrow function or a named function raises <code>connect_source takes a lambda written [captures](parameters) { body } that captures values</code>, and a capture the archive cannot write raises <code>connect_source cannot save the capture 'f': a function</code>. Until a load the lambda itself runs. A loaded source receiver runs its body as source: each emit starts its captures from the saved values, and the arguments arrive as the emitter passes them.</li>
 <li><strong>A source receiver is code in a save file</strong>: it runs on the next emit after the load, with every API the host registered. Load objects whose signals hold one only from a trusted source. <code>eng-&gt;disable(jai::permissions::source_receivers)</code> turns them off: a script&#x27;s <code>connect_source</code> and text <code>connect</code> raise <code>Insufficient permission: source_receivers.</code>, and a load meeting one fails or, skipping, leaves it out. The host&#x27;s own C++ text connects stay its choice.</li>
 </ul>
+<h2 id="replication">Replicating properties</h2>
+<p>A replicated property is copied to other machines: each receiver is sent the fields that changed since its last update.</p>
+<div class="codeblock cb-cpp" data-sample="signals-replication"><span class="cb-label">C++</span><pre><code class="lang-cpp">#include &lt;jaiscript/properties/macros.hpp&gt;
+#include &lt;jaiscript/replication/pool.hpp&gt;
+
+struct Player : jai::property_owner&lt;Player&gt; {
+    JAI_PROPERTY((int, jai::observable | jai::replicated), hp, 100);
+    JAI_PROPERTY((std::string, jai::replicated), name);
+    JAI_PROPERTY((int), clicks, 0);                   // stays on its own side
+};
+
+jai::replication::pool&lt;Player&gt; world;                 // on the server
+jai::replication::stream to_client;                   // what this client has been sent
+auto player = world.spawn(std::make_shared&lt;Player&gt;());
+player-&gt;self()-&gt;name = &quot;Chomps&quot;;
+
+jai::replication::pool&lt;Player&gt; mirror;                // on the client
+mirror.on_spawn&lt;Player&gt;([](auto p) { std::cout &lt;&lt; p-&gt;self()-&gt;name.get() &lt;&lt; &quot; joins\n&quot;; });
+mirror.on_update&lt;Player&gt;([](auto p) { std::cout &lt;&lt; &quot;hp &quot; &lt;&lt; p-&gt;self()-&gt;hp.get() &lt;&lt; &quot;\n&quot;; });
+
+auto first = world.prepare_full(*eng, to_client);     // everything, once
+mirror.apply(*eng, first.bytes());                    // your own network carries the bytes
+first.commit();                                       // sent: the next update builds on it
+
+player-&gt;self()-&gt;hp = 75;
+auto update = world.prepare_delta(*eng, to_client);   // the hp alone
+mirror.apply(*eng, update.bytes());
+update.commit();
+std::cout &lt;&lt; (world.prepare_delta(*eng, to_client).empty() ? &quot;nothing new\n&quot; : &quot;more\n&quot;);</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">Chomps joins
+hp 75
+nothing new</code></pre></div>
+<p>Include <code>&lt;jaiscript/replication/pool.hpp&gt;</code> where you declare replicated properties and bind external classes.
+A <code>JAI_PROPERTY((int, jai::replicated), score, 0)</code> keeps ordinary property storage.
+Use <code>JAI_PROPERTY((int, jai::observable | jai::replicated), hp, 100)</code> to receive changes too.
+<code>JAI_OBSERVABLE_PROPERTY</code> remains shorthand for the observable attribute alone.</p>
+<p>For a class you cannot edit, add <code>.property("hp", &amp;Player::hp, jai::replicated)</code> to a dynamic,
+registrar or static binder. A dynamic binder can also use
+<code>.property("hp", &amp;Player::get_hp, &amp;Player::set_hp, jai::replicated)</code>.
+Register the same names on both engines. The receiving type must be default constructible.
+Use value fields with a binary archive route and stable numeric object IDs for relationships.
+A vector or map travels as one field. An ordinary save does not advance replication.
+<code>JAI_NAMED_PROPERTY((int, jai::replicated), "slot", buildingSlot, 0)</code> uses the name <code>slot</code> on the wire.
+Spawn an object under its concrete type. An explicit derived-to-base spawn and a polymorphic base handle to a derived object
+are rejected. C++ cannot recover the dynamic type from an already erased non-polymorphic base pointer.</p>
+<p>A <code>jai::replication::pool&lt;Player&gt; world</code> assigns IDs through
+<code>auto player = world.spawn(std::make_shared&lt;Player&gt;())</code>.
+Read and write through <code>player-&gt;self()</code>. Call <code>player-&gt;destroy()</code> to retire it.
+Use a <code>jai::replication::stream</code> per independent ordered delivery stream.
+Send <code>world.prepare_full(engine, stream)</code> first, then
+<code>world.prepare_delta(engine, stream)</code>. Skip an empty result. Send the result's
+<code>bytes()</code> before calling its <code>commit()</code>. Dropping it leaves that stream's baseline unchanged.
+After all streams have committed the tick call <code>world.collect_destroyed()</code>.</p>
+<p>On a separate receiving pool call <code>mirror.apply(engine, bytes)</code>. Values are staged before application.
+Observable properties notify after the writes. External setters run during application, so defer cross-object effects
+to <code>on_spawn&lt;Player&gt;</code>, <code>on_update&lt;Player&gt;</code> and <code>on_destroy&lt;Player&gt;</code>.
+Each receives the object handle. A full update removes absent objects. Keep senders and mirrors separate.
+A rejected setter causes attempted writes to be restored in reverse order, including that setter. A setter must
+accept its old value, and is responsible for any effects outside the bound field. A failed restoration reports an error.
+A rejected packet does not advance the revision or publish new objects. After successful writes the receiver commits
+membership, retirements and the revision before notifying observers and invoking lifecycle hooks. If a notification
+or lifecycle hook throws, the remaining fields and lifecycle hooks still run, then the first exception escapes.
+Retrying the committed packet returns <code>stale</code>.
+The format requires matching types and field names. It does not supply transport or a simulation clock.</p>
+<p>For several receivers, call <code>auto frame = world.publish(engine)</code> once per update. Use
+<code>frame.prepare_full(joining)</code> and <code>frame.prepare_delta(existing)</code> on the same publication.
+All recipients see the captured values. A publication borrows the pool and engine and expires on another publication,
+a successful received update or collection of destroyed objects. Prepare all messages before collection.
+The single-call <code>world.prepare_delta(engine, stream)</code> and <code>world.prepare_full(engine, stream)</code>
+each publish again.</p>
+<p>Each pool has a nonzero world ID. Pass it to the pool constructor for a predetermined world, or leave it unset
+to generate one on first publication or adopt one on first receipt. A fresh joining stream starts from a full packet.
+<code>apply</code> returns <code>jai::replication::apply_result</code>. An <code>applied</code> packet advances
+the receiver, <code>stale</code> ignores a duplicate or an older packet, <code>wrong_world</code> ignores a different world,
+and <code>gap</code> leaves the pool intact and asks the host to request a full update. A delta must start at the
+receiver's current revision. A newer full update replaces its state.</p>
+<p><code>revision()</code>, <code>object_revision(id)</code> and <code>field_revision(id, name)</code> on a sender
+describe the last prepared state. Edit values between publications on the owning thread. Fields are compared at preparation,
+including writes through retained native references. Scalar, string and supported container values reuse typed samples;
+other values compare their binary representation. Multiple changes can share one revision. A stream's
+<code>revision()</code> advances only on commit. Keep the stream alive while its peer participates and release it
+when the peer disconnects. Destruction records survive collection until all participating streams commit.</p>
+<p>After restoring the simulation and replaying corrected inputs, call <code>world.mark_correction(restored_tick)</code>
+before preparing the next update. A correction advances the revision even when the final values match.
+A prepared update's <code>correction()</code> indicates that its recipient has a correction pending.
+The receiver exposes <code>correction_revision()</code> and <code>restored_tick()</code> for the most recent correction.
+Do not prepare updates during replay. A correction marks a transport event, and does not itself restore native values.</p>
 <nav class="prevnext" aria-label="Chapter navigation"><a class="prev" rel="prev" href="../embedding/09-coroutine-hosting.html"><span>&larr; previous</span>Coroutine Hosting</a><a class="next" rel="next" href="../embedding/11-performance.html"><span>next &rarr;</span>Performance for Hosts</a></nav></article>
 </main>
 </div>

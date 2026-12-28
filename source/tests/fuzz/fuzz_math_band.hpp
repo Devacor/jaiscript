@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace jai::fuzz {
@@ -68,6 +69,7 @@ namespace jai::fuzz {
 		std::vector<int> by_value_fn_, by_ref_fn_;
 		std::string array_name_, map_name_, seen_;
 		std::vector<int> object_class_;
+		bool takers_ = false;
 		value static_, space_;   // what seen_ names, each a place a function can store to
 		int array_kind_ = 0, array_size_ = 0;
 
@@ -242,9 +244,22 @@ namespace jai::fuzz {
 			if (integral(k)) { static constexpr const char* const d[] = {"2", "3", "-2"}; return d[rng_.below(3)]; }
 			static constexpr const char* const d[] = {"2", "0.5", "-4.0", "3"}; return d[rng_.below(4)];
 		}
+		// letters after a value (v.zyx, c.bgra) that read a new vector of kind k
+		std::string letters(int k) {
+			std::vector<const value*> from;
+			for (const auto& v : values_) {
+				if (v.k >= 0 && (v.k == c4 ? !integral(k) && k != v4 : k != c4 && integral(v.k) == integral(k))) from.push_back(&v);
+			}
+			if (from.empty()) return ctor(k);
+			const value& v = *from[rng_.below(static_cast<uint32_t>(from.size()))];
+			const char* const named = v.k == c4 || rng_.chance(30) ? "rgba" : "xyzw";
+			std::string result = v.text + ".";
+			for (int i = 0; i < dims(k); ++i) result += named[rng_.below(static_cast<uint32_t>(dims(v.k)))];
+			return result;
+		}
 		std::string mexpr(int k, const std::string& ivar, int depth = 0) {
 			const value* v = pick_value(k);
-			const std::string self = rng_.chance(10) ? unnamed(k) : v ? v->text : ctor(k);
+			const std::string self = rng_.chance(10) ? unnamed(k) : rng_.chance(20) ? letters(k) : v ? v->text : ctor(k);
 			switch (depth > 1 ? 0 : rng_.below(10)) {
 				case 0: return self;
 				case 1: return ctor(k);
@@ -264,7 +279,7 @@ namespace jai::fuzz {
 		std::string geometry_scalar(bool need_int) {
 			const value* v = pick_value(need_int ? (rng_.chance(50) ? i2 : i3) : (rng_.chance(50) ? v3 : (rng_.chance(50) ? v2 : i3)));
 			if (!v) return int_literal();
-			const std::string w = ctor(v->k);
+			const std::string w = rng_.chance(30) ? letters(v->k) : ctor(v->k);
 			switch (rng_.below(need_int ? 3 : 7)) {
 				case 0: return v->text + ".length_squared()";
 				case 1: return "math::dot(" + v->text + ", " + w + ")";
@@ -346,10 +361,53 @@ namespace jai::fuzz {
 
 		static std::string refused(const std::string& a_statement) { return "try { " + a_statement + " } catch (ue) { uout = uout + `!${ue};`; }"; }
 
+		// calls a function whose own vectors only change by component and pass whole, by component and by letters: they are held as their numbers
+		std::string split_local_call() {
+			const int k = random_kind(), held = random_kind();
+			const std::string name = fresh("uw");
+			if (!std::exchange(takers_, true)) {
+				funcs_.push_back("function utake(var a, var b) -> string { return `${a}|${b}`; }");
+				funcs_.push_back("class utaken { var a; utaken(var b) { a = b; } string with(var b) { return `${a}|${b}`; } }");
+			}
+			const auto part = [&](const std::string& a_name, int a_kind) {
+				if (rng_.chance(25)) return a_name + (rng_.chance(50) ? "" : "." + component(a_kind));
+				const char* const named = a_kind == c4 || rng_.chance(30) ? "rgba" : "xyzw";
+				std::string result = a_name + ".";
+				for (int64_t n = rng_.range(2, 4); n > 0; --n) result += named[rng_.below(static_cast<uint32_t>(dims(a_kind)))];
+				return integral(a_kind) && result.size() > a_name.size() + 4 ? result.substr(0, a_name.size() + 4) : result;   // no ivec4
+			};
+			const auto either = [&]() { return rng_.chance(60) ? part("p", k) : part("q", held); };
+			std::string body = std::string(type_name(held)) + " q = " + ctor(held) + "; string t = \"\"; for (int i = 0; i < " + std::to_string(rng_.range(1, 4)) + "; ++i) { p." +
+			                   component(k) + " += 1; q." + component(held) + (rng_.chance(50) ? " -= i; " : " = i; ");
+			for (int64_t n = rng_.range(1, 4); n > 0; --n) {
+				const std::string a = either(), b = either();
+				switch (rng_.below(6)) {
+					case 0: body += "t += utake(" + a + ", " + b + "); "; break;
+					case 1: body += "t += utaken(" + a + ").with(" + b + "); "; break;
+					case 2: body += "t += to_string(" + a + ") + `${" + b + "}`; "; break;
+					case 3: { const std::string l = a.find('.') == std::string::npos ? "p.xy" : a; body += "{ var f = [](var v) { return v; }; t += to_string(f(" + (k == c4 && l == "p.xy" ? "p.rg" : l) + ")); } "; break; }
+					case 4: {   // two of as many letters
+						const std::string l = letters_of("p", k), r = letters_of("p", k);
+						body += "t += to_string(" + l + ".dot(" + r + ")) + to_string(math::dot(" + r + ", " + l + ")); "; break;
+					}
+					default: body += "{ array<var> l = [" + a + "]; l.push(" + b + "); t += to_string(l); } "; break;
+				}
+			}
+			funcs_.push_back("function " + name + "(" + type_name(k) + " p) -> string { " + body + "} return t; }");
+			const value* v = pick_value(k);
+			return name + "(" + (v ? v->text : ctor(k)) + ")";
+		}
+		std::string letters_of(const std::string& a_name, int a_kind) {
+			const char* const named = a_kind == c4 ? "rgba" : "xyzw";
+			std::string result = a_name + ".";
+			for (int i = 0; i < 2; ++i) result += named[rng_.below(static_cast<uint32_t>(dims(a_kind)))];
+			return result;
+		}
+
 		std::string statement(const std::string& ivar) {
 			const value& t = any_value();
 			const int k = t.k;
-			switch (pick({18, 16, 12, 10, 14, 8, 8, 6, 6, 5, 5, 3, 3, 3, 2, 4, 6})) {
+			switch (pick({18, 16, 12, 10, 14, 8, 8, 6, 6, 5, 5, 3, 3, 3, 2, 4, 6, 6})) {
 				case 0: return t.text + "." + component(k) + " = " + scalar(k, ivar) + ";";
 				case 1: {
 					switch (rng_.below(4)) {
@@ -413,6 +471,7 @@ namespace jai::fuzz {
 				}
 				case 15: return "uout = uout + `${" + geometry_scalar(false) + "};`;";
 				case 16: return "uout = uout + `${" + unnamed_call() + "};`;";
+				case 17: return "uout = uout + `${" + split_local_call() + "};`;";
 				default: {
 					switch (rng_.below(4)) {
 						case 0: return refused("uout = uout + `${" + t.text + ".w}`;");

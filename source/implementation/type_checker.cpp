@@ -37,6 +37,7 @@
 #include <jaiscript/detail/in_place_result.hpp>
 #include <jaiscript/detail/builtin_api_arities.hpp>
 #include <jaiscript/detail/arity_diagnostic.hpp>
+#include <jaiscript/detail/math_component_store.hpp>
 #include <jaiscript/detail/math_intrinsics.hpp>
 #include <jaiscript/detail/numeric_conversion.hpp>
 #include <jaiscript/detail/parallel_transform.hpp>
@@ -1069,11 +1070,26 @@ private:
         return true;
     }
 
-    // An expression the checker knows names no storage: a literal, an operator's result, a construction or a call that returns
-    // a value (a handle names its object, so a handle result is not one)
+    // The member reads that take letters of a vector (v.xy), a new vector each, by the kind read
+    std::unordered_map<const expression*, script_value_type> letters_reads_;
+    // `v.xy = ..`, `v.xy.x = ..`: nothing would keep what is stored. The vector nearest the name is the one to assign; a temporary has
+    // none, and its store raises when it runs, as a store to one component of it does
+    bool refuse_letters_store(const source_location& loc, const expression* target) {
+        const member_expr* read = nullptr;
+        for (const expression* e = target; e && e->get_type() == node_type::member_expr; e = static_cast<const member_expr*>(e)->object.get()) {
+            if (letters_reads_.count(e)) { read = static_cast<const member_expr*>(e); }
+        }
+        if (!read || rooted_in_temporary(read)) { return false; }
+        diag(diag_level::error, loc, detail::math::letters_store_text(letters_reads_[read], read));
+        return true;
+    }
+
+    // An expression the checker knows names no storage: a literal, an operator's result, a construction, the letters of a vector
+    // or a call that returns a value (a handle names its object, so a handle result is not one)
     bool certainly_temporary(const expression* e) {
         if (!e) { return false; }
         switch (e->get_type()) {
+            case node_type::member_expr: return letters_reads_.count(e) != 0;
             case node_type::literal_expr: case node_type::array_literal_expr: case node_type::map_literal_expr:
                 return true;
             case node_type::call_expr: {
@@ -1121,6 +1137,7 @@ private:
             const auto* m = e->get_type() == node_type::member_expr ? static_cast<const member_expr*>(e) : nullptr;
             if (m && (m->null_safe || m->is_arrow)) { return false; }
             e = detail::link_base(e);
+            if (letters_reads_.count(e)) { return true; }
             const auto found = lw_types_.find(e);
             const ctype of = found == lw_types_.end() ? ctype{} : found->second;
             if (detail::read_chain_link(e) && (of.is_unknown() || handle_type(of.ti))) { return false; }
@@ -1449,6 +1466,7 @@ private:
     // reads its own field and the class's later ones before their initialization
     struct initializing_field { std::string_view name; std::unordered_map<std::string_view, const variable_decl*> unready; };
     const initializing_field* initializing_field_ = nullptr;
+    struct { size_t scope = 0, function = 0; } parallel_loop_;   // the outermost parallel_for whose body is walked: its variables' scope (0: none) and the function depth
     int parallel_body_depth_ = 0;   // a parallel_for body, or a lambda written as a parallel_transform/parallel_reduce argument (not combine)
 
     bool core_sleep_bound() const {
@@ -1511,6 +1529,13 @@ private:
             return;
         }
         check_sleep_context(loc);
+    }
+    // A parallel_for body's store into a number, a bool or text of the code around it: admission refuses the loop each time it is
+    // reached, whatever it iterates, so the load says it in the same words. A var's, a reference's and an object's are admission's to judge
+    void refuse_parallel_store(const identifier_expr* id, const var_entry* v, size_t scope_index) {
+        if (parallel_loop_.scope == 0 || scope_index >= parallel_loop_.scope || fn_stack_.size() != parallel_loop_.function) { return; }
+        if (!v || v->dynamic || v->is_reference || !(v->type.kind == ctype::int_k || v->type.kind == ctype::float_k || v->type.kind == ctype::bool_k || v->type.kind == ctype::string_k)) { return; }
+        diag(diag_level::error, id->location, "parallel_for: body writes enclosing state '" + std::string(id->name) + "'", v->line, v->column);
     }
     // A sleep where a run can never suspend: a parallel body refuses it as admission does, a destructor or the reload hook blocks
     void check_sleep_context(const source_location& loc) {
@@ -5459,8 +5484,14 @@ private:
     // ++/-- on a bare identifier (member targets desugar to += 1 and take the assignment rule)
     void check_incdec_target(unary_expr* u) {
         check_const_store(u->const_check, u->operand.get(), u->location);
-        if (!class_ctx_ || u->operand->get_type() != node_type::identifier_expr) { return; }
+        if (u->operand->get_type() != node_type::identifier_expr) { return; }
         auto* id = static_cast<identifier_expr*>(u->operand.get());
+        if (parallel_loop_.scope != 0) {
+            size_t scope_index = 0;
+            const var_entry* const v = find_named(id, &scope_index);
+            refuse_parallel_store(id, v, scope_index);
+        }
+        if (!class_ctx_) { return; }
         if (id->binding.global_qualified || find_named(id)) { return; }
         member_hit hit = lookup_member(class_ctx_name_, id->name, /*want_static=*/false);
         if (hit.found && access_denied(hit, id->name, id->location)) { return; }
@@ -6107,8 +6138,10 @@ private:
         if (unknown_bare_type(ti)) {
             const std::string name(ti->type_name);
             const std::string math = "math::" + name;
+            const std::string_view written = detail::foreign_type_text(name);
             const std::string hint = math_type_from_name(math) != script_value_type::jai_null_type
                 ? "; did you mean '" + math + "' (using " + math + ";)?"
+                : !written.empty() ? "; " + std::string(written)
                 : behind_computed_include() ? "; for an enum of a file included by a computed path, write auto, or include the file by its literal path" : "";
             diag(has_dynamic_types_ ? diag_level::warning : diag_level::error, loc, "unknown type '" + name + "'" + hint);
             return;
@@ -12301,13 +12334,23 @@ private:
             ++named_reads_;
         }
         if (function_member(m, recv)) { return {}; }
+        letters_reads_.erase(m);
         if (recv.kind == ctype::math_k) {
             // a component (x / width, y / height, z / depth): an int or a float for diagnostics, never a proof source (the
-            // VM's component rows are a later phase); anything else is the runtime's no-member text, statically
+            // VM's component rows are a later phase); the letters of several: a new vector; anything else is the runtime's
+            // no-member text, statically
             const script_value_type kind = math_type_from_name(recv.cls);
             if (detail::math::component_of(kind, m->member) < 0) {
+                if (const script_value_type read = detail::math::letters_of(kind, m->member).kind; read != script_value_type::jai_invalid_type) {
+                    const bool stated = kind_stated(recv) || recv.element_proof || recv.alias_proof;
+                    if (stated) { letters_reads_[m] = kind; }
+                    ctype c = math_ctype(read);
+                    c.tentative = recv.tentative;
+                    c.declared_result = recv.tentative && stated;
+                    return c;
+                }
                 if (detail::vec_method_fn(kind, m->member) != math_fn::none) { return ctype::make(ctype::function_k); }
-                diag(diag_level::error, m->location, std::string(recv.cls) + " has no member '" + std::string(m->member) + "'");
+                diag(diag_level::error, m->location, format_error_message(detail::math::no_member_text(kind, m->member), m->member));
                 return {};
             }
             ctype c = ctype::make(detail::math::integral(kind) ? ctype::int_k : ctype::float_k);
@@ -13895,6 +13938,7 @@ private:
             bare_this_field_ = false;
             if (local) {
                 if (scope_index == 0) { note_global_use(id->name); }   // top-level var write
+                refuse_parallel_store(id, local, scope_index);
                 if (local->is_reference) {
                     note_target(id, local->names);
                 } else {
@@ -14001,6 +14045,7 @@ private:
             if (!map_key_operand(m).empty()) { return rhs; }   // check_const_store reported it
             ctype recv;
             const ctype read_type = infer_member(m, /*writing=*/true, &typed_field, &recv, &hit);
+            if (refuse_letters_store(a->location, m)) { return read_type; }
             keep_field(m, typed_field);
             // a shared_ptr<T> namespace variable admits a handle by its static pointee at load; other namespace stores
             // stay run-time checks under strict (spec: a_typed_namespace_store_is_checked_at_run_time_under_strict)
@@ -16127,7 +16172,10 @@ private:
         }
         ++parallel_body_depth_;
         narrow_frames_.push_back({scopes_.size() - 1, narrow_bound::alias});   // every worker shares the enclosing frame's variables
+        const auto around = parallel_loop_;
+        if (parallel_body_depth_ == 1) { parallel_loop_ = {scopes_.size() - 1, fn_stack_.size()}; }
         walk_stmt(f->body.get());
+        parallel_loop_ = around;
         narrow_frames_.pop_back();
         --parallel_body_depth_;
         scopes_.pop_back();
@@ -16864,7 +16912,9 @@ private:
         if (has_init) {
             if (is_reference_decl && !decl->is_const) { report_mixed_reference_conditional(decl->initializer.get()); report_nonlvalue_reference(decl->initializer.get()); }
             if (is_reference_decl && !decl->is_const && (certainly_temporary(decl->initializer.get()) || rooted_in_temporary(decl->initializer.get()) || yields_stored_value(decl->initializer.get(), init))) {
-                diag(diag_level::error, decl->initializer->location, std::string(detail::non_lvalue_reference_text_lower));
+                const auto letters = letters_reads_.find(decl->initializer.get());
+                diag(diag_level::error, decl->initializer->location, letters == letters_reads_.end() ? std::string(detail::non_lvalue_reference_text_lower) :
+                     detail::math::letters_read_text(letters->second, static_cast<const member_expr*>(decl->initializer.get())) + " and cannot bind to a reference: drop the & to hold it as a value");
             }
             // for (auto& [k, v] : m): the binding's k is a reference to its own copy of the key (detail::map_entry_half)
             const bool binding_key = decl->initializer->get_type() == node_type::member_expr &&

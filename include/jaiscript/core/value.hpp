@@ -1464,6 +1464,11 @@ namespace detail {
         // ============================================================================
         template<typename T>
         checked_result<T> checked_as() const {
+            if constexpr (std::is_same_v<T, script_int> || std::is_same_v<T, int64_t>) {   // an int in hand: nothing to unwrap or convert
+                if (raw_storage_index() == TYPEID_INT) { return checked_result<T>(static_cast<T>(unchecked_as_int())); }
+            } else if constexpr (std::is_same_v<T, script_float> || std::is_same_v<T, double>) {
+                if (raw_storage_index() == TYPEID_FLOAT) { return checked_result<T>(static_cast<T>(unchecked_as_float())); }
+            }
             if constexpr (std::is_same_v<T, script_value>) {
                 return checked_result<T>(deref());
             } else if constexpr (math_adapted<T> && !std::is_reference_v<T> && !std::is_pointer_v<T>) {
@@ -1483,8 +1488,8 @@ namespace detail {
                           std::is_same_v<T, script_float> || std::is_same_v<T, double> || std::is_same_v<T, float> ||
                           std::is_same_v<T, script_bool> || std::is_same_v<T, script_char> ||
                           std::is_same_v<T, script_string> || std::is_same_v<T, std::string>) {
-                if (auto unwrapped = deref().try_unwrap_transparent_wrapper(); unwrapped && !unwrapped->is_object()) {
-                    return unwrapped->checked_as<T>();
+                if (const script_value& held = deref(); held.raw_storage_index() == TYPEID_OBJECT) {
+                    if (auto unwrapped = held.try_unwrap_transparent_wrapper(); unwrapped && !unwrapped->is_object()) { return unwrapped->checked_as<T>(); }
                 }
             }
 

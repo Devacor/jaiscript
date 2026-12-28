@@ -169,6 +169,7 @@ public:
 	}
 
 private:
+	template<class U, bool Observed> friend struct replication::detail::owner_change;
 	change_signal_type on_change_;
 
 public:

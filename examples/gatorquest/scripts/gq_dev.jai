@@ -11,7 +11,7 @@ import "gq_save.jai";
 
 bool DEV_ON;
 int DEV_RELOADS;
-map<string, string> DEV_STAMP;   // module -> "modified:size" when it last ran
+map<string, string> DEV_STAMP;   // module -> what dev_stamp said when it last ran
 
 // every module the running game can reload, in load order (this file and the entry file are not)
 array<string> DEV_MODULES = ["gq_enums.jai", "gq_types.jai", "gq_state.jai", "gq_cstate.jai", "gq_util.jai", "gq_defs.jai",
@@ -21,6 +21,7 @@ array<string> DEV_MODULES = ["gq_enums.jai", "gq_types.jai", "gq_state.jai", "gq
 	"gq_serve.jai", "gq_endgame.jai", "gq_predtest.jai", "gq_menutest.jai"];
 
 string dev_stamp(string module) {
+	if (module == LIVE_PATH && file::exists(module)) { return file::read(module); }   // its seasons are one size: two edits in one millisecond look alike
 	var fd = file::data(module);
 	return fd == null ? "" : to_string(fd["modified"]) + ":" + to_string(fd["size"]);
 }

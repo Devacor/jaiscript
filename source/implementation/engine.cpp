@@ -1122,6 +1122,7 @@ struct engine::implementation {
         uint32_t unit = 0;   // shadowing unit (the path for a file, the content for a literal); 0 until first run
         uint64_t names_text = 0;   // its number in declared_names_
         bool loaded_noted = false;   // run_unit looked at it for loaded_units_ (which holds the entry each unit last ran)
+        bool keeps_statics = false;   // its code declares a static local, whose place its number names
         bool from_bite = false;   // the unit a jaibite's runs are: no text to key it by, so a callable it made keys as the host's do
         bool constants_gathered = false;   // its const texts and constant arguments are in the engine's tables (gather_constant_texts)
         // Static-check result, cached beside the parse (amortized once per unique
@@ -1130,6 +1131,14 @@ struct engine::implementation {
         uint64_t checked_epoch = 0;
         uint64_t checked_union = 0;
         check_report check_result;
+        // its check with a host's instance variables defined, by their names, while the program stands as it stood
+        struct named_check {
+            std::vector<std::string> names;
+            uint64_t surface = 0;
+            uint64_t union_epoch = 0;
+            check_report report;
+        };
+        std::vector<named_check> named_checks;
         uint64_t proof_epoch = UINT64_MAX;   // surface epoch the nodes' proofs were stamped at; UINT64_MAX = unproven
         bool autos_typed = false;            // the first proof pass types the auto slots
         bool proofs_deferred = false;        // the proof pass met a class the engine had not defined yet: re-stamp after an import defines one
@@ -1900,8 +1909,9 @@ struct engine::implementation {
             }
             if (!definition) {
                 const detail::plain_type_kind plain = plain_type_named(self, decls, generic);
+                const std::string_view written = detail::foreign_type_text(generic);
                 fail(plain != detail::plain_type_kind::none ? detail::no_type_arguments_text(generic, plain)
-                                                            : "unknown type '" + std::string(request.name) + "': no generic class '" + generic + "' is declared",
+                                                            : "unknown type '" + std::string(request.name) + "': no generic class '" + generic + "' is declared" + (written.empty() ? "" : "; " + std::string(written)),
                      plain == detail::plain_type_kind::none);
                 return;
             }
@@ -3040,6 +3050,7 @@ struct engine::implementation {
             entry.context_recorded = true;
             entry.stamp_loaded = false;
             entry.checked = true;
+            entry.named_checks.clear();
             entry.checked_epoch = check_surface_epoch_;
             entry.checked_union = program_union_epoch_;
         }
@@ -3328,17 +3339,34 @@ struct engine::implementation {
 
     // Per-call check with host instance variables: diagnostics only, never touches the
     // entry's stamps (proofs_t::leave).
-    check_report check_with_instance_vars(engine& self, const script_cache_entry& entry, const instance_variables& instanceVars) {
+    const check_report& check_with_instance_vars(engine& self, script_cache_entry& entry, const instance_variables& instanceVars) {
+        constexpr size_t k_kept = 8;
+        auto& kept = entry.named_checks;
+        std::erase_if(kept, [&](const auto& c) { return c.surface != check_surface_epoch_ || c.union_epoch != program_union_epoch_; });
+        for (const auto& c : kept) {
+            if (std::equal(c.names.begin(), c.names.end(), instanceVars.begin(), instanceVars.end(), [](const std::string& name, const auto& given) { return name == given.first; })) { return c.report; }
+        }
         std::vector<std::string> extra;
         extra.reserve(instanceVars.size());
         for (const auto& [name, value] : instanceVars) { extra.push_back(name); }
         detail::aggregate_source_view source(&entry.lowering);
         const detail::check_options o = program_check_options(detail::check_options::proofs_t::leave);
-        return detail::run_static_check(self, checked_declarations(entry), &extra, o);
+        check_report report = detail::run_static_check(self, checked_declarations(entry), &extra, o);
+        if (kept.size() == k_kept) { kept.clear(); }
+        return kept.emplace_back(std::move(extra), check_surface_epoch_, program_union_epoch_, std::move(report)).report;
     }
 
     // The one cache-hit execution tail (execute_file fast lane + the literal lane):
     // mirrors execute_source's hit path — prepare, static-check hook, execute_parsed.
+    // The entry of a text the program ran before and declares as it runs: a host that executes one text every frame goes straight to its run. Null: the full route
+    std::shared_ptr<script_cache_entry> text_run_last(const std::string& content) {
+        if (collector() || debugger_) { return nullptr; }
+        static const std::string path = "<script>";
+        if (!pooled_unit_keys_.empty() && pooled_unit_keys_.count(path)) { return nullptr; }
+        auto entry = find_cached_script(path, content);
+        return entry && entry->loaded_noted && entry->spliced_stamps.empty() && entry->generics.empty() ? entry : nullptr;
+    }
+
     script_value execute_cache_hit(engine& self, std::shared_ptr<script_cache_entry> held,
                                    const instance_variables& instanceVars, std::string_view source) {
         detail::load_phase_scope reporting(collector(), held->source_path, load_phase::other);
@@ -3912,7 +3940,7 @@ struct engine::implementation {
         }
         if (!entry.loaded_noted) { note_loaded_unit(held, source); }   // after the re-run test: noting numbers the unit
         detail::load_phase_scope running(collector(), entry.source_path, load_phase::run);
-        if (static_locals_used_) { detail::place_static_locals(entry.declarations, self, unit_of(entry, source)); }
+        if (static_locals_used_) { entry.keeps_statics |= detail::place_static_locals(entry.declarations, self, unit_of(entry, source)); }
         const uint32_t unit = unit_of(entry, source);
         script_value result = run_declaring(self, entry, unit, textual, [&] { return self.execute_parsed(entry.declarations, compiled_slot, instanceVars, unit, textual); });
         claim_unit_declarations(entry);
@@ -3950,6 +3978,14 @@ struct engine::implementation {
         bool replaced = false;   // another text of its path was stored after it
     };
     std::vector<script_cache_node> script_cache;
+    // A text that declares no name and keeps no static runs alike under another number: what the engine keeps by its number goes
+    // with its parse, so a host that builds a text for each call grows no table
+    void forget_text(const script_cache_node& node) {
+        const uint32_t unit = node.entry->unit;
+        if (unit == 0 || node.path != "<script>" || node.entry->keeps_statics || !declared_names_.forget(unit)) { return; }
+        unit_index_.erase(std::string("\n").append(node.source));
+        unit_runs_.erase(unit);
+    }
     // Room for one more: script_cache_max bounds what no program holds. A file the pools hold stays at its last text, however many
     // they are (a program is gathered whole before its first file runs, so one file evicted would have each parsed twice)
     void make_cache_room(const std::string& path) {
@@ -3961,6 +3997,7 @@ struct engine::implementation {
                 if (counted++ == 0 || script_cache[i].entry->last_used < script_cache[victim].entry->last_used) { victim = i; }
             }
             if (counted < script_cache_max) { return; }
+            forget_text(script_cache[victim]);
             script_cache[victim] = std::move(script_cache.back());
             script_cache.pop_back();
         }
@@ -4938,6 +4975,7 @@ struct engine::implementation {
     void write_jaibite_cache(engine& self, const std::filesystem::path& cacheFile, script_cache_entry& entry,
                              const std::string& sourcePath, const std::string& source) noexcept {
         if (!self.is_enabled(permissions::filesystem) || entry.cache_write_failed == cacheFile) { return; }
+        if (std::error_code none; jaibite_cache_directory_.empty() && !std::filesystem::is_directory(cacheFile.parent_path().parent_path(), none)) { return; }   // a source under a path that is no folder here
         std::filesystem::path temporary;
         try {
             uint32_t flags = 0;
@@ -5552,6 +5590,7 @@ void engine::note_static_field(class_definition* cls, uint64_t id) {
 }
 
 void engine::note_static_local_use() noexcept { impl->static_locals_used_ = true; }
+size_t engine::numbered_texts() const noexcept { return impl->unit_index_.size(); }
 
 void engine::note_static_local_site(variable_decl& decl, const std::string& place) {
     auto& storage = impl->static_locals_[place];
@@ -6618,6 +6657,7 @@ held_value engine::execute(const std::string& scriptContent) {
 }
 
 held_value engine::execute(const std::string& scriptContent, const instance_variables& instanceVars) {
+    if (auto entry = impl->text_run_last(scriptContent)) { return hold(impl->execute_cache_hit(*this, std::move(entry), instanceVars, scriptContent)); }
     return hold(execute_source(scriptContent, instanceVars, "<script>"));
 }
 
@@ -6746,8 +6786,7 @@ script_value engine::execute_source(const std::string& scriptContent, const inst
         if (instanceVars.empty()) {
             impl->gate_checked(rep, scriptContent, listing_name);
         } else {
-            // host-supplied instance variables are per-call: check fresh with those
-            // names defined instead of caching a result that depends on them
+            // the text checked with the host's instance variables defined: its verdict depends on their names
             impl->gate_checked(impl->check_with_instance_vars(*this, *cached, instanceVars), scriptContent, listing_name);
         }
         if (!include_scope.empty()) { impl->warn_scoped_enums(*this, *cached, sourcePath, include_scope); }
@@ -8064,7 +8103,9 @@ void engine::register_overload_impl(const std::string& name, size_t arity, scrip
     } else {
         // First registration of a single untyped function: keep it a plain global. A set is built
         // only if/when a second function of this name is registered.
-        impl->global_environment_->define(name, script_value::make_function(std::move(func), this));
+        const script_value plain = script_value::make_function(std::move(func), this);
+        impl->global_environment_->define(name, plain);
+        if (const void* target = says.direct.locate && arity == 0 ? says.direct.locate(plain.unchecked_as_function()) : nullptr) { add_host_direct(plain, 0, says.direct.invoke, target); }
         ++impl->definition_epoch_;
         impl->functionArities[name] = arity;
         settle_function_mark(name, mark);
@@ -9898,14 +9939,14 @@ bool engine::host_result_binding(uint64_t symbol, const void* function, script_v
 }
 
 void engine::add_host_direct(std::string_view name, size_t arity, host_direct_invoke invoke, const void* target) {
-    if (!invoke || arity == 0 || (arity > 8 && arity != host_direct_any_arity)) { return; }
+    if (!invoke || (arity > 8 && arity != host_direct_any_arity)) { return; }
     script_value* global = impl->global_environment_->get_value_ptr(impl->string_symbolizer_.intern(name));
     if (!global) { return; }
     add_host_direct(*global, arity, invoke, target);
 }
 
 void engine::add_host_direct(const script_value& function, size_t arity, host_direct_invoke invoke, const void* target) {
-    if (!invoke || arity == 0 || (arity > 8 && arity != host_direct_any_arity) || function.raw_storage_index() != script_value::TYPEID_FUNCTION) { return; }
+    if (!invoke || (arity > 8 && arity != host_direct_any_arity) || function.raw_storage_index() != script_value::TYPEID_FUNCTION) { return; }
     const void* identity = &function.unchecked_as_function();
     for (auto& row : impl->host_direct_rows_) {
         if (row.identity == identity) { row.invoke = invoke; row.target = target; row.arity = arity; return; }
@@ -10501,6 +10542,41 @@ void engine::report_script_warning(const std::string& a_message) {
     } else {
         std::cerr << "[jaiscript] warning: " << a_message << std::endl;
     }
+}
+
+detail::kept_function_call::kept_function_call(const held_value& a_function) : engine_(a_function.valid() ? a_function.get_engine() : nullptr) {
+    // the engine's teardown released the function: a callback the host kept past it never reaches the dead engine
+    if (!engine_) { throw runtime_error("Cannot call a script function after its engine was destroyed"); }
+    function_ = &a_function.deref();
+    if (!engine_access::parallel_region_active(*engine_)) {   // a region's threads count nothing they share, and the region holds it
+        hold_ = *function_;
+        function_ = &hold_;
+    }
+    engine_access::pin_run(*engine_);
+    execution_backend* const backend = engine_access::calling_backend(*engine_);
+    // no script runs: nothing to shelve, and a script function's own entry arms the budget
+    if (backend && (backend->is_executing() || !function_->unchecked_function_node().script)) {
+        backend->push_external_call_scope();
+        shelved_ = true;
+    }
+}
+
+detail::kept_function_call::~kept_function_call() {
+    if (shelved_) { engine_access::calling_backend(*engine_)->pop_external_call_scope(); }
+    engine_access::unpin_run(*engine_);
+}
+
+script_value detail::kept_function_call::operator()(script_value* args, size_t count) const {
+    const auto* const script = function_->unchecked_function_node().script;
+    struct call { const script_callable* payload; script_value* args; size_t count; } c{script ? &script->payload : nullptr, args, count};
+    auto result = script && script->eng && script->payload.kind != script_callable::kind_type::bound_method
+        ? engine_access::checked_host_entry(*script->eng, [](execution_backend& be, void* ctx) {
+              auto* cc = static_cast<call*>(ctx);
+              return be.call_from_host(*cc->payload, cc->args, cc->count);
+          }, &c)
+        : function_->unchecked_as_function()(std::vector<script_value>(args, args + count));
+    throw_script_callback_failure(engine_, result);
+    return std::move(result.value());
 }
 
 void engine::push_external_call_scope() {
@@ -13031,6 +13107,7 @@ void engine::clone_remap_types_and_asts(engine& target, detail::clone_context& c
         dst_entry->unit = src_entry->unit;
         dst_entry->names_text = src_entry->names_text;
         dst_entry->loaded_noted = src_entry->loaded_noted;
+        dst_entry->keeps_statics = src_entry->keeps_statics;
         dst_entry->from_bite = src_entry->from_bite;
         dst_entry->constants_gathered = false;
         dst_entry->checked = src_entry->checked;

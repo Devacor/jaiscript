@@ -55,7 +55,7 @@ project(my_game CXX)
 add_subdirectory(JaiScript)
 add_executable(my_game main.cpp)
 target_link_libraries(my_game PRIVATE JaiScript::jaiscript)</code></pre></div>
-<p>Without CMake, add the one file <code>JaiScript/source/jaiscript.cpp</code> (the whole library) to the project, put <code>JaiScript/include</code> on the include path and select C++20. Visual Studio also needs <code>/bigobj</code>; Xcode needs <code>-ffp-contract=off</code>, which keeps floating-point results identical across platforms. <a href="18-build-integration.html">Build integration</a> lists each setting, and <a href="21-visual-studio.html">Visual Studio, Step by Step</a> walks through it from a fresh install.</p>
+<p>Without CMake, add the one file <code>JaiScript/source/jaiscript.cpp</code> (the whole library) to the project, put <code>JaiScript/include</code> on the include path and select C++20. Visual Studio also needs <code>/bigobj</code>, and MSVC from a command line <code>/Zc:inline</code> too; Xcode needs <code>-ffp-contract=off</code>, which keeps floating-point results identical across platforms. <a href="18-build-integration.html">Build integration</a> lists each setting, and <a href="21-visual-studio.html">Visual Studio, Step by Step</a> walks through it from a fresh install.</p>
 <h2 id="run-a-script">2. Run a script and read the result<a class="hlink" href="#run-a-script" aria-label="link">&#8203;</a></h2>
 <p><code>jai::engine::make()</code> returns a <code>std::shared_ptr&lt;jai::engine&gt;</code>. <code>execute()</code> runs source text and returns the value of its last expression, which <code>as_int()</code>, <code>as_float()</code>, <code>as_string()</code>, <code>as_bool()</code> or <code>as&lt;T&gt;()</code> converts:</p>
 <div class="codeblock cb-cpp" data-sample="quickstart-run"><span class="cb-label">C++ &mdash; main.cpp</span><pre><code class="lang-cpp">#include &lt;jaiscript/core/engine.hpp&gt;
@@ -127,6 +127,7 @@ auto damage = jai::convert_script_function&lt;int64_t(int64_t)&gt;(fn);   // or 
 std::cout &lt;&lt; &quot;damage(10) = &quot; &lt;&lt; damage(10) &lt;&lt; &quot;\n&quot;;</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">damage_for(4) = 12
 damage(10) = 30</code></pre></div>
+<p>A function the host keeps, in either form, stays the one it looked up: after a <a href="07-hot-reload.html">hot reload</a> it still runs the old body. A script function that calls it by name runs the new one, so keep that instead (<code>int host_damage(int level) { return damage_for(level); }</code>), or look the function up again after a reload.</p>
 <h2 id="hot-reload-loop">5. A hot-reload frame loop<a class="hlink" href="#hot-reload-loop" aria-label="link">&#8203;</a></h2>
 <p>Put the rules in a module, and call a script function every frame that reaches the <code>import</code>. When the module&#x27;s file changes, the next call re-runs it and the new functions apply from then on. The sample writes its two files, then saves an edit to <code>rules.jai</code> between frames 2 and 3, as an editor would:</p>
 <div class="codeblock cb-cpp" data-sample="quickstart-reload"><span class="cb-label">C++</span><pre><code class="lang-cpp">namespace fs = std::filesystem;

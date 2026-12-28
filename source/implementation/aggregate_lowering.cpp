@@ -1810,8 +1810,10 @@ private:
 		const int cand = cand_of(part ? part->object.get() : a.get());
 		if (cand < 0) return expr(a, ctx, true);
 		const candidate& c = cands_[static_cast<size_t>(cand)];
+		const int comp = part ? math::component_of(c.kind, part->member) : -1;
+		if (part && comp < 0) return expr(a, ctx, true);   // letters of several read a new vector
 		expression_ptr result = rebox_cand(c, a->location);
-		static_cast<call_expr&>(*result).split_local = static_cast<uint8_t>(part ? 2 + math::component_of(c.kind, part->member) : 1);
+		static_cast<call_expr&>(*result).split_local = static_cast<uint8_t>(part ? 2 + comp : 1);
 		result->const_argument = a->const_argument;
 		return result;
 	}
@@ -2552,18 +2554,8 @@ private:
 			if (cand < 0) return false;
 			candidate& c = cands_[static_cast<size_t>(cand)];
 			const int comp = math::component_of(c.kind, m->member);
-			if (comp < 0) {   // no such component: the boxed store's text, on a rebuilt value
-				stmt_ctx ctx;
-				auto copy = std::make_shared<assignment_expr>(*a);
-				auto mc = std::make_shared<member_expr>(*m);
-				mc->object = rebox_cand(c, loc);
-				copy->target = mc;
-				copy->value = expr(a->value, ctx);
-				out.push_back(std::make_shared<expression_decl>(loc, copy));
-				return true;
-			}
-			if (compound && has_store(a->value.get())) {
-				// the right side stores first (C++17): run the source slot's compound store on a rebuilt value
+			if (comp < 0 || (compound && has_store(a->value.get()))) {
+				// no one component, whose text names the source, or a right side that stores first (C++17): the source slot's store on a rebuilt value
 				c.needs_box = true;
 				stmt_ctx ctx;
 				out.push_back(store(source_ident(c, loc), rebox_cand(c, loc), loc));

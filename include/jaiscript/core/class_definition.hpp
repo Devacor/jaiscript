@@ -1424,6 +1424,13 @@ public:
     // this class" test for the bare-name ladder (detail/member_scope.hpp)
     void register_property_getter(uint64_t field_id, uint64_t getter_id);
 
+    // What a script's to_json and to_binary leave out, as the C++ archives do: a property bound with transient_property, and a
+    // declared one (JAI_PROPERTY) whose object says so; the lookup answers nullopt for a name the object declares no property for
+    void register_property_transient(uint64_t getter_id);
+    using declared_property_saved = std::function<std::optional<bool>(const script_value& object, const std::string& name)>;
+    void set_declared_property_saved(declared_property_saved lookup);
+    bool saves_property(const script_value& object, const std::string& name, uint64_t getter_id) const;
+
     inline uint64_t get_property_getter_id(uint64_t field_id) const;
 
     // Member-pointer property whose type the cpp_bound box decodes: the address a
@@ -1647,6 +1654,22 @@ public:
 
     bool has_copy_function() const {
         return copy_function_ != nullptr;
+    }
+
+    // How a rollback puts back the C++ object of a value class the library binds (random, pair): the state it copies aside, and the script
+    // values the object holds, captured as fields are. A host's class has none: its C++ fields stay as they are
+    struct rollback_rule {
+        std::shared_ptr<void> (*copy)(const void* object) = nullptr;
+        void (*restore)(void* object, void* copied) = nullptr;
+        script_value* (*cell)(void* object, size_t index) = nullptr;   // null past the last
+        size_t (*bytes)(const void* object) = nullptr;
+    };
+    void set_rollback_rule(const rollback_rule* rule) noexcept { rollback_rule_ = rule; }
+    // A script class built on one of them goes by its C++ base's
+    const rollback_rule* get_rollback_rule() const {
+        if (!is_script_class()) { return rollback_rule_; }
+        const auto base = find_cpp_base_class();
+        return base ? base->rollback_rule_ : nullptr;
     }
 
     // 'nocopy class': instances refuse by-value copies, like a deleted C++ copy constructor.
@@ -1906,6 +1929,8 @@ private:
     std::unordered_map<uint64_t, uint64_t> property_setter_ids_;
     std::unordered_map<uint64_t, uint64_t> property_getter_ids_;
     std::unordered_set<uint64_t> read_only_property_ids_;
+    std::unordered_set<uint64_t> transient_getter_ids_;
+    declared_property_saved declared_property_saved_;
     std::unordered_map<uint64_t, cpp_member_accessor> property_member_accessors_;
     std::unordered_map<uint64_t, std::shared_ptr<const detail::host_member_lane>> host_member_lanes_;
     bool cpp_polymorphic_ = false;
@@ -1939,6 +1964,7 @@ private:
     archive_form_function archive_form_ = nullptr;
 
     copy_function copy_function_;
+    const rollback_rule* rollback_rule_ = nullptr;
     bool nocopy_ = false;
     parallel_mark construction_mark_ = parallel_mark::parallel;
     bool clone_function_registered_ = false;   // engine_ holds an engine_clone_function for this class

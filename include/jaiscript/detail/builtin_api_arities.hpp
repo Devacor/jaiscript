@@ -202,7 +202,7 @@ namespace jai::detail {
 		uint8_t shapes[BUILTIN_SHAPE_SLOTS];
 	};
 
-	inline constexpr std::array<BuiltinFunctionShape, 75> MATH_FUNCTION_SHAPES{{
+	inline constexpr std::array<BuiltinFunctionShape, 80> MATH_FUNCTION_SHAPES{{
 		{"abs", 1, 1, {33, 33, 33, 33, 33, 33}},
 		{"angle", 1, 1, {32, 32, 32, 32, 32, 32}},
 		{"angle_between", 2, 2, {32, 32, 32, 32, 32, 32}},
@@ -211,7 +211,12 @@ namespace jai::detail {
 		{"clamp", 3, 3, {33, 33, 33, 33, 33, 33}},
 		{"color", 0, 0, {255, 255, 255, 255, 255, 255}},
 		{"color", 1, 1, {32, 32, 32, 32, 32, 32}},
+		{"color", 1, 2, {32, 1, 1, 1, 1, 1}},
 		{"color", 3, 4, {1, 1, 1, 1, 1, 1}},
+		{"color3", 0, 0, {255, 255, 255, 255, 255, 255}},
+		{"color3", 1, 1, {32, 32, 32, 32, 32, 32}},
+		{"color3", 2, 2, {32, 1, 1, 1, 1, 1}},
+		{"color3", 2, 3, {1, 1, 1, 1, 1, 1}},
 		{"cos", 1, 1, {1, 1, 1, 1, 1, 1}},
 		{"cross", 2, 2, {32, 32, 32, 32, 32, 32}},
 		{"degrees_to_radians", 1, 1, {1, 1, 1, 1, 1, 1}},
@@ -626,7 +631,7 @@ namespace jai::detail {
 
 	// The builtins a debugger's watch may call: every catalog entry of the name only reads, copies, builds or converts (a callback it
 	// takes is the watch's own code, or script the watch refuses as it runs). Functions by qualified name, methods by name.
-	inline constexpr std::array<std::string_view, 214> BUILTIN_OBSERVING_FUNCTIONS{{
+	inline constexpr std::array<std::string_view, 215> BUILTIN_OBSERVING_FUNCTIONS{{
 		"array::append",
 		"array::concat",
 		"array::fill",
@@ -691,6 +696,7 @@ namespace jai::detail {
 		"math::ceil",
 		"math::clamp",
 		"math::color",
+		"math::color3",
 		"math::cos",
 		"math::cosh",
 		"math::cross",

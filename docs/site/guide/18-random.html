@@ -49,7 +49,7 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <p>Randomness is a value you own: a <code>random</code> object holds one generator, and nothing else in the program can move it. There is no hidden global stream, as there is with C&#x27;s <code>rand</code>.</p>
 <ul>
 <li>A seeded <code>random</code> draws the same numbers on every platform, compiler and backend: what replays, tests and rollback netcode need. Unseeded, it starts from 32 bytes of the operating system&#x27;s secure generator, so every run differs.</li>
-<li>A <code>random</code> is a value like <code>int</code>: a copy holds the same state and replays the same draws, so a snapshot is an assignment and a rollback is another.</li>
+<li>A <code>random</code> is a value like <code>int</code>: a copy holds the same state and replays the same draws. A <a href="../embedding/23-snapshot-and-clone.html#what-is-isolated-and-boundaries">rollback</a> takes it back with the rest of the program, so replayed frames draw the same numbers.</li>
 <li>Secrets (tokens, keys, salts, passwords) come from <a href="#crypto"><code>crypto::</code></a>, which can never be seeded.</li>
 </ul>
 <h2 id="a-generator-you-own">A generator you own<a class="hlink" href="#a-generator-you-own" aria-label="link">&#8203;</a></h2>

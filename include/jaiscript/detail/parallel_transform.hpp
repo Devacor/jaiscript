@@ -820,7 +820,7 @@ namespace jai::detail {
         for (size_t slot = 0; slot < 64; ++slot) {
             if ((held.slots >> slot) & 1u) { own(slot); }
         }
-        for (const uint32_t slot : held.far) { own(slot); }
+        for (const uint32_t slot : held.far_slots) { own(slot); }
     }
 
     // Read-only by-value local elision: a function's `T x = lvalue;` declarations whose proof (the parameter proof's walk

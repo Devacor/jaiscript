@@ -357,7 +357,7 @@ protected:
     // load restores storage, so an accessor the script declared never stands between a save and its load), hybrids
     // (inherited C++ properties chain through the C++ base); an accessor with no field saves what its getter answers.
     // A script-declared accessor's error and a host exception leave the archive; a host property that cannot read
-    // stays out. False when a getter threw into the backend: the in-flight exception leaves the archive.
+    // stays out, and so does a transient one. False when a getter threw into the backend: the in-flight exception leaves the archive.
     template <class ClassDef, class Emit>
     bool for_each_serialized_property(const script_value& value, const ClassDef& class_def, engine* eng, Emit&& emit) {
         const strong_ptr<class_instance> instance = serialized_instance_of(value);
@@ -395,7 +395,7 @@ protected:
             }
             uint64_t getter_id = detail::engine_access::symbolize(*eng, "_get_" + prop_name);
             auto getter = class_def->get_method(getter_id);
-            if (getter.type() != script_value_type::jai_function_type) { continue; }
+            if (getter.type() != script_value_type::jai_function_type || !class_def->saves_property(value, prop_name, getter_id)) { continue; }
             std::vector<script_value> args = {value};
             auto result = getter.as_function()(args);
             if (!result) {

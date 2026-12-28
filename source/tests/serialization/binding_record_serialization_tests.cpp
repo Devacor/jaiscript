@@ -165,6 +165,26 @@ struct Ranger : jai::property_owner<Ranger, Scout> {
 	}
 };
 
+// Each way to leave a property out of a save
+struct Cached : jai::property_owner<Cached> {
+	JAI_PROPERTY((int), hp, 1);
+	JAI_TRANSIENT_PROPERTY((int), declared, 2);
+	JAI_OBSERVABLE_PROPERTY((int), watched, 3);
+	int member = 4;
+	int accessor = 5;
+	int getAccessor() const { return accessor; }
+	void setAccessor(int a_value) { accessor = a_value; }
+	static void jai_auto_bind(jai::dynamic_binder<Cached>& a_builder) {
+		a_builder.constructor<>().transient_property("member", &Cached::member).transient_property("accessor", &Cached::getAccessor, &Cached::setAccessor);
+	}
+};
+struct CachedChild : jai::property_owner<CachedChild, Cached> {
+	JAI_PROPERTY((int), rank, 6);
+	static void jai_auto_bind(jai::dynamic_binder<CachedChild>& a_builder) { a_builder.constructor<>(); }
+};
+struct Loose { int hp = 1; int shake = 2; };
+struct LooseChild : Loose { int rank = 3; };
+
 struct Registered {
 	virtual ~Registered() = default;
 	int level = 1;
@@ -438,6 +458,39 @@ public:
 			check_eq((int64_t)8, eng->execute("var h = Healed(); h.hp = 4; from_json(to_json(h)).doubled").as_int(), "a hook without the version, in script");
 		});
 
+		test("a_scripts_save_leaves_out_what_a_cpp_save_leaves_out", [this]() {
+			using namespace binding_record_types;
+			auto eng = make_engine();
+			bind_all(*eng);
+			dynamic_binder<Loose>(*eng, "Loose").constructor<>().property("hp", &Loose::hp).transient_property("shake", &Loose::shake).build();
+			dynamic_binder<LooseChild>(*eng, "LooseChild").constructor<>().base_class<Loose>().property("rank", &LooseChild::rank).build();
+			auto saved = [&](const std::string& a_text) { return eng->execute(a_text).to_string(); };
+			check_eq(std::string("{\"$type\":\"Cached\",\"$val\":{\"hp\":1,\"watched\":3}}"), saved("to_json(Cached())"));
+			check_eq(std::string("{\"$type\":\"CachedChild\",\"$val\":{\"hp\":1,\"watched\":3,\"rank\":6}}"), saved("to_json(CachedChild())"));
+			check_eq(std::string("{\"$type\":\"Loose\",\"$val\":{\"hp\":1}}"), saved("to_json(Loose())"));
+			check_eq(std::string("{\"$type\":\"LooseChild\",\"$val\":{\"hp\":1,\"rank\":3}}"), saved("to_json(LooseChild())"));
+			check_eq(std::string("[{\"$type\":\"Loose\",\"$val\":{\"hp\":1}}]"), saved("to_json([Loose()])"), "inside an array");
+
+			eng->execute("class Mine : Cached { int extra = 9; } class Held : Loose { int extra = 9; }");
+			for (const char* made : {"to_json(Mine())", "to_json(Held())"}) {
+				const std::string text = saved(made);
+				check(text.find("extra") != std::string::npos && text.find("hp") != std::string::npos, text);
+				for (const char* out : {"declared", "member", "accessor", "shake"}) { check(text.find(out) == std::string::npos, text); }
+			}
+
+			auto one = std::make_shared<Cached>();
+			one->hp.set_transient();
+			eng->add_global("one", eng->make_object(one));
+			check(saved("to_json(one)").find("hp") == std::string::npos, "one object's own mark");
+			check(to_json(*eng, *one, 0).find("hp") == std::string::npos, "the C++ save says the same");
+
+			for (const char* route : {"from_json(to_json(a))", "from_binary(to_binary(a))"}) {
+				check_eq(std::string("7 2 8 4 5"), saved(std::string("var a = Cached(); a.hp = 7; a.declared = 70; a.watched = 8; a.member = 70; a.accessor = 70; var b = ") + route +
+					"; to_string(b.hp) + \" \" + to_string(b.declared) + \" \" + to_string(b.watched) + \" \" + to_string(b.member) + \" \" + to_string(b.accessor)"), route);
+			}
+			check_eq(std::string("70 9"), saved("Loose c; c.shake = 70; c.hp = 9; Loose d = c; c.shake = 1; to_string(d.shake) + \" \" + to_string(d.hp)"), "a copy keeps it");
+		});
+
 		test("script_values_holding_bound_objects_round_trip", [this]() {
 			auto eng = make_engine();
 			bind_all(*eng);
@@ -458,7 +511,7 @@ public:
 				var all = [box, other];
 			)");
 			check_eq(std::string("{\"$type\":\"Rich\",\"$val\":{\"list\":[1,2,5],\"bag\":{\"a\":1},\"first\":{\"$id\":1,\"$type\":\"Item\",\"$val\":{\"weight\":8}},"
-				"\"second\":{\"$id\":1},\"pos\":{\"$type\":\"Pos\",\"$val\":{\"x\":7.0,\"y\":2.0}},\"mood\":0,\"cache\":5,\"fixed\":9,\"secret\":11,\"area\":42}}"),
+				"\"second\":{\"$id\":1},\"pos\":{\"$type\":\"Pos\",\"$val\":{\"x\":7.0,\"y\":2.0}},\"mood\":0,\"fixed\":9,\"secret\":11,\"area\":42}}"),
 				eng->execute("to_json(box.rich)").to_string());
 			for (const char* load : {"from_json(to_json(all))", "from_binary(to_binary(all))"}) {
 				eng->execute(std::string("var back = ") + load + ";");

@@ -309,7 +309,7 @@ Bugs and questions: [github.com/Devacor/jaiscript/issues](https://github.com/Dev
 
 ## Status
 
-JaiScript 0.8 beta, released 26 December 2026. The language, the embedding API and the `.jaibite` format are
+JaiScript 0.8 beta, released 28 December 2026. The language, the embedding API and the `.jaibite` format are
 complete. Beta means the C++ API may still change between minor versions;
 [`docs/site/stability.html`](docs/site/stability.html) lists what is settled and what may change
 before 1.0.

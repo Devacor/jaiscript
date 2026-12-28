@@ -5,6 +5,7 @@
 #include <jaiscript/core/script_namespace.hpp>
 #include <jaiscript/detail/container_enforce.hpp>
 #include <jaiscript/detail/map_entry_binding.hpp>
+#include <jaiscript/detail/rollback_rules.hpp>
 #include <jaiscript/detail/value_locals.hpp>
 
 namespace jai {
@@ -45,6 +46,14 @@ namespace stdlib {
         }
     };
 
+    namespace {
+    script_value* pair_half(void* a_pair, size_t a_index) {
+        auto* halves = static_cast<script_pair*>(a_pair);
+        return a_index == 0 ? &halves->first : a_index == 1 ? &halves->second : nullptr;
+    }
+    constexpr class_definition::rollback_rule k_pair_rollback {nullptr, nullptr, &pair_half, nullptr};
+    }
+
     void register_container_types(engine& eng) {
         detail::engine_access::library_names own_names(eng);
         dynamic_binder<script_pair>(eng, "pair")
@@ -53,6 +62,7 @@ namespace stdlib {
             .property("first", &script_pair::first)
             .property("second", &script_pair::second)
             .build();
+        detail::set_rollback_rule(eng, "pair", k_pair_rollback);
     }
 
 } // namespace stdlib

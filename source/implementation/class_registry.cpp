@@ -3152,7 +3152,23 @@ void class_definition::register_property_read_only(uint64_t field_id) {
 
 void class_definition::register_property_getter(uint64_t field_id, uint64_t getter_id) {
     property_getter_ids_[field_id] = getter_id;
+    transient_getter_ids_.erase(getter_id);
     bump_field_shape_epoch();
+}
+
+void class_definition::register_property_transient(uint64_t getter_id) { transient_getter_ids_.insert(getter_id); }
+
+void class_definition::set_declared_property_saved(declared_property_saved lookup) { declared_property_saved_ = std::move(lookup); }
+
+bool class_definition::saves_property(const script_value& object, const std::string& name, uint64_t getter_id) const {
+    if (declared_property_saved_) {
+        if (const std::optional<bool> saved = declared_property_saved_(object, name)) { return *saved; }
+    }
+    if (methods_.contains(getter_id)) { return !transient_getter_ids_.contains(getter_id); }
+    for (const auto& parent : parent_classes_) {
+        if (parent && parent->defines_method(getter_id)) { return parent->saves_property(object, name, getter_id); }
+    }
+    return !cpp_base_class_ || cpp_base_class_->saves_property(object, name, getter_id);
 }
 
 void class_definition::register_property_member(uint64_t field_id, cpp_member_accessor accessor) {

@@ -4139,10 +4139,11 @@ bool vm_compiler::reference_slot_operand(const expression* e) {
 	return plain == callable_.plain_refs.end() || plain->second != id->symbol_id;
 }
 
-// A store to a math component name on an identifier base records the identifier's slot operand for the member node, so a
+// A store to a math component name, or to letters of several (whose error names the variable), on an identifier base records the identifier's slot operand for the member node, so a
 // component store on a math value resolves the variable it names (chunk::component_base_slots)
 void vm_compiler::note_component_base(uint32_t node, const member_expr* m) {
-	if (m->is_static || !m->object || m->object->get_type() != node_type::identifier_expr || !detail::math::any_component_name(m->member)) return;
+	if (m->is_static || !m->object || m->object->get_type() != node_type::identifier_expr) return;
+	if (!detail::math::any_component_name(m->member) && detail::math::letters_of(script_value_type::jai_vec4_type, m->member).count == 0) return;
 	auto* id = static_cast<identifier_expr*>(m->object.get());
 	const uint32_t slot = id->binding.global_qualified ? k_invalid_u32 : identifier_slot_operand(id);
 	for (auto& entry : chunk_->component_base_slots) {
@@ -6302,15 +6303,6 @@ namespace {
 		return !t->is_enum && (bt == script_value_type::jai_int_type || bt == script_value_type::jai_float_type || bt == script_value_type::jai_bool_type || bt == script_value_type::jai_char_type);
 	}
 	bool class_value_type(const type_info* t) { return t && t->base_type == script_value_type::jai_object_type && !t->is_enum && !t->type_name.empty(); }
-	size_t scalar_storage_of(script_value_type bt) {
-		switch (bt) {
-		case script_value_type::jai_int_type: return script_value::TYPEID_INT;
-		case script_value_type::jai_float_type: return script_value::TYPEID_FLOAT;
-		case script_value_type::jai_bool_type: return script_value::TYPEID_BOOL;
-		case script_value_type::jai_char_type: return script_value::TYPEID_CHAR;
-		default: return script_value::TYPEID_NULL;
-		}
-	}
 }
 
 // The stores a constructor makes, its initializer list's and then its body's, when it only gives its class's fields its parameters: a plain

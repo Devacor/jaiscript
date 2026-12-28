@@ -56,7 +56,7 @@ public:
     }
 };
 
-class Player : public property_owner<Player> {
+class StaticPlayer : public property_owner<StaticPlayer> {
 public:
     JAI_PROPERTY((std::string), username, "player");
     JAI_PROPERTY((int), level, 1);
@@ -65,7 +65,7 @@ public:
     // Custom data NOT managed by JAI_PROPERTY
     int session_id = 0;  // Transient, not serialized
 
-    Player() = default;
+    StaticPlayer() = default;
 
     void add_experience(int amount) {
         experience = experience.get() + amount;
@@ -203,7 +203,7 @@ public:
         });
 
         test("composable_save_load_property_owner", [this]() {
-            Player p1;
+            StaticPlayer p1;
             p1.username = "TestUser";
             p1.level = 5;
             p1.experience = 250;
@@ -212,14 +212,14 @@ public:
             std::vector<uint8_t> buffer;
             {
                 serialization::binary_archive_writer ar(buffer);
-                ar.begin_object("Player", 1);
+                ar.begin_object("StaticPlayer", 1);
                 p1.save(ar);
                 ar.end_object();
             }
 
             // binary_archive_reader needs an engine
             auto eng = make_engine();
-            Player p2;
+            StaticPlayer p2;
             {
                 serialization::binary_archive_reader ar(buffer, eng.get());
                 std::string type_name;
@@ -238,13 +238,13 @@ public:
         test("composable_methods_update_properties", [this]() {
             auto eng = make_engine();
 
-            dynamic_binder<Player>(*eng, "Player")
+            dynamic_binder<StaticPlayer>(*eng, "StaticPlayer")
                 .constructor<>()
-                .method("add_experience", &Player::add_experience)
-                .method("level_up_threshold", &Player::level_up_threshold)
+                .method("add_experience", &StaticPlayer::add_experience)
+                .method("level_up_threshold", &StaticPlayer::level_up_threshold)
                 .build();
 
-            auto cpp_player = std::make_shared<Player>();
+            auto cpp_player = std::make_shared<StaticPlayer>();
             cpp_player->level = 1;
             cpp_player->experience = 0;
             eng->add_global("player", eng->make_object(cpp_player));
@@ -318,7 +318,7 @@ public:
 
         test("is_property_owner_detection", [this]() {
             check(property_serialization::is_property_owner_v<Entity>, "Entity is property_owner");
-            check(property_serialization::is_property_owner_v<Player>, "Player is property_owner");
+            check(property_serialization::is_property_owner_v<StaticPlayer>, "StaticPlayer is property_owner");
             check(!property_serialization::is_property_owner_v<Vector2D>, "Vector2D is NOT property_owner");
             check(!property_serialization::is_property_owner_v<GameConfig>, "GameConfig is NOT property_owner");
             check(!property_serialization::is_property_owner_v<int>, "int is NOT property_owner");
@@ -417,18 +417,18 @@ public:
                 .method("status", &Entity::status)
                 .build();
 
-            dynamic_binder<Player>(*eng, "Player")
+            dynamic_binder<StaticPlayer>(*eng, "StaticPlayer")
                 .constructor<>()
-                .method("level_up_threshold", &Player::level_up_threshold)
+                .method("level_up_threshold", &StaticPlayer::level_up_threshold)
                 .build();
 
             eng->execute(R"(
                 auto entity = Entity(1, "Test");
-                auto player = Player();
+                auto player = StaticPlayer();
             )");
 
             check_eq(eng->execute("entity.status()").as<std::string>(), "healthy", "Entity works");
-            check_eq(eng->execute("player.level_up_threshold()").as<int>(), 100, "Player works");
+            check_eq(eng->execute("player.level_up_threshold()").as<int>(), 100, "StaticPlayer works");
         });
     }
 };

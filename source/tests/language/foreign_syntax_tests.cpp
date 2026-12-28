@@ -41,6 +41,17 @@ public:
 				{"long a = 1;", foreign_word_text(foreign_word::long_type)},
 				{"long long a = 1;", foreign_word_text(foreign_word::long_type)},
 				{"short a = 1;", foreign_word_text(foreign_word::short_type)},
+				{"class A {} class B : public A { }", foreign_word_text(foreign_word::base_access)},
+				{"class A {} class C {} class B : A, protected C { int n = 1; }", foreign_word_text(foreign_word::base_access)},
+				{"class A {} class B : virtual A { }", foreign_word_text(foreign_word::base_access)},
+				{"class A {} class B : virtual public A { int n = 1; } B b; b.n;", foreign_word_text(foreign_word::base_access)},
+				{"enum class E { a, b }", foreign_word_text(foreign_word::enum_class)},
+				{"enum class E { a, b }; E e = E::b;", foreign_word_text(foreign_word::enum_class)},
+				{"array<int> a = {1, 2, 3};", foreign_word_text(foreign_word::brace_array)},
+				{"array<string> a = {\"x\", \"y\"};", foreign_word_text(foreign_word::brace_array)},
+				{"size_t n;", "unknown type 'size_t'; write int"},
+				{"vector<int> v;", "unknown type 'vector<int>': no generic class 'vector' is declared; write array<T>"},
+				{"unordered_map<string, int> m;", "no generic class 'unordered_map' is declared; write map<K, V>"},
 				{"std::vector<int> v;", foreign_word_text(foreign_word::std_namespace)},
 				{"std::string s = \"x\";", foreign_word_text(foreign_word::std_namespace)},
 				{"std::cout << 1;", foreign_word_text(foreign_word::std_namespace)},
@@ -117,7 +128,21 @@ public:
 			check_eq((int64_t)2, e->execute("string s = \"x\"; int n = 0; if (!s.empty()) { n = 2; } n;").as_int());
 		});
 
+		test("a_comma_may_follow_the_last_element_or_entry", [this]() {
+			auto e = make_engine();
+			check_eq((int64_t)6, e->execute("array<int> a = [1, 2, 3,]; a[0] + a[1] + a[2];").as_int());
+			check_eq((int64_t)1, e->execute("int x = 4; auto one = [x,]; one.size();").as_int(), "one name and a comma is an array");
+			check_eq((int64_t)203, e->execute("map<string, int> m = {\"a\": 1, b: 2,}; map<int, int> n = {{1, 2}, {3, 4},}; m.size() * 100 + m[\"a\"] + n[1];").as_int());
+			check_eq((int64_t)4, e->execute("var deep = [[1, 2,], [3,],]; deep.size() * deep[0].size();").as_int());
+			for (const char* twice : { "var a = [1,,];", "var a = [,];", "var m = {\"a\": 1,,};", "var m = {,};" }) {
+				bool refused = false;
+				try { e->execute(twice); } catch (const std::exception&) { refused = true; }
+				check(refused, twice);
+			}
+		});
+
 		test("the_words_stay_ordinary_names", [this]() {
+			check_eq((int64_t)5, make_engine()->execute("class vector<T> { T held; } class size_t { int n = 5; } vector<int> v; size_t s; s.n + v.held;").as_int());
 			auto e = make_engine();
 			check_eq((int64_t)10, e->execute(
 				"int a = 2; int b = 3; int struct = 1; int typedef = 1; int unsigned = 1; int long = 1; int short = 1;\n"

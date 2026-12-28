@@ -239,6 +239,9 @@ ZIP.</td></tr>
 <code>LNK1120</code></td><td><code>jaiscript.cpp</code> is not in the project, or MyGame has no reference to JaiScriptLib (A3).</td></tr>
 <tr><td><code>C1128: number of sections exceeded object file format limit: compile with /bigobj</code></td><td>Add
 <code>/bigobj</code> to the project that holds <code>jaiscript.cpp</code> (A3).</td></tr>
+<tr><td><code>C4737: Unable to perform required tail call</code></td><td>Set C/C++ &rarr; Language &rarr; Remove
+unreferenced code and data to <strong>Yes (/Zc:inline)</strong>, a new project's default, in the project that holds
+<code>jaiscript.cpp</code>.</td></tr>
 <tr><td><code>C7525: inline variables require at least &#x27;/std:c++17&#x27;</code>, or <code>C2039: &#x27;same_as&#x27;:
 is not a member of &#x27;std&#x27;</code></td><td>The language standard is below C++20 (A3).</td></tr>
 <tr><td><code>C1010: unexpected end of file while looking for precompiled header</code></td><td>Your project uses

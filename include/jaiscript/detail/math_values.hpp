@@ -90,14 +90,14 @@ namespace jai::detail::math {
 	}
 
 	// ---- components ---------------------------------------------------------------------------------------------
-	// A member name's component slot, whatever the kind: x / width 0, y / height 1, z / depth 2, w 3; -1 names none
+	// A member name's component slot, whatever the kind: x / r / width 0, y / g / height 1, z / b / depth 2, w / a 3; -1 names none
 	inline int component_slot(std::string_view name) noexcept {
 		if (name.size() == 1) {
 			switch (name[0]) {
-				case 'x': return 0;
-				case 'y': return 1;
-				case 'z': return 2;
-				case 'w': return 3;
+				case 'x': case 'r': return 0;
+				case 'y': case 'g': return 1;
+				case 'z': case 'b': return 2;
+				case 'w': case 'a': return 3;
 				default: return -1;
 			}
 		}
@@ -106,23 +106,32 @@ namespace jai::detail::math {
 		if (name == "depth") return 2;
 		return -1;
 	}
+	inline bool channel_letter(char c) noexcept { return c == 'r' || c == 'g' || c == 'b' || c == 'a'; }
 	inline int component_of(vk k, std::string_view name) noexcept {
-		if (is_color(k)) {   // a color's channels are r, g, b, a
-			if (name.size() != 1) return -1;
-			switch (name[0]) {
-				case 'r': return 0;
-				case 'g': return 1;
-				case 'b': return 2;
-				case 'a': return 3;
-				default: return -1;
-			}
-		}
+		if (is_color(k) && (name.size() != 1 || !channel_letter(name[0]))) return -1;   // a color's channels are r, g, b, a
 		const int c = component_slot(name);
 		return (c >= 0 && static_cast<size_t>(c) < dims(k)) ? c : -1;
 	}
 	// A name some kind reads as a component (a vector's or a color's)
-	inline bool any_component_name(std::string_view name) noexcept {
-		return component_slot(name) >= 0 || component_of(vk::jai_color_type, name) >= 0;
+	inline bool any_component_name(std::string_view name) noexcept { return component_slot(name) >= 0; }
+	// Two to four component letters in any order, a letter repeating as it likes, all of x y z w or all of r g b a (v.xz, c.bgr): the kind
+	// of the new vector they read and the component behind each. count 0: no such word on the kind; count without a kind: no type holds them
+	struct letters {
+		vk kind = vk::jai_invalid_type;
+		size_t count = 0;
+		uint8_t at[k_max_dims] = {0, 0, 0, 0};
+	};
+	inline letters letters_of(vk k, std::string_view name) noexcept {
+		letters result;
+		if (name.size() < 2 || name.size() > k_max_dims) return result;
+		for (size_t i = 0; i < name.size(); ++i) {
+			const int c = component_of(k, name.substr(i, 1));
+			if (c < 0 || channel_letter(name[i]) != channel_letter(name[0])) return letters{};
+			result.at[i] = static_cast<uint8_t>(c);
+		}
+		result.count = name.size();
+		result.kind = is_color(k) && result.count == k_max_dims ? k : family_kind(integral(k), result.count);
+		return result;
 	}
 	// The canonical component name (the archives' keys)
 	inline const char* component_name(vk k, size_t c) noexcept {
@@ -130,14 +139,15 @@ namespace jai::detail::math {
 		static constexpr const char* const color_names[4] = {"r", "g", "b", "a"};
 		return is_color(k) ? color_names[c] : vec_names[c];
 	}
-	inline const char* no_member_text(vk k) noexcept {
+	inline const char* no_member_text(vk k, std::string_view name) noexcept {
+		const bool four = letters_of(k, name).count == k_max_dims;   // the word an ivec has no type for
 		switch (k) {
 			case vk::jai_vec2_type: return "math::vec2 has no member '{0}'";
 			case vk::jai_vec3_type: return "math::vec3 has no member '{0}'";
 			case vk::jai_vec4_type: return "math::vec4 has no member '{0}'";
 			case vk::jai_color_type: return "math::color has no member '{0}'";
-			case vk::jai_ivec2_type: return "math::ivec2 has no member '{0}'";
-			default: return "math::ivec3 has no member '{0}'";
+			case vk::jai_ivec2_type: return four ? "math::ivec2 has no member '{0}': there is no math::ivec4" : "math::ivec2 has no member '{0}'";
+			default: return four ? "math::ivec3 has no member '{0}': there is no math::ivec4" : "math::ivec3 has no member '{0}'";
 		}
 	}
 
@@ -155,6 +165,21 @@ namespace jai::detail::math {
 	inline script_value component_value(const script_value& v, size_t i, engine* eng) {
 		if (v.unchecked_vec_node().integral) { return script_value(static_cast<script_int>(i32_at(v, i)), eng); }
 		return script_value(static_cast<script_float>(f32_at(v, i)), eng);
+	}
+	JAI_MATH_COLD inline bool read_letters(const script_value& v, std::string_view name, script_value& out, engine* eng) {
+		const letters read = letters_of(v.unchecked_vec_kind(), name);
+		if (read.kind == vk::jai_invalid_type) { return false; }
+		uint32_t words[k_max_dims] = {0, 0, 0, 0};
+		for (size_t i = 0; i < read.count; ++i) { words[i] = v.unchecked_vec_node().words[read.at[i]]; }
+		out = script_value::make_vec(read.kind, words, eng);
+		return true;
+	}
+	// `v.name`: a component, or the new vector its letters read. False where the name is neither
+	inline bool read_member(const script_value& v, std::string_view name, script_value& out, engine* eng) {
+		const int c = component_of(v.unchecked_vec_kind(), name);
+		if (c < 0) { return read_letters(v, name, out, eng); }
+		out = component_value(v, static_cast<size_t>(c), eng);
+		return true;
 	}
 
 	// ---- scalar narrowing (one kernel for every landing) -------------------------------------------------------------
@@ -238,7 +263,7 @@ namespace jai::detail::math {
 			case vk::jai_vec2_type: return "math::vec2 expects 0, 1 or 2 arguments";
 			case vk::jai_vec3_type: return "math::vec3 expects 0 to 3 arguments";
 			case vk::jai_vec4_type: return "math::vec4 expects 0 to 4 arguments";
-			case vk::jai_color_type: return "math::color expects 0, 1, 3 or 4 arguments";
+			case vk::jai_color_type: return "math::color expects 0 to 4 arguments";
 			case vk::jai_ivec2_type: return "math::ivec2 expects 0, 1 or 2 arguments";
 			default: return "math::ivec3 expects 0 to 3 arguments";
 		}
@@ -253,13 +278,13 @@ namespace jai::detail::math {
 			default: return "math::ivec3 expects numeric components";
 		}
 	}
-	// a lone argument converts a vector of the same dimensions (a color copies a color); a scalar is no vector
+	// a lone argument converts a vector of the same dimensions (a color copies a color or takes a vec3, opaque); a scalar is no vector
 	inline const char* ctor_single_text(vk k) noexcept {
 		switch (k) {
 			case vk::jai_vec2_type: return "math::vec2 expects one vector of 2 components";
 			case vk::jai_vec3_type: return "math::vec3 expects one vector of 3 components";
 			case vk::jai_vec4_type: return "math::vec4 expects one vector of 4 components";
-			case vk::jai_color_type: return "math::color expects one color";
+			case vk::jai_color_type: return "math::color expects one color or one math::vec3";
 			case vk::jai_ivec2_type: return "math::ivec2 expects one vector of 2 components";
 			default: return "math::ivec3 expects one vector of 3 components";
 		}
@@ -270,10 +295,14 @@ namespace jai::detail::math {
 			case vk::jai_vec2_type: return "math::vec2 expects a narrower vector followed by scalars that complete 2 components";
 			case vk::jai_vec3_type: return "math::vec3 expects a narrower vector followed by scalars that complete 3 components";
 			case vk::jai_vec4_type: return "math::vec4 expects a narrower vector followed by scalars that complete 4 components";
+			case vk::jai_color_type: return "math::color expects a math::vec3 and an alpha as its two arguments";
 			case vk::jai_ivec2_type: return "math::ivec2 expects a narrower vector followed by scalars that complete 2 components";
 			default: return "math::ivec3 expects a narrower vector followed by scalars that complete 3 components";
 		}
 	}
+	// an ivec3 of channels to 255 would widen into a color of 255.0
+	inline constexpr const char* color_from_ivec_text =
+		"math::color does not take a math::ivec3: divide it as a math::vec3 (math::vec3(v) / 255.0), or name its components";
 	JAI_MATH_COLD inline checked_result<script_value> construct(vk k, const script_value* const* args, size_t argc, engine* eng) {
 		const size_t n = dims(k);
 		float f[k_max_dims] = {0, 0, 0, 0};
@@ -292,19 +321,23 @@ namespace jai::detail::math {
 			}
 			return {};
 		};
-		if (is_color(k)) {   // () opaque white; (c) a color; (r, g, b) opaque; (r, g, b, a)
+		if (is_color(k)) {   // () opaque white; (c) a color; (v) a vec3 of r g b, opaque; (v, a); (r, g, b) opaque; (r, g, b, a)
 			float rgba[k_max_dims] = {1.0f, 1.0f, 1.0f, 1.0f};
-			if (argc == 1) {
-				if (!is_kind(args[0]->raw_storage_index()) || kind_of(*args[0]) != k) { return bad_shape(ctor_single_text(k)); }
-				return *args[0];
-			}
-			if (argc != 0 && argc != 3 && argc != 4) {
+			if (argc > n) {
 				return checked_result<script_value>(make_error_code(runtime_error_code::argument_count_mismatch), ctor_arity_text(k));
 			}
-			for (size_t a = 0; a < argc; ++a) {
+			const size_t taken = argc == 1 || argc == 2 ? 1 : 0;   // the vec3 that stands for the first three
+			if (taken) {
+				const vk head = kind_of(*args[0]);
+				if (argc == 1 && head == k) { return *args[0]; }
+				if (head == vk::jai_ivec3_type) { return bad_shape(color_from_ivec_text); }
+				if (head != vk::jai_vec3_type) { return bad_shape(argc == 1 ? ctor_single_text(k) : ctor_widen_text(k)); }
+				for (size_t c = 0; c < 3; ++c) { rgba[c] = f32_at(*args[0], c); }
+			}
+			for (size_t a = taken; a < argc; ++a) {
 				const scalar sc = read_scalar(*args[a]);
 				if (!sc.ok) { return bad_type(); }
-				rgba[a] = scalar_f32(sc);
+				rgba[a + 2 * taken] = scalar_f32(sc);
 			}
 			return make(k, rgba, i, eng);
 		}

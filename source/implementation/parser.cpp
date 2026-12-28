@@ -820,6 +820,7 @@ namespace {
         engine& eng;
         std::vector<frame> frames;
         frame outside;   // the unit's code outside every function, whose lambdas count on across its statements
+        bool any = false;   // the unit declares a static local
         detail::native_stack_mark stack;
 
         static_local_places(engine& a_engine, uint32_t a_unit) : eng(a_engine), outside{"<" + std::to_string(a_unit) + ">"} {}
@@ -852,6 +853,7 @@ namespace {
                 if (!v.is_static || v.slot_index == SIZE_MAX) { return; }
                 frame& here = frames.back();
                 const size_t position = here.statics[v.name]++;
+                any = true;
                 detail::engine_access::note_static_local_site(eng, const_cast<variable_decl&>(v), here.name + "#" + std::string(v.name) + "#" + std::to_string(position));
             };
             walker.on_lambda = [this](const lambda_expr& l) {
@@ -979,8 +981,10 @@ bool detail::run_ast_marking_passes(const std::vector<declaration_ptr>& declarat
 	return names_execute_elapsed;
 }
 
-void detail::place_static_locals(const std::vector<declaration_ptr>& declarations, engine& eng, uint32_t unit) {
-	static_local_places(eng, unit).run(declarations);
+bool detail::place_static_locals(const std::vector<declaration_ptr>& declarations, engine& eng, uint32_t unit) {
+	static_local_places places(eng, unit);
+	places.run(declarations);
+	return places.any;
 }
 
 parser::parser(const std::vector<token>& tokens, string_symbolizer* symbolizer, engine* eng, const std::unordered_set<std::string>& registeredTemplateTypes, const std::string& filename)
@@ -1993,9 +1997,14 @@ JAI_NOINLINE checked_result<expression_ptr> parser::primary_rest() {
         return make_error_code(parse_error_code::syntax_error);
     }
 
-    if (check(token_type::left_brace) && current_ + 2 < stream_->size() && (*stream_)[current_ + 1].type == token_type::string_literal) {
+    if (check(token_type::left_brace) && current_ + 2 < stream_->size()) {
         const token& after_key = (*stream_)[current_ + 2];
-        if (after_key.type != token_type::comma && after_key.type != token_type::right_brace) {
+        const bool listed = after_key.type == token_type::comma || after_key.type == token_type::right_brace;
+        if (listed) {
+            report_foreign(detail::foreign_word::brace_array, peek());
+            return make_error_code(parse_error_code::syntax_error);
+        }
+        if ((*stream_)[current_ + 1].type == token_type::string_literal) {
             report_error("expected ':' after the map key", after_key);
             return make_error_code(parse_error_code::syntax_error);
         }
@@ -2835,6 +2844,7 @@ JAI_NOINLINE checked_result<expression_ptr> parser::bracket_expression() {
         elements.push_back(std::move(elem));
         if (!match(token_type::comma)) { break; }
         listed = true;
+        if (check(token_type::right_bracket)) { break; }   // a comma after the last
     }
 
     if (listed) {
@@ -3504,7 +3514,7 @@ checked_result<expression_ptr> parser::parse_map_literal() {
             JAISCRIPT_TRY(expect(token_type::colon, "expected ':' after key in JSON-style map"));
             JAISCRIPT_TRY_ASSIGN(expression_ptr value, expression());
             entries.emplace_back(std::move(key), std::move(value));
-        } while (match(token_type::comma));
+        } while (match(token_type::comma) && !check(token_type::right_brace));   // a comma after the last
     } else {
         // Parse C++ style: {{"key", value}, {"key2", value2}}
         do {
@@ -3515,7 +3525,7 @@ checked_result<expression_ptr> parser::parse_map_literal() {
             JAISCRIPT_TRY(expect(token_type::right_brace, "expected '}' after map entry"));
 
             entries.emplace_back(std::move(key), std::move(value));
-        } while (match(token_type::comma));
+        } while (match(token_type::comma) && !check(token_type::right_brace));
     }
 
     JAISCRIPT_TRY(expect(token_type::right_brace, "expected '}' after map entries"));
@@ -6876,6 +6886,15 @@ checked_result<declaration_ptr> parser::class_declaration(bool nocopy, std::stri
     if (match(token_type::colon)) {
         names_past_a_class_ = true;
         do {
+            const auto access_word = [&] {
+                return check(token_type::public_keyword) || check(token_type::private_keyword) || check(token_type::protected_keyword) ||
+                       (check(token_type::identifier) && peek().lexeme == "virtual" && current_ + 1 < stream_->size() &&
+                        ((*stream_)[current_ + 1].type == token_type::identifier || (*stream_)[current_ + 1].type == token_type::public_keyword));
+            };
+            if (access_word()) {   // the class reads on without it, so what follows reports only errors of its own
+                report_foreign(detail::foreign_word::base_access, peek());
+                while (access_word()) { advance(); }
+            }
             if (check(token_type::identifier) && !pushed_back_token_) {   // Base<Args>: a template's or a generic's instance, by its one name
                 size_t after = current_ + 1;
                 while (after + 1 < stream_->size() && (*stream_)[after].type == token_type::colon_colon && (*stream_)[after + 1].type == token_type::identifier) { after += 2; }
@@ -7634,6 +7653,10 @@ checked_result<declaration_ptr> parser::enum_declaration(std::string_view space)
     const bool flags = previous().lexeme == "enum_flags";
     const std::string kind = flags ? "enum_flags" : "enum";
     if (check(token_type::identifier) && reject_using_name(peek(), kind.c_str())) { return make_error_code(parse_error_code::syntax_error); }
+    if (check(token_type::class_keyword)) {
+        report_foreign(detail::foreign_word::enum_class, peek());
+        advance();
+    }
     JAISCRIPT_TRY_ASSIGN(token name_tok, consume(token_type::identifier, "expected enum name"));
     const bool local = space.empty() && in_block();
     auto [name_id, name_view] = symbolizer_->intern_with_view(local ? local_enum_type(name_tok) : space.empty() ? std::string(name_tok.lexeme) : std::string(space) + "::" + std::string(name_tok.lexeme));

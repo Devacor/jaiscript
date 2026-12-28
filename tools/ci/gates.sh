@@ -267,6 +267,13 @@ if missing:
     sys.exit(1)
 print("amalgamation: every listed implementation file is included")
 PYEOF
+	local work
+	work="$(mktemp -d)"
+	cd "$work"
+	run_logged "$BIN/embed_quickstart_one_file"   # the quickstart's host over source/jaiscript.cpp
+	want "embed_quickstart_one_file: expected every check to hold" "^all checks passed\$"
+	cd "$ROOT"
+	rm -rf "$work"
 }
 
 gate_old_reel() {

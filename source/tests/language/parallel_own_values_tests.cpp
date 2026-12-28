@@ -742,6 +742,32 @@ array<int> xs; for (int i = 0; i < 64; ++i) { xs.push(i); }
 parallel_for (auto& x : xs) { auto w = weak_ptr<P>(CAP); x = w.lock().v; }
 xs[1])JAI", "parallel_for: captured handle 'CAP' is read through its members and methods only", "a weak_ptr to a captured handle");
 		});
+
+		test("a_write_to_an_outside_number_bool_or_text_is_a_load_error", [this]() {
+			const std::string head = "array<int> xs = [1, 2, 3]; ";
+			const auto at_load = [&](const std::string& script, const std::string& name, const std::string& what) {
+				for (const which w : { which::interp, which::vm, which::vm_reference }) {
+					const std::string got = run_on(w, "try { " + head + script + " } catch (e) { `caught ${e}`; }", 1);
+					check_true(got.find("static check failed") != std::string::npos && got.find("error: parallel_for: body writes enclosing state '" + name + "'") != std::string::npos, what + ": " + got);
+				}
+			};
+			at_load("int total = 0; parallel_for (auto& x : xs) { total += x; }", "total", "an int");
+			at_load("float total = 0.0; parallel_for (auto& x : xs) { total = 1.0; }", "total", "a float");
+			at_load("bool any = false; parallel_for (auto& x : xs) { any = true; }", "any", "a bool");
+			at_load("string all; parallel_for (auto& x : xs) { all += \"x\"; }", "all", "text");
+			at_load("auto n = 0; parallel_for (auto& x : xs) { if (x > 100) { ++n; } }", "n", "an auto, in a branch no element takes");
+			at_load("int n = 0; parallel_for (int i = 0; i < 3; i++) { n--; }", "n", "a counted loop");
+			at_load("int n = 0; auto go = [&n, xs]() { parallel_for (int x : xs) { n = x; } }; go();", "n", "a captured one");
+		});
+
+		test("what_the_load_cannot_know_of_a_parallel_body_is_left_to_the_run", [this]() {
+			const std::string head = "array<int> xs = [1, 2, 3]; ";
+			everywhere(head + "int n = 5; string s = \"kept\"; parallel_for (auto& x : xs) { int n = x; string s = \"own\"; n += 1; s += \"!\"; x = n + s.size(); } `${xs} ${n} ${s}`;", "[6, 7, 8] 5 kept", "locals of the outside names");
+			everywhere(head + "int n = 0; parallel_for (auto& x : xs) { x += n; } n += 1; for (auto& x : xs) { n += x; } n;", "7", "a write before or after the loop");
+			everywhere(head + "var n = 0; string got; try { parallel_for (auto& x : xs) { n += x; } } catch (e) { got = e.message; } got.contains(\"body writes enclosing state 'n'\");", "true", "a var");
+			everywhere("class C { int n = 0; string go(array<int> xs) { try { parallel_for (auto& x : xs) { n += x; } } catch (e) { return e.message; } return \"ran\"; } } C c; c.go([1]).contains(\"body writes enclosing state 'n'\");", "true", "a field");
+			everywhere("[[warn_mode]] string go() { int n = 0; array<int> xs = [1]; try { parallel_for (auto& x : xs) { n += x; } } catch (e) { return e.message; } return \"ran\"; } go().contains(\"body writes enclosing state 'n'\");", "true", "a [[warn_mode]] region");
+		});
 	}
 };
 

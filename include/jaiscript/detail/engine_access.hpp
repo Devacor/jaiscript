@@ -424,6 +424,7 @@ namespace jai::detail {
         JAI_FORCEINLINE static void note_program_binding(engine& a_engine, const environment* scope, uint64_t id) { return a_engine.note_program_binding(scope, id); }
         JAI_FORCEINLINE static void note_static_field(engine& a_engine, class_definition* cls, uint64_t id) { return a_engine.note_static_field(cls, id); }
         JAI_FORCEINLINE static void note_static_local_use(engine& a_engine) noexcept { a_engine.note_static_local_use(); }
+        JAI_FORCEINLINE static size_t numbered_texts(const engine& a_engine) noexcept { return a_engine.numbered_texts(); }
         JAI_FORCEINLINE static void note_static_local_site(engine& a_engine, variable_decl& decl, const std::string& place) { a_engine.note_static_local_site(decl, place); }
         JAI_FORCEINLINE static const script_value* static_local_cell(engine& a_engine, const variable_decl& decl) { return a_engine.static_local_cell(decl); }
         JAI_FORCEINLINE static const script_value* static_local_bound(engine& a_engine, const variable_decl& decl) { return a_engine.static_local_bound(decl); }

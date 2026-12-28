@@ -145,6 +145,7 @@ namespace jai {
         unsigned long long planned_entries = 0;   // lean method frames a call instruction pushed from an entry plan (push_planned_method_frame)
         unsigned long long overload_choices = 0;   // overloads a method site's row of an overloaded name took as choices, each once (vm_backend::overload_choice_for)
         unsigned long long planned_callbacks = 0;   // a builtin's callback calls entered by the function's plan (vm_backend::call_back)
+        unsigned long long planned_host_calls = 0;   // a C++ caller's calls entered by the function's plan (vm_backend::enter_from_host)
         unsigned long long bound_captures = 0;   // converted closure frames whose push bound their captures (vm_backend::bind_window_captures)
         unsigned long long function_plans = 0;   // entry plans built for function bodies (vm_backend::plan_function_entry)
         unsigned long long plain_exits = 0;   // returns a plan frame left through its plain exit (vm_backend::return_plain)

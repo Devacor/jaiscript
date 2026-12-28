@@ -4,6 +4,7 @@
 #include <jaiscript/core/script_namespace.hpp>
 #include <jaiscript/detail/builtin_methods.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
+#include <jaiscript/detail/rollback_rules.hpp>
 #include <jaiscript/detail/utf8.hpp>
 #include <jaiscript/detail/web_kernels.hpp>
 #include <algorithm>
@@ -930,6 +931,7 @@ namespace web_text_detail {
 			.clone_by_copy()
 			.build();
 		detail::engine_access::library_class(eng_ref, "web::url");
+		detail::set_rollback_rule(eng_ref, "web::url", detail::k_rollback_by_copy<url_record>);
 
 		const uint64_t space_id = detail::engine_access::symbolize(eng_ref, "web");
 		auto& ns = detail::engine_access::script_namespaces(eng_ref)[space_id];

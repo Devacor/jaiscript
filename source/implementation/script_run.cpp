@@ -3,6 +3,7 @@
 #include <jaiscript/core/engine_time.hpp>
 #include <jaiscript/core/execution_backend.hpp>
 #include <jaiscript/core/runtime_errors.hpp>
+#include <jaiscript/detail/asan_recycling.hpp>
 #include <jaiscript/detail/execution_limits.hpp>
 #include <jaiscript/detail/host_time.hpp>
 #include <jaiscript/detail/run_record.hpp>
@@ -278,6 +279,7 @@ void detail::destroy_run_fiber(run_fiber* fiber) noexcept {
     if (fiber->co) { mco_uninit(fiber->co); }
     if (fiber->block) {
 #if defined(_WIN32) && defined(MCO_USE_ASM)
+        JAI_ASAN_UNPOISON_LIVE(fiber->block, fiber->block_size);   // ASan clears what munmap and free return, not this: the next stack here would keep the old one's marks
         VirtualFree(fiber->block, 0, MEM_RELEASE);
 #elif !defined(_WIN32) && (defined(MCO_USE_ASM) || defined(MCO_USE_UCONTEXT))
         munmap(fiber->block, fiber->block_size);

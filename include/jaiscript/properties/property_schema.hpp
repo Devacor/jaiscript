@@ -7,13 +7,15 @@
 #include <typeindex>
 #include <mutex>
 #include <cstdint>
-#include <jaiscript/detail/published_copy.hpp>
+#include <jaiscript/detail/published_index.hpp>
+#include <jaiscript/replication/attributes.hpp>
 #include <jaiscript/math/adapter.hpp>
 
 namespace jai {
 
 // Forward declarations
 class property_base;
+
 
 // A property whose value type has a math_adapter reads and writes as that math kind: the host value's component words
 // out, and component words back through the property's own assignment (observable properties notify)
@@ -36,6 +38,7 @@ struct property_meta {
 	bool default_allow_serialization = true;
 	bool is_observable = false;        // True if this is an observable_property
 	bool is_signal = false;            // True for JAI_SIGNAL (binds the generic signal view)
+	const replication::detail::field* replication_route = nullptr;
 	math_property_bridge math;         // set when the value type is math-adapted (script reads and writes the math kind)
 
 	// Default constructor for containers
@@ -169,8 +172,7 @@ private:
 	mutable std::mutex mutex_;
 	// Hashed on std::type_index: libstdc++'s type_info::before is not a strict weak order between internal-linkage and other types
 	std::unordered_map<std::type_index, type_property_schema> schemas_;
-	std::unordered_map<std::type_index, const type_property_schema*> index_;
-	detail::published_copy<decltype(index_)> published_;   // a script's reflect::fields reads it while it runs
+	detail::published_index<std::type_index, const type_property_schema> index_;   // a script's reflect::fields reads it while it runs
 };
 
 } // namespace jai

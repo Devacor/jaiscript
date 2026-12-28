@@ -553,9 +553,9 @@ int main(int argc, char** argv) {
 
     route_faults_to_stderr();
     crash_report::install();
-#if defined(_MSC_VER) && !defined(NDEBUG)
+#if defined(_MSC_VER) && !defined(NDEBUG) && !defined(JAI_FOUNDRY_ASAN_BUILD)
     // An access violation names its call path too (the first one prints, the process then
-    // dies as it would have)
+    // dies as it would have). AddressSanitizer maps its shadow memory by faults, also inside an allocation, and reports its own
     AddVectoredExceptionHandler(1, [](PEXCEPTION_POINTERS info) -> LONG {
         if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) { print_native_backtrace(); }
         return EXCEPTION_CONTINUE_SEARCH;

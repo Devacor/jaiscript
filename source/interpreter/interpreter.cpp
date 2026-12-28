@@ -4973,19 +4973,19 @@ checked_result<void> interpreter::member_read_on(member_expr* expr, script_value
         return {};
     }
 
-    // A math value's component (x / width, y / height, z / depth; detail/math_values.hpp; KEEP BYTE-PARALLEL with
+    // A math value's component, or the letters of several (detail/math_values.hpp; KEEP BYTE-PARALLEL with
     // vm_backend::member_access_value and exec_probe_member)
     if (detail::math::is_kind(objectValue.raw_storage_index())) {
         const script_value_type kind = objectValue.unchecked_vec_kind();
-        const int component = detail::math::component_of(kind, expr->member);
-        if (component < 0) {
+        script_value part = make_value();
+        if (!detail::math::read_member(objectValue, expr->member, part, engine_)) {
             if (const detail::math_fn method = detail::vec_method_fn(kind, expr->member); method != detail::math_fn::none) {
                 push_value(detail::vec_bound_method(method, objectValue, engine_));
                 return {};
             }
-            return checked_result<void>(make_error_code(runtime_error_code::member_not_found), detail::math::no_member_text(kind), expr->member_id);
+            return checked_result<void>(make_error_code(runtime_error_code::member_not_found), detail::math::no_member_text(kind, expr->member), expr->member_id);
         }
-        push_value(detail::math::component_value(objectValue, static_cast<size_t>(component), engine_));
+        push_value(std::move(part));
         return {};
     }
 

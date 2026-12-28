@@ -6137,7 +6137,7 @@ string held() { return to_json(field) + to_json(fields) + to_json(Last::strip) +
 				"reflect::method_arguments", "reflect::methods", "reflect::template_output_limit", "reflect::type_name",
 				"reflect::untrusted_template_dirs", "reflect::untrusted_template_output_limit", "reflect::untrusted_template_step_limit", "spider::response",
 				"reflect::is_registered_type", "jai::permissions::is_enabled", "map::filter", "map::merge", "math::abs", "math::acos", "math::angle", "math::angle_between", "math::asin", "math::atan", "math::atan2",
-				"math::cbrt", "math::ceil", "math::clamp", "math::color", "math::cos", "math::cosh", "math::cross", "math::degrees",
+				"math::cbrt", "math::ceil", "math::clamp", "math::color", "math::color3", "math::cos", "math::cosh", "math::cross", "math::degrees",
 				"math::degrees_to_radians", "math::distance", "math::distance_squared", "math::dot", "math::exp", "math::exp2",
 				"math::floor", "math::fmod", "math::from_angle", "math::hypot", "math::ifloor", "math::is_inf", "math::is_nan", "math::itrunc",
 				"math::ivec2", "math::ivec3", "math::length", "math::length_squared", "math::lerp", "math::log", "math::log10",

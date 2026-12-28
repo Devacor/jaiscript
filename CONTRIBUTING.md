@@ -233,7 +233,8 @@ Ubuntu 24.04 — and each of the six builds runs:
 - the example hash gates: GLOOM and GRUBWELL (and, in Release, old reel and Gator Quest) must
   reproduce their reference hashes; the C++ hosts link the library without the interpreter and run the VM, and
   Gator Quest runs on both backends through the runner
-- the embedding quickstart's host (`embed_quickstart`), whose checks must all hold
+- the embedding quickstart's host (`embed_quickstart`), whose checks must all hold, and in Release the same host
+  over the library as one file (`embed_quickstart_one_file`)
 - the language server's protocol tests (`tools/lsp/tests/lsp_test.py`: golden fixtures and the
   Gator Quest checks, plus its edit-latency budget in Release)
 - the web host against the runner's HTTP client (`tools/jai_spider/tests/spider_test.py`)

@@ -226,6 +226,7 @@ parallel_for: element 2 holds what &#x27;low&#x27; names at 11:47 (an element&#x
 Read of an array the parallel loop writes (a body reads only its own element of it)</code></pre></div>
 <h3 id="enclosing-writes">Writes to enclosing state<a class="hlink" href="#enclosing-writes" aria-label="link">&#8203;</a></h3>
 <p>Every write to captured state is refused: an assignment, <code>++</code>/<code>--</code>, a mutating method (<code>g.push(...)</code>), a non-const reference to it (<code>var&amp; r = g</code>, <code>for (auto&amp; v : g)</code>) and an argument to a non-const reference parameter, an operator&#x27;s or a constructor&#x27;s included. A <code>const T&amp;</code> declaration or a <code>const auto&amp;</code> loop reads it.</p>
+<p>A body that assigns or steps an outside variable of type <code>int</code>, <code>float</code>, <code>bool</code> or <code>string</code> can never run, so the script fails to load: <code>error: parallel_for: body writes enclosing state 'total'</code>. Every other write is refused when the statement is reached, before any element runs: which object a name stands for, or what a <code>var</code> holds, is known only then.</p>
 <p>A part of captured state is that state by whatever path the body names it: a field, an element, what <code>back()</code> or <code>get()</code> hands back, an arm of <code>c ? a : b</code>, the result of a script function, method or operator that returns a <code>T&amp;</code> to it. The same paths over the element, or over an object the body made, are the body&#x27;s own to write: <code>strip.at(x).r = 1.0</code>. What a C++ method returns by reference is written by no body.</p>
 <h3 id="index-writes">Index writes<a class="hlink" href="#index-writes" aria-label="link">&#8203;</a></h3>
 <p>The one exception is <code>out[i] = v</code> (and <code>op=</code>, <code>++</code>, <code>--</code>) into an enclosing array. It writes the array itself, as a zipped one is written, and copies none of it:</p>
@@ -246,7 +247,7 @@ array&lt;int&gt; peaks = [0, 0, 0, 0, 0, 0];
 parallel_for (int i = 0; i &lt; 6; i++) { peaks[i] = peak(heights, i); }
 print(to_json(peaks));
 try { parallel_for (int i = 0; i &lt; 6; i++) { peaks[i] = tally(heights); } } catch (e) { print(e); }
-int total = 0;
+var total = 0;   // an int here would be a load error
 try { parallel_for (int h : heights) { total += h; } } catch (e) { print(e); }
 array&lt;int&gt; order = [3, 3, 1, 0];
 try { parallel_for (int slot : order) { peaks[slot] = 1; } } catch (e) { print(e); }</code></pre></div>

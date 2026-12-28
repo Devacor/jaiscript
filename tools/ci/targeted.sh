@@ -104,6 +104,10 @@ classify() {
 			pick headers "the library compiles with GCC, the public headers compile alone and warning-free, and the whole-program samples show their includes ($p)" ;;
 	esac
 	case "$p" in
+		include/jaiscript/* | source/implementation/* | source/interpreter/*)
+			pick amalgamation "the library compiles as the one file source/jaiscript.cpp ($p)" ;;
+	esac
+	case "$p" in
 		docs/site/install.*) pick ci-scripts "the installers ($p)" ;;
 	esac
 	case "$p" in
@@ -259,6 +263,7 @@ if [ "$BUILD" = 1 ]; then
 			selftest) release_targets="$release_targets jaiscript_runner" ;;
 			lsp) release_targets="$release_targets jaiscript_lsp" ;;
 			embed-quickstart) release_targets="$release_targets embed_quickstart" ;;
+			amalgamation) release_targets="$release_targets embed_quickstart_one_file" ;;
 			spider) release_targets="$release_targets jai_spider jaiscript_runner" ;;
 		esac
 	done

@@ -165,6 +165,7 @@ namespace jai::vm {
         struct unwind_park;
         struct switch_park;
         checked_result<script_value> call_back(builtin_callee& callee, const callback_arguments& args) override;
+        checked_result<script_value> call_from_host(const script_callable& payload, script_value* args, size_t count) override;
 
         script_value get_variable(const std::string& name) const override;
         void push_external_call_scope() override;
@@ -190,7 +191,7 @@ namespace jai::vm {
         void pop_instance_scope() override;
 
         void set_execution_budget(std::chrono::nanoseconds budget) override;
-        void extend_execution_deadline(std::chrono::nanoseconds by) override { if (budget_active_) { execution_deadline_ += by; } }
+        void extend_execution_deadline(std::chrono::nanoseconds by) override { if (budget_active_) { execution_deadline_ += by; inside_until_ = 0; } }
         std::chrono::steady_clock::time_point execution_deadline() const override { return budget_active_ ? execution_deadline_ : std::chrono::steady_clock::time_point{}; }
         bool budget_spent_now() override;
         bool budget_overrun_at_return() override;
@@ -1495,6 +1496,8 @@ namespace jai::vm {
 
         std::chrono::nanoseconds execution_budget_{std::chrono::seconds(5)};
         std::chrono::steady_clock::time_point execution_deadline_{};
+        uint64_t inside_until_ = 0;   // while the coarse clock reads less, the deadline has not passed (detail::host_ticks_inside)
+        frame host_frame_;   // the caller of a function C++ calls while no script runs: never entered
         uint32_t budget_tick_ = 0;
         bool budget_active_ = false;
         // the run state a debugger's evaluation saved (begin_debug_evaluation), innermost last: while one runs its deadline holds
@@ -1630,8 +1633,13 @@ namespace jai::vm {
         enum class callback_from : uint8_t { start, step, throwing };
         JAI_NOINLINE op_status run_reg_callback_entry(frame& entry, size_t records_base, callback_from from, const reg_insn* left = nullptr);
         bool callback_stands(const builtin_callee& callee, const call_record& rec) const noexcept;
+        // A script function called from C++, entered by its plan over the arguments: general, nothing changed and the general entry takes the
+        // call; refused, pending_error_ is the call's
+        enum class host_entry : uint8_t { general, entered, refused };
+        host_entry enter_from_host(const script_defined_function& function, const callback_arguments& args);
         JAI_NOINLINE checked_result<script_value> call_back_afresh(builtin_callee& callee, const callback_arguments& args);
-        checked_result<script_value> run_callback(call_record& rec);
+        checked_result<script_value> run_callback(call_record& rec);   // inline in reg_loop.cpp; another file runs what it entered by run_entered
+        JAI_NOINLINE checked_result<script_value> run_entered();
         JAI_NOINLINE checked_result<script_value> finish_callback(call_record& rec, op_status status);
         script_value take_callback_result(call_record& rec);
         struct dispatch_ctx { frame** fp; size_t records_base; };
@@ -1802,6 +1810,10 @@ namespace jai::vm {
         int reg_arr_compound(frame& f, const reg_insn* pc, script_value* slots, bool in_place);
         int reg_map_compound(frame& f, const reg_insn* pc, script_value* slots, const script_value& map);
         script_value* reg_member_store_cell(frame& f, uint32_t source_ip, const script_value& object, const script_value& value);
+        const detail::host_member_lane* reg_host_member(const frame& f, uint32_t source_ip, const script_value& object, bool stores, void*& address);
+        bool reg_host_member_read(const frame& f, uint32_t source_ip, const script_value& object, script_value& read);
+        bool reg_host_member_store(const frame& f, uint32_t source_ip, const script_value& object, const script_value& value);
+        std::optional<op_status> reg_call_host_method(frame& f, uint32_t call_ip, size_t op_top);
         bool reg_store_scalar(script_value& local, script_value& value);
         JAI_NOINLINE bool reg_scalar_rows(script_value* at, uint32_t form, uint32_t row);
         JAI_NOINLINE bool reg_dynamic_cast(frame& f, uint16_t node, script_value& v);
@@ -3582,7 +3594,7 @@ namespace jai::vm {
         bool bind_callback_arguments(const script_defined_function& function, const chunk& body, const callback_arguments& args, size_t base);
         JAI_NOINLINE bool bind_callback_rest(const script_defined_function& function, const chunk& body, const callback_arguments& args, size_t base, uint32_t open);
         bool push_callback_value(script_value& a, bool owned);
-        JAI_NOINLINE bool bind_callback_reference(const parameter& p, const chunk& body, const callback_arguments& args, size_t i, size_t position);
+        JAI_NOINLINE bool bind_callback_reference(const script_defined_function& function, const chunk& body, const callback_arguments& args, size_t i, size_t position);
         JAI_NOINLINE op_status run_stack_callback(frame& caller, const script_defined_function& function, chunk* body, size_t base, size_t argc);
         static void become_entry(call_record& rec) noexcept;
         void leave_entry(call_record& rec);

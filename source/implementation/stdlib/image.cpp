@@ -5,6 +5,7 @@
 #include <jaiscript/core/dynamic_binder.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
 #include <jaiscript/detail/engine_access.hpp>
+#include <jaiscript/detail/rollback_rules.hpp>
 #include <jaiscript/detail/execution_limits.hpp>
 #include <jaiscript/detail/image_codec.hpp>
 #include <jaiscript/detail/work_budget.hpp>
@@ -225,6 +226,7 @@ namespace image_detail {
 			.clone_by_copy()
 			.build();
 		detail::engine_access::library_class(eng_ref, "image");
+		detail::set_rollback_rule(eng_ref, "image", detail::k_rollback_by_copy<script_image>);
 	}
 
 } // namespace stdlib

@@ -18,6 +18,7 @@
 #include <jaiscript/detail/builtin_methods.hpp>
 #include <jaiscript/detail/execution_limits.hpp>
 #include <jaiscript/detail/float_text.hpp>
+#include <jaiscript/detail/rollback_rules.hpp>
 #include <jaiscript/detail/string_symbolizer.hpp>
 #include <bit>
 #include <limits>
@@ -711,6 +712,10 @@ namespace jai::binary {
 			.method("to_string", [](const writer& w) -> std::string { return w.data(); })
 			.build();
 		for (const char* name : {"binary::width", "binary::layout", "binary::reader", "binary::writer"}) { detail::engine_access::library_class(eng, name); }
+		static constexpr class_definition::rollback_rule writer_rollback {&detail::rollback_copy<writer>, &detail::rollback_restore<writer>, nullptr,
+			[](const void* a_writer) { return sizeof(writer) + static_cast<const writer*>(a_writer)->size(); }};
+		detail::set_rollback_rule(eng, "binary::reader", detail::k_rollback_by_copy<reader>);
+		detail::set_rollback_rule(eng, "binary::writer", writer_rollback);
 
 		const uint64_t space_id = detail::engine_access::symbolize(eng, "binary");
 		auto& ns = detail::engine_access::script_namespaces(eng)[space_id];

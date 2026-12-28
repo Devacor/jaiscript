@@ -45,17 +45,12 @@ namespace jai {
 
 	type_property_schema& type_registry::schema_of(std::type_index ti) {
 		const auto [it, inserted] = schemas_.try_emplace(ti);
-		if (inserted) {
-			index_.emplace(ti, &it->second);
-			published_.let_go();
-		}
+		if (inserted) { index_.set(ti, &it->second); }
 		return it->second;
 	}
 
 	const type_property_schema* type_registry::try_get(std::type_index ti) const {
-		const auto& index = published_.read(index_, mutex_);
-		const auto it = index.find(ti);
-		return it != index.end() ? it->second : nullptr;
+		return index_.find(ti);
 	}
 
 	std::vector<const property_meta*> type_registry::all_properties(std::type_index ti) const {

@@ -107,6 +107,22 @@ namespace jai::detail::math {
 		return cell;
 	}
 
+	// `'v.xy' is a new vec2`: what the letters `m` read of a vector of kind k are, for the errors that ask for storage there
+	inline std::string letters_read_text(vk k, const member_expr* m) {
+		return "'" + target_spelling(m) + "' is a new " + (kind_name(letters_of(k, m->member).kind) + std::string_view("math::").size());
+	}
+	// `v.xy = ..` would be lost: the text names the components to assign, by the letters written
+	JAI_NOINLINE inline std::string letters_store_text(vk k, const member_expr* m) {
+		const std::string_view word = m->member;
+		std::string letters;   // each once
+		for (const char c : word) { if (letters.find(c) == std::string::npos) { letters += c; } }
+		std::string stem = target_spelling(m);
+		stem.resize(stem.size() - word.size());
+		std::string text = letters_read_text(k, m) + " and cannot be written: assign ";
+		for (size_t i = 0; i < letters.size(); ++i) { text += (i == 0 ? "" : i + 1 < letters.size() ? ", " : " and ") + stem + letters[i]; }
+		return text;
+	}
+
 	// The whole store: the component named, the target resolved, the value narrowed into place. Returns the stored
 	// component (the value a consumed assignment expression yields)
 	template <typename IdentCell, typename StaticCell>
@@ -115,8 +131,8 @@ namespace jai::detail::math {
 	                                                     environment* caller_env, engine* eng, string_symbolizer* symbolizer) {
 		const vk k = base.deref().unchecked_vec_kind();
 		const int c = component_of(k, member->member);
-		if (c < 0) {
-			return checked_result<script_value>(make_error_code(runtime_error_code::member_not_found), no_member_text(k), member->member_id);
+		if (c < 0 && letters_of(k, member->member).kind == vk::jai_invalid_type) {
+			return checked_result<script_value>(make_error_code(runtime_error_code::member_not_found), no_member_text(k, member->member), member->member_id);
 		}
 		const expression* base_expr = member->object.get();
 		component_target t(eng);
@@ -130,8 +146,11 @@ namespace jai::detail::math {
 		} else {
 			t = resolve_component_target(base, base_expr, ident_cell, caller, caller_env, eng, symbolizer);
 		}
-		if (!t.storage) {
+		if (!t.storage || (c < 0 && symbolizer->frozen())) {   // a parallel worker interns no text
 			return checked_result<script_value>(make_error_code(runtime_error_code::invalid_assignment_target), temporary_member_text);
+		}
+		if (c < 0) {
+			return checked_result<script_value>(make_error_code(runtime_error_code::invalid_assignment_target), "{0}", symbolizer->intern(letters_store_text(k, member)));
 		}
 		const script_value& rhs = value.deref();
 		auto stored = rhs.raw_storage_index() == script_value::TYPEID_CPP_BOUND

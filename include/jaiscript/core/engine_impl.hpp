@@ -7,6 +7,7 @@
 #include "conversion_registry.hpp"
 #include "class_definition.hpp"
 #include "script_extensible.hpp"
+#include <array>
 
 namespace jai {
 
@@ -22,6 +23,24 @@ namespace detail {
 		}
 	}
 
+	// One call of a function value a C++ caller kept (engine.cpp): the function stands for the call's length, whatever drops the
+	// caller's hold of it, the site of a script call in flight is shelved, and every failure throws to the caller
+	class kept_function_call {
+	public:
+		explicit kept_function_call(const held_value& a_function);   // throws once the function's engine is gone
+		~kept_function_call();
+		kept_function_call(const kept_function_call&) = delete;
+		kept_function_call& operator=(const kept_function_call&) = delete;
+		engine& owner() const noexcept { return *engine_; }
+		script_value operator()(script_value* args, size_t count) const;
+
+	private:
+		engine* engine_;
+		const script_value* function_;
+		script_value hold_{std::monostate{}, nullptr};
+		bool shelved_ = false;
+	};
+
 	// Sig decomposition for convert_script_function (declared in function_binder.hpp)
 	template<typename Sig> struct script_function_wrapper;
 
@@ -30,17 +49,11 @@ namespace detail {
 		struct callable {
 			held_value fn;
 			R operator()(Args... args) const {
-				// the engine's teardown released the function: a callback the host kept past it never reaches the dead engine
-				if (!fn.valid()) { throw runtime_error("Cannot call a script function after its engine was destroyed"); }
-				engine* eng = fn.get_engine();
-				engine::external_call_guard scope(eng);
-				std::vector<script_value> values;
-				values.reserve(sizeof...(Args));
-				(values.push_back(eng->make_value(args)), ...);
-				auto result = fn.as_function()(values);
-				throw_script_callback_failure(eng, result);
+				const kept_function_call call(fn);
+				std::array<script_value, sizeof...(Args)> values{call.owner().make_value(args)...};
+				script_value result = call(values.data(), values.size());
 				if constexpr (!std::is_void_v<R>) {
-					return result.value().template as<R>();
+					return result.template as<R>();
 				}
 			}
 		};
@@ -113,7 +126,7 @@ script_value engine::make_value_object(std::shared_ptr<T> data) {
                     return parallel_borrow_of(*layer, layer->get_class_definition()->get_type_info());
                 }
             } else if (auto layer = data->jai_script_slot().script_layer(); layer && layer->get_engine() == this) {
-                return script_value::make_object(layer->get_class_definition()->get_name(), layer, this);
+                return script_value::make_class_object(*layer->get_class_definition(), layer, this);
             }
         }
         strong_ptr<detail::first_type_t<class_instance, T>> known_handle;
@@ -133,7 +146,7 @@ script_value engine::make_value_object(std::shared_ptr<T> data) {
             const bool same_type_family = detail::same_class_family(def, handed_def.get());
             if (def && (layer || same_object) && same_type_family) {
                 if (region) [[unlikely]] { return parallel_borrow_of(*known, def->get_type_info()); }
-                return script_value::make_object(def->get_name(), known_handle, this);
+                return script_value::make_class_object(*def, std::move(known_handle), this);
             }
             key_held_by_another_object = def && !same_type_family;
         }
@@ -144,7 +157,7 @@ script_value engine::make_value_object(std::shared_ptr<T> data) {
                 std::shared_ptr<void> complete_object(data, dynamic_cast<void*>(data.get()));
                 auto instance = detail::make_native_instance(*dynamic_def, dynamic_def->get_name(), complete_object, this);
                 if (!key_held_by_another_object) { note_script_layer(key, instance); }
-                return script_value::make_object(dynamic_def->get_name(), instance, this);
+                return script_value::make_class_object(*dynamic_def, std::move(instance), this);
             }
         }
     }
@@ -156,7 +169,7 @@ script_value engine::make_value_object(std::shared_ptr<T> data) {
             auto instance = detail::make_native_instance(*class_def, type_name, std::static_pointer_cast<void>(data), this);
             if (data && !key_held_by_another_object) { note_script_layer(key, instance); }
 
-            return script_value::make_object(type_name, instance, this);
+            return script_value::make_class_object(*class_def, std::move(instance), this);
         }
     } catch (...) {
         // Class not registered, fall back to raw object storage

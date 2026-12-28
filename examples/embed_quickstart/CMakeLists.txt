@@ -29,3 +29,18 @@ endif()
 
 target_compile_definitions(embed_quickstart PRIVATE
 	EMBED_QUICKSTART_SCRIPTS="${CMAKE_CURRENT_SOURCE_DIR}/scripts")
+
+# The same host over source/jaiscript.cpp, the library in one file, as a project without CMake adds it (tools/ci/gates.sh amalgamation).
+# One compile of 4 GB and more: no part of the default build, and lightly optimized where the VM's jumps allow it
+if(NOT EMBED_QUICKSTART_FIND_PACKAGE)
+	add_executable(embed_quickstart_one_file EXCLUDE_FROM_ALL main.cpp ../../source/jaiscript.cpp)
+	foreach(usage INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_FEATURES COMPILE_OPTIONS LINK_LIBRARIES)
+		set_property(TARGET embed_quickstart_one_file PROPERTY ${usage} $<TARGET_PROPERTY:JaiScript::jaiscript,INTERFACE_${usage}>)
+	endforeach()
+	target_compile_definitions(embed_quickstart_one_file PRIVATE $<TARGET_PROPERTY:embed_quickstart,COMPILE_DEFINITIONS>)
+	if(MSVC)
+		target_compile_options(embed_quickstart_one_file PRIVATE /GL- /Zc:inline)
+	else()
+		target_compile_options(embed_quickstart_one_file PRIVATE $<$<CONFIG:Release>:-O1>)
+	endif()
+endif()

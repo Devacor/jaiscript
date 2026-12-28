@@ -4,6 +4,7 @@
 #include <jaiscript/testing/temporary_directory.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
+#include <jaiscript/stdlib/rollback.hpp>
 #include <jaiscript/detail/image_codec.hpp>
 #include "stdlib/image_fixtures.hpp"
 #include "stdlib/image_webp_fixtures.hpp"
@@ -1259,6 +1260,13 @@ public:
 			check_eq(std::string("Class 'Framed' cannot derive from 'image': 'image' is final; give 'Framed' a field of type 'image' instead"), got, "the declaration's run");
 			check_eq(std::string("64 1"), run(e, "class Framed { image picture; int border = 1; }\nFramed f;\nf.picture = image::load(fixture(\"png_rgb_photo_64x48\"));\n`${f.picture.width} ${f.border}`;"),
 			         "a field of type image");
+		});
+
+		test("a_rollback_puts_an_image_back", [this]() {
+			auto e = image_engine();
+			stdlib::register_rollback(*e);
+			check_eq(std::string("8 64 48"), run(e, "image img = image::load(fixture(\"png_rgb_photo_64x48\"));\nint within = 0;\n"
+				"void shrink() { int seen = 0; auto s = snapshot(); img.crop(0, 0, 8, 4); seen = img.width; s.rollback(); within = seen; }\nshrink();\n`${within} ${img.width} ${img.height}`;"));
 		});
 
 		test("load_and_data_read_bytes_and_arrays", [this]() {

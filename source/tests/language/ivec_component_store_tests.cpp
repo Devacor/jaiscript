@@ -40,6 +40,26 @@ public:
 			         outcome("function put(var c, var x) { c.z = x; } math::ivec3 q; put(q, 0.5); q;"), "a parameter");
 		});
 
+		test("a_vector_stored_in_a_programs_variable_is_a_value_of_its_own", [this]() {
+			check_eq(std::string("(3.0, 6.0) (1.0, 2.0)"), outcome(R"(
+				math::vec2 sum; math::vec2 step = math::vec2(1.0, 2.0);
+				for (int i = 0; i < 3; ++i) { sum = sum + step; }
+				`${sum} ${step}`;)"));
+			check_eq(std::string("(9.0, 2.0) (1.0, 2.0) (1.0, 7.0)"), outcome(R"(
+				math::vec2 a = math::vec2(1.0, 2.0); math::vec2 b; math::vec2 c;
+				for (int i = 0; i < 3; ++i) { b = a; c = b; b.x = 9.0; c.y = 7.0; }
+				`${b} ${a} ${c}`;)"), "a write to one leaves the variable it came from");
+			check_eq(std::string("(4.0, 8.0) (4.0, 8.0)"), outcome(R"(
+				math::vec2 at = math::vec2(1.0, 2.0); math::vec2& same = at;
+				math::vec2 read() { return at; }
+				for (int i = 0; i < 2; ++i) { at = at * 2.0; at = at; }
+				`${read()} ${same}`;)"), "a function and a reference see the store");
+			check_eq(std::string("(2, 4) (0.0, 0.0, 6.0)"), outcome(R"(
+				math::ivec2 cell; math::vec3 up; var any = math::vec2(1.0, 1.0);
+				for (int i = 0; i < 3; ++i) { cell = math::ivec2(i, i * 2); up = up + math::vec3(0.0, 0.0, 2.0); any = up; }
+				`${cell} ${any}`;)"), "every kind, and a var");
+		});
+
 		test("ints_and_casts_store_as_before", [this]() {
 			check_eq(std::string("(3, 7)"), outcome("math::ivec2 q; q.x = cast<int>(3.9); q.y = 5; q.y += 2; to_string(q);"), "a cast, an int, a compound");
 			check_eq(std::string("(4, 0)"), outcome("var q = math::ivec2(); q.x = 2; q.x *= 2; to_string(q);"), "through a var");

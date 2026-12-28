@@ -1,6 +1,11 @@
 // Single compilation unit for JaiScript: every file source/CMakeLists.txt builds, for hosts that add one file. Defining
 // JAISCRIPT_INTERPRETER adds the tree-walking interpreter (the parity verifiers' backend) in place of its empty seam.
 // connector.cpp stays first: it includes winsock2 before anything can drag in windows.h.
+// MinGW's headers default to a Windows without the calls the later files ask for before their own windows.h, which is this one
+#if defined(__MINGW32__) && (!defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
 #include "implementation/debug/connector.cpp"
 
 #include "../include/jaiscript/jaiscript.hpp"

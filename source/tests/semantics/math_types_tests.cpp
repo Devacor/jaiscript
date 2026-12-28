@@ -79,7 +79,7 @@ public:
             expect(raised("math::ivec2(1e100, 0);"), "Cannot convert float to integer: non-finite or out of range", "a float out of range");
             expect(raised("math::vec4(1, 2, 3, 4, 5);"), "math::vec4 expects 0 to 4 arguments", "vec4 arity");
             expect(raised("math::vec4(math::vec2(1, 2), 3);"), "math::vec4 expects a narrower vector followed by scalars that complete 4 components", "the scalars must complete the count");
-            expect(raised("var five = 5; math::color(five);"), "math::color expects one color", "a lone color argument is a color");
+            expect(raised("var five = 5; math::color(five);"), "math::color expects one color or one math::vec3", "a lone color argument is a color or a vec3");
         });
 
         test("components_and_aliases", [expect, raised]() {
@@ -301,7 +301,7 @@ public:
                    "1076.5", "the r g b a channels");
             expect(raised("var c = math::color(); var q = c.x;"), "math::color has no member 'x'", "no x on a color");
             expect("function f(math::color p) -> math::color { p.r = p.r + 1; p.a -= 0.5; return p; } to_string(f(math::color()))", "(2.0, 1.0, 1.0, 0.5)", "a channel store on a parameter lands in its slot");
-            expect(raised("var c = math::color(1, 2);"), "math::color expects 0, 1, 3 or 4 arguments", "arity");
+            expect(raised("var c = math::color(1, 2, 3, 4, 5);"), "math::color expects 0 to 4 arguments", "arity");
             expect("to_string(math::color(0.25, 0.5, 0.5, 1) * 2)", "(0.5, 1.0, 1.0, 2.0)", "arithmetic over all four channels");
             expect(raised("var q = math::color() + math::vec4(1, 1, 1, 1);"), "Invalid operands for + operator", "a color and a vec4 do not add");
             expect("to_string(math::color() == math::color(1, 1, 1, 1)) + to_string(math::color() == math::vec4(1, 1, 1, 1))", "truefalse", "a color never equals a vec4");

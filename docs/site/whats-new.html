@@ -46,6 +46,42 @@ document.documentElement.setAttribute("data-theme",t);}())</script>
 var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d[i].open=false;}())</script>
 <main class="content" id="main" tabindex="-1"><nav class="crumbs" aria-label="Breadcrumb"><a href="index.html">Docs</a><span class="sep" aria-hidden="true">/</span>What&#x27;s New</nav><article class="chapter"><h1 id="whats-new">What's New<a class="hlink" href="#whats-new" aria-label="link">&#8203;</a></h1>
 <p>What each release changed, newest first. The rest of these docs describe the current version, and <a href="stability.html">Stability</a> says what a later one may still change.</p>
+<h2 id="v0-8-1">0.8.1<a class="hlink" href="#v0-8-1" aria-label="link">&#8203;</a></h2>
+<p>C++ objects keep their network copies in step, C++ calls scripts for less, vectors read their components by letters, and a rollback takes every <code>random</code> back. Three kinds of program <a href="#v0-8-1-edit">may need an edit</a>.</p>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">math::vec3 at = math::vec3(3, 9, 4);
+print(at.xz, " ", at.zyx, " ", math::length(at.xz));
+array&lt;int&gt; levels = [1, 2, 3,];
+random dice(99);
+void replay() {
+    auto s = snapshot();
+    int first = dice.next_int(1, 100);
+    s.rollback();
+    print(levels.size(), " ", first == dice.next_int(1, 100));
+}
+replay();</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">(3.0, 4.0) (4.0, 9.0, 3.0) 5.0
+3 true</code></pre></div>
+<ul>
+<li><strong>Network copies of C++ objects.</strong> Mark a property <code>JAI_PROPERTY((int, jai::replicated), hp, 100)</code>, and a <code>jai::replication::pool</code> prepares for each player only the fields that changed since that player's last update. Your own network code sends the bytes: <a href="embedding/10-signals-properties.html#replication">replicating properties</a>.</li>
+<li><strong>Property flags.</strong> <code>jai::observable</code> and <code>jai::replicated</code> combine in one <code>JAI_PROPERTY</code>. <code>JAI_OBSERVABLE_PROPERTY</code> stays as the short form of the first.</li>
+<li><strong>Letters after a vector.</strong> <a href="guide/15-math.html#letters"><code>v.xz</code>, <code>v.zyx</code> and <code>c.bgra</code></a> read a new vector of those components. <code>r g b a</code> name what <code>x y z w</code> do, and <code>math::color3</code> is a second name of <code>math::vec3</code>.</li>
+<li><strong>Faster calls from C++.</strong> Calling a script function costs a third of what it did with plain numbers (174 to 59 ns with two ints) and 40% with a bound object (348 to 142 ns). A script reads or writes a bound C++ field in half the time (39 to 19 ns); its calls to a bound method with arguments cost about what they did.</li>
+<li><strong>Small texts.</strong> <code>engine-&gt;execute(text)</code> of a text the engine has seen takes 0.40 instead of 0.54 &micro;s, and with variables, <code>execute(text, {{"hp", 10}})</code>, 0.51 instead of 6.1 &micro;s.</li>
+<li><strong>Rollback.</strong> A <code>random</code> goes back too, wherever it is kept, so replayed frames draw the same numbers. So do the library's other values, such as <code>pair</code>, <code>time::date</code> and <code>web::url</code>: <a href="embedding/23-snapshot-and-clone.html#what-is-isolated-and-boundaries">what a rollback restores</a>.</li>
+<li><strong>Loading a save.</strong> A saved value its field cannot take, such as text for an <code>int</code>, still leaves the field its default, and the load now says so in a warning that names the field: <a href="embedding/08-serialization.html#script-side-to-json-from-json">what a load converts</a>.</li>
+<li><strong>Memory.</strong> Running many different one-off texts that declare nothing at global scope leaves nothing behind. A C++ host that registered types while it ran, saving in between, kept about 12 MiB after 256 types; the type tables now only grow by what is added.</li>
+<li><strong>Errors that name the fix.</strong> <code>class B : public A</code>, <code>enum class E</code>, <code>array&lt;int&gt; a = {1, 2, 3}</code>, <code>size_t n</code> and <code>vector&lt;int&gt; v</code> each say what to write instead.</li>
+<li><strong>The library as one file.</strong> <code>source/jaiscript.cpp</code> compiles again. In 0.8.0 it did not, on any compiler we tried; projects that add the files one by one or use CMake were not affected. <a href="embedding/18-build-integration.html#what-every-build-needs">What every build needs</a>.</li>
+<li><strong>A comma</strong> may follow the last element of an array and the last entry of a map.</li>
+<li><strong>Gator Quest</strong> applies a live edit that comes within a millisecond of the last one.</li>
+<li><strong>Docs.</strong> A <a href="embedding/01-embedding-quickstart.html#call-a-script-function">function the host keeps</a> runs its old body after a hot reload; the pages say so, and how to reach the new one.</li>
+</ul>
+<h3 id="v0-8-1-edit">May need an edit<a class="hlink" href="#v0-8-1-edit" aria-label="link">&#8203;</a></h3>
+<ul>
+<li><strong>A template line that starts with <code>$</code>.</strong> A template&#x27;s <a href="guide/19-templates.html#code-lines">code lines</a> may be indented with the HTML around them, and the space after the <code>$</code> is optional. An indented line of text that starts with <code>$</code>, and an unindented one such as <code>$5 off</code>, is now code: write <code>\$5 off</code>.</li>
+<li><strong>A <code>parallel_for</code> body that assigns an outside <code>int</code>, <code>float</code>, <code>bool</code> or <code>string</code></strong> fails to load. It <a href="guide/16-parallel.html">never could run</a>; a script that never reached the loop did load.</li>
+<li><strong>A script that reads a transient C++ property out of <code>to_json</code></strong> no longer finds it there. A script&#x27;s <code>to_json</code> and <code>to_binary</code> leave out a <code>JAI_TRANSIENT_PROPERTY</code> and a <a href="embedding/08-serialization.html#binding-records"><code>.transient_property</code></a>, as a C++ save always did; before, they wrote it. A property you want saved is a <code>JAI_PROPERTY</code> or a <code>.property</code>.</li>
+</ul>
 <h2 id="v0-8-0">0.8.0<a class="hlink" href="#v0-8-0" aria-label="link">&#8203;</a></h2>
 <ul>
 <li><strong>Speed.</strong> Ordinary programs take <a href="#v0-8-0-faster">about as long as in Lua 5.4</a>; 0.6.0 was far behind.</li>

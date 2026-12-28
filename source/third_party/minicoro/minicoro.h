@@ -686,7 +686,11 @@ typedef struct _mco_ctxbuf {
 #if defined(__GNUC__)
 #define _MCO_ASM_BLOB __attribute__((section(".text")))
 #elif defined(_MSC_VER)
+#if defined(__clang__)
+#define _MCO_ASM_BLOB __declspec(allocate(".text")) __attribute__((no_sanitize("address"))) /* padded for the sanitizer it would leave .text */
+#else
 #define _MCO_ASM_BLOB __declspec(allocate(".text"))
+#endif
 #pragma section(".text")
 #endif
 

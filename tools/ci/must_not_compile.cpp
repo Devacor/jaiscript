@@ -32,6 +32,8 @@
 // must_not_compile 28: is made for script classes to derive from it, so it cannot be final
 // must_not_compile 29: a binding is jai::serial or jai::parallel, not both
 // must_not_compile 30: bind an object the host keeps with add_global_ref
+// must_not_compile 31: Replicated properties require
+// must_not_compile 32: Replicated properties require
 #include <jaiscript/jaiscript.hpp>
 #include <jaiscript/properties.hpp>
 #include <jaiscript/properties/property_serialization.hpp>
@@ -45,6 +47,18 @@
 #include <vector>
 
 namespace must_not_compile {
+
+#if JAI_MUST_NOT_COMPILE == 31
+struct MissingReplication : jai::property_owner<MissingReplication> {
+    JAI_NAMED_PROPERTY((int, jai::replicated), "slot", buildingSlot, 0);
+};
+inline auto force_registration = &MissingReplication::_jai_schema_reg_buildingSlot;
+#elif JAI_MUST_NOT_COMPILE == 32
+struct PlainReplica { int health = 0; };
+void bind_replica(jai::engine& e) {
+    jai::dynamic_binder<PlainReplica>(e,"PlainReplica").property("health",&PlainReplica::health,jai::replicated);
+}
+#endif
 
 class ForgottenFriendSerialize {
 	int capacity = 20;

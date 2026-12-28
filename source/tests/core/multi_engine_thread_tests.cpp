@@ -3,6 +3,7 @@
 #include <jaiscript/jaiscript.hpp>
 #include <jaiscript/stdlib/stdlib.hpp>
 #include <jaiscript/core/dynamic_binder.hpp>
+#include <jaiscript/detail/published_index.hpp>
 #include <jaiscript/serialization/polymorphic.hpp>
 #include <atomic>
 #include <chrono>
@@ -16,6 +17,11 @@
 
 using namespace jai;
 using namespace jai::foundry;
+
+namespace jai::foundry::tests::multi_engine_detail { struct counted_key; }
+template<> struct std::hash<jai::foundry::tests::multi_engine_detail::counted_key> {
+	size_t operator()(const jai::foundry::tests::multi_engine_detail::counted_key& a_key) const noexcept;
+};
 
 namespace jai::foundry::tests {
 
@@ -34,6 +40,17 @@ namespace multi_engine_detail {
 		auto& reg = jai::serialization::polymorphic_registry::instance();
 		return (0 + ... + (reg.is_assignable(std::type_index(typeid(edge_derived<Ns>)), std::type_index(typeid(edge_base))) ? 1 : 0));
 	}
+
+	// Counts the keys alive, so a table that copies itself for its readers shows
+	struct counted_key {
+		counted_key(int a_id, int& a_live) : id(a_id), live(&a_live) { ++*live; }
+		counted_key(const counted_key& a_other) : id(a_other.id), live(a_other.live) { ++*live; }
+		counted_key& operator=(const counted_key&) = delete;
+		~counted_key() { --*live; }
+		bool operator==(const counted_key& a_other) const { return id == a_other.id; }
+		int id;
+		int* live;
+	};
 
 	struct saved_base { virtual ~saved_base() = default; };
 	struct saved_other { int pad = 7; virtual ~saved_other() = default; };
@@ -214,6 +231,7 @@ public:
 			check_eq(1, register_shapes(std::integer_sequence<int, 1000>{}));
 			std::atomic<bool> stop{false};
 			std::atomic<int> rounds{0};
+			std::atomic<int> ended{0};
 			std::vector<std::string> failures(4);
 			std::vector<std::thread> threads;
 			for (int t = 0; t < 4; ++t) {
@@ -233,14 +251,34 @@ public:
 						const auto* loaded = back.size() == 2 && back[0] == back[1] ? dynamic_cast<saved_shape<1000>*>(back[0].get()) : nullptr;
 						if (!loaded || loaded->n != i || loaded->pad != 7) { failures[t] = "round " + std::to_string(i) + " came back wrong"; }
 					}
+					++ended;
 				});
 			}
-			while (rounds < 8) { std::this_thread::yield(); }
+			while (rounds < 8 && ended < 4) { std::this_thread::yield(); }
 			const int registered = register_shapes(std::make_integer_sequence<int, 48>{});
 			stop = true;
 			for (auto& thread : threads) { thread.join(); }
 			check_eq(48, registered);
 			for (const auto& failure : failures) { check_eq(std::string(), failure); }
+		});
+
+		test("a_published_index_keeps_one_of_each_key_however_often_it_is_read_between_changes", [this]() {
+			const int value = 7;
+			int live = 0;   // the keys count into it as they go, so it outlives the index
+			detail::published_index<multi_engine_detail::counted_key, const int> index;
+			for (int i = 0; i < 2000; ++i) {
+				index.set({i, live}, &value);
+				if (index.find({i / 2, live}) != &value || index.find({i + 1, live})) { return check(false, "round " + std::to_string(i)); }
+			}
+			check_eq(2000, live);
+			index.erase({5, live});
+			check(!index.find({5, live}));
+			int seen = 0;
+			index.for_each([&](const multi_engine_detail::counted_key&, const int&) { ++seen; });
+			check_eq(1999, seen);
+			index.set({5, live}, &value);
+			check(index.find({5, live}) == &value);
+			check_eq(2000, live);
 		});
 
 		test("engines_binding_base_classes_on_threads_record_every_relation", [this]() {
@@ -274,6 +312,10 @@ public:
 	}
 };
 
+}
+
+size_t std::hash<jai::foundry::tests::multi_engine_detail::counted_key>::operator()(const jai::foundry::tests::multi_engine_detail::counted_key& a_key) const noexcept {
+	return std::hash<int>{}(a_key.id);
 }
 
 using multi_engine_thread_tests = jai::foundry::tests::multi_engine_thread_tests;

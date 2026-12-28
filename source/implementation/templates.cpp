@@ -937,8 +937,8 @@ namespace {
 			return refusal(lib_, map_member_text(name));
 		}
 		if (v.is_math()) {
-			const int i = math::component_of(math::kind_of(v), name);
-			if (i >= 0) { return math::component_value(v, static_cast<size_t>(i), eng_); }
+			script_value part(std::monostate{}, eng_);
+			if (math::read_member(v, name, part, eng_)) { return part; }
 			return refusal(lib_, std::string(math_type_name(v.type())) + " has no member '" + std::string(name) + "'");
 		}
 		if (v.raw_storage_index() == script_value::TYPEID_OBJECT) {

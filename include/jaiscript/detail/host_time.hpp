@@ -30,6 +30,7 @@ namespace jai::detail {
 	// KUSER_SHARED_DATA.InterruptTime, mapped read-only at this address in every process: 100 ns units, advanced by the
 	// clock interrupt (what QueryInterruptTime reads, without the call)
 	inline constexpr int64_t k_host_tick_nanoseconds = 100;
+	inline constexpr bool k_host_clock_is_coarse = true;
 	JAI_FORCEINLINE uint64_t host_clock_ticks() noexcept {
 #if defined(_WIN64)
 		return *reinterpret_cast<const volatile uint64_t*>(static_cast<uintptr_t>(0x7FFE0008));
@@ -44,9 +45,11 @@ namespace jai::detail {
 	}
 #elif defined(__APPLE__)
 	inline constexpr int64_t k_host_tick_nanoseconds = 1;
+	inline constexpr bool k_host_clock_is_coarse = true;
 	JAI_FORCEINLINE uint64_t host_clock_ticks() noexcept { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW_APPROX); }
 #elif defined(CLOCK_MONOTONIC_COARSE) && !defined(__EMSCRIPTEN__)
 	inline constexpr int64_t k_host_tick_nanoseconds = 1;
+	inline constexpr bool k_host_clock_is_coarse = true;
 	JAI_FORCEINLINE uint64_t host_clock_ticks() noexcept {
 		timespec now{};
 		clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
@@ -55,6 +58,7 @@ namespace jai::detail {
 #else
 	// no clock cheaper than the precise one (Emscripten's is a call into the page): a timed call pays two reads of it
 	inline constexpr int64_t k_host_tick_nanoseconds = 1;
+	inline constexpr bool k_host_clock_is_coarse = false;
 	JAI_FORCEINLINE uint64_t host_clock_ticks() noexcept {
 		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 	}
@@ -64,6 +68,12 @@ namespace jai::detail {
 
 	inline std::chrono::nanoseconds host_ticks_span(uint64_t a_ticks) noexcept {
 		return std::chrono::nanoseconds(static_cast<int64_t>(a_ticks) * k_host_tick_nanoseconds);
+	}
+	// While the coarse clock reads less than this, a budget that starts now cannot have passed: the budget less the most the clock
+	// lags (a Windows interrupt is 15.625 ms at its slowest, a Linux tick 10 ms). 0 where the clock is no cheaper than the precise one
+	JAI_FORCEINLINE uint64_t host_ticks_inside(std::chrono::nanoseconds a_budget) noexcept {
+		const int64_t sure = a_budget.count() - 16'000'000;
+		return k_host_clock_is_coarse && sure > 0 ? host_clock_ticks() + static_cast<uint64_t>(sure / k_host_tick_nanoseconds) : 0;
 	}
 
 	// The ticks the host call open on a_limits has taken, closing it; 0 when none is open or no tick passed

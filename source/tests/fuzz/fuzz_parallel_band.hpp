@@ -171,7 +171,8 @@ namespace jai::fuzz::parallel {
 				if (got != serial) { result += s.label() + ": " + got + "\n    serial: " + serial + "\n"; }
 				continue;
 			}
-			const bool refused = got.rfind("ERROR parallel_for: ", 0) == 0 && got.find("'" + g.refused_name + "'") != std::string::npos;
+			const bool at_load = got.rfind("ERROR static check failed", 0) == 0 && got.find("error: parallel_for: body writes enclosing state ") != std::string::npos;   // a plain variable's write
+			const bool refused = (at_load || got.rfind("ERROR parallel_for: ", 0) == 0) && got.find("'" + g.refused_name + "'") != std::string::npos;
 			bool names_parser_node = false;
 			for (const char* node : parser_nodes) { names_parser_node = names_parser_node || got.find(node) != std::string::npos; }
 			if (!refused || names_parser_node) { result += s.label() + ": expected a parallel_for refusal naming '" + g.refused_name + "', got " + got + "\n"; }

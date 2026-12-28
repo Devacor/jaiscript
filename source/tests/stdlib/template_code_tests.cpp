@@ -153,30 +153,87 @@ public:
 				run(eng, f, "string title = \"News\"; array<string> news = [\"Ships <today>\", \"Fish & chips\"]; template(\"page.spider\", title, news).to_string();"));
 		});
 
-		test("a_marker_counts_only_at_column_zero_and_escapes_write_it", [=, this]() {
+		test("a_dollar_first_on_its_line_is_code_after_any_indentation", [=, this]() {
 			folder f("markers");
-			f.write("marks.spider",
-				"${n}\n"
-				" $ not code\n"
-				"price $ 5 and $} too\n"
-				"$5 off\n"
-				"$\n"
-				"$< and $> stay text\n"
-				"\\$ written\n"
-				"\\$} written\n"
-				"\\${n} written\n"
-				"\\$x keeps its backslash\n"
-				"$ int twice = n * 2;\n"
-				"${twice}");
 			auto eng = engine_for();
-			check_eq(std::string("3\n $ not code\nprice $ 5 and $} too\n$5 off\n$\n$< and $> stay text\n$ written\n$} written\n${n} written\n\\$x keeps its backslash\n6"),
-				run(eng, f, "int n = 3; template(\"marks.spider\", n).to_string();"));
-			f.write("crlf.spider", "a\r\n$ if (n > 1) {\r\nbig\r\n$ }\r\nz");
-			check_eq(std::string("a\nbig\nz"), run(eng, f, "int n = 3; template(\"crlf.spider\", n).to_string();"));
+			f.write("shown.spider",
+				"<ul>\n"
+				"    $ if (show) {\n"
+				"    <li>shown</li>\n"
+				"    $ }\n"
+				"</ul>\n");
+			check_eq(std::string("<ul>\n</ul>\n"), run(eng, f, "bool show = false; template(\"shown.spider\", show).to_string();"), "an indented code line hides its text and writes nothing");
+			check_eq(std::string("<ul>\n    <li>shown</li>\n</ul>\n"), run(eng, f, "bool show = true; template(\"shown.spider\", show).to_string();"));
+			f.write("tight.spider", "$if (n > 1) {\nmany\n\t$} else {\none\n  $}\n$int m = n;\n  $\n$\n$ m += 1;\n${m}");
+			check_eq(std::string("many\n4"), run(eng, f, "int n = 3; template(\"tight.spider\", n).to_string();"), "the space after the $ is optional, and a $ alone is an empty code line");
+			check_eq(std::string("one\n2"), run(eng, f, "int n = 1; template(\"tight.spider\", n).to_string();"));
+			f.write("crlf.spider", "a\r\n  $ if (n > 1) {\r\n  big\r\n  $ }\r\n\\$\r\nz");
+			check_eq(std::string("a\n  big\n$\nz"), run(eng, f, "int n = 3; template(\"crlf.spider\", n).to_string();"));
 			f.write("first.spider", "$ int x = n + 1;\n${x}\n$ x += 1;\n${x}");
 			check_eq(std::string("4\n5"), run(eng, f, "int n = 3; template(\"first.spider\", n).to_string();"));
-			f.write("splices.spider", "${ {\"a\": 1}[\"a\"] }|${{\"b\": 2}[\"b\"]}\n${n}");
-			check_eq(std::string("1|2\n3"), run(eng, f, "int n = 3; template(\"splices.spider\", n).to_string();"), "a splice that opens with a map literal stays a splice");
+			f.write("marked.spider", "\xEF\xBB\xBF  $ int x = n;\n${x}");
+			check_eq(std::string("3"), run(eng, f, "int n = 3; template(\"marked.spider\", n).to_string();"), "a byte order mark is no part of the first line");
+		});
+
+		test("any_other_dollar_is_text_and_an_escape_writes_one_first_on_its_line", [=, this]() {
+			folder f("dollars");
+			auto eng = engine_for();
+			const std::string text =
+				"${n}\n"
+				"  ${n} indented\n"
+				"price $ 5 and $} too, $x and \\$x\n"
+				"\\$5 off\n"
+				"  \\$ written\n"
+				"\t\\$} written\n"
+				"\\$\n"
+				"\\${n} and \\${n}\n"
+				"\\$${n}\n";
+			const std::string written = "3\n  3 indented\nprice $ 5 and $} too, $x and \\$x\n$5 off\n  $ written\n\t$} written\n$\n${n} and ${n}\n$3\n";
+			f.write("plain.spider", text + "\\$");
+			check_eq(written + "$", run(eng, f, "int n = 3; template(\"plain.spider\", n).to_string();"), "in a template without code lines");
+			f.write("code.spider", text + "  $ int twice = n * 2;\n${twice}\n\\$");
+			check_eq(written + "6\n$", run(eng, f, "int n = 3; template(\"code.spider\", n).to_string();"), "and in one with them");
+			f.write("splices.spider", "${ {\"a\": 1}[\"a\"] }|${{\"b\": 2}[\"b\"]}\n  ${{\"b\": 2}[\"b\"]}\n${n}");
+			check_eq(std::string("1|2\n  2\n3"), run(eng, f, "int n = 3; template(\"splices.spider\", n).to_string();"), "a splice that opens with a map literal stays a splice");
+			f.write("price.spider", "<p>\n  $5 off\n</p>");
+			const std::string price = failure(eng, f, "template(\"price.spider\");");
+			check(price.find("price.spider:2:") != std::string::npos, "text that starts with a bare $ fails the load at its line: " + price);
+		});
+
+		test("a_block_may_be_indented_with_the_text_around_it", [=, this]() {
+			folder f("indented_block");
+			auto eng = engine_for();
+			f.write("block.spider",
+				"<div>\n"
+				"  ${{  \n"
+				"    int sum = n; // $}}\n"
+				"    string note = `first\n"
+				"  $}}\n"
+				"last`;\n"
+				"    /* a comment\n"
+				"  $}}\n"
+				"    */\n"
+				"\t$}} \n"
+				"  <b>${sum} ${note.size()}</b>\n"
+				"</div>");
+			check_eq(std::string("<div>\n  <b>3 16</b>\n</div>"), run(eng, f, "int n = 3; template(\"block.spider\", n).to_string();"), "an indented $}} inside a string or a comment is the code's own");
+			f.write("stray.spider", "<p>\n  $}}\n</p>");
+			check(failure(eng, f, "template(\"stray.spider\");").find("stray.spider:2:3: error: a $}} line closes no ${{ block") != std::string::npos, "the error stands at the marker");
+			f.write("nested.spider", "  ${{\n  int a = 1;\n  ${{\n  $}}\n  $}}\n");
+			check(failure(eng, f, "template(\"nested.spider\");").find("nested.spider:3:3: error: a ${{ line inside the ${{ block opened at line 1") != std::string::npos);
+		});
+
+		test("an_untrusted_template_reads_the_same_lines_as_code", [=, this]() {
+			auto eng = engine_for();
+			eng->add_global("text", std::string("<ul>\n  $if (args[\"show\"]) {\n  <li>${args[\"n\"]}</li>\n  $}\n  ${{\n  var twice = args[\"n\"] * 2;\n  $}}\n</ul>\n\\$${twice}"));
+			auto render = [&](const std::string& a_show) {
+				return eng->execute("map<string, var> data = {\"show\": " + a_show + ", \"n\": 4}; string e = \"\"; try { e = untrusted_template_text(text, data).to_string(); } catch (err) { e = err; } e;").as_string();
+			};
+			check_eq(std::string("<ul>\n</ul>\n$8"), render("false"));
+			check_eq(std::string("<ul>\n  <li>4</li>\n</ul>\n$8"), render("true"));
+			eng->add_global("price", std::string("<p>\n  $5 off\n</p>"));
+			const std::string refused = eng->execute("map<string, var> none = {}; string e = \"<no error>\"; try { untrusted_template_text(price, none); } catch (err) { e = err; } e;").as_string();
+			check(refused.find(":2:6: error") != std::string::npos, "a bare $ first on a line is code there too: " + refused);
 		});
 
 		test("a_code_block_is_lines_of_jaiscript_between_its_marker_lines", [=, this]() {

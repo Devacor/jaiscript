@@ -81,6 +81,7 @@ namespace jai::detail {
                 if (name == "ceil") return math_fn::ceil_;
                 if (name == "clamp") return math_fn::clamp_;
                 if (name == "color") return math_fn::color_;
+                if (name == "color3") return math_fn::vec3_;
                 if (name == "cross") return math_fn::cross_;
                 if (name == "cstore$") return math_fn::cstore_;
                 return math_fn::none;

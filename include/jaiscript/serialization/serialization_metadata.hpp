@@ -1,6 +1,7 @@
 #pragma once
 
 #include <jaiscript/core/type_info.hpp>
+#include <jaiscript/replication/attributes.hpp>
 #include <string>
 #include <vector>
 #include <map>
@@ -405,6 +406,7 @@ struct property_metadata {
     uint32_t network_flags = network_flags::none;
 
     property_archive_route archive;
+    std::shared_ptr<const replication::detail::field> replication_route;
 };
 
 // Class serialization metadata

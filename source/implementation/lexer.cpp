@@ -788,15 +788,19 @@ void lexer::scan_template_string() {
     pending_index_ = 0;
 }
 
-// "\$ ", "\$}" or "\$<tab>" at a line's first character: the text a code line's marker would otherwise start
-static bool code_marker_escape(const std::string& a_source, size_t a_backslash) {
-    if (a_backslash != 0 && a_source[a_backslash - 1] != '\n' && a_source[a_backslash - 1] != '\r') { return false; }
-    const char after = a_source[a_backslash + 2];
-    return after == ' ' || after == '\t' || after == '}';
+// Only blanks stand between the start of the template's line and a_at
+static bool first_on_line(std::string_view a_text, size_t a_at) {
+    while (a_at > 0 && (a_text[a_at - 1] == ' ' || a_text[a_at - 1] == '\t')) { --a_at; }
+    return a_at == 0 || a_text[a_at - 1] == '\n' || a_text[a_at - 1] == '\r';
+}
+
+// The "$" a template's text writes with a backslash before it: "\${" anywhere, any "\$" where a code line's marker would stand
+static bool escaped_dollar_at(std::string_view a_text, size_t a_at) {
+    return a_text.compare(a_at, 2, "\\$") == 0 && ((a_at + 2 < a_text.size() && a_text[a_at + 2] == '{') || first_on_line(a_text, a_at));
 }
 
 // A template's text (docs/site/guide/19-templates.html): joiner(part, splice((expr)), ...) then eof. Only "\${" is an escape (a
-// literal "${"), and "\$" before what would start a code line; every other byte, a backtick or a backslash included, is the
+// literal "${"), and "\$" where a line's first non-blank stands; every other byte, a backtick or a backslash included, is the
 // page's own. Line endings read as '\n'.
 std::vector<token> lexer::tokenize_template(uint64_t joiner, uint64_t splice) {
     std::vector<token> result;
@@ -835,11 +839,11 @@ std::vector<token> lexer::tokenize_template(uint64_t joiner, uint64_t splice) {
             // the splice as written and where, for the error a null value raises
             const std::string description = "${" + source_.substr(splice_start, current_ - splice_start) + " at " + filename_ + ":" + std::to_string(splice_line);
             emit_splice_call(result, splice, expr_tokens, spec_text, has_spec, &description);
-        } else if (peek() == '\\' && peek_next() == '$' && current_ + 2 < source_.size() && (source_[current_ + 2] == '{' || code_marker_escape(source_, current_))) {
+        } else if (escaped_dollar_at(source_, current_)) {
             note_part_start();
             advance();
             current_part += advance();
-            current_part += advance();
+            if (peek() == '{') { current_part += advance(); }
         } else if (peek() == '\r') {
             note_part_start();
             advance();
@@ -858,11 +862,14 @@ std::vector<token> lexer::tokenize_template(uint64_t joiner, uint64_t splice) {
     return result;
 }
 
-// A line of a template's text that is code: "$" then a space, a tab or "}" at its first character
+static size_t past_blanks(std::string_view a_text, size_t a_at) {
+    while (a_at < a_text.size() && (a_text[a_at] == ' ' || a_text[a_at] == '\t')) { ++a_at; }
+    return a_at;
+}
+
+// A line of a template's text is code when its first non-blank, at a_at, is a "$" that opens no splice
 static bool code_line_at(std::string_view a_text, size_t a_at) {
-    if (a_at + 1 >= a_text.size() || a_text[a_at] != '$') { return false; }
-    const char after = a_text[a_at + 1];
-    return after == ' ' || after == '\t' || after == '}';
+    return a_at < a_text.size() && a_text[a_at] == '$' && (a_at + 1 == a_text.size() || a_text[a_at + 1] != '{');
 }
 
 // A line that is exactly `marker` (blanks may follow): a code block's "${{" or "$}}"
@@ -878,6 +885,7 @@ static bool marker_line_at(std::string_view a_text, size_t a_at, std::string_vie
 bool lexer::template_has_code_lines(std::string_view a_text) {
     size_t at = a_text.rfind("\xEF\xBB\xBF", 0) == 0 ? 3 : 0;
     while (at < a_text.size()) {
+        at = past_blanks(a_text, at);
         if (code_line_at(a_text, at) || marker_line_at(a_text, at, "${{")) { return true; }
         const size_t end = a_text.find_first_of("\r\n", at);
         if (end == std::string_view::npos) { return false; }
@@ -1020,7 +1028,7 @@ std::vector<token> lexer::tokenize_template_code(const template_code_names& a_na
                 failure("the ${{ block opened at line " + std::to_string(opened_line) + " is not closed: end it with a $}} line");
                 return false;
             }
-            const bool line_first = current_ == 0 || source_[current_ - 1] == '\n' || source_[current_ - 1] == '\r';
+            const bool line_first = peek() == '$' && first_on_line(source_, current_);
             if (line_first && marker_line_at(source_, current_, "$}}")) {
                 skip_line();
                 return true;
@@ -1055,17 +1063,19 @@ std::vector<token> lexer::tokenize_template_code(const template_code_names& a_na
 
     bool line_start = true;
     while (!is_at_end()) {
-        if (line_start && marker_line_at(source_, current_, "${{")) {
+        const size_t marker = line_start ? past_blanks(source_, current_) : current_;
+        const bool opens_block = line_start && marker_line_at(source_, marker, "${{");
+        if (opens_block || (line_start && code_line_at(source_, marker))) {
             flush_run();
-            if (!code_block()) { return result; }
-            continue;
-        }
-        if (line_start && marker_line_at(source_, current_, "$}}")) {
-            failure("a $}} line closes no ${{ block");
-            return result;
-        }
-        if (line_start && code_line_at(source_, current_)) {
-            flush_run();
+            while (current_ < marker) { advance(); }
+            if (opens_block) {
+                if (!code_block()) { return result; }
+                continue;
+            }
+            if (marker_line_at(source_, current_, "$}}")) {
+                failure("a $}} line closes no ${{ block");
+                return result;
+            }
             advance();   // '$'
             const size_t line_end = std::min(source_.find_first_of("\r\n", current_), source_.size());
             const size_t line = line_;
@@ -1113,11 +1123,11 @@ std::vector<token> lexer::tokenize_template_code(const template_code_names& a_na
             }
             const std::string description = "${" + source_.substr(splice_start, current_ - splice_start) + " at " + filename_ + ":" + std::to_string(splice_line);
             emit_splice_call(run, a_names.splice, expr_tokens, spec_text, has_spec, &description);
-        } else if (peek() == '\\' && peek_next() == '$' && current_ + 2 < source_.size() && (source_[current_ + 2] == '{' || code_marker_escape(source_, current_))) {
+        } else if (escaped_dollar_at(source_, current_)) {
             note_part_start();
             advance();
             current_part += advance();
-            current_part += advance();
+            if (peek() == '{') { current_part += advance(); }
         } else if (peek() == '\r' || peek() == '\n') {
             note_part_start();
             current_part += '\n';
@@ -1318,7 +1328,7 @@ token lexer::scan_identifier() {
         return token(token_type::super_keyword, "super::", loc);
     }
 
-    // math::vec2 / vec3 / vec4 / ivec2 / ivec3 / color spelled contiguously is ONE identifier token "math::K": the parser's
+    // math::vec2 / vec3 / vec4 / ivec2 / ivec3 / color / color3 spelled contiguously is ONE identifier token "math::K": the parser's
     // type-name rules then take it wherever a class name may stand (declarations, fields, parameters, returns,
     // array<...>, cast<...>), and expression position rewrites it to the static member math::K
     if (lexeme_view == "math" && peek() == ':' && peek_next() == ':') {
@@ -1327,7 +1337,7 @@ token lexer::scan_identifier() {
             ++end;
         }
         const std::string_view kind(source_.data() + current_ + 2, end - (current_ + 2));
-        if (kind == "vec2" || kind == "vec3" || kind == "vec4" || kind == "ivec2" || kind == "ivec3" || kind == "color") {
+        if (kind == "vec2" || kind == "vec3" || kind == "vec4" || kind == "ivec2" || kind == "ivec3" || kind == "color" || kind == "color3") {
             while (current_ < end) {
                 advance();
             }

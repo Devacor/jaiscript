@@ -538,6 +538,13 @@ public:
     // A host calling a script function while no script runs: the deadline arms from the current budget and the entry's
     // limits reset, as at a top-level execute or resume
     virtual void begin_host_call() = 0;
+    // A script callable called from C++ over `count` values the caller holds in a row
+    virtual checked_result<script_value> call_from_host(const script_callable& payload, script_value* args, size_t count) {
+        std::vector<script_value> list(std::make_move_iterator(args), std::make_move_iterator(args + count));
+        auto result = execute_callable(payload, list);
+        std::move(list.begin(), list.end(), args);   // they die where the caller's do
+        return result;
+    }
     // An outermost host entry returned (a host call, a coroutine resume, a run's switch): where code a reload replaced is freed
     virtual void end_host_entry() {}
     // The argument list a call owns from here (a prvalue in it binds as its parameter, as a call site's does); returns the

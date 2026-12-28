@@ -187,6 +187,8 @@ foreach(jaiscript_target ${jaiscript_library_targets})
         # A consumer TU's inline copies of the headers (their lock guards) win COMDAT
         # selection, so every consumer needs unwinding even when CMAKE_CXX_FLAGS is overridden
         target_compile_options(${jaiscript_target} PUBLIC /EHsc)
+        # Without it MSVC refuses the VM's jumps (C4737)
+        target_compile_options(${jaiscript_target} PRIVATE /Zc:inline)
     else()
         target_compile_options(${jaiscript_target} PRIVATE
             -Wall

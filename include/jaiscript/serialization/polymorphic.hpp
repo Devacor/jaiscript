@@ -5,7 +5,7 @@
 
 #include <jaiscript/serialization/serialization_metadata.hpp>
 #include <jaiscript/serialization/traits.hpp> //jai::access, named non-dependently by the load_and_construct probe below
-#include <jaiscript/detail/published_copy.hpp>
+#include <jaiscript/detail/published_index.hpp>
 #include <jaiscript/detail/static_type_name.hpp>
 
 #include <cstdio>
@@ -319,24 +319,20 @@ private:
     struct base_edge {
         std::type_index base;
         void* (*adjust)(void*); // Derived* -> Base* (stateless, so a plain function pointer)
+        std::atomic<base_edge*> next{nullptr}; // the type's next base, in the order they were named
     };
 
-    struct tables {
-        std::unordered_map<std::type_index, const type_entry*> by_rtti;
-        std::unordered_map<std::string, const type_entry*> by_name;
-        // Direct Derived->Base adjusters; adjust_to_base() composes them transitively
-        std::unordered_map<std::type_index, std::vector<base_edge>> base_edges;
-        bool has_edge(std::type_index derived, std::type_index base) const;
-    };
+    bool has_edge(std::type_index derived, std::type_index base) const;
 
-    const tables& read() const { return published_.read(tables_, mutex_); }
-
-    // dynamic_binder::base_class<>() and runtime registrars write from whichever thread builds an engine; what repeats itself for
-    // each engine asks the published copy first
-    mutable std::mutex mutex_;
+    // dynamic_binder::base_class<>() and runtime registrars write from whichever thread builds an engine, under the lock; every
+    // read, and what repeats itself for each engine, asks the indexes without it
+    std::mutex mutex_;
     std::unordered_map<std::type_index, type_entry> entries_;
-    tables tables_;
-    ::jai::detail::published_copy<tables> published_;
+    ::jai::detail::published_index<std::type_index, const type_entry> by_rtti_;
+    ::jai::detail::published_index<std::string, const type_entry> by_name_;
+    // Direct Derived->Base adjusters, each type's first; adjust_to_base() composes them transitively
+    ::jai::detail::published_index<std::type_index, base_edge> base_edges_;
+    std::vector<std::unique_ptr<base_edge>> edges_;
     std::vector<decltype(entries_)::node_type> replaced_;   // another thread may still be using one
 };
 

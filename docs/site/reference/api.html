@@ -1051,8 +1051,23 @@ print(to_json(stock.to_array()));</code></pre></div>
 </div>
 <div class="api-entry" data-provider="core" data-search="math::color(red: number, green: number, blue: number, alpha: number = 1) -&gt; math::color construct  every engine"><h3 id="api-c705f3ebd18c"><code>math::color(red: number, green: number, blue: number, alpha: number = 1) -&gt; math::color</code></h3><p><strong>Every engine</strong> &middot; construct</p>
 </div>
-<div class="api-entry" data-provider="core" data-search="math::color(value: math::color) -&gt; math::color construct copies a color; a lone scalar or other vector kind is rejected. every engine"><h3 id="api-e2aa6bbaf8bb"><code>math::color(value: math::color) -&gt; math::color</code></h3><p><strong>Every engine</strong> &middot; construct</p>
-<p>Copies a color; a lone scalar or other vector kind is rejected.</p>
+<div class="api-entry" data-provider="core" data-search="math::color(rgb: vector3, alpha: number = 1) -&gt; math::color construct the three channels of a math::vec3; a math::ivec3 is rejected. every engine"><h3 id="api-759d717c60b9"><code>math::color(rgb: vector3, alpha: number = 1) -&gt; math::color</code></h3><p><strong>Every engine</strong> &middot; construct</p>
+<p>The three channels of a math::vec3; a math::ivec3 is rejected.</p>
+</div>
+<div class="api-entry" data-provider="core" data-search="math::color(value: math::color) -&gt; math::color construct copies a color; a lone scalar is rejected. every engine"><h3 id="api-e2aa6bbaf8bb"><code>math::color(value: math::color) -&gt; math::color</code></h3><p><strong>Every engine</strong> &middot; construct</p>
+<p>Copies a color; a lone scalar is rejected.</p>
+</div>
+<div class="api-entry" data-provider="core" data-search="math::color3() -&gt; math::vec3 construct a second name of math::vec3. every engine"><h3 id="api-ddeecdfe6ef0"><code>math::color3() -&gt; math::vec3</code></h3><p><strong>Every engine</strong> &middot; construct</p>
+<p>A second name of math::vec3.</p>
+</div>
+<div class="api-entry" data-provider="core" data-search="math::color3(value: same_dimension_vector) -&gt; math::vec3 construct a second name of math::vec3. every engine"><h3 id="api-431e755aa076"><code>math::color3(value: same_dimension_vector) -&gt; math::vec3</code></h3><p><strong>Every engine</strong> &middot; construct</p>
+<p>A second name of math::vec3.</p>
+</div>
+<div class="api-entry" data-provider="core" data-search="math::color3(x: number, y: number, z: number = 0) -&gt; math::vec3 construct a second name of math::vec3. every engine"><h3 id="api-86f366149632"><code>math::color3(x: number, y: number, z: number = 0) -&gt; math::vec3</code></h3><p><strong>Every engine</strong> &middot; construct</p>
+<p>A second name of math::vec3.</p>
+</div>
+<div class="api-entry" data-provider="core" data-search="math::color3(xy: vector2, z: number) -&gt; math::vec3 construct a second name of math::vec3. every engine"><h3 id="api-59639c932c53"><code>math::color3(xy: vector2, z: number) -&gt; math::vec3</code></h3><p><strong>Every engine</strong> &middot; construct</p>
+<p>A second name of math::vec3.</p>
 </div>
 <div class="api-entry" data-provider="core" data-search="math::cos(angle: number) -&gt; float observe  every engine"><h3 id="api-eb84530cdd24"><code>math::cos(angle: number) -&gt; float</code></h3><p><strong>Every engine</strong> &middot; observe</p>
 </div>
@@ -2291,28 +2306,42 @@ print(u.to_string());</code></pre></div>
 <tr><td><code>math::color.b</code></td><td>float</td><td>read/write / core</td><td>float32 component.</td></tr>
 <tr><td><code>math::color.g</code></td><td>float</td><td>read/write / core</td><td>float32 component.</td></tr>
 <tr><td><code>math::color.r</code></td><td>float</td><td>read/write / core</td><td>float32 component.</td></tr>
+<tr><td><code>math::ivec2.g</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::ivec2.height</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
+<tr><td><code>math::ivec2.r</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::ivec2.width</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::ivec2.x</code></td><td>int</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
 <tr><td><code>math::ivec2.y</code></td><td>int</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
+<tr><td><code>math::ivec3.b</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::ivec3.depth</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
+<tr><td><code>math::ivec3.g</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::ivec3.height</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
+<tr><td><code>math::ivec3.r</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::ivec3.width</code></td><td>int</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::ivec3.x</code></td><td>int</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
 <tr><td><code>math::ivec3.y</code></td><td>int</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
 <tr><td><code>math::ivec3.z</code></td><td>int</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
+<tr><td><code>math::vec2.g</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec2.height</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
+<tr><td><code>math::vec2.r</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec2.width</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec2.x</code></td><td>float</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
 <tr><td><code>math::vec2.y</code></td><td>float</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
+<tr><td><code>math::vec3.b</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec3.depth</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
+<tr><td><code>math::vec3.g</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec3.height</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
+<tr><td><code>math::vec3.r</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec3.width</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec3.x</code></td><td>float</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
 <tr><td><code>math::vec3.y</code></td><td>float</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
 <tr><td><code>math::vec3.z</code></td><td>float</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
+<tr><td><code>math::vec4.a</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
+<tr><td><code>math::vec4.b</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec4.depth</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
+<tr><td><code>math::vec4.g</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec4.height</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
+<tr><td><code>math::vec4.r</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec4.w</code></td><td>float</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>
 <tr><td><code>math::vec4.width</code></td><td>float</td><td>read/write / core</td><td>Alias of corresponding component.</td></tr>
 <tr><td><code>math::vec4.x</code></td><td>float</td><td>read/write / core</td><td>Component narrows to int32 or float32.</td></tr>

@@ -95,6 +95,15 @@ namespace stdlib {
         detail::engine_access::record_field_migration(*eng, def.get_name(), id, outcome, &saved, result);
     }
 
+    // The constructed value stays in the place of a saved one: recorded, and said to the host once for a field in one load
+    void keep_constructed_value(engine* eng, const class_definition& def, const detail::engine_access::load_field& field, const type_info* declared,
+                                const script_value& saved, const script_value* kept) {
+        record_load_retype(eng, def, field.id, field_migration_outcome::reset, saved, kept);
+        if (std::exchange(field.drop_told, true)) { return; }
+        detail::engine_access::report_script_warning(*eng, detail::member_type_text(*eng, def, field.id, declared, saved) +
+                                                               ": the load dropped the saved value and kept the field's default");
+    }
+
     // Whether storing a saved value copies saved objects: it holds a handle where the declared type, or an array or map in it, holds a class value
     bool holds_saved_handle(const script_value& v, const type_info_ptr& declared) {
         const auto kind = declared ? declared->base_type : script_value_type::jai_any_type;
@@ -136,7 +145,7 @@ namespace stdlib {
                         detail::store_typed_member(*eng, inst, def, member_id, v, typed_who);
                         return !detail::engine_access::backend_unwinding(*eng);
                     }
-                    record_load_retype(eng, def, member_id, field_migration_outcome::reset, v, stored);
+                    keep_constructed_value(eng, def, field, declared.get(), v, stored);
                     return true;
                 }
                 record_load_retype(eng, def, member_id, field_migration_outcome::converted, v, &*converted);
@@ -169,7 +178,7 @@ namespace stdlib {
                 throw runtime_error(eng->format_error(written));
             }
             if (!typed_who.empty()) { detail::throw_typed_member_refusal(*eng, def, member_id, kind.get(), v, typed_who); }
-            record_load_retype(eng, def, member_id, field_migration_outcome::reset, v, current.is_null() ? nullptr : &current);
+            keep_constructed_value(eng, def, field, kind.get(), v, current.is_null() ? nullptr : &current);
         }
         return !detail::engine_access::backend_unwinding(*eng);
     }

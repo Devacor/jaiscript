@@ -911,8 +911,8 @@ namespace jai {
         bool run_ast_marking_passes(const std::vector<declaration_ptr>& declarations,
                                     string_symbolizer* symbolizer, engine* eng);
         // A unit's run redefines what it declares: each of its static locals finds its place's storage and becomes the place's
-        // newest declaration (engine::note_static_local_site)
-        void place_static_locals(const std::vector<declaration_ptr>& declarations, engine& eng, uint32_t unit);
+        // newest declaration (engine::note_static_local_site). True when it declares one
+        bool place_static_locals(const std::vector<declaration_ptr>& declarations, engine& eng, uint32_t unit);
     }
 
 } // namespace jai

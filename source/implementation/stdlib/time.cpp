@@ -1,4 +1,5 @@
 #include <jaiscript/stdlib/time.hpp>
+#include <jaiscript/detail/rollback_rules.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/engine_time.hpp>
 #include <jaiscript/core/dynamic_binder.hpp>
@@ -256,6 +257,8 @@ namespace stdlib {
 
         detail::engine_access::library_class(eng_ref, "time::stopwatch");
         detail::engine_access::library_class(eng_ref, "time::date");
+        detail::set_rollback_rule(eng_ref, "time::stopwatch", detail::k_rollback_by_copy<stopwatch>);
+        detail::set_rollback_rule(eng_ref, "time::date", detail::k_rollback_by_copy<date>);
         const auto date_class = detail::engine_access::get_class_definition(eng_ref, "time::date");
         const uint64_t date_type = date_class->get_type_id();
         auto as_date = [date_type](const script_value& v) -> date* {

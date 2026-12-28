@@ -468,6 +468,8 @@ namespace detail {
 
 	bool bind_schema_primitive_property(engine& a_engine, class_definition& class_def, serialization::class_metadata& metadata,
 		const std::string& prop_name, std::type_index value_type, bool is_observable, const schema_property_access& access);
+	// A script's save asks the declared property itself whether it is saved, as the C++ archives do
+	void bind_schema_saves(class_definition& class_def, const schema_property_access& access);
 	// A property of a math-adapted type reads and writes as its math kind (schema_binding.cpp)
 	void bind_schema_math_property(engine& a_engine, class_definition& class_def, serialization::class_metadata& metadata,
 		const std::string& prop_name, const math_property_bridge& bridge, const schema_property_access& access);
@@ -1282,6 +1284,16 @@ public:
     dynamic_binder& property(const std::string& name, P T::*member) {
         return property_impl<P, true>(name, member);
     }
+    template<typename P, detail::parallel_mark_option... Options>
+        requires std::is_member_object_pointer_v<P T::*>
+    dynamic_binder& property(const std::string& name, P T::*member, property_attributes flags, const Options&... options) {
+        if (flags != replicated) throw std::invalid_argument("An external member accepts jai::replicated");
+        replication::detail::require_fields<T>();
+        auto route = replication::detail::bound_field<T>(member, member);
+        property_impl<P, true>(name, member, detail::fold_function_options(options...).mark);
+        serialization_metadata_.properties.back().replication_route = std::move(route);
+        return *this;
+    }
     template<typename P, detail::parallel_mark_option Option>
     dynamic_binder& property(const std::string& name, P T::*member, Option option) {
         return property_impl<P, true>(name, member, detail::fold_function_options(option).mark);
@@ -1541,6 +1553,7 @@ private:
         class_def_->add_method("_get_" + name, detail::host_method_call{ &property_get_call<P>, state }, SIZE_MAX, {}, {},
                                mark != parallel_mark::unmarked ? mark : member_read_mark<P>());
         class_def_->register_property_getter(engine_.symbolize(name), engine_.symbolize("_get_" + name));
+        if constexpr (!Archived) { class_def_->register_property_transient(engine_.symbolize("_get_" + name)); }
 
         // Only create setter for copy-assignable types
         if constexpr (std::is_copy_assignable_v<P>) {
@@ -1615,8 +1628,19 @@ public:
     // Add property with getter/setter (supports both lambdas and member function pointers); jai::serial or jai::parallel marks both
     template<typename Getter, typename Setter, detail::parallel_mark_option... Options>
         requires (!detail::parallel_mark_option<Setter>)
+        && (!std::is_same_v<std::remove_cvref_t<Setter>, property_attributes>)
     dynamic_binder& property(const std::string& name, Getter&& getter, Setter&& setter, const Options&... options) {
         return accessor_property<true>(name, std::forward<Getter>(getter), std::forward<Setter>(setter), detail::fold_function_options(options...).mark);
+    }
+
+    template<typename Getter, typename Setter, detail::parallel_mark_option... Options>
+    dynamic_binder& property(const std::string& name, Getter&& getter, Setter&& setter, property_attributes flags, const Options&... options) {
+        if (flags != replicated) throw std::invalid_argument("An external accessor accepts jai::replicated");
+        replication::detail::require_fields<T>();
+        auto route = replication::detail::bound_field<T>(getter, setter);
+        accessor_property<true>(name, std::forward<Getter>(getter), std::forward<Setter>(setter), detail::fold_function_options(options...).mark);
+        serialization_metadata_.properties.back().replication_route = std::move(route);
+        return *this;
     }
 
 private:
@@ -1671,6 +1695,7 @@ private:
             }
         }, SIZE_MAX, {}, {}, mark);
         class_def_->register_property_getter(engine_.symbolize(name), engine_.symbolize("_get_" + name));
+        if constexpr (!Archived) { class_def_->register_property_transient(engine_.symbolize("_get_" + name)); }
         class_def_->register_host_member_lane(engine_.symbolize(name), nullptr);
 
         // Add setter method - use different implementations based on setter type
@@ -2079,6 +2104,7 @@ private:
         // Get the schema for this type (includes inherited properties)
         auto all_props = type_registry::instance().all_properties<T>();
         const detail::schema_property_access access{ &detail::schema_extract<T>, &detail::schema_find<T>, &detail::schema_manager<T>, sizeof(T) };
+        detail::bind_schema_saves(*class_def_, access);
 
         for (const auto* prop_meta : all_props) {
             if (!prop_meta) continue;

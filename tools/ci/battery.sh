@@ -19,7 +19,7 @@ set -uo pipefail
 
 if [ "${1:-}" = "--build" ]; then
 	jai_build debug jaiscript_tests || { echo "BATTERY RED: the Debug build failed"; exit 1; }
-	jai_build release jaiscript_tests jaiscript_runner jai_gloom jai_crawler jai_old_reel jaiscript_fuzz jaiscript_lsp embed_quickstart ||
+	jai_build release jaiscript_tests jaiscript_runner jai_gloom jai_crawler jai_old_reel jaiscript_fuzz jaiscript_lsp embed_quickstart embed_quickstart_one_file ||
 		{ echo "BATTERY RED: the Release build failed"; exit 1; }
 fi
 

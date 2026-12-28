@@ -644,7 +644,7 @@ public:
 				t([]() { math::vec3(5); }) + "|" + t([]() { math::vec3(math::vec2(1, 2)); }) + "|" + t([]() { math::vec4(math::vec2(1, 2), 3); }) + "|" +
 					t([]() { math::color(5); }) + "|" + t([]() { math::vec2("a", 1); });
 			)", "math::vec3 expects one vector of 3 components|math::vec3 expects one vector of 3 components|"
-			    "math::vec4 expects a narrower vector followed by scalars that complete 4 components|math::color expects one color|"
+			    "math::vec4 expects a narrower vector followed by scalars that complete 4 components|math::color expects one color or one math::vec3|"
 			    "math::vec2 expects numeric components", warn_region);
 			every_config("spellings from other languages", "1|1|1", [&](engine& e) {
 				auto parse_error_of = [&](const std::string& src) {

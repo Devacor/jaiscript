@@ -56,7 +56,7 @@ namespace jai {
     // The math kind a fused type token names ("math::vec3", lexer.cpp); jai_null_type for any other spelling
     constexpr script_value_type math_type_from_name(std::string_view name) noexcept {
         if (name == "math::vec2") return script_value_type::jai_vec2_type;
-        if (name == "math::vec3") return script_value_type::jai_vec3_type;
+        if (name == "math::vec3" || name == "math::color3") return script_value_type::jai_vec3_type;   // one type of two names
         if (name == "math::vec4") return script_value_type::jai_vec4_type;
         if (name == "math::color") return script_value_type::jai_color_type;
         if (name == "math::ivec2") return script_value_type::jai_ivec2_type;

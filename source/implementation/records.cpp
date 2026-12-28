@@ -384,9 +384,13 @@ namespace detail {
 		if (!stored) { throw stdlib::typed_load_refusal(eng.format_error(stored)); }
 	}
 
+	std::string member_type_text(engine& eng, const class_definition& def, uint64_t field_id, const type_info* declared, const script_value& value) {
+		return "field '" + std::string(engine_access::get_symbolizer(eng)->get_string(field_id)) + "' of '" + def.get_name() + "' is " +
+		       (declared ? declared->spelling() : std::string("var")) + ", not " + records_detail::value_type_text(value);
+	}
+
 	void throw_typed_member_refusal(engine& eng, const class_definition& def, uint64_t field_id, const type_info* declared, const script_value& value, std::string_view who) {
-		throw stdlib::typed_load_refusal(std::string(who) + ": field '" + std::string(engine_access::get_symbolizer(eng)->get_string(field_id)) + "' of '" + def.get_name() + "' is " +
-		                                 (declared ? declared->spelling() : std::string("var")) + ", not " + records_detail::value_type_text(value));
+		throw stdlib::typed_load_refusal(std::string(who) + ": " + member_type_text(eng, def, field_id, declared, value));
 	}
 
 	void register_type_library(engine& eng) {

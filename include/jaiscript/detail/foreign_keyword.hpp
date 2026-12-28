@@ -24,6 +24,9 @@ enum class foreign_word : unsigned char {
 	goto_statement,
 	address_of,
 	extends_base,
+	base_access,
+	enum_class,
+	brace_array,
 	strict_equal,
 	strict_not_equal,
 	generator_function,
@@ -76,6 +79,12 @@ inline constexpr std::string_view foreign_word_text(foreign_word w) noexcept {
 			return "JaiScript has no address-of '&x': bind a reference with auto& r = x, or pass x to a T& parameter";
 		case foreign_word::extends_base:
 			return "JaiScript has no 'extends': derive with class Name : Base";
+		case foreign_word::base_access:
+			return "a base class takes no 'public', 'protected', 'private' or 'virtual': write class Name : Base";
+		case foreign_word::enum_class:
+			return "JaiScript has no 'enum class': every enum is scoped, enum Name { a, b } and Name::a";
+		case foreign_word::brace_array:
+			return "expected expression: '{' opens a map of key: value pairs here; an array is written in brackets, [1, 2, 3]";
 		case foreign_word::strict_equal:
 			return "JaiScript has no '===': == never converts between types, so a == b already compares without coercion";
 		case foreign_word::strict_not_equal:
@@ -114,6 +123,17 @@ inline constexpr std::string_view foreign_word_text(foreign_word w) noexcept {
 
 inline constexpr std::string_view foreign_define_text =
 	"JaiScript has no '#define': write const int N = 4; for a constant and a function for a macro";
+
+// A type another language names that JaiScript spells otherwise, where no such type is declared; empty for every other name
+inline constexpr std::string_view foreign_type_text(std::string_view name) noexcept {
+	if (name == "vector" || name == "deque" || name == "list" || name == "List" || name == "Array") { return "write array<T>"; }
+	if (name == "unordered_map" || name == "Map" || name == "dict" || name == "Dictionary" || name == "HashMap") { return "write map<K, V>"; }
+	if (name == "unique_ptr") { return "write shared_ptr<T>"; }
+	if (name == "size_t" || name == "int64_t" || name == "int32_t" || name == "uint64_t" || name == "uint32_t") { return "write int"; }
+	if (name == "boolean") { return "write bool"; }
+	if (name == "String") { return "write string"; }
+	return {};
+}
 
 // A C++ container or string method a builtin spells differently; empty for every other name. receiver is the builtin's type name.
 inline constexpr std::string_view foreign_member_text(std::string_view receiver, std::string_view member) noexcept {

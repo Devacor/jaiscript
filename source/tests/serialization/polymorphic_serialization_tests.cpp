@@ -2332,6 +2332,50 @@ public:
             check(rows.find("Watchkin.mood:string->kept") != std::string::npos, "the script field's retype is recorded: " + rows);
         });
 
+        // The value a load drops is said on the host's warning channel with nothing turned on, once for a field in one load
+        test("a_load_warns_of_a_saved_value_its_field_cannot_take", [&]() {
+            auto eng = hybrid_engine();
+            dynamic_binder<WatchCreature>(*eng, "WatchCreature").constructor<>().build();
+            std::string heard;
+            eng->set_script_warning_handler([&](const std::string& text) { heard += text + "\n"; });
+            auto warnings = [&]() { return std::exchange(heard, std::string()); };
+            eng->execute(R"(
+                class Hero { int hp = 100; string name = "nobody"; array<int> bag; }
+                class Party { array<Hero> heroes; }
+                class Watchkin : WatchCreature { int mood = 5; Watchkin() : super() {} }
+                string hero(string fields) { return `{"$type": "Hero", "$val": {${fields}}}`; }
+            )");
+            const std::string hp_text = "field 'hp' of 'Hero' is int, not string: the load dropped the saved value and kept the field's default\n";
+
+            check_eq((script_int)100, eng->execute(R"(from_json(hero(`"hp": "oops", "name": "Chomps"`)).hp)").as_int());
+            check_eq(hp_text, warnings(), "text in an int field");
+            check_eq((script_int)100, eng->execute(R"(from_json(hero(`"hp": "oops"`)).hp)").as_int());
+            check_eq(hp_text, warnings(), "the next load says it again");
+            check_eq((script_int)100, eng->execute(R"(from_json(hero(`"hp": null`)).hp)").as_int());
+            check_eq(std::string("field 'hp' of 'Hero' is int, not null: the load dropped the saved value and kept the field's default\n"), warnings(), "null in an int field");
+            check_eq((script_int)0, eng->execute(R"(from_json(hero(`"bag": 3`)).bag.size())").as_int());
+            check_eq(std::string("field 'bag' of 'Hero' is array<int>, not int: the load dropped the saved value and kept the field's default\n"), warnings(), "a number in an array field");
+
+            const std::string many = R"("[" + hero(`"hp": "a"`) + "," + hero(`"hp": "b"`) + "," + hero(`"hp": 7`) + "]")";
+            check_eq((script_int)207, eng->execute("var all = from_json(" + many + "); all[0].hp + all[1].hp + all[2].hp").as_int());
+            check_eq(hp_text, warnings(), "one line for a field, however many objects of one load hold it");
+
+            check_eq((script_int)42, eng->execute(R"(from_json(hero(`"hp": 42, "extra": "x"`)).hp)").as_int());
+            check_eq((script_int)2, eng->execute(R"(from_json(hero(`"hp": 2.5`)).hp)").as_int());
+            check_eq((script_int)100, eng->execute(R"(from_json(hero(`"name": "Chomps"`)).hp)").as_int());
+            check_eq((script_int)100, eng->execute("from_binary(to_binary(Hero())).hp").as_int());
+            check_eq(std::string(), warnings(), "a value that converts, a missing field and an unknown key are no news");
+
+            check_throws([&]() { eng->execute(R"(from_json<Hero>(hero(`"hp": "oops"`)))"); });
+            check_eq(std::string(), warnings(), "from_json<T> refuses the value instead");
+
+            eng->execute(R"(var kin = from_json("{\"$type\":\"Watchkin\",\"$val\":{\"health\":\"oops\",\"mood\":\"sad\"}}");)");
+            const std::string both = warnings();
+            check(both.find("field 'health' of 'Watchkin' is int, not string: the load dropped") != std::string::npos, "a C++ property: " + both);
+            check(both.find("field 'mood' of 'Watchkin' is int, not string: the load dropped") != std::string::npos, "a script field beside it: " + both);
+            check(eng->hot_reload_reports().empty(), "the reload report still records nothing unless it is on");
+        });
+
         // A saved null is a value like any other: a handle, a function or a var field takes it, a bool field converts it as `=`
         // does, and a field of any other declared type keeps its constructed value, recorded as a retype (JSON and binary)
         test("a_saved_null_never_lands_in_a_field_declared_with_another_type", [&]() {

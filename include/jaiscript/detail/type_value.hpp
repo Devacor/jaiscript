@@ -24,6 +24,8 @@ namespace jai::detail {
 	// A typed load's store of one saved member (stdlib/json.cpp, a record carrying a $type): by the record's rule, as the
 	// same member of an object written without one is stored. A value the field refuses throws stdlib::typed_load_refusal.
 	void store_typed_member(engine& eng, class_instance& instance, const class_definition& def, uint64_t field_id, const script_value& value, std::string_view who);
+	// "field 'hp' of 'Hero' is int, not string": `declared` is null for a member of any type
+	std::string member_type_text(engine& eng, const class_definition& def, uint64_t field_id, const type_info* declared, const script_value& value);
 	// The same refusal for a member a binding stores (a C++ property): `declared` is the type it holds, null for any
 	[[noreturn]] void throw_typed_member_refusal(engine& eng, const class_definition& def, uint64_t field_id, const type_info* declared, const script_value& value, std::string_view who);
 	// reflect::type, on every engine at construction

@@ -735,6 +735,7 @@ namespace jai::vm {
             uint8_t kind[k_parameters] = {};
             bool has_place = false;
             bool bind_decides = false;   // a k_var or a k_object row stands in it
+            bool follows_argument = false;   // an auto parameter stands in it: what a C++ caller passes keeps its type, what a builtin passes is a var's
             uint32_t var_rows = 0;   // the parameters spelled var, a T& among them: the arguments `aliases` is decided for
             uint32_t object_rows = 0;   // the k_object rows and the k_var rows that take an object
             uint16_t asks = 0;   // what of a call_site::binding the T& rows leave to the general binding

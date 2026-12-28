@@ -118,9 +118,11 @@ void static_binder<T, Props, Methods>::bind_to(engine& eng, const char* type_nam
 
     dynamic_binder<T> builder(eng, type_name);
 
-    std::apply([&](const auto&... props) {
-        (builder.property(props.name, props.member), ...);
-    }, properties);
+    auto bind_property = [&](const auto& field) {
+        if constexpr (requires { field.attributes; }) builder.property(field.name, field.member, field.attributes);
+        else builder.property(field.name, field.member);
+    };
+    std::apply([&](const auto&... props) { (bind_property(props), ...); }, properties);
 
     std::apply([&](const auto&... meths) {
         (builder.method(meths.name, meths.method), ...);

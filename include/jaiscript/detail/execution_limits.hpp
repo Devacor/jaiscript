@@ -303,9 +303,10 @@ namespace jai::detail {
 
 	// A host entry about to hand the host a success: whether it outran its budget in work no check sampled (a host function,
 	// the tail of a builtin). It takes no step: an entry that ends within its steps ends well.
-	inline bool budget_overrun_at_return(execution_limits& limits, bool armed, std::chrono::steady_clock::time_point deadline) noexcept {
+	// inside: a coarser clock showed the budget cannot have passed, so the precise one is not read
+	inline bool budget_overrun_at_return(execution_limits& limits, bool armed, std::chrono::steady_clock::time_point deadline, bool inside = false) noexcept {
 		if (limits.cleanup_armed) [[unlikely]] { return limits.cleanup_poll_spent(std::chrono::steady_clock::now(), armed, false); }   // a return is no budget check
-		if (!limits.step_budget_overrun() && !(armed && std::chrono::steady_clock::now() >= deadline)) [[likely]] { return false; }
+		if (!limits.step_budget_overrun() && (inside || !(armed && std::chrono::steady_clock::now() >= deadline))) [[likely]] { return false; }
 		limits.terminal_error = true;
 		limits.arm_cleanup(std::chrono::steady_clock::now());
 		return true;

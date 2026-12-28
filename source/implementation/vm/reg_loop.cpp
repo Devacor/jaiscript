@@ -17,6 +17,8 @@
 #include <jaiscript/detail/enum_flags.hpp>
 #include <jaiscript/detail/parallel_transform.hpp>
 #include <jaiscript/detail/receiver_path.hpp>
+#include <jaiscript/detail/host_member_access.hpp>
+#include <jaiscript/detail/release_machine.hpp>
 #include <jaiscript/detail/environment.hpp>
 #include <jaiscript/detail/function_overloads.hpp>
 #include <jaiscript/detail/type_proofs.hpp>
@@ -2446,8 +2448,8 @@ JAI_NOINLINE int vm_backend::reg_write_variable(frame& f, uint32_t source_ip, co
 	} else if (tag->base_type == script_value_type::jai_any_type && !tag->dynamic_slot) {   // a var that holds no object takes text or null
 		if ((vk != script_value::TYPEID_STRING && vk != script_value::TYPEID_NULL) || detail::slot_value_assign_candidate(*cell)) { return 0; }
 		detail::var_stamp(v, cell->get_type_info(), engine_);
-	} else if (v.type_info_raw() != tag || detail::var_slot(tag) || (vk != script_value::TYPEID_STRING && !(popped && detail::container_moves_in(v)))) {
-		if (!popped || !detail::assign_object(*cell, v)) { return 0; }   // but text, or a container nothing else holds, of the variable's own type
+	} else if (v.type_info_raw() != tag || detail::var_slot(tag) || (vk != script_value::TYPEID_STRING && !detail::math::is_kind(vk) && !(popped && detail::container_moves_in(v)))) {
+		if (!popped || !detail::assign_object(*cell, v)) { return 0; }   // but text, a vector, or a container nothing else holds, of the variable's own type
 		const script_value assigned = std::move(v);   // off the stack: its destructor may grow it
 		return words;
 	}
@@ -2651,10 +2653,56 @@ JAI_NOINLINE const class_definition* vm_backend::reg_site_receiver_class(const s
 	return obj.raw_storage_index() == script_value::TYPEID_REFERENCE ? reg_detail::resolve_ref_receiver(obj).cd : nullptr;
 }
 
+// The C++ member a member site's row names (chunk::member_ic_entry::host), in the object in hand or the one a quiet reference names: its lane and its
+// address. Null: the general read's or store's (no such row yet, another class or layout, a script's field, a class value no storage may hold)
+JAI_FORCEINLINE const detail::host_member_lane* vm_backend::reg_host_member(const frame& f, uint32_t source_ip, const script_value& object, bool stores, void*& address) {
+	const std::vector<chunk::member_ic_entry>* const rows = member_ic_rows(*f.code);
+	if (!rows || source_ip >= rows->size()) { return nullptr; }
+	const chunk::member_ic_entry& row = (*rows)[source_ip];
+	const detail::host_member_lane* const lane = row.host.lane;
+	if (!lane || !row.cd || row.slot != UINT32_MAX) { return nullptr; }
+	const script_value* const named = object.raw_storage_index() == script_value::TYPEID_REFERENCE ? reg_detail::quiet_referent(object) : &object;
+	if (!named || named->raw_storage_index() != script_value::TYPEID_OBJECT) { return nullptr; }
+	script_value::object_holder* const holder = named->unchecked_object_handle().get();
+	if (!holder || !holder->is_instance() || (stores && named == &object && holder->object_use_count() < 2)) { return nullptr; }   // as reg_member_store_cell
+	const class_instance* const inst = holder->unchecked_instance();
+	if (inst->get_class_definition() != row.cd || row.epoch != row.cd->method_epoch()) { return nullptr; }
+	address = detail::host_member_hit_address(inst, row.host);
+	return address ? lane : nullptr;
+}
+JAI_NOINLINE bool vm_backend::reg_host_member_read(const frame& f, uint32_t source_ip, const script_value& object, script_value& read) {
+	void* address = nullptr;
+	const detail::host_member_lane* const lane = reg_host_member(f, source_ip, object, false, address);
+	if (!lane || !detail::host_member_serves(*lane, address)) { return false; }
+	const vm_instruction& source = f.code->code[source_ip];
+	if (source.op != opcode::op_get_member || static_cast<const member_expr*>(f.code->nodes[source.a].get())->place_read) { return false; }   // that read hands back the member's reference
+	read = lane->read(address, engine_);
+	return true;
+}
+JAI_NOINLINE bool vm_backend::reg_host_member_store(const frame& f, uint32_t source_ip, const script_value& object, const script_value& value) {
+	void* address = nullptr;
+	const detail::host_member_lane* const lane = parallel_worker_ ? nullptr : reg_host_member(f, source_ip, object, true, address);
+	return lane && lane->write && lane->write(address, value);
+}
+
 JAI_NOINLINE op_status vm_backend::exec_reg_field_get_slow(frame& f, uint32_t source_ip, uint8_t dst, uint16_t ic_idx) {
 	f.ip = source_ip;
 	const reg_ic_site& site = f.reg->ic_sites[ic_idx];
 	uint8_t obj_reg = site.obj_reg;
+	if (!reference_mode_ && !debug_hook_) {
+		script_value& object = stack_[f.window_base + obj_reg];
+		const bool operand = obj_reg >= f.reg->operand_base;   // which goes with the read
+		if (script_value read = make_null(); (!operand || (!object.holds_place() && object.unchecked_droppable())) && reg_host_member_read(f, source_ip, object, read)) {
+			if (operand) { object.unchecked_drop_if_shared(); }
+			if (site.expected_scalar_typeid) {
+				reg_land_guarded(f, read, dst, site.expected_scalar_typeid);
+			} else {
+				if (stack_[f.window_base + dst].holds_place()) [[unlikely]] { retire_elem_place_slot(stack_[f.window_base + dst]); }
+				stack_[f.window_base + dst] = std::move(read);
+			}
+			return {};
+		}
+	}
 	const uint64_t classes_at = layout_serial();
 	// the class the general read's row holds as this read starts: a row the read leaves on that class may be an earlier read's, so it
 	// answers the site only for the class this read's own receiver has, which is asked for here where the site does not hold it already
@@ -2738,10 +2786,9 @@ struct vm_backend::reg_path_place {
 		component = -1;
 	}
 
-	// the component a member row names in a vector of the kind. false: none, or the path goes on
+	// the component a member row names in a vector of the kind (r g b a are any vector's, a color's alone). false: none, or the path goes on
 	JAI_FORCEINLINE bool find_component(script_array::kind_t kind, const reg_ic_site& link) noexcept {
-		const uint8_t base = kind == script_array::kind_t::rgba ? k_color_component : uint8_t{0};
-		component = static_cast<uint8_t>(link.component - base);
+		component = kind == script_array::kind_t::rgba ? static_cast<uint8_t>(link.component - k_color_component) : link.component & (k_color_component - 1);
 		return !(link.flags & k_ic_more) && static_cast<size_t>(component) < script_array::vec_stride(kind);
 	}
 	JAI_FORCEINLINE bool find_component(const script_value& vector, const reg_ic_site& link) noexcept {
@@ -3121,9 +3168,9 @@ namespace reg_detail {
 // VEC_WORDS where the vector lives, as FIELD_PATH answers. What most reads name comes first, in a function that calls nothing
 JAI_NOINLINE int vm_backend::reg_vec_words(frame& f, const reg_insn* pc, script_value* slots, const reg_ic_site& site) {
 	const uint32_t land = site.scalar_kinds;
-	const script_value* const near = land & (k_words_managed | k_words_walked | k_words_integral) ? nullptr : reg_vec_near<false>(f, slots, site, (land >> k_words_kind_shift) & 0xFF);
-	if (!near) [[unlikely]] { return reg_vec_words_walked(f, pc, slots, site); }
-	reg_detail::land_components(slots, land & ~k_words_integral, reg_detail::words_of(*near), word_of_kind_);
+	const script_value* const plain = land & (k_words_managed | k_words_walked | k_words_integral) ? nullptr : reg_vec_near<false>(f, slots, site, (land >> k_words_kind_shift) & 0xFF);
+	if (!plain) [[unlikely]] { return reg_vec_words_walked(f, pc, slots, site); }
+	reg_detail::land_components(slots, land & ~k_words_integral, reg_detail::words_of(*plain), word_of_kind_);
 	return 1;
 }
 
@@ -3183,9 +3230,9 @@ const uint8_t* vm_backend::reg_vec_walked(frame& f, const reg_insn* pc, const sc
 // VEC_PUT. false: nothing touched
 JAI_NOINLINE bool vm_backend::reg_vec_put(frame& f, const reg_insn* pc, const script_value* slots, const reg_ic_site& site) {
 	const uint8_t kind = site.expected_scalar_typeid & k_put_kind;
-	const script_value* const near = site.expected_scalar_typeid & k_put_floats ? reg_vec_near<true>(f, slots, site, kind) : nullptr;
-	if (!near || near->unchecked_vec_node_shared()) [[unlikely]] { return reg_vec_put_walked(f, pc, slots, site); }
-	reg_detail::write_components(slots, site.scalar_kinds, kind, reg_detail::put_count(site), const_cast<uint8_t*>(reg_detail::words_of(*near)), true);
+	const script_value* const plain = site.expected_scalar_typeid & k_put_floats ? reg_vec_near<true>(f, slots, site, kind) : nullptr;
+	if (!plain || plain->unchecked_vec_node_shared()) [[unlikely]] { return reg_vec_put_walked(f, pc, slots, site); }
+	reg_detail::write_components(slots, site.scalar_kinds, kind, reg_detail::put_count(site), const_cast<uint8_t*>(reg_detail::words_of(*plain)), true);
 	return true;
 }
 JAI_NOINLINE bool vm_backend::reg_vec_put_walked(frame& f, const reg_insn* pc, const script_value* slots, const reg_ic_site& site) {
@@ -6555,7 +6602,7 @@ JAI_NOINLINE bool vm_backend::bind_callback_rest(const script_defined_function& 
 	if (!open) {
 		for (size_t i = 0; bound && i < args.count; ++i) {
 			if (table.kind[i] == chunk::plan_table::k_place || ((args.references >> i) & 1u)) {
-				bound = bind_callback_reference(function.parameters()[i], body, args, i, base + i);
+				bound = bind_callback_reference(function, body, args, i, base + i);
 			} else {
 				push_callback_value(*args.values[i], (args.owned >> i) & 1u);
 				open |= 1u << i;
@@ -6818,6 +6865,40 @@ JAI_NOINLINE vm_backend::reg_ctor_outcome vm_backend::reg_exec_call_val(
 	return is_unwinding_ ? reg_ctor_outcome::unwinding : reg_ctor_outcome::slow;
 }
 
+// The bound C++ method the site met before (call_site::nat_hit), on the object in hand or the one a quiet reference names, over the arguments where they
+// stand; its result stands in their place. Nothing: the general call's (a class not met yet, a script's method, a shape the method's body declines)
+JAI_NOINLINE std::optional<op_status> vm_backend::reg_call_host_method(frame& f, uint32_t call_ip, size_t op_top) {
+	const vm_instruction& source = f.code->code[call_ip];
+	if (source.op != opcode::op_call_method || parallel_worker_ || debug_hook_ || reference_mode_ || profile_) { return std::nullopt; }
+	const call_site& site = f.code->call_sites[source.b];
+	if (!site.nat_cd || !site.nat_hit.entry || !site.nat_field_free || site.in_place_check ||
+	    (site.receiver_symbol != UINT64_MAX && !(f.code->builtin_indexed && site.bi_string == builtin_method_registries::k_no_builtin))) { return std::nullopt; }
+	const size_t args_base = op_top - source.a;
+	const script_value& given = stack_[args_base - 1];
+	const script_value* const receiver = given.raw_storage_index() == script_value::TYPEID_REFERENCE ? reg_detail::quiet_referent(given) : &given;
+	if (!receiver || receiver->raw_storage_index() != script_value::TYPEID_OBJECT) { return std::nullopt; }
+	script_value::object_holder* const holder = receiver->unchecked_object_handle().get();
+	if (!holder || !holder->is_instance()) { return std::nullopt; }
+	class_instance* const inst = holder->unchecked_instance();
+	class_definition* const cd = inst->get_class_definition();
+	if (cd != site.nat_cd || site.nat_stamp != (cd->is_script_class() ? cd->method_epoch() : cd->native_stamp()) || site.nat_shape != cd->field_shape_epoch()) { return std::nullopt; }
+	void* const self = detail::host_method_self(inst, site.nat_hit);
+	if (!self) { return std::nullopt; }
+	f.ip = call_ip;
+	stack_.count = op_top;
+	script_value out = make_null();
+	try {
+		JAI_CENSUS(call_native_lane);
+		const host_site_call run{*this, args_base - 1};
+		if (!(*static_cast<const class_definition::native_entry*>(site.nat_hit.entry))(self, *receiver, stack_.data() + args_base, source.a, out)) { return std::nullopt; }
+	} catch (...) {
+		return call_threw(args_base - 1);
+	}
+	stack_.truncate(args_base - 1);
+	stack_.push_back(std::move(out));
+	return op_status{};
+}
+
 JAI_NOINLINE op_status vm_backend::exec_reg_call_method_slow(frame& f, const reg_chunk* caller_rc, uint16_t cs_idx, uint8_t arg_base) {
 	const reg_call_site& cs_c = caller_rc->call_sites[cs_idx];
 	const reg_call_runtime& rt_c = caller_rc->call_runtime[cs_idx];
@@ -6830,6 +6911,13 @@ JAI_NOINLINE op_status vm_backend::exec_reg_call_method_slow(frame& f, const reg
 		assert(value_stack::dtor_elidable(stack_.slots[i]) && "reg_loop: managed value leaked above method call args");
 	}
 #endif
+	if (rt_c.kind == 0 && !has_live_elem_places()) {
+		if (const std::optional<op_status> called = reg_call_host_method(f, rt_c.call_ip, op_top)) {
+			if (*called == op_status::failed || is_unwinding_) { return *called; }
+			reg_land_returned_call(f, rt_c.call_ip, rt_c.post_op, cs_c.ret_land);
+			return {};
+		}
+	}
 	const uint64_t classes_at = layout_serial();
 	class_definition* field_probe_cd = nullptr;
 	uint64_t field_probe_epoch = 0;
@@ -8785,6 +8873,9 @@ JAI_FORCEINLINE bool vm_backend::reg_class_guarded(frame& f, const reg_insn* pc,
 
 // The typed words: raw scalars in, a raw scalar out. Each is written once, for run_reg_loop's switch and for the chain, where a word jumps straight to the next word's own
 // function. false: nothing was done, and run_reg_loop raises the fault or takes the guard's exit
+#if defined(JAI_MUST_TAIL) && defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("t", on)   // MSVC refuses one of the jumps under /O1
+#endif
 struct typed_words {
 	static JAI_FORCEINLINE script_int int_at(const script_value* slots, uint8_t r) { assert(slots[r].raw_storage_index() == script_value::TYPEID_INT); return slots[r].unchecked_int_payload(); }
 	static JAI_FORCEINLINE script_float float_at(const script_value* slots, uint8_t r) { assert(slots[r].raw_storage_index() == script_value::TYPEID_FLOAT); return slots[r].unchecked_float_payload(); }
@@ -9531,9 +9622,10 @@ struct typed_words {
 	}
 	JAI_CHAINED(field_set_s) {   // o.f = a scalar of the field's own kind and stamp, the object behind it at the next position
 		const uint8_t a = pc->a();
-		script_value* const cell = vm->reg_member_store_cell(*f, f->reg->source_ips[pc - f->reg->code.data()], slots[a + 1], slots[a]);
-		if (!cell || !goes_quietly(slots[a + 1])) { return pc; }
-		cell->unchecked_set_payload_bits(slots[a].unchecked_payload_bits());
+		const uint32_t source_ip = f->reg->source_ips[pc - f->reg->code.data()];
+		if (!goes_quietly(slots[a + 1])) { return pc; }
+		if (script_value* const cell = vm->reg_member_store_cell(*f, source_ip, slots[a + 1], slots[a])) { cell->unchecked_set_payload_bits(slots[a].unchecked_payload_bits()); }
+		else if (past_store(pc, a) == pc + 1 || !vm->reg_host_member_store(*f, source_ip, slots[a + 1], slots[a])) { return pc; }   // a result the program uses is read back
 		let_go(slots[a + 1]);
 		pc = past_store(pc, a);
 		JAI_NEXT_WORD;
@@ -11024,6 +11116,7 @@ JAI_FORCEINLINE checked_result<script_value> vm_backend::run_callback(call_recor
 	}
 	return finish_callback(*call_records_[at], status);
 }
+JAI_NOINLINE checked_result<script_value> vm_backend::run_entered() { return run_callback(*call_records_[call_records_top_ - 1]); }
 
 // The call after one that ran by its words alone: its frame still stands on its record as that call left it, no other push having written there
 JAI_FORCEINLINE bool vm_backend::callback_stands(const builtin_callee& callee, const call_record& rec) const noexcept {
@@ -11066,6 +11159,53 @@ checked_result<script_value> vm_backend::call_back(builtin_callee& callee, const
 		f.reg_pc = 0;
 	}
 	return run_callback(*rec);
+}
+
+vm_backend::host_entry vm_backend::enter_from_host(const script_defined_function& function, const callback_arguments& args) {
+	if (reference_mode_ || parallel_worker_ || debug_hook_ || reflected_ || is_unwinding_ || has_return_value_ || limits_->cleanup_depth != 0 || !enters_by_plan(function)) { return host_entry::general; }
+	chunk* body = static_cast<chunk*>(function.backend_body_cache.get());
+	if (!body || body->outdated) [[unlikely]] { body = body_chunk_of(function).get(); }   // kept by the function
+	if (body->needs_frame_env || !code_answers_access(*body, function)) { return host_entry::general; }
+	if (!body->entry_plan.built) [[unlikely]] { plan_function_entry(function, *body); }
+	const chunk::function_plan& plan = body->entry_plan;
+	if (!plan.built || plan.table.argc != args.count || plan.table.follows_argument || plan.parameters != function.shared_parameters.get() ||
+	    plan.return_type != function.return_type.get() || !enters_in_registers(*body) || detail::native_stack_low()) {
+		return host_entry::general;
+	}
+	if (current_call_depth_ >= limits_->vm_depth_gate) {   // a fresh entry's first call
+		if (auto blocked = pass_depth_gate()) [[unlikely]] {
+			pending_error_ = *blocked;
+			return host_entry::refused;
+		}
+	}
+	if ((budget_tick_ >= 1023 || call_memory_tripped()) && execution_limit_exhausted_slow()) [[unlikely]] {
+		pending_error_ = execution_limit_failure();
+		return host_entry::refused;
+	}
+	const size_t base = stack_.size();
+	if (!bind_callback_arguments(function, *body, args, base)) [[unlikely]] { return host_entry::general; }
+	if (call_records_top_ == call_records_.size()) [[unlikely]] { call_records_.push_back(std::make_unique<call_record>()); }
+	pending_site_ctx_ = pending_call_site{};
+	++cells_counters_.planned_host_calls;
+	call_record& rec = push_reg_function_frame(frames_.empty() ? host_frame_ : *frames_.back(), function, body, nullptr, base, base, args.count);
+	become_entry(rec);
+	rec.f.operand_base = rec.f.reg->operand_base;
+	rec.f.plain_exit = rec.env_untouched && !limits_->host_since ? k_callback_exit : 0;
+	return host_entry::entered;
+}
+
+checked_result<script_value> vm_backend::call_from_host(const script_callable& payload, script_value* args, size_t count) {
+	if (payload.kind == script_callable::kind_type::function && count <= chunk::plan_table::k_parameters && !switch_to_) {
+		detail::release_sync release_first(engine_);
+		script_value* at[chunk::plan_table::k_parameters];
+		for (size_t i = 0; i < count; ++i) { at[i] = args + i; }
+		switch (enter_from_host(*payload.fn, {at, count})) {
+			case host_entry::entered: return run_callback(*call_records_[call_records_top_ - 1]);
+			case host_entry::refused: return pending_error_;
+			case host_entry::general: break;
+		}
+	}
+	return execution_backend::call_from_host(payload, args, count);
 }
 
 // what the plan does not take goes by the function value

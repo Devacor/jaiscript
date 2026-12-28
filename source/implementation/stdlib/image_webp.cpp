@@ -593,8 +593,8 @@ namespace webp_detail {
 					// the first 120 codes name nearby pixels; the rest count back in scan order
 					int64_t distance = static_cast<int64_t>(distance_code) - 120;
 					if (distance_code <= 120) {
-						const int8_t* near = k_distance_map[distance_code - 1];
-						distance = near[0] + int64_t {near[1]} * a_width;
+						const int8_t* offset = k_distance_map[distance_code - 1];
+						distance = offset[0] + int64_t {offset[1]} * a_width;
 						if (distance < 1) { distance = 1; }
 					}
 					if (static_cast<uint64_t>(distance) > at || length > total - at) { return bits_.overrun() ? status::webp_truncated : status::webp_bad_lossless; }

@@ -4544,7 +4544,7 @@
       "signature": "color(value: math::color) -> math::color",
       "provider": "core",
       "effect": "construct",
-      "notes": "Copies a color; a lone scalar or other vector kind is rejected.",
+      "notes": "Copies a color; a lone scalar is rejected.",
       "source": "include/jaiscript/detail/math_values.hpp",
       "form": "function",
       "availability": "Every engine",
@@ -4561,6 +4561,66 @@
       "form": "function",
       "availability": "Every engine",
       "display": "math::color(red: number, green: number, blue: number, alpha: number = 1) -> math::color"
+    },
+    {
+      "owner": "math",
+      "name": "color",
+      "signature": "color(rgb: vector3, alpha: number = 1) -> math::color",
+      "provider": "core",
+      "effect": "construct",
+      "notes": "The three channels of a math::vec3; a math::ivec3 is rejected.",
+      "source": "include/jaiscript/detail/math_values.hpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "math::color(rgb: vector3, alpha: number = 1) -> math::color"
+    },
+    {
+      "owner": "math",
+      "name": "color3",
+      "signature": "color3() -> math::vec3",
+      "provider": "core",
+      "effect": "construct",
+      "notes": "A second name of math::vec3.",
+      "source": "include/jaiscript/detail/math_values.hpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "math::color3() -> math::vec3"
+    },
+    {
+      "owner": "math",
+      "name": "color3",
+      "signature": "color3(value: same_dimension_vector) -> math::vec3",
+      "provider": "core",
+      "effect": "construct",
+      "notes": "A second name of math::vec3.",
+      "source": "include/jaiscript/detail/math_values.hpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "math::color3(value: same_dimension_vector) -> math::vec3"
+    },
+    {
+      "owner": "math",
+      "name": "color3",
+      "signature": "color3(x: number, y: number, z: number = 0) -> math::vec3",
+      "provider": "core",
+      "effect": "construct",
+      "notes": "A second name of math::vec3.",
+      "source": "include/jaiscript/detail/math_values.hpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "math::color3(x: number, y: number, z: number = 0) -> math::vec3"
+    },
+    {
+      "owner": "math",
+      "name": "color3",
+      "signature": "color3(xy: vector2, z: number) -> math::vec3",
+      "provider": "core",
+      "effect": "construct",
+      "notes": "A second name of math::vec3.",
+      "source": "include/jaiscript/detail/math_values.hpp",
+      "form": "function",
+      "availability": "Every engine",
+      "display": "math::color3(xy: vector2, z: number) -> math::vec3"
     },
     {
       "owner": "time",
@@ -8735,6 +8795,22 @@
       "notes": "Alias of corresponding component."
     },
     {
+      "owner": "math::vec2",
+      "name": "r",
+      "type": "float",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::vec2",
+      "name": "g",
+      "type": "float",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
       "owner": "math::vec3",
       "name": "x",
       "type": "float",
@@ -8777,6 +8853,30 @@
     {
       "owner": "math::vec3",
       "name": "depth",
+      "type": "float",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::vec3",
+      "name": "r",
+      "type": "float",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::vec3",
+      "name": "g",
+      "type": "float",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::vec3",
+      "name": "b",
       "type": "float",
       "provider": "core",
       "access": "read/write",
@@ -8839,6 +8939,38 @@
       "notes": "Alias of corresponding component."
     },
     {
+      "owner": "math::vec4",
+      "name": "r",
+      "type": "float",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::vec4",
+      "name": "g",
+      "type": "float",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::vec4",
+      "name": "b",
+      "type": "float",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::vec4",
+      "name": "a",
+      "type": "float",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
       "owner": "math::ivec2",
       "name": "x",
       "type": "int",
@@ -8865,6 +8997,22 @@
     {
       "owner": "math::ivec2",
       "name": "height",
+      "type": "int",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::ivec2",
+      "name": "r",
+      "type": "int",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::ivec2",
+      "name": "g",
       "type": "int",
       "provider": "core",
       "access": "read/write",
@@ -8913,6 +9061,30 @@
     {
       "owner": "math::ivec3",
       "name": "depth",
+      "type": "int",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::ivec3",
+      "name": "r",
+      "type": "int",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::ivec3",
+      "name": "g",
+      "type": "int",
+      "provider": "core",
+      "access": "read/write",
+      "notes": "Alias of corresponding component."
+    },
+    {
+      "owner": "math::ivec3",
+      "name": "b",
       "type": "int",
       "provider": "core",
       "access": "read/write",

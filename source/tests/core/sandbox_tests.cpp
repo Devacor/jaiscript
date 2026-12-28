@@ -2712,6 +2712,114 @@ public:
             )");
             check_eq(std::string("destroy;create;destroy;after o;dropped;"), log);
         });
+
+        test("a rollback takes a random back to its draw wherever it is kept", [this]() {
+            auto eng = make_engine();
+            stdlib::register_all(*eng);
+            stdlib::register_rollback(*eng);
+            eng->execute(R"(
+                class Dice : random { int sides = 6; Dice() : random(3) {} }
+                class Table { random dice; Table() { dice = random(7); } }
+                random fate(99);
+                Table table;
+                Dice d6;
+                shared_ptr<Table> shared = make_shared<Table>();
+                shared_ptr<random> own = make_shared<random>(12);
+                array<random> many = [random(1), random(2)];
+                map<string, random> named = {"a": random(3)};
+                var loose = random(4);
+                array<int> draws() {
+                    return [fate.next_int(1, 1000000), table.dice.next_int(1, 1000000), d6.next_int(1, 1000000), shared.dice.next_int(1, 1000000),
+                        own.next_int(1, 1000000), many[1].next_int(1, 1000000), named["a"].next_int(1, 1000000), loose.next_int(1, 1000000)];
+                }
+                array<int> first; array<int> second; array<int> again;
+                void play() {
+                    auto s = snapshot();
+                    first = draws(); second = draws();
+                    array<int> kept = first; array<int> later = second;
+                    s.rollback();
+                    first = kept; second = later;
+                    again = draws();
+                }
+                play();
+                string before = fate.state;
+                bool same = false;
+                void replace() {
+                    auto s = snapshot();
+                    fate = random(5);
+                    fate.seed(8);
+                    s.rollback();
+                    same = fate.state == before;
+                }
+                replace();
+            )");
+            check_eq(int64_t(8), eng->execute("again.size()").as_int());
+            check_eq(eng->execute("to_string(first)").as_string(), eng->execute("to_string(again)").as_string());
+            check_true(eng->execute("to_string(first)").as_string() != eng->execute("to_string(second)").as_string());
+            check_true(eng->execute("same").as_bool());
+        });
+
+        test("a rollback takes a random back between the host's executes and through nested snapshots", [this]() {
+            auto eng = make_engine();
+            stdlib::register_all(*eng);
+            eng->execute("random fate(99);");
+            const char* draw = "fate.next_int(1, 1000000)";
+            auto outer = eng->snapshot();
+            const int64_t first = eng->execute(draw).as_int();
+            {
+                auto inner = eng->snapshot();
+                const int64_t second = eng->execute(draw).as_int();
+                eng->execute(draw);
+                inner.rollback();
+                check_eq(second, eng->execute(draw).as_int());
+            }
+            outer.rollback();
+            check_eq(first, eng->execute(draw).as_int());
+        });
+
+        test("a rollback puts the library's other values back", [this]() {
+            std::string log;   // before the engine: Noisy's destructor writes to it when the engine ends
+            auto eng = make_engine();
+            stdlib::register_all(*eng);
+            stdlib::register_rollback(*eng);
+            stdlib::register_web(*eng);
+            stdlib::register_spider(*eng);
+            eng->add_function("note", [&log](const std::string& a_text) { log += a_text + ";"; });
+            eng->execute(R"(
+                class Noisy { string n; Noisy(string s) { n = s; } ~Noisy() { note("~" + n); } }
+                pair two = pair(1, "one");
+                pair deep = pair([1, 2], make_shared<Noisy>("kept"));
+                time::date day = time::utc_date(2026, 12, 26);
+                time::stopwatch watch;
+                web::url link = web::parse_url("http://a.example/x");
+                auto answer = spider::response(200, "body");
+                answer.header("X-A", "1");
+                binary::writer out;
+                out.int32(5);
+                binary::reader bytes = binary::reader(out.to_string());
+                void change() {
+                    auto s = snapshot();
+                    two.first = 9; two.second = "nine";
+                    deep.first.push(3); deep.second = null;
+                    day.year = 1999;
+                    watch.start();
+                    link.host = "b.example";
+                    answer.status = 404; answer.body = "gone"; answer.header("X-A", "2"); answer.set_cookie("c", "1");
+                    out.int32(6);
+                    bytes.int16();
+                    s.rollback();
+                }
+                change();
+                note(to_string(two.first) + two.second);
+                note(to_string(deep.first.size()) + deep.second.n);
+                note(to_string(day.year));
+                note(to_string(watch.is_running()));
+                note(link.host);
+                note(to_string(answer.status) + answer.body + answer.header("X-A") + to_string(answer.cookies.size()));
+                note(to_string(out.size()) + to_string(bytes.pos()));
+            )");
+            check_eq(std::string("~kept;1one;2kept;2026;false;a.example;200body10;40;"), log);
+        });
     }
 };
 

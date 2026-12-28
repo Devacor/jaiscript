@@ -118,12 +118,13 @@ after rewind:  hp=90 log=[1, 90]</code></pre></div>
 <ul>
 <li><strong>Variables:</strong> every global, namespace variable, class static and static local, and whether a static local had been set.</li>
 <li><strong>What they reach,</strong> or a host's <code>jai::held_value</code> does: arrays, maps, objects, closures and their captures, each in place, so handles and shared captures stay shared and <code>reflect::instances()</code> keeps its order.</li>
+<li><strong>The library's own values,</strong> read as they did at the snapshot: a <code>random</code> draws the same numbers again, and a <code>pair</code>, <code>time::date</code>, <code>time::stopwatch</code>, <code>web::url</code>, <code>image</code>, <code>binary::reader</code>, <code>binary::writer</code> or <code>spider::response</code> holds what it held.</li>
 <li><strong>References.</strong> One to a surviving element reads the restored value. One to an element that is gone raises when it is used, and stays cut off when a rollback brings the element back: take it again.</li>
 <li><strong>Signals.</strong> A named script receiver connected, replaced or disconnected inside the scope is as it was.</li>
 <li><strong>Coroutines.</strong> One made inside the scope ends without running a destructor. One suspended before it stands at the same <code>yield</code> again, with the same locals. Where that cannot be rebuilt (paused inside an expression or a <code>catch</code> block, or after its body declared a function, class, enum or namespace) <code>snapshot()</code> refuses: <a href="../reference/errors.html#err-snapshot-coroutine-frame"><code>Cannot snapshot coroutine 'f': its paused frame cannot be snapshotted</code></a>.</li>
 <li><strong>Runs.</strong> A <code>script_run</code> started inside the scope is cancelled. One started before it keeps its place, as a function's locals do.</li>
 <li><strong>Held values.</strong> A <code>jai::held_value</code> made inside the scope throws <code>Value outlived its snapshot.</code> when it is read afterwards.</li>
-<li><strong>Not undone:</strong> files, databases, network calls, output, and the fields of C++ objects, whether a method, a property or a bound <code>=</code> wrote them. An <code>on_rollback_update()</code> on the bound class can bring those fields back into line.</li>
+<li><strong>Not undone:</strong> files, databases, network calls, output, an <code>atomic&lt;T&gt;</code> (other threads and engines share it), and the fields of C++ objects the host binds, whether a method, a property or a bound <code>=</code> wrote them. An <code>on_rollback_update()</code> on the bound class can bring those fields back into line.</li>
 </ul>
 <p>Destructors run when they would without a snapshot:</p>
 <ul>

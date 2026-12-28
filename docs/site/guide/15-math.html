@@ -48,11 +48,12 @@ var d=document.querySelectorAll(".sidebar details");for(var i=0;i<d.length;i++)d
 <article class="chapter"><h1 id="math">Math: Vectors &amp; Colors<a class="hlink" href="#math" aria-label="link">&#8203;</a></h1>
 <p>The language has six built-in math value types and a <code>math::</code> library of scalar, interpolation and geometry functions; the reference lists <a href="../reference/api.html#group-math">every signature</a>. A host can make its own C++ vector types cross the boundary as these types (<a href="../embedding/15-math-adapters.html">Math Adapters</a>).</p>
 <div class="tablewrap"><table><thead><tr><th>Type</th><th>Components</th><th>Also named</th><th>Default</th></tr></thead><tbody>
-<tr><td><code>math::vec2</code>, <code>math::vec3</code>, <code>math::vec4</code></td><td><code>x y</code>, <code>x y z</code>, <code>x y z w</code> (32-bit float)</td><td><code>width height depth</code></td><td>all 0.0</td></tr>
-<tr><td><code>math::ivec2</code>, <code>math::ivec3</code></td><td><code>x y</code>, <code>x y z</code> (32-bit int)</td><td><code>width height depth</code></td><td>all 0</td></tr>
+<tr><td><code>math::vec2</code>, <code>math::vec3</code>, <code>math::vec4</code></td><td><code>x y</code>, <code>x y z</code>, <code>x y z w</code> (32-bit float)</td><td><code>r g b a</code>; <code>width height depth</code></td><td>all 0.0</td></tr>
+<tr><td><code>math::ivec2</code>, <code>math::ivec3</code></td><td><code>x y</code>, <code>x y z</code> (32-bit int)</td><td><code>r g b</code>; <code>width height depth</code></td><td>all 0</td></tr>
 <tr><td><code>math::color</code></td><td><code>r g b a</code> (32-bit float, straight alpha)</td><td></td><td>opaque white, <code>(1.0, 1.0, 1.0, 1.0)</code></td></tr>
 </tbody></table></div>
 <ul>
+<li><strong><code>math::color3</code> is a second name of <code>math::vec3</code></strong>: one type, which <code>reflect::type_of</code> and every error call <code>math::vec3</code>.</li>
 <li><strong>They are values</strong>, like <code>int</code>: assignment, a by-value parameter, an array element and a field each hold their own copy.</li>
 <li><strong>An ivec widens into the vec of its dimensions</strong> wherever one is expected, as an <code>int</code> becomes a <code>float</code>. A vec enters an ivec slot only through <code>cast&lt;math::ivec2&gt;(v)</code> (or <code>ivec3</code>), which truncates each component toward zero. A color never converts to or from a <code>vec4</code>.</li>
 <li><strong>Nothing mutates in place.</strong> Every function and method returns a new value; a vector changes only by assignment to it or to a component.</li>
@@ -72,7 +73,7 @@ print(a, " ", reflect::type_of(a), " / ", b, " ",
 <li>A narrower vector followed by scalars that complete the count builds a wider one.</li>
 <li>One scalar is not a vector: <code>math::vec3(5)</code> fails the load (<code>argument 1 of 'math::vec3': cannot pass 'int' where a vector or color is expected</code>), and through a <code>var</code> raises <code>math::vec3 expects one vector of 3 components</code>. The other argument mistakes are in the <a href="../reference/errors.html#run-time-errors">run-time errors</a> table.</li>
 <li>A constructor names its type, so it converts what it is handed: <code>math::ivec2(v)</code> and <code>math::ivec2(2.7, 1.2)</code> truncate as the cast does.</li>
-<li>A color takes <code>(r, g, b)</code> with alpha 1, <code>(r, g, b, a)</code>, nothing or another color.</li>
+<li>A color takes <code>(r, g, b)</code> with alpha 1, <code>(r, g, b, a)</code>, a <code>vec3</code> of its channels with an alpha or alone (alpha 1), nothing or another color. It refuses an <code>ivec3</code>, whose channels usually count to 255: divide it, <code>math::color(math::vec3(v) / 255.0)</code>, or name its components.</li>
 <li id="typed-slots">Every declared vector slot (a variable, a parameter, a return, a field, an array element, a store through a reference) widens an ivec and refuses a vec for an ivec: a load error where both types are visible (<code>cannot initialize 'cell' declared 'math::ivec2' with 'math::vec2': cast&lt;math::ivec2&gt;(v) truncates each component toward zero</code>), the typed-slot error through a <code>var</code>. A <code>string</code> slot takes text only, so give it <code>to_string(v)</code>; anything else is rejected with the typed-slot text.</li>
 <li><code>using</code> brings the names into a file (<a href="11-kitchen-sink.html">Namespaces</a>); <code>reflect::type_of</code> still reports the full name.</li>
 </ul>
@@ -109,6 +110,24 @@ try { var s = "a"; v.x = s; } catch (e) { print(e); }</code></pre></div>
 Integer overflow: the value does not fit an int32 component
 math::vec2 has no member &#x27;z&#x27;
 Cannot store a non-numeric value in a math::vec3 component</code></pre></div>
+<h3 id="letters">Letters: several components at once<a class="hlink" href="#letters" aria-label="link">&#8203;</a></h3>
+<p>Two, three or four letters read those components as a new vector: <code>v.xz</code> is <code>math::vec2(v.x, v.z)</code>. They come in any order, a letter may repeat, and their number names the result: <code>vec2</code>, <code>vec3</code> or <code>vec4</code>, of an ivec <code>ivec2</code> or <code>ivec3</code> (there is no <code>ivec4</code>).</p>
+<ul>
+<li><code>r g b a</code> name the same components as <code>x y z w</code>: <code>v.r</code> is <code>v.x</code>, to read and to write, and <code>v.bgr</code> is <code>v.zyx</code>. One word keeps to one set, so <code>v.xg</code> is an error.</li>
+<li>A color has <code>r g b a</code> only. Two of them read a <code>vec2</code>, three a <code>vec3</code>, four a color.</li>
+<li>Letters only read. A store would change the new vector and leave <code>v</code> as it was, so <code>v.xy = p</code>, <code>v.xy += p</code> and <code>v.xy.x = 1</code> fail the load (<code>'v.xy' is a new vec2 and cannot be written: assign v.x and v.y</code>), and raise through a <code>var</code>. A <code>T&amp;</code> variable does not bind to them; a <code>const T&amp;</code> holds the new vector.</li>
+</ul>
+<div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">math::vec3 at = math::vec3(3, 9, 4);
+math::vec2 ground = at.xz;                    // a new vec2
+ground.x = 0;
+print(ground, " ", at, " ", math::length(at.xz), " ", at.zyx, " ", at.r);
+math::color sky = math::color(0.25, 0.5, 1, 0.5);
+print(sky.rgb, " ", sky.bgra, " ", math::color(sky.rgb * 0.5, sky.a));
+var loose = math::vec3(1, 2, 3);
+try { loose.xy = ground; } catch (e) { print(e); }</code></pre></div>
+<div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">(0.0, 4.0) (3.0, 9.0, 4.0) 5.0 (4.0, 9.0, 3.0) 3.0
+(0.25, 0.5, 1.0) (1.0, 0.5, 0.25, 0.5) (0.125, 0.25, 0.5, 0.5)
+&#x27;loose.xy&#x27; is a new vec2 and cannot be written: assign loose.x and loose.y</code></pre></div>
 <h2 id="operators">Operators<a class="hlink" href="#operators" aria-label="link">&#8203;</a></h2>
 <ul>
 <li><code>+ - * /</code> and their compound assignments work component by component between two vectors of the same type, and between a vector and a scalar on either side. <code>*</code> of two vectors is the component-wise product, not <code>math::dot</code>.</li>
@@ -216,13 +235,15 @@ try { var w = vec2(3, 4); w.normalize(); } catch (e) { print(e); }</code></pre><
 (1.0, 2.0) (3.0, 0.0)
 math::vec2 has no member &#x27;normalize&#x27;</code></pre></div>
 <h2 id="colors">Colors<a class="hlink" href="#colors" aria-label="link">&#8203;</a></h2>
-<p>Arithmetic, <code>math::clamp</code>, <code>math::min</code>, <code>math::max</code> and the rounding functions work on all four channels, and a color combines only with colors and scalars. <code>math::mix</code> and <code>math::lerp</code> blend colors in the OKLab perceptual space, so a blend keeps its brightness instead of dipping through gray; the eased mixes ease the same blend. <code>math::mix_rgb</code> blends each channel directly and <code>math::mix_hsv</code> travels the shorter way around the hue wheel. Alpha always blends linearly.</p>
+<p>Arithmetic, <code>math::clamp</code>, <code>math::min</code>, <code>math::max</code> and the rounding functions work on all four channels, and a color combines only with colors and scalars. <code>math::mix</code> and <code>math::lerp</code> blend colors in the OKLab perceptual space, so a blend keeps its brightness instead of dipping through gray; the eased mixes ease the same blend. <code>math::mix_rgb</code> blends each channel directly and <code>math::mix_hsv</code> travels the shorter way around the hue wheel. Alpha always blends linearly. A <code>math::vec3</code> (<code>math::color3</code>) mixes component by component like any vector, and so do three letters of a color: <code>math::lerp(a.rgb, b.rgb, t)</code>.</p>
 <div class="codeblock cb-jai" data-run="main.jai"><span class="cb-label">jaiscript</span><pre><code class="lang-jai">math::color red = math::color(1, 0, 0);
 math::color blue = math::color(0, 0, 1);
 print(math::mix(red, blue, 0.5));             // perceptual (OKLab)
+print(math::mix(red.rgb, blue.rgb, 0.5));     // a vec3: by component
 print(math::mix_rgb(red, blue, 0.5), " ", math::mix_hsv(red, blue, 0.5), " ", math::clamp(red * 2, 0.0, 1.0));
 try { print(red + math::vec4(1, 1, 1, 1)); } catch (e) { print(e); }</code></pre></div>
 <div class="codeblock cb-output"><span class="cb-label">output</span><pre><code class="lang-output">(0.5504411, 0.32562068, 0.63650066, 1.0)
+(0.5, 0.0, 0.5)
 (0.5, 0.0, 0.5, 1.0) (1.0, 0.0, 1.0, 1.0) (1.0, 0.0, 0.0, 1.0)
 Invalid operands for + operator</code></pre></div>
 <h2 id="arrays-and-maps-of-vectors">Arrays, maps, text and JSON<a class="hlink" href="#arrays-and-maps-of-vectors" aria-label="link">&#8203;</a></h2>

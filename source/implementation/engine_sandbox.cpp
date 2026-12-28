@@ -281,6 +281,9 @@ struct instance_snapshot {
     uint16_t constructed_levels = 0;
     size_t flat_size = 0;
     std::optional<script_value> native;   // a script class's instance's C++ object, which an assignment may replace
+    const class_definition::rollback_rule* rule = nullptr;   // a library value's C++ object: its state and the script values it holds
+    std::shared_ptr<void> state;
+    std::vector<snap_value> cells;
     std::vector<std::pair<uint32_t, snap_value>> fields;
 };
 
@@ -824,6 +827,20 @@ struct sandbox_frame {
         for (uint32_t slot = 0; slot < snap.flat_size; ++slot) {
             if (const script_value* fv = inst->flat_fields_.cell(slot)) {
                 snap.fields.emplace_back(slot, capture_value(*fv, eng, work, bytes));
+            }
+        }
+        if (!snap.is_weak && snap.cls && (snap.rule = snap.cls->get_rollback_rule())) {
+            const auto object = class_instance::extract_cpp_object_impl(*inst->native());
+            if (!object) {
+                snap.rule = nullptr;
+            } else {
+                if (snap.rule->copy) {
+                    snap.state = snap.rule->copy(object.get());
+                    bytes += snap.rule->bytes(object.get());
+                }
+                if (snap.rule->cell) {
+                    while (const script_value* cell = snap.rule->cell(object.get(), snap.cells.size())) { snap.cells.push_back(capture_value(*cell, eng, work, bytes)); }
+                }
             }
         }
         const size_t idx = instances.size();
@@ -2508,6 +2525,17 @@ struct sandbox_frame {
                             *fc = std::move(val);
                         } else {
                             fc = inst->make_cell(std::move(val));
+                        }
+                    }
+                }
+                if (snap.rule && inst->native()) {
+                    if (const auto object = class_instance::extract_cpp_object_impl(*inst->native())) {
+                        if (snap.state) { snap.rule->restore(object.get(), snap.state.get()); }
+                        for (size_t i = 0; i < snap.cells.size(); ++i) {
+                            script_value* cell = snap.rule->cell(object.get(), i);
+                            script_value val = materialize_value(snap.cells[i], eng, pins);
+                            displaced.push_back(std::move(*cell));
+                            *cell = std::move(val);
                         }
                     }
                 }

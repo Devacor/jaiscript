@@ -241,7 +241,8 @@ jai::checked_result&lt;jai::script_value&gt; r = fn.as_function()({eng-&gt;make_
 if (!r) { throw std::runtime_error(eng-&gt;format_error(r)); }   // &quot;Division by zero&quot;, ...
 int64_t dmg = r.value().as_int();                                  // 12</code></pre></div>
 <ul>
-<li><strong>Keep the handle of a function called every frame</strong> and pass the frame's values as arguments. A text that
+<li><strong>Keep the handle of a function called every frame</strong> and pass the frame's values as arguments. The handle runs
+the body it was looked up with: after a <a href="07-hot-reload.html">hot reload</a> look it up again, or keep a function that calls the reloaded one by name. A text that
 differs each frame is parsed and checked each time; declare variables and functions once, not in the per-frame text.</li>
 <li><strong>The result carries every failure,</strong> so a result check is all a frame loop needs.
 <code>eng-&gt;format_error(r)</code> is the text and <code>eng-&gt;format_stack_trace()</code> the script stack.</li>

@@ -1,4 +1,5 @@
 #include <jaiscript/stdlib/random.hpp>
+#include <jaiscript/detail/rollback_rules.hpp>
 #include <jaiscript/core/engine.hpp>
 #include <jaiscript/core/dynamic_binder.hpp>
 #include <jaiscript/detail/class_runtime.hpp>
@@ -204,6 +205,7 @@ namespace random_detail {
 
 		const auto random_class = detail::engine_access::get_class_definition(eng_ref, "random");
 		const uint64_t type_id = random_class->get_type_id();
+		random_class->set_rollback_rule(&detail::k_rollback_by_copy<random>);
 		// shuffle writes its argument in place, and a refused state store raises a catchable error: both are checked methods
 		param_type_info written;   // any kind: what is no array has its own text
 		written.written = true;

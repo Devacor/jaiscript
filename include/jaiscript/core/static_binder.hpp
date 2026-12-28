@@ -9,6 +9,7 @@
 
 namespace jai {
     class engine;
+    enum class property_attributes : unsigned char;
 }
 
 namespace jai {
@@ -24,6 +25,11 @@ struct static_property {
     void save(Archive& ar, const T& obj) const;
     template<typename Archive>
     void load(Archive& ar, T& obj) const;
+};
+
+template<typename T, typename P>
+struct attributed_static_property : static_property<T, P> {
+    property_attributes attributes;
 };
 
 template<typename T, typename MethodPtr>
@@ -48,6 +54,13 @@ struct static_binder {
         auto new_prop = static_property<T, P>{name, member};
         auto new_props = std::tuple_cat(properties, std::make_tuple(new_prop));
         return static_binder<T, decltype(new_props), Methods>{new_props, methods};
+    }
+
+    template<typename P>
+    constexpr auto property(const char* name, P T::* member, property_attributes attributes) const {
+        auto field = attributed_static_property<T,P>{{name,member},attributes};
+        auto fields = std::tuple_cat(properties, std::make_tuple(field));
+        return static_binder<T,decltype(fields),Methods>{fields, methods};
     }
 
     template<typename MethodPtr>

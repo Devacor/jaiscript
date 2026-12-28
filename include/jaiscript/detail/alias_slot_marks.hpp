@@ -19,7 +19,7 @@ namespace jai::detail {
             uintptr_t key = 0;
             const void* owner = nullptr;
             uint64_t slots = 0;
-            std::vector<uint32_t> far;   // past slot 63
+            std::vector<uint32_t> far_slots;   // past slot 63
         };
 
         void note(call_frame& frame, uintptr_t key, const void* owner, size_t slot) {
@@ -40,7 +40,7 @@ namespace jai::detail {
                 return;
             }
             frame_marks& m = table_[frame.alias_entry - 1];
-            m.far.clear();
+            m.far_slots.clear();
             m.slots = uint64_t{1} << slot;
         }
 
@@ -50,7 +50,7 @@ namespace jai::detail {
             const frame_marks& m = table_[frame.alias_entry - 1];
             if (m.owner != owner) { return false; }
             if (slot < 64) { return ((m.slots >> slot) & 1u) != 0; }
-            for (const uint32_t far_slot : m.far) {
+            for (const uint32_t far_slot : m.far_slots) {
                 if (far_slot == slot) { return true; }
             }
             return false;
@@ -63,7 +63,7 @@ namespace jai::detail {
             frame_marks& m = table_[frame.alias_entry - 1];
             if (m.owner != owner) { return result; }
             result.slots = m.slots;
-            result.far.swap(m.far);
+            result.far_slots.swap(m.far_slots);
             m.slots = 0;
             return result;
         }
@@ -72,7 +72,7 @@ namespace jai::detail {
         static void restart(call_frame& frame, frame_marks& m, const void* owner) {
             m.owner = owner;
             m.slots = 0;
-            m.far.clear();
+            m.far_slots.clear();
             frame.alias_marked = true;
         }
 
@@ -90,10 +90,10 @@ namespace jai::detail {
                 m.slots |= uint64_t{1} << slot;
                 return;
             }
-            for (const uint32_t marked : m.far) {
+            for (const uint32_t marked : m.far_slots) {
                 if (marked == slot) { return; }
             }
-            m.far.push_back(static_cast<uint32_t>(slot));
+            m.far_slots.push_back(static_cast<uint32_t>(slot));
         }
 
         std::vector<frame_marks> table_;

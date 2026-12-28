@@ -145,6 +145,10 @@ jobs:
         if: matrix.part == 'all' || matrix.part == 'games'
         run: bash tools/ci/gates.sh embed-quickstart
 
+      - name: The library as one file, source/jaiscript.cpp
+        if: matrix.config == 'Release' && !cancelled() && steps.build.outcome == 'success'
+        run: cmake --build build --target embed_quickstart_one_file && bash tools/ci/gates.sh amalgamation
+
       - name: Language server tests
         if: matrix.part == 'all' || matrix.part == 'games'
         run: bash tools/ci/gates.sh lsp

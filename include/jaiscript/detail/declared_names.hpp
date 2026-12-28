@@ -41,6 +41,13 @@ public:
 		}
 		return ran.waits;
 	}
+	// Drops what is kept of a unit no name's declaration is, so of a text of statements alone; false when one may be the unit's
+	bool forget(uint32_t unit) {
+		for (const uint32_t place : { unit, unit | k_in_block }) { if (const auto ran = units_.find(place); ran != units_.end() && ran->second.declares) { return false; } }
+		units_.erase(unit);
+		units_.erase(unit | k_in_block);
+		return true;
+	}
 	void settle(uint32_t unit) {
 		units_[unit].waits = false;
 		for (auto& [id, r] : rows_) { if (r.unit == unit) { r.waits = false; } }
@@ -96,7 +103,7 @@ private:
 		bool called = false;
 		std::weak_ptr<const function_decl> function;
 	};
-	struct unit_text { uint64_t text = 0; bool waits = false; };
+	struct unit_text { uint64_t text = 0; bool waits = false; bool declares = false; };   // declares: a name's row has said the unit
 	struct declaring {
 		uint32_t unit;
 		uint64_t text, move;
@@ -114,7 +121,9 @@ private:
 		const bool other_unit = r.text != 0 && r.unit != by.unit;
 		if (const auto held = r.function.lock(); other_unit && held && function && held->instance_stamp != 0 && held->instance_stamp == function->instance_stamp) { return; }   // what is there stays
 		r.waits = r.text != 0 && !other_unit;
-		units_[by.unit].waits |= r.waits;
+		unit_text& ran = units_[by.unit];
+		ran.waits |= r.waits;
+		ran.declares = true;
 		r.shared |= other_unit;
 		r.twice = false;
 		r.text = by.text;

@@ -2011,9 +2011,8 @@ namespace jai::vm {
 			// What a member's name is to a vector (reg_ic_site::component)
 			static uint8_t component_named(const member_expr* member) {
 				if (member->is_static) { return k_no_component; }
-				if (const int channel = detail::math::component_of(script_value_type::jai_color_type, member->member); channel >= 0) { return static_cast<uint8_t>(k_color_component + channel); }
 				const int component = detail::math::component_slot(member->member);
-				return component < 0 ? k_no_component : static_cast<uint8_t>(component);
+				return component < 0 ? k_no_component : static_cast<uint8_t>(component + (detail::math::channel_letter(member->member[0]) ? k_color_component : 0));
 			}
 
 			// GET_MEMBER_PATH's links as rows, the root's own first
@@ -2424,17 +2423,17 @@ namespace jai::vm {
 			bool far_compound(uint32_t ip, uint32_t kind, bool result) {
 				static constexpr token_type k_token[] = { token_type::plus, token_type::minus, token_type::star, token_type::slash };
 				const uint32_t slot = c_.code[ip].b;
-				const vkind far = kind_of_far_slot(slot);
-				if (!(far == vkind::int_kind && kind <= compound_star) && !(far == vkind::float_kind && (kind <= compound_star || kind == compound_slash))) { return escape(ip); }
+				const vkind far_kind = kind_of_far_slot(slot);
+				if (!(far_kind == vkind::int_kind && kind <= compound_star) && !(far_kind == vkind::float_kind && (kind <= compound_star || kind == compound_slash))) { return escape(ip); }
 				const size_t top = stack_.size() - 1;
 				if (promotes(stack_[top])) { promote_chars(top, 1, ip); }
-				if (stack_[top].kind != vkind::int_kind && (far == vkind::int_kind || stack_[top].kind != vkind::float_kind)) { return escape(ip); }
-				const uint8_t value = far_operand(far, ip);
-				far_word(reg_op::r_far_get, position(top + 1), far, slot, ip);
-				emit(reg_insn::abc(far == vkind::int_kind ? int_arith_of(k_token[kind]) : float_arith_of(k_token[kind]), position(top), position(top + 1), value), ip);
+				if (stack_[top].kind != vkind::int_kind && (far_kind == vkind::int_kind || stack_[top].kind != vkind::float_kind)) { return escape(ip); }
+				const uint8_t value = far_operand(far_kind, ip);
+				far_word(reg_op::r_far_get, position(top + 1), far_kind, slot, ip);
+				emit(reg_insn::abc(far_kind == vkind::int_kind ? int_arith_of(k_token[kind]) : float_arith_of(k_token[kind]), position(top), position(top + 1), value), ip);
 				stack_[top] = operand{};
-				stack_[top].kind = far;
-				far_word(reg_op::r_far_put, position(top), far, slot, ip);
+				stack_[top].kind = far_kind;
+				far_word(reg_op::r_far_put, position(top), far_kind, slot, ip);
 				if (!result) { stack_.pop_back(); }
 				last_writer_ = k_invalid_u32;
 				return true;
@@ -2564,11 +2563,11 @@ namespace jai::vm {
 					// the dispatch over the source's table; a subject the table cannot read runs the case tests that follow, which are the
 					// whole switch on their own
 					const chunk::switch_table& table = c_.switch_tables[ins.b];
-					const vkind far = kind_of_far_slot(table.subject.slot);
-					if ((table.subject.slot >= frame_slots_ && far != vkind::int_kind) || ins.b > 0xFFFF) { return true; }
+					const vkind far_kind = kind_of_far_slot(table.subject.slot);
+					if ((table.subject.slot >= frame_slots_ && far_kind != vkind::int_kind) || ins.b > 0xFFFF) { return true; }
 					flush_all(ip);
-					const uint8_t subject = far == vkind::int_kind ? position(stack_.size()) : static_cast<uint8_t>(table.subject.slot);
-					if (far == vkind::int_kind) { far_word(reg_op::r_far_get, subject, far, table.subject.slot, ip); }
+					const uint8_t subject = far_kind == vkind::int_kind ? position(stack_.size()) : static_cast<uint8_t>(table.subject.slot);
+					if (far_kind == vkind::int_kind) { far_word(reg_op::r_far_get, subject, far_kind, table.subject.slot, ip); }
 					if (out_->switch_tables.size() <= ins.b) { out_->switch_tables.resize(ins.b + 1); }
 					switch_fixups_.push_back({ emit(reg_insn::abx(reg_op::r_switch_i, subject, static_cast<uint16_t>(ins.b)), ip), ins.b });
 					return true;
@@ -2796,8 +2795,8 @@ namespace jai::vm {
 						}
 						return true;
 					}
-					if (const vkind far = kind_of_far_slot(ins.b); far != vkind::unknown && !(ins.c & (store_flag_ref_alias | store_flag_global_only)) && typed_store_fits(far, stored)) {
-						far_store(ins.b, far, !(ins.c & store_flag_no_result), ip);
+					if (const vkind far_kind = kind_of_far_slot(ins.b); far_kind != vkind::unknown && !(ins.c & (store_flag_ref_alias | store_flag_global_only)) && typed_store_fits(far_kind, stored)) {
+						far_store(ins.b, far_kind, !(ins.c & store_flag_no_result), ip);
 						return true;
 					}
 					if (const uint32_t field = ins.b == k_invalid_u32 && !(ins.c & (store_flag_ref_alias | store_flag_global_only)) ? this_field(ip) : 0; field && field <= 0x10000) {
@@ -2862,10 +2861,10 @@ namespace jai::vm {
 				case opcode::op_decl_var: {
 					const auto* decl = static_cast<const variable_decl*>(c_.nodes[ins.a].get());
 					const size_t declared = slot_of(*decl);
-					if (const vkind far = kind_of_far_slot(declared); far != vkind::unknown && ins.b != 0) {
-						if (locks_to_first_value(*decl) && stack_.back().kind != far) { take(stack_.size() - 1, far, ip, k_mov_exit); }
-						if (!typed_store_fits(far, storable(stack_.back().kind))) { return escape(ip); }
-						far_store(static_cast<uint32_t>(declared), far, false, ip);
+					if (const vkind far_kind = kind_of_far_slot(declared); far_kind != vkind::unknown && ins.b != 0) {
+						if (locks_to_first_value(*decl) && stack_.back().kind != far_kind) { take(stack_.size() - 1, far_kind, ip, k_mov_exit); }
+						if (!typed_store_fits(far_kind, storable(stack_.back().kind))) { return escape(ip); }
+						far_store(static_cast<uint32_t>(declared), far_kind, false, ip);
 						return true;
 					}
 					const vkind slot = declared < frame_slots_ ? kind_of_slot(static_cast<uint32_t>(declared)) : vkind::unknown;
@@ -3068,16 +3067,16 @@ namespace jai::vm {
 						return true;
 					}
 					if (ins.b == k_invalid_u32 && !(ins.c & (incdec_flag_global_only | incdec_flag_no_result))) { return set_name(ip, false); }
-					const bool far = kind_of_far_slot(ins.b) == vkind::int_kind;
-					if ((slot != vkind::int_kind && !far) || (ins.c & incdec_flag_global_only)) { return escape(ip); }
-					const uint8_t reg = far ? position(stack_.size()) : static_cast<uint8_t>(ins.b);
+					const bool far_int = kind_of_far_slot(ins.b) == vkind::int_kind;
+					if ((slot != vkind::int_kind && !far_int) || (ins.c & incdec_flag_global_only)) { return escape(ip); }
+					const uint8_t reg = far_int ? position(stack_.size()) : static_cast<uint8_t>(ins.b);
 					const int8_t step = (ins.c & incdec_flag_increment) ? 1 : -1;
 					bool result = !(ins.c & incdec_flag_no_result);
 					if (result && ip + 1 < c_.code.size() && c_.code[ip + 1].op == opcode::op_pop && !targets_[ip + 1]) {
 						result = false;
 						skip_ip_ = ip + 1;
 					}
-					if (far) {   // on a copy, which stands where the result goes
+					if (far_int) {   // on a copy, which stands where the result goes
 						const uint8_t stepped = position(stack_.size() + (result && (ins.c & incdec_flag_postfix) ? 1 : 0));
 						far_word(reg_op::r_far_get, reg, vkind::int_kind, ins.b, ip);
 						emit(reg_insn::abc(reg_op::r_add_ik, stepped, reg, static_cast<uint8_t>(step)), ip);
